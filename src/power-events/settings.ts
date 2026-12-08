@@ -182,7 +182,7 @@ export function wireSettingsEvents(): void {
           {
             title: "Reset settings",
             kind: "warning",
-            okLabel: "Reset & Restart",
+            okLabel: "Reset and restart",
             cancelLabel: "Cancel",
           },
         ),

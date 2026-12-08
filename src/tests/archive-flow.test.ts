@@ -13,6 +13,7 @@ import {
   clearPickerSelection,
   openSelectiveExtractModal,
   previewCommand,
+  renderBrowseTable,
   runAction,
   runBatchExtract,
   runSelectiveExtractFromModal,
@@ -22,11 +23,16 @@ import {
   syncSelectiveDestinationAfterBrowseChoice,
   testArchive,
 } from "../archive";
+import {
+  currentBrowsedArchivePassword,
+  forgetBrowsedArchivePassword,
+  restoreBrowsedArchivePassword,
+} from "../archive/inspection";
 import { state } from "../state";
 import type { ArchiveInfo } from "../browse-model";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { MAX_ARCHIVE_TREE_DEPTH } from "../selective-extract";
-import { setMode } from "../ui";
+import { renderInputs, setMode } from "../ui";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 import { invalidateRuntimeProbe } from "../archive/runtime";
 
@@ -2314,5 +2320,241 @@ describe("convertArchive", () => {
     expect(invokeMock.mock.calls.some(([name]) => name === "run_7z")).toBe(
       false,
     );
+  });
+});
+
+function browseEntry(member: string): ArchiveInfo["entries"][number] {
+  return {
+    path: member,
+    size: 1,
+    packedSize: 1,
+    modified: "2026-01-01 00:00:00",
+    isFolder: false,
+  };
+}
+
+function renderListing(archive: string, member: string): void {
+  renderBrowseTable(archiveInfo([browseEntry(member)]), archive);
+}
+
+function expectListingCleared(): void {
+  expect(document.getElementById("browse-tbody")?.textContent).toBe("");
+  expect(document.getElementById("basic-browse-tbody")?.textContent).toBe("");
+  expect(document.getElementById("browse-summary")?.textContent).toBe("");
+  expect(document.getElementById("basic-browse-summary")?.textContent).toBe("");
+  expect(
+    (document.getElementById("browse-contents") as HTMLElement).hidden,
+  ).toBe(true);
+}
+
+describe("stable browse listing state", () => {
+  it("V-listing-replace: clears rows when the primary input changes", () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    const archiveA = uniqueArchivePath("listing-a");
+    const archiveB = uniqueArchivePath("listing-b");
+    state.inputs = [archiveA];
+    renderInputs();
+    renderListing(archiveA, "a.txt");
+    expect(document.getElementById("browse-tbody")?.textContent).toContain(
+      "a.txt",
+    );
+    expect(
+      (document.getElementById("browse-contents") as HTMLElement).hidden,
+    ).toBe(false);
+
+    state.inputs = [archiveB];
+    renderInputs();
+
+    expectListingCleared();
+  });
+
+  it("V-listing-keep: keeps rows when a second input is added or a non-primary is removed", () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    const archiveA = uniqueArchivePath("listing-keep-a");
+    const archiveB = uniqueArchivePath("listing-keep-b");
+    state.inputs = [archiveA];
+    renderInputs();
+    renderListing(archiveA, "keep.txt");
+
+    state.inputs = [archiveA, archiveB];
+    renderInputs();
+    expect(document.getElementById("browse-tbody")?.textContent).toContain(
+      "keep.txt",
+    );
+
+    state.inputs = [archiveA];
+    renderInputs();
+    expect(document.getElementById("browse-tbody")?.textContent).toContain(
+      "keep.txt",
+    );
+    expect(
+      (document.getElementById("browse-contents") as HTMLElement).hidden,
+    ).toBe(false);
+  });
+
+  it("V-listing-remove: clears rows when the primary input is removed", () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    const archiveA = uniqueArchivePath("listing-remove-a");
+    const archiveB = uniqueArchivePath("listing-remove-b");
+    state.inputs = [archiveA, archiveB];
+    renderInputs();
+    renderListing(archiveA, "removed.txt");
+
+    state.inputs = [archiveB];
+    renderInputs();
+
+    expectListingCleared();
+  });
+
+  it("V-listing-empty: clears rows when the input list is emptied", () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    const archive = uniqueArchivePath("listing-empty");
+    state.inputs = [archive];
+    renderInputs();
+    renderListing(archive, "empty.txt");
+
+    state.inputs = [];
+    renderInputs();
+
+    expectListingCleared();
+  });
+
+  it("V-listing-browse-failure: clears rows when a browse fails without an identity", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    const archive = uniqueArchivePath("listing-failure");
+    state.inputs = [archive];
+    renderInputs();
+    renderListing(archive, "old.txt");
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") return { stdout: "", stderr: "", code: 2 };
+      return undefined;
+    });
+
+    const result = await browseArchive();
+
+    expect(result).toBeNull();
+    expectListingCleared();
+  });
+});
+
+describe("stable browse Test password carry", () => {
+  beforeEach(() => {
+    forgetBrowsedArchivePassword();
+  });
+
+  function routeTestRun(archive: string, runArgs: string[][]): void {
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") {
+        runArgs.push(decodeRun7zInvokePayload(payload).args);
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          archiveIdentityAfter: `identity:${archive}`,
+        };
+      }
+      return undefined;
+    });
+  }
+
+  it("V-test-carry-same-archive: uses the remembered password in browse mode", async () => {
+    const archive = uniqueArchivePath("test-carry");
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "browse";
+    state.inputs = [archive];
+    (document.getElementById("browse-password") as HTMLInputElement).value = "";
+    restoreBrowsedArchivePassword({
+      archive,
+      identity: `identity:${archive}`,
+      password: "remembered-secret",
+    });
+    const runArgs: string[][] = [];
+    routeTestRun(archive, runArgs);
+
+    const result = await testArchive();
+
+    expect(result).toBe("passed");
+    expect(runArgs[0]).toContain("-premembered-secret");
+    expect(currentBrowsedArchivePassword()).toBeNull();
+  });
+
+  it("V-test-carry-other-archive: ignores a record for another archive", async () => {
+    const archive = uniqueArchivePath("test-carry-other");
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "browse";
+    state.inputs = [archive];
+    (document.getElementById("browse-password") as HTMLInputElement).value = "";
+    restoreBrowsedArchivePassword({
+      archive: uniqueArchivePath("other-archive"),
+      identity: `identity:${archive}`,
+      password: "other-secret",
+    });
+    const runArgs: string[][] = [];
+    routeTestRun(archive, runArgs);
+
+    const result = await testArchive();
+
+    expect(result).toBe("passed");
+    expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
+  });
+
+  it("V-test-carry-other-identity: ignores a record for another identity", async () => {
+    const archive = uniqueArchivePath("test-carry-identity");
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "browse";
+    state.inputs = [archive];
+    (document.getElementById("browse-password") as HTMLInputElement).value = "";
+    restoreBrowsedArchivePassword({
+      archive,
+      identity: "identity:changed",
+      password: "stale-secret",
+    });
+    const runArgs: string[][] = [];
+    routeTestRun(archive, runArgs);
+
+    const result = await testArchive();
+
+    expect(result).toBe("passed");
+    expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
+  });
+
+  it("V-test-carry-extract-mode: does not use the browse record", async () => {
+    const archive = uniqueArchivePath("test-carry-extract");
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    state.inputs = [archive];
+    (document.getElementById("extract-password") as HTMLInputElement).value =
+      "";
+    restoreBrowsedArchivePassword({
+      archive,
+      identity: `identity:${archive}`,
+      password: "browse-secret",
+    });
+    const runArgs: string[][] = [];
+    routeTestRun(archive, runArgs);
+
+    const result = await testArchive();
+
+    expect(result).toBe("passed");
+    expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
   });
 });

@@ -74,7 +74,7 @@ async function touchUpdateReservation(): Promise<void> {
 
 /**
  * Persistent status-bar button. Status text alone is overwritten too easily.
- * The Basic header copy mirrors it, but only while Basic is the workspace.
+ * The Basic banner copy mirrors it, but only while Basic is the workspace.
  */
 function renderUpdateReadyIndicator(
   version: string | null,
@@ -556,7 +556,7 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       checkedUpdate = null;
       await notifyIfAlreadyGranted(
         "Zinnia Update Available",
-        `Version ${candidate.version} is available. Use the update button in the status bar to install.`,
+        `Version ${candidate.version} is available. Use the update button in Zinnia to install.`,
       );
       return;
     }

@@ -6,7 +6,7 @@ const path = require("node:path");
 const { npmInvocation } = require("./npm-cli.cjs");
 const { spawnSync } = require("node:child_process");
 
-const REVIEW_EXPIRES = "2026-12-01";
+const REVIEW_EXPIRES = "2027-03-01";
 const REVIEWED_ADVISORIES = new Map([
   ["GHSA-GGR8-5VV4-36MX", "deepmerge-ts"],
   ["GHSA-JMR9-QJV8-65GV", "extract-zip"],
@@ -30,6 +30,33 @@ const REVIEWED_ADVISORIES = new Map([
   ["GHSA-FC5Q-39XC-VJPF", "picomatch"],
   ["GHSA-5PM8-86M8-9M6R", "basic-ftp"],
   ["GHSA-R4JH-29PC-GFQR", "basic-ftp"],
+  // Reviewed 2026-12-07. These remain reported after the in-range npm update;
+  // every affected node is dev-only (lint, test tooling and build helpers) and
+  // only sees repository paths and test fixtures.
+  ["GHSA-C859-JR93-M5J4", "minimatch"],
+  ["GHSA-QXR8-Q827-836C", "glob"],
+  ["GHSA-C6WH-W8C3-CV3G", "glob"],
+  ["GHSA-25MM-R35J-6HGM", "tar"],
+  ["GHSA-MHQM-9WJ8-W7R4", "tar"],
+  ["GHSA-JMJ2-9C5Q-VW73", "tar"],
+  ["GHSA-HQGX-P3R3-2CFG", "tar"],
+  ["GHSA-GVRF-JX37-RJV5", "tar"],
+  ["GHSA-6WWR-G865-F46R", "tar"],
+  ["GHSA-4PF9-5FPX-XMR6", "tar"],
+  ["GHSA-3WWJ-8J6R-Q339", "tar"],
+  ["GHSA-98V3-7XJR-FG83", "tar"],
+  ["GHSA-WPWG-R92P-FJJH", "tar"],
+  ["GHSA-RGJP-P5J7-W36X", "tar"],
+  ["GHSA-QV2W-FC3H-PM27", "tar"],
+  ["GHSA-P96F-8XJ2-G85P", "tar"],
+  ["GHSA-MPG7-VG3P-WC3M", "tar"],
+  ["GHSA-FFHW-4R4Q-5CWV", "tar"],
+  ["GHSA-7C32-79XJ-J3JP", "tar"],
+  ["GHSA-72FP-85CC-G945", "tar"],
+  ["GHSA-PH3C-P786-J4RP", "tar"],
+  ["GHSA-XM6H-2993-3CH9", "tar"],
+  ["GHSA-9HMX-4F52-V64X", "tar"],
+  ["GHSA-9239-V992-P74F", "tar"],
 ]);
 
 function advisoryId(via) {

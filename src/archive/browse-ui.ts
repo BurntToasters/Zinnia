@@ -17,6 +17,7 @@ import {
   renderSelectiveExtractModal,
   collectPickerSelectAllScope,
 } from "./selective-tree-ui";
+import { onBrowseListingInvalidate } from "../ui/inputs";
 
 let browseArchiveLoader:
   ((expectedArchiveIdentity?: string) => Promise<ArchiveInfo | null>) | null =
@@ -27,6 +28,28 @@ const BROWSE_SUMMARY_SEPARATOR = " \u00a0\u00b7\u00a0 ";
 const MAX_RENDERED_BROWSE_ROWS = 1_000;
 const SELECTIVE_SEARCH_DEBOUNCE_MS = 120;
 let selectiveSearchTimer: number | undefined;
+let renderedArchive: string | null = null;
+
+/** Empties both browse tables and summaries, then hides the Power listing. */
+export function clearBrowseListing(): void {
+  renderedArchive = null;
+  const tbody = document.getElementById("browse-tbody");
+  if (tbody) tbody.replaceChildren();
+  const basicTbody = document.getElementById("basic-browse-tbody");
+  if (basicTbody) basicTbody.replaceChildren();
+  const summary = document.getElementById("browse-summary");
+  if (summary) summary.replaceChildren();
+  const basicSummary = document.getElementById("basic-browse-summary");
+  if (basicSummary) basicSummary.replaceChildren();
+  const contents = document.getElementById("browse-contents");
+  if (contents) contents.hidden = true;
+}
+
+onBrowseListingInvalidate(() => {
+  if (renderedArchive === null) return;
+  if (state.inputs[0] === renderedArchive) return;
+  clearBrowseListing();
+});
 
 export function registerBrowseArchiveLoader(
   loader: (expectedArchiveIdentity?: string) => Promise<ArchiveInfo | null>,
@@ -149,7 +172,11 @@ function renderBrowseRows(
   }
 }
 
-export function renderBrowseTable(info: ArchiveInfo) {
+export function renderBrowseTable(
+  info: ArchiveInfo,
+  archive: string | undefined = state.inputs[0],
+) {
+  renderedArchive = archive ?? null;
   const container = document.getElementById("browse-contents");
   if (!container) return;
   container.hidden = false;

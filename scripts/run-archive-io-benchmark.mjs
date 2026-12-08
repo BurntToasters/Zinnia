@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -292,7 +293,9 @@ async function runBaselineCheckout({
   ) {
     return null;
   }
-  const worktree = mkdtempSync(join(tmpdir(), "zinnia-archive-io-base-"));
+  const worktree = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "zinnia-archive-io-base-")),
+  );
   const baselineOutput = join(worktree, ".archive-io-baseline");
   let added = false;
   let pinnedBaselineRevision = null;

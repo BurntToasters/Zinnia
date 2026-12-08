@@ -127,7 +127,7 @@ async function runQuickAction(
       const password = $<HTMLInputElement>("password").value;
       if (!password) {
         setQuickActionFeedback(
-          "Enter a password first, then run Encrypt + Run.",
+          "Enter a password first, then choose Encrypt and run.",
         );
         $<HTMLInputElement>("password").focus();
         return false;

@@ -22,6 +22,10 @@ const WINDOWS_PROCESS_CLEANUP_TIMEOUT_MS = 10_000;
 const WINDOWS_PROCESS_QUIET_ROUNDS = 3;
 const WINDOWS_PROCESS_SCAN_DELAY_MS = 50;
 const WINDOWS_PROCESS_CAPTURE_INTERVAL_MS = 50;
+// A kernel creation time can land slightly after the spawn-event timestamp
+// because the two clocks are read at different moments. Accept only this much
+// skew, and only for a row whose parent and liveness prove the same spawn.
+const WINDOWS_SPAWN_CLOCK_SKEW_MS = 2_000;
 const windowsProcessStates = new WeakMap();
 const windowsCleanupFailures = new WeakMap();
 
@@ -40,6 +44,11 @@ function describeWindowsProcesses(processes, limit = 12) {
 /** Why the last Windows tree cleanup for this child could not be proven. */
 export function windowsProcessCleanupFailure(child) {
   return windowsCleanupFailures.get(child)?.reason ?? null;
+}
+
+function windowsProcessCleanupDetail(child) {
+  const reason = windowsProcessCleanupFailure(child);
+  return reason ? ` (${reason})` : "";
 }
 
 /**
@@ -874,6 +883,7 @@ export function captureWindowsProcessIdentity(child, options = {}) {
 
   const readProcessTable =
     options.readWindowsProcessTable ?? (() => readWindowsProcessTable());
+  const expectedParentPid = options.parentPid ?? process.pid;
   const state = {
     identity: null,
     identityPromise: null,
@@ -881,6 +891,7 @@ export function captureWindowsProcessIdentity(child, options = {}) {
     leaderExited: false,
     captureStopped: false,
     captureIncomplete: false,
+    lastRejectedObservation: null,
     readProcessTable,
   };
   windowsProcessStates.set(child, state);
@@ -937,11 +948,37 @@ export function captureWindowsProcessIdentity(child, options = {}) {
         } else {
           const identity = windowsProcessIdentity(leader);
           const createdAtMs = windowsCreationTimeMs(identity?.created);
+          const spawnDeltaMs =
+            options.spawnObservedAt === undefined || createdAtMs === null
+              ? null
+              : createdAtMs - options.spawnObservedAt;
           const identityMatchesSpawn =
             options.spawnObservedAt === undefined ||
             (createdAtMs !== null && createdAtMs <= options.spawnObservedAt);
-          if (!identity || !identityMatchesSpawn) {
+          // The kernel creation time can trail the spawn observation. Accept
+          // that only for a live row parented by this runner; a reused or
+          // unrelated PID still needs the strict ordering above.
+          const identityMatchesSpawnSkew =
+            !identityMatchesSpawn &&
+            !leaderExitedDuringScan &&
+            spawnDeltaMs !== null &&
+            spawnDeltaMs > 0 &&
+            spawnDeltaMs <= WINDOWS_SPAWN_CLOCK_SKEW_MS &&
+            Number(leader.parentPid) === Number(expectedParentPid);
+          if (
+            !identity ||
+            (!identityMatchesSpawn && !identityMatchesSpawnSkew)
+          ) {
             state.captureIncomplete = true;
+            if (identity) {
+              state.lastRejectedObservation = {
+                created: identity.created,
+                createdAtMs,
+                spawnObservedAt: options.spawnObservedAt ?? null,
+                deltaMs: spawnDeltaMs,
+                parentPid: Number(leader.parentPid),
+              };
+            }
           } else if (
             state.identity &&
             !sameWindowsProcess(state.identity, identity)
@@ -1005,7 +1042,20 @@ export function windowsProcessCaptureFailure(child) {
   if (state.identity) return null;
   return `pid ${child.pid} was never observed with a creation time${
     state.captureIncomplete ? " (process snapshots were incomplete)" : ""
-  }`;
+  }${describeRejectedWindowsObservation(state.lastRejectedObservation)}`;
+}
+
+function describeRejectedWindowsObservation(observation) {
+  if (!observation) return "";
+  const fields = [`parsed ${observation.createdAtMs}ms`];
+  if (observation.spawnObservedAt !== null) {
+    fields.push(
+      `spawn ${observation.spawnObservedAt}ms`,
+      `delta ${observation.deltaMs}ms`,
+    );
+  }
+  fields.push(`parent ${observation.parentPid}`);
+  return `; last rejected created ${observation.created} (${fields.join(", ")})`;
 }
 
 export function hasCapturedWindowsProcessIdentity(child) {
@@ -1111,9 +1161,12 @@ export async function terminateAndWaitForProcessTree(child, options = {}) {
     ]);
     clearTimeout(identityTimer);
     if (!leaderIdentity || leaderIdentity.pid !== child.pid) {
+      const captureFailure = windowsProcessCaptureFailure(child);
       return failCleanup(
         "identity",
-        "leader identity (PID and creation time) was not captured",
+        `leader identity (PID and creation time) was not captured${
+          captureFailure ? `: ${captureFailure}` : ""
+        }`,
       );
     }
     if (
@@ -1677,7 +1730,7 @@ export function waitForChildExit(
       if (!timedOut) throw error;
       if (!(await terminateAndWaitForProcessTree(child))) {
         throw new Error(
-          "Archive benchmark WDIO process tree did not stop after timeout.",
+          `Archive benchmark WDIO process tree did not stop after timeout.${windowsProcessCleanupDetail(child)}`,
         );
       }
       throw new Error(
@@ -1704,7 +1757,7 @@ export async function closeArchiveBenchmarkSession({
     } else if (child.exitCode === null && child.signalCode === null) {
       if (!(await terminateAndWaitForProcessTree(child))) {
         throw new Error(
-          "Archive benchmark WDIO process tree did not stop after close.",
+          `Archive benchmark WDIO process tree did not stop after close.${windowsProcessCleanupDetail(child)}`,
         );
       }
     }
@@ -1731,7 +1784,7 @@ export async function closeArchiveBenchmarkSession({
     }
     if (!stopped) {
       closeError = new Error(
-        "Archive benchmark WDIO process tree did not stop after close.",
+        `Archive benchmark WDIO process tree did not stop after close.${windowsProcessCleanupDetail(child)}`,
         { cause: closeError },
       );
     }
@@ -1917,7 +1970,7 @@ export async function createArchiveBenchmarkSession({ signal } = {}) {
         [
           error,
           new Error(
-            "Archive benchmark WDIO process tree did not stop after port handoff.",
+            `Archive benchmark WDIO process tree did not stop after port handoff.${windowsProcessCleanupDetail(child)}`,
           ),
         ],
         "Archive benchmark startup and process cleanup both failed.",
@@ -1947,7 +2000,7 @@ export async function createArchiveBenchmarkSession({ signal } = {}) {
       try {
         if (!(await terminateAndWaitForProcessTree(child))) {
           throw new Error(
-            "Archive benchmark WDIO process tree did not stop after abort.",
+            `Archive benchmark WDIO process tree did not stop after abort.${windowsProcessCleanupDetail(child)}`,
           );
         }
       } finally {

@@ -102,6 +102,9 @@ async function assertProcessStopped(pid) {
 // - promotion-grade direct or Zinnia measurements omit, truncate, or contain negative/non-finite warmups;
 // - symbolic baseline refs move after checkout, causing child metadata, report identity, or assertions to disagree;
 // - manually dispatched archive runs retain a symbolic baseline ref after checkout;
+// - the macOS smoke prepare step inherits the already-prepared flag and skips the build;
+// - a Windows temp worktree keeps an 8.3 short path and Vite emits a `../` entry name;
+// - the reviewed dev-audit comment presents unreviewed or expired findings as warnings;
 // - the benchmark workflow regains a schedule and spends hosted minutes without a manual dispatch.
 
 function workflowSteps(job) {
@@ -1227,6 +1230,34 @@ test("workflow Rust version derives from the pinned toolchain", () => {
   );
 });
 
+test("CI smoke build and dev audit review keep their documented contracts", () => {
+  const workflow = read(".github/workflows/ci.yml");
+  const smokeStart = workflow.indexOf("  macos-universal-smoke:");
+  const smokeJob = workflow.slice(
+    smokeStart,
+    workflow.indexOf("\n  security-audit:", smokeStart),
+  );
+  assert.match(smokeJob, /npm run prepare:macos:finder-sync/);
+  assert.match(
+    smokeJob,
+    /ZINNIA_FINDERSYNC_ALREADY_PREPARED=1 npx tauri build/,
+  );
+  assert.doesNotMatch(
+    smokeJob,
+    /^\s+ZINNIA_FINDERSYNC_ALREADY_PREPARED:/m,
+    "the prepared flag must not be set for the prepare step",
+  );
+
+  const auditStart = workflow.indexOf("  security-audit:");
+  const auditJob = workflow.slice(
+    auditStart,
+    workflow.indexOf("\n  ci-gate:", auditStart),
+  );
+  assert.match(auditJob, /npm run audit:dev-reviewed/);
+  assert.match(auditJob, /unreviewed|expired/);
+  assert.doesNotMatch(auditJob, /findings are warnings/);
+});
+
 test("accepted beta baseline is resolved and verified from candidate version", () => {
   const workflow = read(".github/workflows/ci.yml");
   const resolver = read("scripts/resolve-archive-io-baseline.mjs");
@@ -1372,6 +1403,11 @@ test("baseline worktree recreates generated platform build inputs", () => {
   assert.match(
     script,
     /if \(process\.platform === "win32"\) \{[\s\S]*?runCommand\([\s\S]*?"prepare:win-shell-stubs"[\s\S]*?\n    \}/,
+  );
+  assert.match(
+    script,
+    /realpathSync\.native\(\s*mkdtempSync\(join\(tmpdir\(\), "zinnia-archive-io-base-"\)\),?\s*\)/,
+    "baseline worktree must resolve Windows 8.3 short temp paths",
   );
   assert.match(
     script,

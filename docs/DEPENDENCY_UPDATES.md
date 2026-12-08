@@ -38,15 +38,21 @@ The three-day delay reduces exposure to newly published supply-chain attacks; it
 CI audits the production dependency graph separately (`npm audit --omit=dev`)
 and also runs `npm run audit:dev-reviewed`. `npm run u` uses the same pair of
 checks. The production audit rejects high-severity findings in shipped
-dependencies. The reviewed-dev check parses the full npm audit report and
-fails only when an affected installed node is not marked `dev` in
-`package-lock.json`. Proven development-only findings, including the
-WebdriverIO/Puppeteer test chain, are warnings. They do not block lockfile
-updates or CI, because they do not ship to users.
+dependencies.
 
-Known GHSA entries may be listed in `scripts/npm-dev-audit.cjs` for tracking.
-Re-evaluate that list when upstream releases a compatible patched chain. A
-reviewed advisory becoming production-reachable still fails closed.
+The reviewed-dev check parses the full npm audit report and fails in three
+cases: an affected installed node is not marked `dev` in `package-lock.json`,
+a proven dev-only advisory is missing from the reviewed list in
+`scripts/npm-dev-audit.cjs`, or `REVIEW_EXPIRES` in that script has passed
+while reviewed advisories are still reported. A failure blocks lockfile
+updates and CI, so dev-only advisories are reviewed explicitly rather than
+downgraded to warnings.
+
+To re-review, run `npm run audit:dev-reviewed` and inspect each new finding.
+Confirm the affected nodes are dev-only, add each GHSA id and package to
+`REVIEWED_ADVISORIES`, move `REVIEW_EXPIRES` forward, and remove ids that the
+audit no longer reports. A reviewed advisory becoming production-reachable
+still fails closed regardless of the list.
 
 Cargo audit's reviewed transitive warning set is also fail-closed. The exact
 `src-tauri/.cargo/audit.toml` ignore IDs are checked by

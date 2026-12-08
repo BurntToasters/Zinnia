@@ -159,14 +159,6 @@
             ></div>
           </div>
           <button
-            type="button"
-            class="btn btn--ghost btn--sm update-ready-indicator"
-            id="basic-update-indicator"
-            hidden
-          >
-            Update ready
-          </button>
-          <button
             class="btn btn--ghost btn--sm"
             id="toggle-density"
             aria-pressed="false"
@@ -308,8 +300,7 @@
                             <span class="switch__track"></span>
                           </label>
                           <span class="setting-desc"
-                            >Check and download updates when the app
-                            opens.</span
+                            >Check for updates when the app opens.</span
                           >
                         </div>
                       </div>
@@ -542,7 +533,7 @@
                         log file on this device</span
                       >
                       <span class="setting-desc"
-                        >Recent archives are kept for this session only.</span
+                        >Export or clear logs in the row below.</span
                       >
                     </div>
                     <label class="switch">
@@ -666,7 +657,7 @@
                         id="reset-settings"
                       >
                         <i data-lucide="rotate-ccw" class="lucide-icon"></i>
-                        Reset & Restart
+                        Reset and restart
                       </button>
                     </div>
                   </div>
@@ -882,7 +873,7 @@
                   </div>
                   <div class="setting-item" id="os-win11-menu-row" hidden>
                     <div class="setting-info">
-                      <span class="setting-title">Win11 modern menu</span>
+                      <span class="setting-title">Windows 11 modern menu</span>
                       <span class="setting-desc" id="os-win11-menu-help"
                         >Sparse identity package for the primary right-click
                         menu (Zinnia stays a normal installed app).</span
@@ -1543,6 +1534,14 @@
 
       <main id="main-content">
         <div id="basic-workspace" class="basic-workspace">
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm update-ready-indicator basic-update-banner"
+            id="basic-update-indicator"
+            hidden
+          >
+            Update ready
+          </button>
           <div class="basic-toolbar" id="basic-toolbar" hidden>
             <button
               class="basic-toolbar__back"
@@ -1626,7 +1625,9 @@
                 </span>
               </span>
               <span class="basic-dropzone__text">
-                <strong id="basic-dropzone-title">Drop files here</strong>
+                <strong id="basic-dropzone-title"
+                  >Drag files or archives here</strong
+                >
                 <span id="basic-dropzone-subtitle">or click to choose</span>
               </span>
             </div>
@@ -1978,7 +1979,7 @@
             <div class="basic-view-scroll-content">
               <div class="basic-view-header">
                 <div>
-                  <h2 class="basic-section-title">Open an archive</h2>
+                  <h2 class="basic-section-title">Extract an archive</h2>
                   <p class="basic-section-subtitle">
                     Browse contents or extract everything.
                   </p>
@@ -2005,6 +2006,7 @@
                       id="basic-extract-archive-meta"
                     ></span>
                   </div>
+                  <span class="sr-only">Choose archive</span>
                 </div>
               </div>
               <div class="basic-destination-block" id="basic-extract-to-block">
@@ -2249,6 +2251,7 @@
                     id="basic-browse-archive-meta"
                   ></span>
                 </div>
+                <span class="sr-only">Choose archive</span>
               </div>
               <div
                 class="basic-browse-summary"
@@ -2286,6 +2289,7 @@
                 <input
                   id="basic-browse-password"
                   type="password"
+                  placeholder="Enter password to list contents"
                   spellcheck="false"
                   autocorrect="off"
                   autocapitalize="off"
@@ -2299,6 +2303,13 @@
                   aria-pressed="false"
                 >
                   <i data-lucide="eye" class="lucide-icon"></i>
+                </button>
+                <button
+                  type="button"
+                  class="basic-btn basic-btn--sm basic-btn--secondary"
+                  id="basic-browse-unlock"
+                >
+                  Unlock
                 </button>
               </div>
             </div>
@@ -2388,7 +2399,7 @@
                   data-quick-action-btn
                   data-quick-action="add-encrypt-run"
                 >
-                  Encrypt + Run
+                  Encrypt and run
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2422,7 +2433,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-test-then-extract"
                 >
-                  Test + Extract
+                  Test, then extract
                 </button>
                 <button
                   class="btn btn--sm"

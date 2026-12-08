@@ -18,6 +18,7 @@ import {
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
+import { formatCount } from "../helpers/locale-format.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -82,15 +83,21 @@ describe("archive listing limits", function () {
     // The table renders only the first page of rows, so wait for a first-page
     // member and for the summary that reports the full entry count.
     const firstMember = "browse-000001.txt";
-    const fullCountText = `of ${BROWSE_ENTRIES.toLocaleString("en-US")} entries`;
+    const fullCountText = `of ${await formatCount(BROWSE_ENTRIES)} entries`;
     const started = Date.now();
     await openBrowseArchive(archive, firstMember, 240_000);
+    const diagnostics = await uiDiagnostics();
+    let lastNotice = "";
     await browser.waitUntil(
-      async () => (await pageNoticeText()).includes(fullCountText),
+      async () => {
+        lastNotice = await pageNoticeText();
+        return lastNotice.includes(fullCountText);
+      },
       {
         timeout: 240_000,
         interval: 250,
-        timeoutMsg: `browse table never reported ${fullCountText}; ${await uiDiagnostics()}`,
+        timeoutMsg: () =>
+          `browse table never reported ${fullCountText}; notice was "${lastNotice}"; ${diagnostics}`,
       },
     );
     const elapsedMs = Date.now() - started;
