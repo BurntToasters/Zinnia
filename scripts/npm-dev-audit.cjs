@@ -57,6 +57,13 @@ const REVIEWED_ADVISORIES = new Map([
   ["GHSA-XM6H-2993-3CH9", "tar"],
   ["GHSA-9HMX-4F52-V64X", "tar"],
   ["GHSA-9239-V992-P74F", "tar"],
+  // Reviewed 2026-12-07. Both are node-tar async-extract DoS advisories for
+  // tar <8.0.0; the only fix is tar 8 (semver major). The sole copy is tar
+  // 7.5.22, dev-only, reached via license-checker-rseidelsohn ->
+  // @npmcli/arborist -> pacote and @npmcli/run-script -> node-gyp. license-checker
+  // only reads installed package metadata and never extracts tarballs.
+  ["GHSA-5QXQ-CGM8-6J7R", "tar"],
+  ["GHSA-343G-5V7X-X325", "tar"],
 ]);
 
 function advisoryId(via) {
