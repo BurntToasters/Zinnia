@@ -98,6 +98,15 @@ function windowsChild(pid) {
   };
 }
 
+async function lastRejectedWindowsCaptureFailure(child) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const failure = archiveBenchmark.windowsProcessCaptureFailure(child);
+    if (failure?.includes("last rejected")) return failure;
+    await delay(2);
+  }
+  return archiveBenchmark.windowsProcessCaptureFailure(child);
+}
+
 test("test:all outer timeout leaves time for E2E cleanup", () => {
   assert.equal(typeof e2eRunner.e2eWrapperTimeoutMs, "function");
   assert.equal(typeof testAll.e2eAggregateTimeoutMs, "function");
@@ -545,6 +554,122 @@ test("Windows cleanup fails closed when a new subchild appears after leader exit
   );
 });
 
+test("Windows identity accepts a small spawn clock skew when the parent matches", async () => {
+  const child = windowsChild(51_300);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 11);
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  assert.deepEqual(identity, {
+    pid: child.pid,
+    created: leader.created,
+  });
+  child.exitCode = 0;
+});
+
+test("Windows identity rejects a parent mismatch within the spawn clock skew", async () => {
+  const child = windowsChild(51_301);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 1, 11);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: process.pid,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.match(failure, /last rejected/);
+  assert.match(failure, /parent 1\b/);
+  assert.equal(
+    archiveBenchmark.hasCapturedWindowsProcessIdentity(child),
+    false,
+  );
+});
+
+test("Windows identity rejects a spawn clock skew over the tolerance", async () => {
+  const child = windowsChild(51_302);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 13);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.match(failure, /delta 3000ms/);
+  assert.equal(
+    archiveBenchmark.hasCapturedWindowsProcessIdentity(child),
+    false,
+  );
+});
+
+test("Windows identity rejects a skewed leader that exits during the scan", async () => {
+  const child = windowsChild(51_303);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 11);
+  let reads = 0;
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    identityRetryTimeoutMs: 20,
+    captureIntervalMs: 2,
+    readWindowsProcessTable: async () => {
+      reads += 1;
+      if (reads === 1) {
+        child.exitCode = 1;
+        return [leader];
+      }
+      return [];
+    },
+  });
+  assert.equal(identity, null);
+  assert.match(
+    archiveBenchmark.windowsProcessCaptureFailure(child),
+    /last rejected/,
+  );
+});
+
+test("Windows identity strict path still accepts a foreign parent", async () => {
+  const child = windowsChild(51_304);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 1, 9);
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: process.pid,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  assert.deepEqual(identity, {
+    pid: child.pid,
+    created: leader.created,
+  });
+  child.exitCode = 0;
+});
+
+test("Windows identity failure names the created time, delta, and parent", async () => {
+  const child = windowsChild(51_305);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 4_242, 13);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: 4_242,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.ok(failure.includes(leader.created), failure);
+  assert.match(failure, /delta 3000ms/);
+  assert.match(failure, /parent 4242\b/);
+});
+
 test("bounded command reports unproven Windows cleanup after delayed capture", async () => {
   const root = temporaryRoot();
   const leader = windowsProcess(51_234, 1, 0);
@@ -929,6 +1054,7 @@ test(
         launch.child,
         { waitForSpawn: true },
       );
+      assert.ok(identity, "identity is captured before release");
       await launch.release(identity);
       assert.equal(launch.jobAssigned, true);
       for (let attempt = 0; attempt < 200 && !existsSync(pidFile); attempt++) {

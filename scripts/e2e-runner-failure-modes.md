@@ -34,6 +34,12 @@ Failure cases considered before the process-capture changes:
 - Windows-only runner tests never run in CI because `test:e2e-runner` runs only on Linux.
 - The archive WDIO timeout test never starts Windows identity capture, so cleanup refuses to kill and the test fails on Windows hosts.
 
+Windows spawn clock skew (`e2e/helpers/archive-benchmark.js`):
+
+- A Windows leader's kernel creation time can be later than the `Date.now()` observation taken when the spawn event fires. The strict `createdAtMs <= spawnObservedAt` check then rejects the row forever, `captureWindowsProcessIdentity` never settles, and cleanup fails closed with "leader identity ... was not captured".
+- The fix keeps the strict accept path unchanged and adds a second path bounded to `WINDOWS_SPAWN_CLOCK_SKEW_MS` (2000 ms). It accepts only a creation time at most that far after the observation, with a row parent PID equal to `options.parentPid ?? process.pid`, and only while the leader did not exit during the scan.
+- Each child state keeps the last rejected created string, parsed time, spawn observation, delta, and parent PID. `windowsProcessCaptureFailure` appends them to the "leader identity ... was not captured" reason so CI names the observed skew instead of only reporting a missing identity.
+
 Windows Job Object confinement failure cases considered before the change:
 
 - The fenced wrapper exits, or its PID is reused, between identity capture and job assignment, and an unrelated process is assigned to the job.

@@ -2,7 +2,15 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { evaluateAudit, resolveAuditRoot } = require("./npm-dev-audit.cjs");
+const {
+  REVIEW_EXPIRES,
+  REVIEWED_ADVISORIES,
+  evaluateAudit,
+  resolveAuditRoot,
+} = require("./npm-dev-audit.cjs");
+
+const REVIEW_INSTANT = Date.parse(`${REVIEW_EXPIRES}T00:00:00Z`);
+const BEFORE_EXPIRY = new Date(REVIEW_INSTANT - 24 * 60 * 60 * 1000);
 
 function lockFor(...nodes) {
   return {
@@ -10,7 +18,18 @@ function lockFor(...nodes) {
   };
 }
 
+function reviewedId(packageName) {
+  const match = [...REVIEWED_ADVISORIES].find(([, pkg]) => pkg === packageName);
+  assert.ok(match, `expected a reviewed advisory for ${packageName}`);
+  return match[0];
+}
+
+function advisoryUrl(id) {
+  return `https://github.com/advisories/${id.toLowerCase()}`;
+}
+
 test("reviewed WDIO advisory chains pass only when every node is dev-only", () => {
+  const deepmergeId = reviewedId("deepmerge-ts");
   const report = {
     vulnerabilities: {
       "deepmerge-ts": {
@@ -18,7 +37,7 @@ test("reviewed WDIO advisory chains pass only when every node is dev-only", () =
         via: [
           {
             name: "deepmerge-ts",
-            url: "https://github.com/advisories/GHSA-ggr8-5vv4-36mx",
+            url: advisoryUrl(deepmergeId),
           },
         ],
       },
@@ -31,10 +50,10 @@ test("reviewed WDIO advisory chains pass only when every node is dev-only", () =
   const result = evaluateAudit(
     report,
     lockFor("node_modules/deepmerge-ts", "node_modules/webdriver"),
-    new Date("2026-09-05T00:00:00Z"),
+    BEFORE_EXPIRY,
   );
   assert.deepEqual(result.errors, []);
-  assert.deepEqual(result.reviewed, [["GHSA-GGR8-5VV4-36MX", "deepmerge-ts"]]);
+  assert.deepEqual(result.reviewed, [[deepmergeId, "deepmerge-ts"]]);
   assert.deepEqual(result.unreviewed, []);
 });
 
@@ -53,7 +72,7 @@ test("an unreviewed advisory fails if npm can reach a production node", () => {
     },
   };
   const lock = { packages: { "node_modules/mystery": { dev: false } } };
-  const result = evaluateAudit(report, lock, new Date("2026-09-05T00:00:00Z"));
+  const result = evaluateAudit(report, lock, BEFORE_EXPIRY);
   assert.match(result.errors.join("\n"), /not proven dev-only/);
   assert.doesNotMatch(result.errors.join("\n"), /unreviewed advisory/);
 });
@@ -66,14 +85,14 @@ test("a reviewed advisory fails if npm can reach a production node", () => {
         via: [
           {
             name: "extract-zip",
-            url: "https://github.com/advisories/GHSA-jmr9-qjv8-65gv",
+            url: advisoryUrl(reviewedId("extract-zip")),
           },
         ],
       },
     },
   };
   const lock = { packages: { "node_modules/extract-zip": { dev: false } } };
-  const result = evaluateAudit(report, lock, new Date("2026-09-05T00:00:00Z"));
+  const result = evaluateAudit(report, lock, BEFORE_EXPIRY);
   assert.match(result.errors.join("\n"), /not proven dev-only/);
 });
 
@@ -94,13 +113,14 @@ test("new proven-dev-only advisories do not block updates", () => {
   const result = evaluateAudit(
     report,
     lockFor("node_modules/mystery"),
-    new Date("2026-09-05T00:00:00Z"),
+    BEFORE_EXPIRY,
   );
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.unreviewed, [["GHSA-2345-6789-CFGH", "mystery"]]);
 });
 
 test("reviewed exceptions expire without blocking proven-dev-only findings", () => {
+  const serializeId = reviewedId("serialize-javascript");
   const report = {
     vulnerabilities: {
       "serialize-javascript": {
@@ -108,7 +128,7 @@ test("reviewed exceptions expire without blocking proven-dev-only findings", () 
         via: [
           {
             name: "serialize-javascript",
-            url: "https://github.com/advisories/GHSA-qj8w-gfj5-8c6v",
+            url: advisoryUrl(serializeId),
           },
         ],
       },
@@ -117,13 +137,11 @@ test("reviewed exceptions expire without blocking proven-dev-only findings", () 
   const result = evaluateAudit(
     report,
     lockFor("node_modules/serialize-javascript"),
-    new Date("2026-12-01T00:00:00Z"),
+    new Date(REVIEW_INSTANT),
   );
   assert.deepEqual(result.errors, []);
   assert.equal(result.reviewExpired, true);
-  assert.deepEqual(result.reviewed, [
-    ["GHSA-QJ8W-GFJ5-8C6V", "serialize-javascript"],
-  ]);
+  assert.deepEqual(result.reviewed, [[serializeId, "serialize-javascript"]]);
 });
 
 test("an explicit audit root selects the candidate workspace", () => {

@@ -23,6 +23,7 @@ import {
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
+import { formatCount } from "../helpers/locale-format.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -366,13 +367,15 @@ describe("beta2 fe large listing", function () {
 
   it("appends 1,000 rows per Show 1,000 more click in Power Browse", async () => {
     await openPowerBrowse(largeArchive, FILE_COUNT);
-    const total = largeMemberCount.toLocaleString("en-US");
+    const pageText = await formatCount(BROWSE_PAGE);
+    const secondPageText = await formatCount(2 * BROWSE_PAGE);
+    const total = await formatCount(largeMemberCount);
 
     const initial = await tableState("browse-tbody");
     assert.equal(initial.dataRows, BROWSE_PAGE);
     assert.equal(
       initial.notice,
-      `Showing the first 1,000 of ${total} entries. Use selective extraction search to find other entries.`,
+      `Showing the first ${pageText} of ${total} entries. Use selective extraction search to find other entries.`,
     );
     assert.equal(initial.buttonHidden, false);
     assert.equal(initial.lastRowIsNotice, true);
@@ -384,7 +387,7 @@ describe("beta2 fe large listing", function () {
     assert.equal(second.dataRows, 2 * BROWSE_PAGE);
     assert.equal(
       second.notice,
-      `Showing the first 2,000 of ${total} entries. Use selective extraction search to find other entries.`,
+      `Showing the first ${secondPageText} of ${total} entries. Use selective extraction search to find other entries.`,
     );
     assert.equal(second.activeIsShowMore, true, "focus left the button");
     assert.equal(second.lastRowIsNotice, true);
@@ -434,20 +437,25 @@ describe("beta2 fe large listing", function () {
         timeoutMsg: `basic browse notice never rendered; ${await uiDiagnostics()}`,
       },
     );
-    const total = largeMemberCount.toLocaleString("en-US");
+    const pageText = await formatCount(BROWSE_PAGE);
+    const secondPageText = await formatCount(2 * BROWSE_PAGE);
+    const total = await formatCount(largeMemberCount);
 
     const initial = await tableState("basic-browse-tbody");
     assert.equal(initial.dataRows, BROWSE_PAGE);
     assert.equal(
       initial.notice,
-      `Showing the first 1,000 of ${total} entries.`,
+      `Showing the first ${pageText} of ${total} entries.`,
     );
 
     const click = await clickShowMore("basic-browse-tbody");
     assert.equal(click.found, true, "Basic Show 1,000 more button missing");
     const after = await tableState("basic-browse-tbody");
     assert.equal(after.dataRows, 2 * BROWSE_PAGE);
-    assert.equal(after.notice, `Showing the first 2,000 of ${total} entries.`);
+    assert.equal(
+      after.notice,
+      `Showing the first ${secondPageText} of ${total} entries.`,
+    );
     assert.equal(after.lastRowIsNotice, true);
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-large-listing-show-more-basic", {

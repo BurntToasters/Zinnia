@@ -646,7 +646,7 @@ describe("autoCheckUpdates", () => {
     expect(askMock).not.toHaveBeenCalled();
     expect(sendNotificationMock).toHaveBeenCalledWith({
       title: "Zinnia Update Available",
-      body: "Version 0.5.0 is available. Use the update button in the status bar to install.",
+      body: "Version 0.5.0 is available. Use the update button in Zinnia to install.",
     });
     expect(requestPermissionMock).not.toHaveBeenCalled();
     expect(indicatorButton().hidden).toBe(false);

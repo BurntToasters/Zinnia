@@ -21,7 +21,11 @@ import {
   userFacingBackendError,
 } from "../error-hints";
 import { parseArchiveListing } from "./listing";
-import { registerBrowseArchiveLoader, renderBrowseTable } from "./browse-ui";
+import {
+  clearBrowseListing,
+  registerBrowseArchiveLoader,
+  renderBrowseTable,
+} from "./browse-ui";
 import {
   clearPasswordFields,
   ensureRuntimeReady,
@@ -145,9 +149,19 @@ export async function testArchive(): Promise<ArchiveTestResult> {
 
     const passwordField =
       getMode() === "browse" ? "browse-password" : "extract-password";
-    const password = $<HTMLInputElement>(passwordField).value;
+    const typedPassword = $<HTMLInputElement>(passwordField).value;
+    const passwordCarry = { value: typedPassword };
+    const remembered = browsedArchivePassword;
+    if (
+      !typedPassword &&
+      passwordField === "browse-password" &&
+      remembered?.archive === archive &&
+      remembered.identity === expectedArchiveIdentity
+    ) {
+      passwordCarry.value = remembered.password;
+    }
     const args = ["t", "-spd"];
-    if (password) args.push(`-p${password}`);
+    if (passwordCarry.value) args.push(`-p${passwordCarry.value}`);
     args.push("--", archive);
 
     if (!(await ensureRuntimeReady())) return "error";
@@ -159,6 +173,7 @@ export async function testArchive(): Promise<ArchiveTestResult> {
       true,
       "Test",
       expectedArchiveIdentity,
+      passwordCarry,
     );
     if (state.cancelRequested) {
       setStatus("Cancelled", 2000);
@@ -298,8 +313,9 @@ export async function browseArchive(
       passwordCarry,
     );
     if (state.cancelRequested) {
+      clearBrowseListing();
       if (result.passwordRequired) {
-        setBrowsePasswordFieldVisible(true);
+        setBrowsePasswordFieldVisible("locked");
       }
       setStatus("Cancelled", 2000);
       return null;
@@ -311,8 +327,10 @@ export async function browseArchive(
       // archive identity after a failed listing.
       if (!result.archiveIdentityAfter) {
         clearBrowseCache(archive);
+        clearBrowseListing();
       } else if (result.archiveIdentityAfter !== listingIdentity) {
         clearBrowseCache(archive);
+        clearBrowseListing();
         throw new Error(
           "Archive changed while its contents were being listed. Browse it again.",
         );
@@ -321,7 +339,7 @@ export async function browseArchive(
         result.stdout,
         result.stderr,
       );
-      setBrowsePasswordFieldVisible(needsPassword);
+      setBrowsePasswordFieldVisible(needsPassword ? "locked" : false);
       logCommandResult(result.stdout, result.stderr, result.code);
       const listHint = userFacing7zErrorDetail(
         result.stdout,
@@ -347,6 +365,7 @@ export async function browseArchive(
         result.archiveIdentityAfter !== listingIdentity
       ) {
         clearBrowseCache(archive);
+        clearBrowseListing();
       }
       setStatus("Archive listing too large", 3000);
       showToast(
@@ -368,6 +387,7 @@ export async function browseArchive(
       );
     } catch (error) {
       clearBrowseCache(archive);
+      clearBrowseListing();
       throw error;
     }
     const info = parseArchiveListing(result.stdout);
@@ -381,8 +401,10 @@ export async function browseArchive(
           password: passwordCarry.value,
         }
       : null;
-    setBrowsePasswordFieldVisible(info.encrypted);
-    renderBrowseTable(info);
+    setBrowsePasswordFieldVisible(
+      passwordCarry.value ? "unlocked" : info.encrypted ? "listed" : false,
+    );
+    renderBrowseTable(info, archive);
     setStatus(`${info.entries.length} entries listed`, 3000);
     if (isDebugEnabled()) {
       debugLog(

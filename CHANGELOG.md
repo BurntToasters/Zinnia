@@ -27,6 +27,13 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 - **UI:** Opening a header-encrypted archive in Basic Browse now prompts for a password immediately (matching Power mode) instead of failing with `exit code 255`. Cancelling the prompt reveals the inline password field with an explicit `Unlock` button, pressing `Enter` or `Cmd+Enter` inside the password field lists the archive instead of starting extraction, and clicking `Extract all` reuses any password already typed in the Browse field without prompting again.
 - **macOS:** Prevented WebKit from scrolling the `#app` container when opening Settings mid-slide-in in Basic mode (`overflow: clip` on `#app` and `preventScroll` on initial modal focus), which previously pushed the Settings tabs and close button off the top of the window.
 - **Codebase:** Updated the pinned Rust toolchain from `1.99.1` to `1.100.0`.
+- **CI:** Windows E2E cleanup no longer fails when the kernel reports a process creation time slightly later than the spawn time. Up to 2 seconds of clock skew is accepted, but only for a live child of the runner, and a rejected identity now reports the observed time, delta and parent in the failure message.
+- **CI:** The macOS universal smoke build now runs the Finder Sync prepare step instead of skipping it, and the Windows archive benchmark resolves 8.3 short temp paths before building the baseline.
+- **CI:** Listing E2E specs now format counts with the app's own locale, so Linux runners without digit grouping pass.
+- **UI:** Browse no longer shows the rows of a previous archive after a failed listing, a cancelled password prompt or a change of the first input. Adding a second input in Power keeps the listing.
+- **UI:** After a Basic Browse listing, the password field shows "Needed to test or extract" without an Unlock button when the archive only encrypts file data, and hides when the listing was unlocked with a password. Test now reuses the password that unlocked the listing instead of prompting again.
+- **UI:** Clearer wording for the update setting and notification, local logging, Reset and restart, Encrypt and run, Test, then extract, the Basic drop zone, the Extract heading and the Windows 11 modern menu. Basic archive cards now announce "Choose archive" to screen readers, and text fields and selects keep a visible focus ring in forced colors mode.
+- **Codebase:** Refreshed in-range npm and Cargo dependencies, including `cookie` for RUSTSEC-2026-0594 and a replacement for the yanked `pin-project-lite` 0.2.18, and renewed the reviewed development-only npm advisory list until 2027-03-01.
 
 ## Changes in `v0.7.0-beta.3:`
 

@@ -1,4 +1,4 @@
-//! Finder PBS / Win11 modern menu / classic verbs / OS integration status.
+//! Finder PBS / Windows 11 modern menu / classic verbs / OS integration status.
 
 #[cfg(target_os = "macos")]
 use objc2::msg_send;
@@ -304,7 +304,7 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: false,
-            help: "Install a signed installer build to register the Win11 modern context menu (Windows integration package + shell DLL). Classic Explorer verbs still work without it.".to_string(),
+            help: "Install a signed installer build to register the Windows 11 modern context menu (Windows integration package + shell DLL). Classic Explorer verbs still work without it.".to_string(),
         };
     }
 
@@ -318,19 +318,19 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: true,
-            help: "Win11 modern menu package is registered (Windows integration package only; Zinnia remains a normal installed app).Confirm Extract/Compress launch from the primary menu. Classic HKCU Extract/Compress verbs are removed on success so they do not stack under Show more options; they return only if package registration fails.".to_string(),
+            help: "Windows 11 modern menu package is registered (Windows integration package only; Zinnia remains a normal installed app). Confirm Extract/Compress launch from the primary menu. Classic HKCU Extract/Compress verbs are removed on success so they do not stack under Show more options; they return only if package registration fails.".to_string(),
         },
         Some(false) => Win11ModernMenuInfo {
             available: true,
             known: true,
             registered: false,
-            help: "Win11 modern menu package is not registered. Classic Explorer verbs still work. Check zinnia-context-menu-register.log in the install folder, or reinstall a signed build.".to_string(),
+            help: "Windows 11 modern menu package is not registered. Classic Explorer verbs still work. Check zinnia-context-menu-register.log in the install folder, or reinstall a signed build.".to_string(),
         },
         None => Win11ModernMenuInfo {
             available: true,
             known: false,
             registered: false,
-            help: "Could not verify Win11 modern menu package registration. Classic Explorer verbs should still work if this is a packaged install.".to_string(),
+            help: "Could not verify Windows 11 modern menu package registration. Classic Explorer verbs should still work if this is a packaged install.".to_string(),
         },
     }
 }

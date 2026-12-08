@@ -307,3 +307,11 @@ input[type="number"] {
 .update-ready-indicator[hidden] {
   display: none;
 }
+
+/* Forced colors: keep the keyboard focus ring visible on text fields and selects. */
+@media (forced-colors: active) {
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

@@ -556,7 +556,7 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       checkedUpdate = null;
       await notifyIfAlreadyGranted(
         "Zinnia Update Available",
-        `Version ${candidate.version} is available. Use the update button in the status bar to install.`,
+        `Version ${candidate.version} is available. Use the update button in Zinnia to install.`,
       );
       return;
     }

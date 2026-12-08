@@ -159,6 +159,42 @@ export function forgetBrowseSecrets(): void {
   for (const listener of browseSecretForgetListeners) listener();
 }
 
+const browseListingInvalidateListeners: Array<() => void> = [];
+
+/** Runs on an input-signature change so a stale listing can be cleared. */
+export function onBrowseListingInvalidate(listener: () => void): void {
+  browseListingInvalidateListeners.push(listener);
+}
+
+function notifyBrowseListingInvalidate(): void {
+  for (const listener of browseListingInvalidateListeners) listener();
+}
+
+export type BrowsePasswordPresentation = "locked" | "listed" | "unlocked";
+
+const BASIC_BROWSE_PASSWORD_PLACEHOLDER = "Enter password to list contents";
+const BASIC_BROWSE_PASSWORD_LISTED_PLACEHOLDER = "Needed to test or extract";
+
+let basicBrowsePasswordPresentation: BrowsePasswordPresentation | null = null;
+
+function applyBasicBrowsePasswordPresentation(
+  presentation: BrowsePasswordPresentation,
+): void {
+  const field = document.getElementById("basic-browse-password-field");
+  if (field) field.hidden = presentation === "unlocked";
+  const input = document.getElementById(
+    "basic-browse-password",
+  ) as HTMLInputElement | null;
+  if (input) {
+    input.placeholder =
+      presentation === "listed"
+        ? BASIC_BROWSE_PASSWORD_LISTED_PLACEHOLDER
+        : BASIC_BROWSE_PASSWORD_PLACEHOLDER;
+  }
+  const unlock = document.getElementById("basic-browse-unlock");
+  if (unlock) unlock.hidden = presentation === "listed";
+}
+
 /** Clears Basic then Power browse password fields and resets Show/Hide toggles. */
 export function clearBrowsePasswordFields(): void {
   resetPasswordFieldControl(
@@ -169,19 +205,37 @@ export function clearBrowsePasswordFields(): void {
   forgetBrowseSecrets();
 }
 
-export function setBrowsePasswordFieldVisible(visible: boolean) {
+export function setBrowsePasswordFieldVisible(
+  visible: boolean | BrowsePasswordPresentation,
+) {
   const field = document.getElementById(
     "browse-password-field",
   ) as HTMLElement | null;
-  if (field) {
-    field.hidden = !visible;
-  }
-  if (!visible) {
+
+  if (visible === false) {
+    basicBrowsePasswordPresentation = null;
+    if (field) field.hidden = true;
     // Clear Basic before Power so a later sync-to-Power cannot restore the secret.
     clearBrowsePasswordFields();
     const basicField = document.getElementById("basic-browse-password-field");
     if (basicField) basicField.hidden = true;
+    return;
   }
+
+  if (field) field.hidden = false;
+
+  if (visible === true) {
+    // A plain boolean keeps the active presentation. Status-driven reveals pass
+    // true after a listing, and must not reopen an unlocked field or downgrade
+    // the listed hint back to the locked prompt.
+    const presentation = basicBrowsePasswordPresentation ?? "locked";
+    basicBrowsePasswordPresentation = presentation;
+    applyBasicBrowsePasswordPresentation(presentation);
+    return;
+  }
+
+  basicBrowsePasswordPresentation = visible;
+  applyBasicBrowsePasswordPresentation(visible);
 }
 
 function clearBrowsePickerSessionState() {
@@ -263,6 +317,7 @@ export function renderInputs() {
   if (signatureChanged) {
     clearBrowsePickerSessionState();
     clearBrowsePasswordFields();
+    notifyBrowseListingInvalidate();
     state.lastInputsSignature = signature;
   }
 

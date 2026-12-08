@@ -108,7 +108,9 @@
     "./specs/beta2-styles-basic.spec.js",
     "./specs/beta2-styles-core.spec.js",
     "./specs/beta2-copy-sweep.spec.js",
-    "./specs/posix-backslash-names.spec.js"
+    "./specs/posix-backslash-names.spec.js",
+    "./specs/stable-browse-state.spec.js",
+    "./specs/stable-copy-a11y.spec.js"
   ],
-  "suiteCount": 62
+  "suiteCount": 64
 }
