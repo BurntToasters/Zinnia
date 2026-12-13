@@ -3,12 +3,40 @@
 !define ZINNIA_MIN_REAL_SHELL_ARTIFACT_BYTES 1024
 
 !macro ZINNIA_REGISTER_PROGID_OPEN EXT
-  ; Enhance Tauri's default ProgId open verb. Do not write a parallel
-  ; SystemFileAssociations\ZinniaOpen  -  that doubles "Open with Zinnia" under
+  ; Tauri registers each archive type under its bare extension class (zip, 7z,
+  ; ...), so enhance that class's open verb. Do not write a parallel
+  ; SystemFileAssociations\ZinniaOpen: that doubles "Open with Zinnia" under
   ; Show more options when the ProgId is already the default association.
-  WriteRegStr HKCU "Software\Classes\run.rosie.zinnia${EXT}\shell\open" "MUIVerb" "Open with Zinnia"
-  WriteRegStr HKCU "Software\Classes\run.rosie.zinnia${EXT}\shell\open" "Icon" "$INSTDIR\zinnia.exe"
-  WriteRegStr HKCU "Software\Classes\run.rosie.zinnia${EXT}\shell\open" "MultiSelectModel" "Player"
+  ; $R0 holds the class (extension without its dot) for this expansion only.
+  Push $R0
+  StrCpy $R0 "${EXT}" "" 1
+  ; Orphan ProgId from earlier betas. Nothing reads it.
+  DeleteRegKey HKCU "Software\Classes\run.rosie.zinnia${EXT}"
+  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "MUIVerb" "Open with Zinnia"
+  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "Icon" "$INSTDIR\zinnia.exe"
+  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Zinnia\Capabilities\FileAssociations" "${EXT}" "$R0"
+  Pop $R0
+!macroend
+
+!macro ZINNIA_REGISTER_DEFAULT_APPS
+  ; Lists Zinnia in Windows Default Apps. The per-extension FileAssociations
+  ; entries are written by ZINNIA_REGISTER_PROGID_OPEN.
+  WriteRegStr HKCU "Software\Zinnia\Capabilities" "ApplicationName" "Zinnia"
+  WriteRegStr HKCU "Software\Zinnia\Capabilities" "ApplicationDescription" "Open, extract and create archives."
+  WriteRegStr HKCU "Software\Zinnia\Capabilities" "ApplicationIcon" "$INSTDIR\zinnia.exe,0"
+  WriteRegStr HKCU "Software\RegisteredApplications" "Zinnia" "Software\Zinnia\Capabilities"
+  ; SHCNE_ASSOCCHANGED (0x08000000) makes Explorer reread the associations.
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+!macroend
+
+!macro ZINNIA_UNREGISTER_DEFAULT_APPS
+  ; Removes only Zinnia's own Default Apps entries. Software\Zinnia is removed
+  ; only when it is empty, so app data under that key survives.
+  DeleteRegValue HKCU "Software\RegisteredApplications" "Zinnia"
+  DeleteRegKey HKCU "Software\Zinnia\Capabilities"
+  DeleteRegKey /ifempty HKCU "Software\Zinnia"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 !macroend
 
 !macro ZINNIA_REGISTER_CLASSIC_EXTRACT EXT
@@ -22,6 +50,9 @@
 
 !macro ZINNIA_UNREGISTER_ARCHIVE_VERBS EXT
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell\ZinniaExtract"
+  ; Orphan ProgId from earlier betas. The bare extension class belongs to
+  ; Tauri's APP_UNASSOCIATE, so it is never deleted here.
+  DeleteRegKey HKCU "Software\Classes\run.rosie.zinnia${EXT}"
 !macroend
 
 !macro ZINNIA_REGISTER_COMPRESS_VERBS
@@ -187,6 +218,8 @@
   !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".tgz"
   !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".tbz2"
   !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".txz"
+  !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".zst"
+  !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".tzst"
   !insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".001"
 !macroend
 
@@ -201,6 +234,8 @@
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".tgz"
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".tbz2"
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".txz"
+  !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".zst"
+  !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".tzst"
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".001"
 !macroend
 
@@ -236,6 +271,9 @@
   !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tgz"
   !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tbz2"
   !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".txz"
+  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".zst"
+  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tzst"
+  !insertmacro ZINNIA_REGISTER_DEFAULT_APPS
   !insertmacro ZINNIA_REGISTER_COMPRESS_VERBS
   !insertmacro ZINNIA_REGISTER_WIN11_CONTEXT_MENU
   IntCmp $R6 1 zinnia_postinstall_win11_ok 0 0
@@ -293,5 +331,8 @@
   Delete /REBOOTOK "$INSTDIR\zinnia-context-menu-register.log"
   !insertmacro ZINNIA_UNREGISTER_COMPRESS_VERBS
   !insertmacro ZINNIA_UNREGISTER_CLASSIC_EXTRACT_VERBS
+  ; If an update ever runs this uninstaller, the new POSTINSTALL writes the
+  ; Default Apps registration again straight after.
+  !insertmacro ZINNIA_UNREGISTER_DEFAULT_APPS
   RMDir /REBOOTOK "$INSTDIR"
 !macroend

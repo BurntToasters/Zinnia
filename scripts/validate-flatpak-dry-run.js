@@ -158,6 +158,7 @@ const compoundMimeByExt = {
   tgz: "application/x-compressed-tar",
   tbz2: "application/x-bzip2-compressed-tar",
   txz: "application/x-xz-compressed-tar",
+  tzst: "application/x-zstd-compressed-tar",
 };
 const associationConfigs = [
   "src-tauri/tauri.conf.json",
@@ -214,6 +215,7 @@ if (fs.existsSync(desktopTemplate)) {
     "application/x-compressed-tar",
     "application/x-bzip2-compressed-tar",
     "application/x-xz-compressed-tar",
+    "application/x-zstd-compressed-tar",
     "Actions=Open;Extract;Compress;",
     "Exec={{exec}} --extract %F",
     "Exec={{exec}} --compress %F",

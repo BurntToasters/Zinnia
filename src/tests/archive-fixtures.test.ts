@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { ARCHIVE_EXTENSIONS } from "../utils";
 import type { ArchiveFormat } from "../settings-model";
 import { deriveExtractFolderName } from "../extract-path";
@@ -127,6 +127,28 @@ describe("zips/ fixture manifest", () => {
   });
 });
 
+describe("Zstandard create refusal", () => {
+  it("refuses every zstd output name for every create format", () => {
+    for (const format of ["7z", "zip", "tar", "gzip", "bzip2", "xz"]) {
+      for (const dest of [
+        "out.zst",
+        "out.tzst",
+        "out.tar.zst",
+        "OUT.TAR.ZST",
+      ]) {
+        expect(validateArchiveOutputExtension(dest, format)).toMatch(
+          /Creating Zstandard output/,
+        );
+      }
+    }
+  });
+
+  it("keeps the normal output names valid", () => {
+    expect(validateArchiveOutputExtension("out.7z", "7z")).toBeNull();
+    expect(validateArchiveOutputExtension("out.tar", "tar")).toBeNull();
+  });
+});
+
 describe("extract policy with fixture paths", () => {
   it("uses auto-rename overwrite for zips/hello.7z extract args", () => {
     (document.getElementById("extract-path") as HTMLInputElement).value =
@@ -220,5 +242,75 @@ describe("archive fixture helpers match app 7-Zip switches", () => {
     expect(src).toContain("testConvertRoundtrip");
     expect(src).toContain("APP_LIST_SWITCHES");
     expect(src).toContain("APP_UPDATE_SWITCHES");
+  });
+});
+
+describe("existing file policy in the Power extract form", () => {
+  function setPolicy(value: string): void {
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = value;
+  }
+
+  function setWorkspace(mode: string): void {
+    (document.getElementById("app") as HTMLElement).dataset.workspaceMode =
+      mode;
+  }
+
+  beforeEach(() => setWorkspace("power"));
+
+  it("sends -aos for Skip and -aou for Keep both", () => {
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("skip");
+    expect(buildExtractArgsFor(state.inputs[0])).toContain("-aos");
+    setPolicy("keep-both");
+    const keep = buildExtractArgsFor(state.inputs[0]);
+    expect(keep).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(keep).not.toContain("-aos");
+  });
+
+  it("sends -aoa for Replace and never -aos with it", () => {
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("replace");
+    const args = buildExtractArgsFor(state.inputs[0]);
+    expect(args).toContain("-aoa");
+    expect(args).not.toContain("-aos");
+    expect(args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+  });
+
+  it("refuses a value that is not a known policy", () => {
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("delete");
+    expect(() => buildExtractArgsFor(state.inputs[0])).toThrow(
+      /If a file already exists/,
+    );
+  });
+
+  it("keeps both in Basic when the Power select says Replace", () => {
+    setWorkspace("basic");
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("replace");
+    const args = buildExtractArgsFor(state.inputs[0]);
+    expect(args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(args).not.toContain("-aoa");
+  });
+
+  it("keeps both in Basic whatever the Power select says", () => {
+    setWorkspace("basic");
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("skip");
+    const args = buildExtractArgsFor(state.inputs[0]);
+    expect(args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(args).not.toContain("-aos");
   });
 });

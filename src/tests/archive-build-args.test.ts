@@ -244,7 +244,7 @@ describe("buildArgs (add mode)", () => {
     state.inputs = [];
     setInputValue("output-path", "out.7z");
 
-    expect(() => buildArgs()).toThrow("Add at least one input.");
+    expect(() => buildArgs()).toThrow("Add at least one file or folder.");
   });
 
   it("builds zip format command", () => {
@@ -410,5 +410,29 @@ describe("buildExtractArgsFor", () => {
     setInputValue("extract-path", "/tmp/out");
     const args = buildExtractArgsFor("test.7z", ["docs/readme.md"]);
     expect(args).toContain("docs/readme.md");
+  });
+});
+
+describe("partial compress switches", () => {
+  it("create has no -sse, so an unreadable item can be left out", () => {
+    state.inputs = ["/tmp/in"];
+    setInputValue("output-path", "/tmp/out.7z");
+
+    const args = buildArgs();
+
+    expect(args[0]).toBe("a");
+    expect(args).not.toContain("-sse");
+    expect(args).toEqual(expect.arrayContaining(["-snl", "-snh", "-spd"]));
+  });
+
+  it("update keeps -sse, so a locked file fails the add", () => {
+    state.inputs = ["/tmp/extra.txt"];
+    setInputValue("output-path", "/tmp/out.7z");
+    setChecked("update-mode", true);
+
+    const args = buildArgs();
+
+    expect(args[0]).toBe("u");
+    expect(args).toContain("-sse");
   });
 });

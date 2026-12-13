@@ -36,11 +36,49 @@ import { assertRunResult } from "../utils";
 
 export const formatBatchEta = formatEta;
 
-/** `skipped` is set when the user chose "Skip this archive" in a batch. */
+/**
+ * `skipped` is set when the user chose "Skip this archive" in a batch.
+ * `notices` is optional and untrusted; `describeRunNotices` judges each entry.
+ */
 export type Run7zResult = RunResult & {
   skipped?: boolean;
   passwordRequired?: boolean;
+  notices?: unknown[];
 };
+
+export {
+  describeRunNotices,
+  skippedInputCount,
+  skippedLinkCount,
+} from "../utils";
+
+let completionNotices: string[] = [];
+let completionIncomplete = false;
+
+/**
+ * Lines for the Basic completion message of the run that is ending. Basic
+ * completion reads them once when the run reports Done. `incomplete` is set
+ * when a create left items out, so the completion says so in its title.
+ */
+export function setCompletionNotices(
+  lines: string[],
+  incomplete = false,
+): void {
+  completionNotices = lines;
+  completionIncomplete = incomplete;
+}
+
+export function takeCompletionNotices(): string[] {
+  const lines = completionNotices;
+  completionNotices = [];
+  return lines;
+}
+
+export function takeCompletionIncomplete(): boolean {
+  const incomplete = completionIncomplete;
+  completionIncomplete = false;
+  return incomplete;
+}
 
 const OUTPUT_TRUNCATION_LIMIT_MIB = 10;
 const RUNTIME_PROBE_TIMEOUT_MS = 7000;
@@ -73,16 +111,23 @@ export function showOperationError(
   }
   if (getWorkspaceMode() === "basic") return;
   const hint = describe7zError(stdout, stderr);
-  const hintLine = hint ? ` ${hint}` : "";
   if (code === 1) {
     showToast(
-      `7-Zip stopped with warnings (exit code 1). Output was not published.${hintLine}`,
+      hint
+        ? `The operation stopped and nothing was saved. ${hint}`
+        : "The operation stopped because of a warning, and nothing was saved. See the log for details.",
       "error",
       0,
     );
     return;
   }
-  showToast(`Operation failed with exit code ${code}.${hintLine}`, "error", 0);
+  showToast(
+    hint
+      ? `The operation failed. ${hint}`
+      : `The operation failed (code ${code}). See the log for details.`,
+    "error",
+    0,
+  );
 }
 
 // Paired with each field's Show/Hide toggle button id. Clearing `.value`
@@ -269,11 +314,34 @@ type PasswordCarry = { value: string };
 type PasswordRetryOptions = {
   /** Batch callers only. Lets the password prompt skip this archive. */
   allowSkip?: boolean;
+  /** Batch callers only. Names the archive in the prompt label. */
+  batch?: boolean;
+  /**
+   * Batch callers only. The password already in args was carried over from an
+   * earlier archive, not typed by the user for this archive.
+   */
+  passwordIsCarried?: boolean;
 };
 
 const PASSWORD_PROMPT_TITLE = "Password required";
 const FIRST_PASSWORD_LABEL = "This archive is encrypted. Enter password:";
 const RETRY_PASSWORD_LABEL = "Incorrect password. Enter the archive password:";
+
+/**
+ * Prompt label. `archiveName` is set only for batch runs. The label is set as
+ * text content, so the name is never parsed as markup.
+ */
+function passwordPromptLabel(
+  wrongPassword: boolean,
+  archiveName: string | null,
+): string {
+  if (archiveName === null) {
+    return wrongPassword ? RETRY_PASSWORD_LABEL : FIRST_PASSWORD_LABEL;
+  }
+  return wrongPassword
+    ? `Incorrect password for "${archiveName}". Try again:`
+    : `"${archiveName}" is encrypted. Enter its password:`;
+}
 
 function cancelledRunResult(): Run7zResult {
   return { stdout: "", stderr: "Operation cancelled by user", code: -1 };
@@ -348,6 +416,13 @@ export async function runWithPasswordRetry(
       : args;
   // Once a password has gone to 7-Zip, a repeated failure means it was wrong.
   let passwordSent = effectiveArgs !== args || hasPasswordSwitch;
+  // Only a password the user typed for this archive gets the "Incorrect
+  // password" wording. A carried password that misses is a first attempt here.
+  const sentPasswordIsCarried =
+    effectiveArgs !== args || options.passwordIsCarried === true;
+  let userTypedPassword = passwordSent && !sentPasswordIsCarried;
+  const archiveName = options.batch ? basename(archivePathFromArgs(args)) : "";
+  const batchArchiveName = archiveName || null;
   let result = await invokeRunForPasswordRetry(
     effectiveArgs,
     expectedArchiveIdentity,
@@ -380,7 +455,7 @@ export async function runWithPasswordRetry(
     try {
       outcome = await promptPassword({
         title: PASSWORD_PROMPT_TITLE,
-        label: passwordSent ? RETRY_PASSWORD_LABEL : FIRST_PASSWORD_LABEL,
+        label: passwordPromptLabel(userTypedPassword, batchArchiveName),
         confirmLabel,
         allowSkip: options.allowSkip === true,
         signal: abort.signal,
@@ -408,6 +483,7 @@ export async function runWithPasswordRetry(
       true,
     );
     passwordSent = true;
+    userTypedPassword = true;
   }
   return result;
 }

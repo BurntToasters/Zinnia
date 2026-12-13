@@ -194,7 +194,11 @@ pub(crate) fn staged_tree_usage(
                 Err(error) => return Err(error.to_string()),
             };
             if metadata.file_type().is_symlink() {
-                crate::path_safety::assert_relative_symlink_during_write(root, &path)?;
+                // The walker never follows a link. A link that vanished since
+                // the stat is skipped, as the NotFound case above is.
+                if !crate::path_safety::in_flight_symlink_check(root, &path)? {
+                    continue;
+                }
                 files = files.saturating_add(1);
                 if files > max_files {
                     return Err(format!(

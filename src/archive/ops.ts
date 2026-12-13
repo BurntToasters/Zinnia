@@ -2,7 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { confirmWithE2eQueue } from "../e2e-dialog";
 import { listenToOwnWindow } from "../window-events";
-import { $, splitArgs } from "../utils";
+import {
+  $,
+  batchSkipToastText,
+  existingReplacedCount,
+  existingSkippedCount,
+  NOTHING_EXTRACTED_MESSAGE,
+  nothingExtractedMessage,
+  splitArgs,
+} from "../utils";
 import { state } from "../state";
 import {
   log,
@@ -17,11 +25,18 @@ import {
 } from "../ui";
 import { ensureArchivePaths, validateExtraArgs } from "../archive-rules";
 import { showToast } from "../toast";
-import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
-import { confirmExtractDestination } from "../extract-destination";
+import { OVERWRITE_SWITCH_FOR_POLICY } from "../extract-policy";
+import {
+  confirmBatchExtractDestinations,
+  confirmExtractDestination,
+} from "../extract-destination";
 import { deriveBatchExtractDestinations } from "../extract-path";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
-import { buildArgs, buildExtractArgsFor } from "./args";
+import {
+  buildArgs,
+  buildExtractArgsFor,
+  currentExistingFilePolicy,
+} from "./args";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import {
   userFacing7zErrorDetail,
@@ -40,6 +55,10 @@ import {
   clearPasswordFields,
   showOperationError,
   isSevenZipRunInFlight,
+  describeRunNotices,
+  setCompletionNotices,
+  skippedInputCount,
+  skippedLinkCount,
 } from "./runtime";
 
 export {
@@ -114,7 +133,10 @@ async function runSingleOperation(outputConfirmed: boolean) {
       expectedArchiveIdentity = validation.identity;
       args = buildExtractArgsFor(state.inputs[0]);
       const destination = $<HTMLInputElement>("extract-path").value;
-      if (!(await confirmExtractDestination(destination))) {
+      const policy = currentExistingFilePolicy();
+      if (
+        !(await confirmExtractDestination(destination, state.inputs[0], policy))
+      ) {
         setStatus("Cancelled", 2000);
         return;
       }
@@ -188,6 +210,12 @@ async function runSingleOperation(outputConfirmed: boolean) {
     devLog(`Exit code: ${result.code}`);
 
     if (result.code === 0) {
+      const noticeLines = describeRunNotices(result);
+      const leftOut = skippedInputCount(result) > 0;
+      for (const line of noticeLines) log(line);
+      if (getWorkspaceMode() === "basic") {
+        setCompletionNotices(noticeLines, leftOut);
+      }
       setStatus("Done", 2000);
       hideProgress();
       if (isDebugEnabled()) {
@@ -195,12 +223,18 @@ async function runSingleOperation(outputConfirmed: boolean) {
       }
       showToast(
         mode === "extract"
-          ? "Extraction complete."
+          ? (nothingExtractedMessage(result) ?? "Extraction complete.")
           : updateMode
             ? "Archive updated."
-            : "Archive created.",
+            : leftOut
+              ? "Archive created with items left out."
+              : "Archive created.",
         "success",
       );
+      if (noticeLines.length > 0 && getWorkspaceMode() !== "basic") {
+        // Sticky until dismissed, so the skipped-link list is not lost.
+        showToast(noticeLines.join(" "), "info", 0);
+      }
       // Clear every mirrored password field after a successful operation.
       clearPasswordFields();
     } else {
@@ -317,11 +351,19 @@ export async function runBatchExtract() {
 
     const dest = $<HTMLInputElement>("extract-path").value;
     if (!dest) throw new Error("Choose a destination folder.");
-    if (!(await confirmExtractDestination(dest))) {
+    const outputDirs = deriveBatchExtractDestinations(dest, archives);
+    const existingPolicy = currentExistingFilePolicy();
+    if (
+      !(await confirmBatchExtractDestinations(
+        dest,
+        outputDirs,
+        archives,
+        existingPolicy,
+      ))
+    ) {
       setStatus("Cancelled", 2000);
       return;
     }
-    const outputDirs = deriveBatchExtractDestinations(dest, archives);
     const password = $<HTMLInputElement>("extract-password").value;
     const extraArgs = splitArgs(
       $<HTMLInputElement>("extract-extra-args").value.trim(),
@@ -344,6 +386,11 @@ export async function runBatchExtract() {
     let failed = 0;
     let skipped = 0;
     let warningFailures = 0;
+    let skippedLinks = 0;
+    let existingSkipped = 0;
+    let existingReplaced = 0;
+    // False only when every succeeded archive published nothing because its items existed.
+    let publishedAny = false;
     const failedNames: string[] = [];
     const skippedNames: string[] = [];
     let current = 0;
@@ -390,7 +437,7 @@ export async function runBatchExtract() {
         const args = [
           "x",
           `-o${outputDirs[i]}`,
-          SAFE_EXTRACT_OVERWRITE_MODE,
+          OVERWRITE_SWITCH_FOR_POLICY[existingPolicy],
           "-bb1",
           "-bsp1",
           "-spd",
@@ -411,7 +458,9 @@ export async function runBatchExtract() {
           "Extract",
           identities[i],
           passwordCarry,
-          { allowSkip: true },
+          // Archive 0 uses the field password the user typed for this run.
+          // Later archives only inherit a password from earlier archives.
+          { allowSkip: true, batch: true, passwordIsCarried: i > 0 },
         );
 
         if (result.skipped) {
@@ -427,6 +476,14 @@ export async function runBatchExtract() {
 
         if (result.code === 0) {
           succeeded++;
+          skippedLinks += skippedLinkCount(result);
+          existingSkipped += existingSkippedCount(result);
+          existingReplaced += existingReplacedCount(result);
+          if (nothingExtractedMessage(result) === null) publishedAny = true;
+          const noticeLines = describeRunNotices(result);
+          if (noticeLines.length > 0) {
+            log(`${basename(archive)}: ${noticeLines.join(" ")}`);
+          }
         } else {
           failed++;
           failedNames.push(basename(archive));
@@ -459,7 +516,19 @@ export async function runBatchExtract() {
 
     hideProgress();
     const basic = getWorkspaceMode() === "basic";
-    if (state.batchCancelled || state.cancelRequested) {
+    const batchCancelled = state.batchCancelled || state.cancelRequested;
+    // One sticky line for the whole batch, whichever summary below applies.
+    const batchSticky = batchSkipToastText(
+      skippedLinks,
+      existingSkipped,
+      existingReplaced,
+    );
+    if (basic && !batchCancelled && failed === 0) {
+      // The Done status below turns this into the Basic completion message. A
+      // batch with failures never reaches Done, so nothing is left to leak.
+      setCompletionNotices(batchSticky ? [batchSticky] : []);
+    }
+    if (batchCancelled) {
       setStatus("Cancelled", 3000);
       if (!basic) {
         // Completion feedback must not block the event loop or automation.
@@ -469,7 +538,9 @@ export async function runBatchExtract() {
       setStatus("Done", 3000);
       if (!basic) {
         showToast(
-          `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`,
+          publishedAny
+            ? `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`
+            : NOTHING_EXTRACTED_MESSAGE,
           "success",
           5000,
         );
@@ -502,6 +573,10 @@ export async function runBatchExtract() {
       if (!basic) {
         showToast(summary, "error", 7000);
       }
+    }
+    if (batchSticky && !basic) {
+      // One combined, sticky total for the batch. Each archive has its own log line.
+      showToast(batchSticky, "info", 0);
     }
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);

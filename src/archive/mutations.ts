@@ -30,6 +30,7 @@ import {
   validateCompressionSecurityOptions,
 } from "../compression-security";
 import { showToast } from "../toast";
+import { promptPassword } from "../prompt-modal";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import { validateArchiveOutputExtension } from "./args";
@@ -45,6 +46,7 @@ import {
   truncateForDialog,
   showOperationError,
   withLiveProgress,
+  describeRunNotices,
 } from "./runtime";
 import {
   userFacing7zErrorDetail,
@@ -105,6 +107,34 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const ADD_FILES_PASSWORD_TITLE = "Password required";
+const ADD_FILES_PASSWORD_LABEL =
+  "This archive is encrypted. Enter its password so the new files are encrypted too:";
+const ADD_FILES_PASSWORD_CONFIRM = "Add files";
+
+/**
+ * Asks for the password of an encrypted archive before files are added, so the
+ * new members are encrypted with the same password. Resolves to null when the
+ * user cancels. The password is never logged.
+ */
+async function promptAddFilesPassword(): Promise<string | null> {
+  const abort = new AbortController();
+  const cancelBtn = document.getElementById("cancel-action");
+  const onCancel = () => abort.abort();
+  cancelBtn?.addEventListener("click", onCancel);
+  try {
+    const outcome = await promptPassword({
+      title: ADD_FILES_PASSWORD_TITLE,
+      label: ADD_FILES_PASSWORD_LABEL,
+      confirmLabel: ADD_FILES_PASSWORD_CONFIRM,
+      signal: abort.signal,
+    });
+    return outcome.kind === "submit" ? outcome.value : null;
+  } finally {
+    cancelBtn?.removeEventListener("click", onCancel);
+  }
+}
+
 export async function addFilesToArchive(): Promise<void> {
   if (state.running) return;
   const archive = state.inputs[0];
@@ -142,6 +172,9 @@ export async function addFilesToArchive(): Promise<void> {
   let refreshAfterRun = false;
   // Password fields are cleared only once 7-Zip has started for this run.
   let sevenZipStarted = false;
+  // A password entered in the prompt is shown in the Browse field only once
+  // 7-Zip starts, so the listing that follows a successful add can use it.
+  let promptedPassword: string | null = null;
   state.cancelRequested = false;
   state.batchCancelled = false;
   setRunning(true);
@@ -176,8 +209,6 @@ export async function addFilesToArchive(): Promise<void> {
     );
     // -bsp1 turns on the percent stream that withLiveProgress reads.
     const args = ["u", "-sse", "-snl", "-snh", "-spd", "-bsp1"];
-    const archivePassword = $<HTMLInputElement>("browse-password").value;
-    if (archivePassword) args.push(`-p${archivePassword}`);
     const zipDest = archive.toLowerCase().endsWith(".zip");
     const cached = state.browseArchiveInfoByPath.get(archive);
     if (
@@ -188,6 +219,19 @@ export async function addFilesToArchive(): Promise<void> {
         "This ZIP still has ZipCrypto members. Convert it to a new AES-256 ZIP instead of adding files in place.",
       );
     }
+    let archivePassword = $<HTMLInputElement>("browse-password").value;
+    // An encrypted archive must not gain unencrypted members, so ask for its
+    // password when the field is empty.
+    if (!archivePassword && cached?.encrypted) {
+      const entered = await promptAddFilesPassword();
+      if (entered === null) {
+        setStatus("Cancelled", 2000);
+        return;
+      }
+      archivePassword = entered;
+      promptedPassword = entered;
+    }
+    if (archivePassword) args.push(`-p${archivePassword}`);
     if (archivePassword && zipDest) args.push("-mem=AES256");
     if (zipDest) args.push("-mcu=on");
     if (threads) args.push(`-mmt=${threads}`);
@@ -197,6 +241,9 @@ export async function addFilesToArchive(): Promise<void> {
     debugLogCommand(args);
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
+      if (promptedPassword !== null) {
+        $<HTMLInputElement>("browse-password").value = promptedPassword;
+      }
       return runWithPasswordRetry(
         args,
         true,
@@ -231,6 +278,12 @@ export async function addFilesToArchive(): Promise<void> {
       `Added ${files.length} file${files.length === 1 ? "" : "s"} to the archive.`,
       "success",
     );
+    // Sticky so the list of skipped folders is not lost, as in runSingleOperation.
+    const noticeLines = describeRunNotices(result);
+    for (const line of noticeLines) log(line);
+    if (noticeLines.length > 0) {
+      showToast(noticeLines.join(" "), "info", 0);
+    }
     refreshAfterRun = true;
   } catch (err) {
     const raw = errorMessage(err);
@@ -276,7 +329,7 @@ const CONVERT_EXTENSIONS: Record<string, string> = {
 };
 
 const ARCHIVE_SUFFIX_PATTERN =
-  /\.(?:tar\.(?:gz|bz2|xz)|tgz|tbz2|txz|7z|zip|tar|gz|bz2|xz)$/i;
+  /\.(?:tar\.(?:gz|bz2|xz|zst)|tgz|tbz2|txz|tzst|7z|zip|tar|gz|bz2|xz|zst)$/i;
 const SPLIT_SIZE_PATTERN = /^\d+(?:b|k|m|g)?$/i;
 const SPLIT_SIZE_PARTS = /^(\d+)(b|k|m|g)?$/i;
 const SPLIT_UNIT_BYTES: Record<string, number> = {
@@ -757,6 +810,10 @@ export async function convertArchive(): Promise<void> {
       return;
     }
     logCommandResult(extract.stdout, extract.stderr, extract.code);
+    // Links skipped during the extract step are not in the new archive, so the
+    // conversion reports them with its success message.
+    const extractNotices = describeRunNotices(extract);
+    for (const line of extractNotices) log(line);
     if (extract.code !== 0) {
       setStatus(
         "Error",
@@ -834,7 +891,16 @@ export async function convertArchive(): Promise<void> {
     if (isDebugEnabled()) {
       debugLog(`Converted archive to ${format.toUpperCase()}.`);
     }
-    showToast(`Converted archive to ${format.toUpperCase()}.`, "success");
+    const convertedMessage = `Converted archive to ${format.toUpperCase()}.`;
+    if (extractNotices.length > 0) {
+      showToast(
+        `${convertedMessage} ${extractNotices.join(" ")}`,
+        "success",
+        0,
+      );
+    } else {
+      showToast(convertedMessage, "success");
+    }
   } catch (err) {
     const raw = errorMessage(err);
     log(`Error: ${raw}`, "error");

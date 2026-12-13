@@ -3,6 +3,7 @@ import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { state } from "../state";
+import { setCompletionNotices } from "../archive/runtime";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 
 const uiMocks = vi.hoisted(() => {
@@ -133,13 +134,14 @@ vi.mock("../archive-rules", () => ({
   validateArchivePaths: depMocks.validateArchivePaths,
 }));
 
-vi.mock("../archive", () => ({
+vi.mock("../archive", async () => ({
   runAction: depMocks.runAction,
   cancelAction: depMocks.cancelAction,
   browseArchive: depMocks.browseArchive,
   testArchive: depMocks.testArchive,
   looksLikePasswordRequiredError: depMocks.looksLikePasswordRequiredError,
   parseArchiveListing: depMocks.parseArchiveListing,
+  readSplitSize: (await import("../archive/args")).readSplitSize,
 }));
 
 vi.mock("../archive/ops", () => ({
@@ -190,6 +192,7 @@ import {
   updateBasicStatus,
 } from "../basic";
 import { isArchiveEncrypted } from "../basic/actions";
+import { chooseBasicOutputPath, syncBasicOutputAutofill } from "../basic/sync";
 import { setBasicBarDeterminate, resetBasicBar } from "../basic/progress";
 import { setSevenZipRunInFlight } from "../archive/runtime";
 
@@ -837,6 +840,43 @@ describe("basic-ui state transitions", () => {
     ).toBe(true);
   });
 
+  it("shows Archive incomplete when a create left items out", () => {
+    uiMocks.runtime.mode = "add";
+    setCompletionNotices(
+      ["Left out 1 item that could not be read: locked.txt."],
+      true,
+    );
+
+    updateBasicStatus("Done");
+
+    const completion = document.getElementById("basic-compress-completion");
+    expect(completion?.classList.contains("basic-completion--error")).toBe(
+      true,
+    );
+    expect(completion?.classList.contains("is-active")).toBe(true);
+    expect(
+      document.getElementById("basic-compress-completion-title")?.textContent,
+    ).toBe("Archive incomplete");
+    expect(
+      document.getElementById("basic-compress-completion-msg")?.textContent,
+    ).toBe(
+      "Archive created with items left out. Left out 1 item that could not be read: locked.txt.",
+    );
+  });
+
+  it("keeps Archive created for a create with only skipped-link notices", () => {
+    uiMocks.runtime.mode = "add";
+    setCompletionNotices([
+      "Skipped 1 link that points outside the archive: abs.",
+    ]);
+
+    updateBasicStatus("Done");
+
+    expect(
+      document.getElementById("basic-compress-completion-title")?.textContent,
+    ).toBe("Archive created");
+  });
+
   it("maps status strings to completion UI", () => {
     uiMocks.runtime.mode = "add";
     updateBasicStatus("Done");
@@ -928,7 +968,7 @@ describe("basic-ui state transitions", () => {
       document.getElementById("basic-encrypt-headers") as HTMLInputElement
     ).checked = true;
 
-    syncBasicBeforeRun();
+    const restoreBasicSync = syncBasicBeforeRun();
 
     expect(depMocks.updateCompressionOptionsForFormat).toHaveBeenCalledWith(
       "zip",
@@ -972,6 +1012,8 @@ describe("basic-ui state transitions", () => {
     expect(
       (document.getElementById("extract-password") as HTMLInputElement).value,
     ).toBe("secret");
+
+    restoreBasicSync();
   });
 
   it("disables update-mode for basic compress runs", () => {
@@ -984,7 +1026,7 @@ describe("basic-ui state transitions", () => {
     (document.getElementById("extract-extra-args") as HTMLInputElement).value =
       "-bsp1";
 
-    syncBasicBeforeRun();
+    const restoreUpdateMode = syncBasicBeforeRun();
 
     expect(
       (document.getElementById("update-mode") as HTMLInputElement).checked,
@@ -998,6 +1040,8 @@ describe("basic-ui state transitions", () => {
     expect(
       (document.getElementById("extract-extra-args") as HTMLInputElement).value,
     ).toBe("");
+
+    restoreUpdateMode();
   });
 
   it("syncs power extract/browse passwords and custom split into basic", () => {
@@ -1307,20 +1351,22 @@ describe("basic-ui drag and init wiring", () => {
     (document.getElementById("extract-password") as HTMLInputElement).value =
       "";
 
-    syncBasicBeforeRun();
+    const restoreExtractSync = syncBasicBeforeRun();
     expect(
       (document.getElementById("extract-password") as HTMLInputElement).value,
     ).toBe("extract-secret");
+    restoreExtractSync();
 
     uiMocks.runtime.mode = "browse";
     (
       document.getElementById("basic-browse-password") as HTMLInputElement
     ).value = "browse-secret";
     (document.getElementById("browse-password") as HTMLInputElement).value = "";
-    syncBasicBeforeRun();
+    const restoreBrowseSync = syncBasicBeforeRun();
     expect(
       (document.getElementById("browse-password") as HTMLInputElement).value,
     ).toBe("browse-secret");
+    restoreBrowseSync();
   });
 
   it("handles archive drag-drop and auto-browse for a single archive", async () => {
@@ -1334,6 +1380,135 @@ describe("basic-ui drag and init wiring", () => {
     expect(uiMocks.setMode).toHaveBeenCalledWith("browse");
     expect(getBasicView()).toBe("browse");
     expect(depMocks.browseArchive).toHaveBeenCalled();
+  });
+
+  it("routes a lone .docx to Compress, not Browse", async () => {
+    depMocks.validateArchivePaths.mockResolvedValueOnce([
+      { path: "/tmp/memo.docx", valid: true },
+    ]);
+
+    await handleBasicDrop(["/tmp/memo.docx"]);
+
+    expect(state.inputs).toEqual(["/tmp/memo.docx"]);
+    expect(uiMocks.setMode).toHaveBeenCalledWith("add");
+    expect(uiMocks.setMode).not.toHaveBeenCalledWith("browse");
+    expect(depMocks.browseArchive).not.toHaveBeenCalled();
+    expect(getBasicView()).toBe("compress");
+  });
+
+  it("routes a .docx with a .txt to Compress without a mixed dialog", async () => {
+    depMocks.validateArchivePaths.mockResolvedValueOnce([
+      { path: "/tmp/memo.docx", valid: true },
+      { path: "/tmp/notes.txt", valid: false },
+    ]);
+
+    await handleBasicDrop(["/tmp/memo.docx", "/tmp/notes.txt"]);
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(["/tmp/memo.docx", "/tmp/notes.txt"]);
+    expect(uiMocks.setMode).toHaveBeenCalledWith("add");
+    expect(getBasicView()).toBe("compress");
+  });
+
+  it("keeps split volumes as archives in Basic", async () => {
+    depMocks.validateArchivePaths.mockResolvedValueOnce([
+      { path: "/tmp/set.7z.001", valid: true },
+      { path: "/tmp/other.zip.001", valid: true },
+    ]);
+
+    await handleBasicDrop(["/tmp/set.7z.001", "/tmp/other.zip.001"]);
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(["/tmp/set.7z.001", "/tmp/other.zip.001"]);
+    expect(uiMocks.setMode).toHaveBeenCalledWith("extract");
+  });
+
+  it("names the mixed-drop dialogs by what each choice does", async () => {
+    state.inputs = ["/tmp/original.txt"];
+    depMocks.validateArchivePaths.mockResolvedValueOnce([
+      { path: "/tmp/archive.zip", valid: true },
+      { path: "/tmp/file.txt", valid: false },
+    ]);
+    confirmMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+
+    await handleBasicDrop(["/tmp/archive.zip", "/tmp/file.txt"]);
+
+    expect(confirmMock).toHaveBeenNthCalledWith(1, expect.any(String), {
+      title: "Extract or compress?",
+      okLabel: "Extract archive",
+      cancelLabel: "Compress instead",
+    });
+    expect(confirmMock).toHaveBeenNthCalledWith(
+      2,
+      "Compress all dropped files into a new archive?",
+      {
+        title: "Compress everything?",
+        okLabel: "Compress all",
+        cancelLabel: "Cancel",
+      },
+    );
+  });
+
+  it("uses the plural extract label for several archives in a mixed drop", async () => {
+    state.inputs = ["/tmp/original.txt"];
+    depMocks.validateArchivePaths.mockResolvedValueOnce([
+      { path: "/tmp/one.zip", valid: true },
+      { path: "/tmp/two.zip", valid: true },
+      { path: "/tmp/file.txt", valid: false },
+    ]);
+    confirmMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+
+    await handleBasicDrop(["/tmp/one.zip", "/tmp/two.zip", "/tmp/file.txt"]);
+
+    expect(confirmMock).toHaveBeenNthCalledWith(1, expect.any(String), {
+      title: "Extract or compress?",
+      okLabel: "Extract archives",
+      cancelLabel: "Compress instead",
+    });
+  });
+
+  it("gives a Basic user a next step when the save dialog fails", async () => {
+    state.inputs = ["/tmp/input.txt"];
+    uiMocks.runtime.mode = "add";
+    setBasicView("compress");
+    saveMock.mockRejectedValueOnce(new Error("portal unavailable"));
+
+    await handleBasicCompressAction();
+
+    expect(
+      document.getElementById("basic-compress-completion-msg")?.textContent,
+    ).toBe(
+      "Could not open the save dialog. Try again, or switch to Power mode for details.",
+    );
+  });
+
+  it("asks for a file or folder when Basic compresses with no inputs", async () => {
+    state.inputs = [];
+    uiMocks.runtime.mode = "add";
+    setBasicView("compress");
+
+    await handleBasicCompressAction();
+
+    expect(
+      document.getElementById("basic-compress-completion-msg")?.textContent,
+    ).toBe("Add at least one file or folder.");
+  });
+
+  it("uses the single-file wording for gzip with several inputs", async () => {
+    state.inputs = ["/tmp/a.txt", "/tmp/b.txt"];
+    uiMocks.runtime.mode = "add";
+    setBasicView("compress");
+    (document.getElementById("basic-format") as HTMLSelectElement).value =
+      "gzip";
+
+    await handleBasicCompressAction();
+
+    expect(
+      document.getElementById("basic-compress-completion-msg")?.textContent,
+    ).toBe(
+      "GZIP can hold only one file. Pick one file, or use 7z, ZIP or TAR.",
+    );
+    expect(depMocks.runAction).not.toHaveBeenCalled();
   });
 
   it("caps an oversized archive drop before probing and routes it to extraction", async () => {
@@ -1938,5 +2113,247 @@ describe("basic-ui drag and init wiring", () => {
     expect(track.getAttribute("aria-valuenow")).toBe("42");
     resetBasicBar("extract");
     expect(track.getAttribute("aria-valuenow")).toBe("0");
+  });
+});
+
+describe("basic-ui flow state (Power fields, labels, autofill)", () => {
+  const POWER_RUN_FIELDS = ["update-mode", "store-timestamps"] as const;
+  const POWER_TEXT_FIELDS = ["extra-args", "extract-extra-args"] as const;
+
+  function setPowerRunFields(values: {
+    updateMode: boolean;
+    storeTimestamps: boolean;
+    extraArgs: string;
+    extractExtraArgs: string;
+  }): void {
+    (document.getElementById(POWER_RUN_FIELDS[0]) as HTMLInputElement).checked =
+      values.updateMode;
+    (document.getElementById(POWER_RUN_FIELDS[1]) as HTMLInputElement).checked =
+      values.storeTimestamps;
+    (document.getElementById(POWER_TEXT_FIELDS[0]) as HTMLInputElement).value =
+      values.extraArgs;
+    (document.getElementById(POWER_TEXT_FIELDS[1]) as HTMLInputElement).value =
+      values.extractExtraArgs;
+  }
+
+  function readPowerRunFields() {
+    return {
+      updateMode: (
+        document.getElementById(POWER_RUN_FIELDS[0]) as HTMLInputElement
+      ).checked,
+      storeTimestamps: (
+        document.getElementById(POWER_RUN_FIELDS[1]) as HTMLInputElement
+      ).checked,
+      extraArgs: (
+        document.getElementById(POWER_TEXT_FIELDS[0]) as HTMLInputElement
+      ).value,
+      extractExtraArgs: (
+        document.getElementById(POWER_TEXT_FIELDS[1]) as HTMLInputElement
+      ).value,
+    };
+  }
+
+  const POWER_ORIGINAL = {
+    updateMode: true,
+    storeTimestamps: true,
+    extraArgs: "-bb3",
+    extractExtraArgs: "-bsp1",
+  };
+  const POWER_CLEARED = {
+    updateMode: false,
+    storeTimestamps: false,
+    extraArgs: "",
+    extractExtraArgs: "",
+  };
+
+  it("B-sync-restore-after-run: a Basic compress run sees cleared Power fields and restores them afterwards", async () => {
+    state.inputs = ["/tmp/input.txt"];
+    uiMocks.runtime.mode = "add";
+    setBasicView("compress");
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/typed-output.7z";
+    setPowerRunFields(POWER_ORIGINAL);
+    let seenByRun: unknown = null;
+    depMocks.runAction.mockImplementationOnce(async () => {
+      seenByRun = readPowerRunFields();
+    });
+
+    await handleBasicCompressAction();
+
+    expect(seenByRun).toEqual(POWER_CLEARED);
+    expect(readPowerRunFields()).toEqual(POWER_ORIGINAL);
+  });
+
+  it("B-sync-restore-after-reject: a rejected Basic run still restores the Power fields", async () => {
+    state.inputs = ["/tmp/input.txt"];
+    uiMocks.runtime.mode = "add";
+    setBasicView("compress");
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/typed-output.7z";
+    setPowerRunFields(POWER_ORIGINAL);
+    depMocks.runAction.mockRejectedValueOnce(new Error("run failed"));
+
+    await expect(handleBasicCompressAction()).rejects.toThrow("run failed");
+
+    expect(readPowerRunFields()).toEqual(POWER_ORIGINAL);
+  });
+
+  it("B-sync-nested-no-snapshot: a nested call does not snapshot cleared values or restore early", () => {
+    uiMocks.runtime.mode = "add";
+    setPowerRunFields(POWER_ORIGINAL);
+
+    const outer = syncBasicBeforeRun();
+    expect(readPowerRunFields()).toEqual(POWER_CLEARED);
+    const nested = syncBasicBeforeRun();
+    nested();
+    expect(readPowerRunFields()).toEqual(POWER_CLEARED);
+
+    outer();
+    expect(readPowerRunFields()).toEqual(POWER_ORIGINAL);
+
+    const again = syncBasicBeforeRun();
+    expect(readPowerRunFields()).toEqual(POWER_CLEARED);
+    again();
+    expect(readPowerRunFields()).toEqual(POWER_ORIGINAL);
+  });
+
+  it("B-sync-restore-noop-outside-basic: Power runs keep the Power fields untouched", () => {
+    uiMocks.runtime.workspaceMode = "power";
+    uiMocks.runtime.mode = "add";
+    setPowerRunFields(POWER_ORIGINAL);
+
+    const restore = syncBasicBeforeRun();
+    restore();
+
+    expect(readPowerRunFields()).toEqual(POWER_ORIGINAL);
+  });
+
+  function setSplit(select: string, custom?: string): void {
+    (document.getElementById("split-size") as HTMLSelectElement).value = select;
+    (document.getElementById("split-custom") as HTMLInputElement).value =
+      custom ?? "";
+  }
+
+  function completionPath(section: "compress" | "extract"): string {
+    return (
+      document.getElementById(`basic-${section}-completion-path`)
+        ?.textContent ?? ""
+    );
+  }
+
+  it("B-label-preset-split: a preset split size adds .001 to the compress completion path", () => {
+    uiMocks.runtime.mode = "add";
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/out.7z";
+    setSplit("100m");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("compress")).toBe("/tmp/out.7z.001");
+  });
+
+  it("B-label-no-split: an empty split size adds no suffix", () => {
+    uiMocks.runtime.mode = "add";
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/out.7z";
+    setSplit("");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("compress")).toBe("/tmp/out.7z");
+  });
+
+  it("B-label-custom-valid: a valid custom split size adds .001", () => {
+    uiMocks.runtime.mode = "add";
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/out.7z";
+    setSplit("custom", "10m");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("compress")).toBe("/tmp/out.7z.001");
+  });
+
+  it("B-label-custom-invalid: an invalid custom split size adds no suffix", () => {
+    uiMocks.runtime.mode = "add";
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/out.7z";
+    setSplit("custom", "abc");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("compress")).toBe("/tmp/out.7z");
+  });
+
+  it("B-label-custom-small: a custom split below 1 MiB adds no suffix", () => {
+    uiMocks.runtime.mode = "add";
+    (document.getElementById("basic-output-path") as HTMLInputElement).value =
+      "/tmp/out.7z";
+    setSplit("custom", "512k");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("compress")).toBe("/tmp/out.7z");
+  });
+
+  it("B-label-extract-no-suffix: the extract completion path never gets a volume suffix", () => {
+    uiMocks.runtime.mode = "extract";
+    (document.getElementById("basic-extract-path") as HTMLInputElement).value =
+      "/tmp/out";
+    setSplit("100m");
+
+    updateBasicStatus("Done");
+
+    expect(completionPath("extract")).toBe("/tmp/out");
+  });
+
+  it("B-name-edit-autofill: after an archive-name edit, autofill re-derives the output path", () => {
+    initBasicWorkspace();
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("basic-format") as HTMLSelectElement).value = "7z";
+    (document.getElementById("basic-archive-name") as HTMLInputElement).value =
+      "";
+    depMocks.resolveOutputArchiveAutofill.mockReturnValue(
+      "/tmp/input-autofill.7z",
+    );
+    syncBasicOutputAutofill();
+    expect(
+      (document.getElementById("basic-output-path") as HTMLInputElement).value,
+    ).toBe("/tmp/input-autofill.7z");
+
+    depMocks.deriveOutputArchivePath.mockReturnValue("/tmp/renamed.7z");
+    const nameInput = document.getElementById(
+      "basic-archive-name",
+    ) as HTMLInputElement;
+    nameInput.value = "renamed";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(
+      (document.getElementById("basic-output-path") as HTMLInputElement).value,
+    ).toBe("/tmp/renamed.7z");
+
+    depMocks.resolveOutputArchiveAutofill.mockReturnValue("/tmp/fresh.7z");
+    syncBasicOutputAutofill();
+
+    expect(
+      (document.getElementById("basic-output-path") as HTMLInputElement).value,
+    ).toBe("/tmp/fresh.7z");
+  });
+
+  it("B-output-chosen-explicit: a folder-picked output path stays after autofill", () => {
+    initBasicWorkspace();
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("basic-format") as HTMLSelectElement).value = "7z";
+    depMocks.resolveOutputArchiveAutofill.mockReturnValue(
+      "/tmp/input-autofill.7z",
+    );
+    syncBasicOutputAutofill();
+
+    chooseBasicOutputPath("/tmp/picked.7z");
+    depMocks.resolveOutputArchiveAutofill.mockReturnValue("/tmp/fresh.7z");
+    syncBasicOutputAutofill();
+
+    expect(
+      (document.getElementById("basic-output-path") as HTMLInputElement).value,
+    ).toBe("/tmp/picked.7z");
   });
 });

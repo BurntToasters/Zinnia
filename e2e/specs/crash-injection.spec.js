@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
   queueConfirmResult,
+  setSelectValue,
   startPowerCompress,
   startPowerExtract,
   waitForE2eHook,
@@ -77,6 +78,13 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
     );
 
     if (CASE.operation === "extract") {
+      if (CASE.policy === "skip" || CASE.policy === "replace") {
+        await setSelectValue("#extract-existing-policy", CASE.policy);
+      }
+      if (CASE.policy === "replace") {
+        // The Replace confirm is a webview dialog; the E2E queue answers it.
+        await queueConfirmResult(true);
+      }
       await startPowerExtract(CASE.archive, CASE.destination);
     } else {
       if (CASE.outputMode === "existing") {
@@ -98,6 +106,10 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
       `no recovery journal survived the ${CASE.point} crash`,
     );
     assert.equal(journalAtCrash.archive, CASE.operation === "create");
+    if (CASE.policy === "replace") {
+      // Replace journals are format 2, so a format 1 build keeps them.
+      assert.equal(journalAtCrash.formatVersion, 2, "replace journal format");
+    }
 
     await waitForAppExit(30_000);
     globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;

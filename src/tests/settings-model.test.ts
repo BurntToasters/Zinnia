@@ -322,3 +322,42 @@ describe("mergeSettingsPayload", () => {
     expect(merged.deleteAfter).toBeUndefined();
   });
 });
+
+describe("open archive action and extraction notification", () => {
+  it("defaults to extract and no notification", () => {
+    expect(SETTING_DEFAULTS.archiveOpenAction).toBe("extract");
+    expect(SETTING_DEFAULTS.extractNotify).toBe(false);
+    expect(parseSettingsRaw("{}").settings.archiveOpenAction).toBe("extract");
+  });
+
+  it("keeps browse and the notification flag, and resets unknown values", () => {
+    const kept = normalizeUserSettings({
+      archiveOpenAction: "browse",
+      extractNotify: true,
+    });
+    expect(kept.archiveOpenAction).toBe("browse");
+    expect(kept.extractNotify).toBe(true);
+
+    expect(
+      normalizeUserSettings({ archiveOpenAction: "Browse" }).archiveOpenAction,
+    ).toBe("extract");
+    const unknown = normalizeUserSettings({
+      archiveOpenAction: 1,
+      extractNotify: "yes",
+    });
+    expect(unknown.archiveOpenAction).toBe("extract");
+    expect(unknown.extractNotify).toBe(false);
+  });
+
+  it("keeps both keys as user settings on load and save", () => {
+    const loaded = parseSettingsRaw(
+      JSON.stringify({ archiveOpenAction: "browse", extractNotify: true }),
+    );
+    expect(loaded.extras).not.toHaveProperty("archiveOpenAction");
+    expect(loaded.extras).not.toHaveProperty("extractNotify");
+
+    const saved = mergeSettingsPayload(loaded.settings, loaded.extras);
+    expect(saved.archiveOpenAction).toBe("browse");
+    expect(saved.extractNotify).toBe(true);
+  });
+});

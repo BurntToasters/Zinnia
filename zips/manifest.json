@@ -71,6 +71,23 @@
       "members": ["hello.txt"]
     },
     {
+      "file": "hello.zst",
+      "family": "zstd",
+      "members": ["hello.txt"]
+    },
+    {
+      "file": "hello.tar.zst",
+      "family": "zstd",
+      "compoundTar": true,
+      "members": ["hello.txt"]
+    },
+    {
+      "file": "hello.tzst",
+      "family": "zstd",
+      "compoundTar": true,
+      "members": ["hello.txt"]
+    },
+    {
       "file": "hello.rar",
       "family": "rar",
       "members": ["hello.txt"]

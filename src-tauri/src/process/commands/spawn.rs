@@ -14,7 +14,7 @@ use tauri_plugin_shell::ShellExt;
 use crate::output::{append_limited_output, ListingLineFilter, Utf8StreamDecoder};
 
 use super::super::ArchiveIoDiagnostics;
-use super::argv::{prepare_managed_listfile, ManagedListFile};
+use super::argv::{add_linked_folder_exclusions, prepare_managed_listfile, ManagedListFile};
 use super::{lock_process, RunResult, RunningProcess};
 
 fn drain_command_stream_pipe<R: std::io::Read>(mut reader: R) {
@@ -230,6 +230,7 @@ type Spawned7z = (
 
 struct SpawnOutputConfig {
     listfile: Option<ManagedListFile>,
+    exclusion_listfile: Option<ManagedListFile>,
     #[cfg(test)]
     test_hooks: Option<OutputReaderTestHooks>,
 }
@@ -349,6 +350,7 @@ fn spawn_child_output(
 ) -> Result<(Receiver<CommandEvent>, Arc<SharedChild>), String> {
     let SpawnOutputConfig {
         listfile,
+        exclusion_listfile,
         #[cfg(test)]
         test_hooks,
     } = options;
@@ -484,9 +486,10 @@ fn spawn_child_output(
             }
         }
 
-        // Keep the managed listfile alive until the child has exited and both
+        // Keep the managed listfiles alive until the child has exited and both
         // output streams have been drained.
         drop(listfile);
+        drop(exclusion_listfile);
 
         #[cfg(unix)]
         let signal = {
@@ -534,6 +537,7 @@ pub(crate) fn spawn_child_output_for_test(
         &state,
         SpawnOutputConfig {
             listfile: None,
+            exclusion_listfile: None,
             test_hooks: Some(OutputReaderTestHooks {
                 reader_gate,
                 panic_stdout_reader,
@@ -660,8 +664,19 @@ pub(crate) fn mask_password_arg_tokens(args: &mut [String]) {
 
 pub(crate) fn spawn_7z_noninteractive(
     app: &tauri::AppHandle,
+    args: Vec<String>,
+    state: &RunningProcess,
+) -> Result<Spawned7z, String> {
+    spawn_7z_with_linked_exclusions(app, args, state, &[])
+}
+
+/// Spawn 7-Zip, leaving out the archive-relative `linked_exclusions` (junctions
+/// and mount points found under a compress input).
+pub(crate) fn spawn_7z_with_linked_exclusions(
+    app: &tauri::AppHandle,
     mut args: Vec<String>,
     state: &RunningProcess,
+    linked_exclusions: &[String],
 ) -> Result<Spawned7z, String> {
     // A command-line password is visible to same-user process inspection on
     // several desktop platforms. Remove it before spawn and answer 7-Zip's
@@ -683,6 +698,9 @@ pub(crate) fn spawn_7z_noninteractive(
     // Always use a private response list for caller-selected paths. Besides
     // avoiding platform-specific execve/command-line ceilings, this keeps the
     // path transport identical across Windows, macOS, and Linux.
+    // Linked folders get their own list file, so a long exclusion list never
+    // lengthens the command line.
+    let exclusion_listfile = add_linked_folder_exclusions(&mut args, linked_exclusions)?;
     let listfile = prepare_managed_listfile(&mut args)?;
     let plugin_command = app
         .shell()
@@ -705,6 +723,7 @@ pub(crate) fn spawn_7z_noninteractive(
         state,
         SpawnOutputConfig {
             listfile,
+            exclusion_listfile,
             #[cfg(test)]
             test_hooks: None,
         },
@@ -780,6 +799,7 @@ impl CollectedOutput {
             stderr_truncated: self.stderr_truncated,
             archive_identity_after,
             io_diagnostics,
+            notices: Vec::new(),
         }
     }
 }

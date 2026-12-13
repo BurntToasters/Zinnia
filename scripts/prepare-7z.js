@@ -330,6 +330,15 @@ for (const mapping of mappings) {
   copied += 1;
 }
 
+if (process.platform === "win32") {
+  // The Windows sidecar loads its full-runtime DLL from beside it. Copy the
+  // host arch DLL, which the checksumOnlySources loop above already verified.
+  const dllSource =
+    process.arch === "arm64" ? "win/arm64/7z.dll" : "win/x64/7z.dll";
+  fs.copyFileSync(path.join(assetsDir, dllSource), path.join(outDir, "7z.dll"));
+  console.log(`  7z.dll: sha256=${regeneratedChecksums[dllSource]}`);
+}
+
 if (copied === 0) {
   console.error("No 7-Zip binaries found in assets/.");
   process.exit(1);

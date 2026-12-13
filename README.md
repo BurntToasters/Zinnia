@@ -1,6 +1,8 @@
 # Zinnia
 
-A cross-platform 7z GUI built with Tauri.
+Zinnia is a fast, focused archive app for macOS, Windows and Linux. It opens,
+extracts, creates, tests and converts archives, with a simple Basic view and a
+full Power view. It uses the 7-Zip engine that ships inside the app.
 
 <div align="center">
   <table>
@@ -19,8 +21,59 @@ A cross-platform 7z GUI built with Tauri.
   </table>
 </div>
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and
-[SECURITY.md](SECURITY.md).
+## Features
+
+- Extract an archive to a folder from the app, from a double-click, or from the
+  Finder or Explorer menu.
+- Browse an archive and extract only the items you pick.
+- Compress files and folders, with an optional password and split volumes.
+- Test archives, convert them to another format, and open password-protected
+  archives.
+- Choose whether opening an archive extracts it or shows its contents.
+
+## Supported formats
+
+| Format                                              | Open and extract                       | Create                                                             |
+| --------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------ |
+| ZIP (`.zip`)                                        | Yes                                    | Yes                                                                |
+| 7z (`.7z`)                                          | Yes                                    | Yes                                                                |
+| TAR (`.tar`)                                        | Yes                                    | Yes                                                                |
+| gzip (`.gz`)                                        | Yes                                    | Yes, one file only                                                 |
+| bzip2 (`.bz2`)                                      | Yes                                    | Yes, one file only                                                 |
+| xz (`.xz`)                                          | Yes                                    | Yes, one file only                                                 |
+| Compressed TAR (`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`) | Yes                    | No. Create a `.tar` first, then compress that file.                |
+| Zstandard (`.zst`)                                  | Yes                                    | No                                                                 |
+| Zstandard TAR (`.tar.zst`, `.tzst`)                 | Yes                                    | No                                                                 |
+| RAR (`.rar`)                                        | Yes                                    | No                                                                 |
+| Split volumes (`.001`, `.002`, …)                   | Yes, from the first volume (`.001`)    | Yes, with Split into volumes when compressing (not in update mode) |
+
+## Install
+
+Download the installer for your system from the
+[Zinnia releases page](https://github.com/BurntToasters/Zinnia/releases).
+
+- **macOS 15 or later:** open the disk image (universal, Apple silicon and
+  Intel) or the ZIP, then move `Zinnia.app` to Applications.
+- **Windows:** run the EXE installer. Builds are available for x64 and ARM64.
+- **Linux:** use the x64 AppImage, or the Flatpak bundle, which you install
+  from the downloaded file. An ARM64 AppImage is published only for releases
+  that include one. DEB and RPM packages are deprecated and scheduled for
+  removal in v0.8.0.
+
+## Make Zinnia the default app
+
+- **macOS:** Open Zinnia, go to Settings → OS integration, and click
+  **Make Zinnia default**. macOS may ask you to confirm each archive type. To
+  change one type, select an archive in Finder, open Get Info, set Open with to
+  Zinnia, and apply it to all files of that type.
+- **Windows:** Open Zinnia, go to Settings → OS integration, and click
+  **Open Default Apps**. Choose Zinnia for each archive type in the Default Apps
+  window.
+- **Linux:** Open Zinnia, go to Settings → OS integration, and click
+  **Make Zinnia default**. It sets the archive types with `xdg-mime` when a
+  desktop session is running. Flatpak builds cannot do this. Then use your
+  desktop's Default Applications settings and choose Zinnia for each archive
+  type.
 
 ## System requirements
 
@@ -37,7 +90,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and
   about 4 GB of listing text. See [SECURITY.md](SECURITY.md) for details.
   Very large archives can still take minutes to extract.
 
-## Dev
+## Development and releases
+
+See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and
+[SECURITY.md](SECURITY.md).
+
+### Dev
 
 - `npm install`
 - `npm run tauri:dev`
@@ -47,7 +105,7 @@ Direct Cargo commands work without a separate `npm run prepare:7z`; the Tauri
 build script refreshes ignored sidecar binaries from tracked assets before the
 native build runs.
 
-## OS integration
+### OS integration
 
 - Zinnia registers common archive file types in packaged builds.
 - Windows NSIS builds add per-user Explorer verbs for `Open with Zinnia`,
@@ -71,7 +129,7 @@ native build runs.
   monitors Desktop, Documents, Downloads, Movies, Music, Pictures, and
   currently mounted volumes. Use Finder Services for files in other folders.
 
-## Builds
+### Builds
 
 - Windows: `npm run build:win`
 - macOS: `npm run build:mac:universal` then `npm run build:mac:zip`
@@ -79,11 +137,11 @@ native build runs.
 - Linux ARM64 (on native ARM64 hardware/emulation): `npm run build:linux:arm64`
 - Flatpak: `npm run flatpak:bundle`
 
-## Release signing
+### Release signing
 
 - `npm run release:sign:gpg`
 
-## Updater setup
+### Updater setup
 
 - Updater is already configured in `src-tauri/tauri.conf.json`.
 - CI runs tests and checks on Linux, Windows, and macOS. It never builds release

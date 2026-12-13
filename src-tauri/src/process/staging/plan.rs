@@ -2,11 +2,11 @@
 
 use crate::process::archive_snapshot::stage_extract_input_with_progress;
 use crate::process::commit::archive_destination_family_snapshot;
+use crate::process::extract_disk_reserve_bytes;
 use crate::process::quota::free_space_for_path;
 use crate::process::CleanupPlan;
 
 const MAX_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
-const MIN_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Extracted-byte ceiling for an archive of `archive_bytes`: 1000 times its
 /// compressed size, capped at 1 TiB.
@@ -19,7 +19,7 @@ pub(crate) fn extract_ratio_limit(archive_bytes: u64) -> u64 {
 fn disk_budget(ratio_limit: u64, free_space: Option<u64>) -> (u64, u64) {
     match free_space {
         Some(free_space) => {
-            let reserve = (free_space / 10).max(MIN_DISK_RESERVE_BYTES);
+            let reserve = extract_disk_reserve_bytes(free_space);
             let disk_limit = free_space.saturating_sub(reserve);
             (ratio_limit.min(disk_limit), reserve)
         }
@@ -67,10 +67,23 @@ where
 const COMPOUND_WILDCARD_MESSAGE: &str =
     "Zinnia cannot read a compressed TAR archive from a folder whose path contains '*'. Move the archive to another folder.";
 
-fn reject_compound_snapshot_wildcard(archive: &str) -> Result<(), String> {
+/// Refuses a compressed TAR stream in a folder whose path contains `*`. The
+/// check applies to the effective compound kind only, so a plain TAR under a
+/// compound name keeps the plain path.
+pub(crate) fn compound_wildcard_refusal(args: &[String]) -> Result<(), String> {
+    let Some(archive) = args
+        .iter()
+        .position(|arg| arg == "--")
+        .and_then(|separator| args.get(separator + 1))
+    else {
+        return Ok(());
+    };
     let location =
         std::fs::canonicalize(archive).unwrap_or_else(|_| std::path::PathBuf::from(archive));
-    if location.to_string_lossy().contains('*') {
+    if !location.to_string_lossy().contains('*') {
+        return Ok(());
+    }
+    if crate::archive_detect::compound_tar_or_name_rule(args) {
         return Err(COMPOUND_WILDCARD_MESSAGE.to_string());
     }
     Ok(())
@@ -93,16 +106,9 @@ where
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
-    let compound_stream = args.get(separator + 1).is_some_and(|archive| {
-        let lower = archive.to_ascii_lowercase();
-        [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz"]
-            .iter()
-            .any(|suffix| lower.ends_with(suffix))
-    });
+    let compound_stream = crate::archive_detect::compound_tar_or_name_rule(args);
     if matches!(command, Some("x" | "l" | "t")) && compound_stream {
-        if let Some(archive) = args.get(separator + 1) {
-            reject_compound_snapshot_wildcard(archive)?;
-        }
+        compound_wildcard_refusal(args)?;
     }
     let Some(target) = super::operation_output_path(args) else {
         if matches!(command, Some("l" | "t")) && compound_stream {
@@ -189,6 +195,19 @@ where
             let expected_archive_identity = expected_archive_identity.ok_or_else(|| {
                 "Mutating archive operations require an archive identity token.".to_string()
             })?;
+            // Judge the link against the archive the user opened, not the private
+            // snapshot. From here on the real folder is the destination everywhere.
+            let target = match args
+                .iter()
+                .position(|arg| arg == "--")
+                .and_then(|separator| args.get(separator + 1))
+            {
+                Some(archive) => crate::path_safety::destination_for_archive_folder(
+                    &target,
+                    std::path::Path::new(archive),
+                ),
+                None => target,
+            };
             let destination_preexisting = super::path_entry_exists(&target)?;
             let destination = if destination_preexisting {
                 super::resolve_existing_target(&target, true)
@@ -553,5 +572,83 @@ mod tests {
             .expect("compress input is not a staged archive");
         rollback_cleanup(&plan).expect("rollback");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod disk_budget_tests {
+    use super::disk_budget;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn disk_budget_uses_the_shared_reserve_at_each_boundary() {
+        let ratio = 10 * GIB;
+        // 100 MiB free: 64 MiB reserve leaves a 36 MiB budget.
+        assert_eq!(disk_budget(ratio, Some(100 * MIB)), (36 * MIB, 64 * MIB));
+        // 640 MiB free: 64 MiB reserve leaves a 576 MiB budget.
+        assert_eq!(disk_budget(ratio, Some(640 * MIB)), (576 * MIB, 64 * MIB));
+        // 5 GiB free: 512 MiB reserve, the disk bound is the tighter limit.
+        assert_eq!(
+            disk_budget(ratio, Some(5 * GIB)),
+            (5 * GIB - 512 * MIB, 512 * MIB)
+        );
+        // 100 GiB free: 512 MiB reserve, the ratio limit is the tighter limit.
+        assert_eq!(disk_budget(ratio, Some(100 * GIB)), (ratio, 512 * MIB));
+        // Zero free: no budget, and the 64 MiB reserve is still reported.
+        assert_eq!(disk_budget(ratio, Some(0)), (0, 64 * MIB));
+        // Probe unavailable: no disk bound and no reserve.
+        assert_eq!(disk_budget(ratio, None), (ratio, 0));
+    }
+}
+
+#[cfg(test)]
+mod detected_wildcard_tests {
+    use super::compound_wildcard_refusal;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    #[test]
+    fn wildcard_check_applies_only_to_effective_compound() {
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-wildcard-kind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let folder = root.join("an*cestor");
+        std::fs::create_dir_all(&folder).expect("wildcard folder");
+        let mut tar = [0u8; 1024];
+        tar[..9].copy_from_slice(b"hello.txt");
+        tar[124..136].copy_from_slice(b"00000000000\0");
+        tar[136..148].copy_from_slice(b"00000000000\0");
+        tar[156] = b'0';
+        tar[148..156].copy_from_slice(b"        ");
+        let checksum: u64 = tar[..512].iter().map(|byte| *byte as u64).sum();
+        tar[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        let plain = folder.join("plain.tar.gz");
+        std::fs::write(&plain, tar).expect("plain tar");
+        let compressed = folder.join("packed.tar.gz");
+        std::fs::write(&compressed, [0x1Fu8, 0x8B, 0x08, 0x00, 0x00, 0x00]).expect("gzip");
+        let plain_arg = plain.to_string_lossy().to_string();
+        let compressed_arg = compressed.to_string_lossy().to_string();
+
+        let plain_result = compound_wildcard_refusal(&argv(&["l", "--", &plain_arg]));
+        let compressed_result = compound_wildcard_refusal(&argv(&["l", "--", &compressed_arg]));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            plain_result.is_ok(),
+            "plain TAR under a compound name keeps the plain path"
+        );
+        assert!(
+            compressed_result.is_err(),
+            "a compressed compound stream is still refused"
+        );
     }
 }

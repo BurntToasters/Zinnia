@@ -86,6 +86,11 @@ below before publishing.
    Zinnia** must appear under Services even when Finder Sync is unavailable.
    Services now declares `run.rosie.zinnia.split-volume` for the `001`
    filename extension. Open With still does not claim every `.001` file.
+9. Zstandard archives (`.zst`, `.tzst`) have their own file types in
+   `Info.plist` (`com.facebook.zstandard-archive` and
+   `com.facebook.zstandard-tar-archive`). On a clean VM, check that Finder's
+   Get Info offers Zinnia for a `.zst` file. A Mac that has never seen
+   Zstandard may not keep the default-app change; record the result either way.
 
 ### Tahoe: OS-dead vs Zinnia-misconfigured
 
@@ -122,10 +127,11 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
    Get-AuthenticodeSignature "…\Zinnia\shell-<current-version>\zinnia_shell.dll"   # Status = Valid
    ```
 2. If registration failed, check `$INSTDIR\zinnia-context-menu-register.log`.
-3. Right-click a `.zip`, `.7z`, `.rar`, and `.tgz` (primary menu, not “Show
-   more options”). Also test the first `.001` file from a split-volume archive.
-   Confirm `.rar` opens with the packaged full runtime (`7z.exe` beside
-   `7z.dll`) and `.tgz` publishes the inner TAR contents in one operation.
+3. Right-click a `.zip`, `.7z`, `.rar`, `.tgz`, `.zst` and `.tzst` (primary menu,
+   not “Show more options”). Also test the first `.001` file from a split-volume
+   archive. Confirm `.rar` opens with the packaged full runtime (`7z.exe` beside
+   `7z.dll`), `.tgz` publishes the inner TAR contents in one operation, and
+   `.zst` extracts (a `.zst` file can be opened, but not created).
 4. Expect top-level **Extract with Zinnia** and **Zinnia** ▸ Extract / Compress
    (not “Zinnia Context Menu”, and not nested duplicate Zinnia arrows). Both
    entries should show the Zinnia logo (not an empty icon slot).
@@ -183,14 +189,45 @@ script, or `Add-AppxPackage` error). Do not leave these installed alongside a
 successful modern-menu registration - package verbs also appear under “Show
 more options,” and stacking causes duplicate Extract/Compress entries.
 
-When the fallback path is active (HKCU):
+When the fallback path is active (HKCU), the verbs sit on the classes that
+Windows reads for each file type:
 
-- Archives: **Open with Zinnia** (ProgId) and **Extract with Zinnia**
-- Files/folders: **Compress with Zinnia** / **Compress folder with Zinnia**
-- Folder background: **Compress with Zinnia** (`%V`)
+- **Open with Zinnia** is the `open` verb of the bare extension class, for
+  example `HKCU\Software\Classes\zip\shell\open`. It is not on a
+  `run.rosie.zinnia.<ext>` key. Each archive type that has a file association
+  gets this verb, including `.zst` and `.tzst`. Compound `.tar.*` names and
+  `.001` have no such verb.
+- **Extract with Zinnia** is `HKCU\Software\Classes\SystemFileAssociations\<ext>\shell\ZinniaExtract`.
+- **Compress with Zinnia** / **Compress folder with Zinnia** are
+  `HKCU\Software\Classes\*\shell\ZinniaCompress` and
+  `HKCU\Software\Classes\Directory\shell\ZinniaCompress`.
+- Folder background: **Compress with Zinnia** (`%V`) is
+  `HKCU\Software\Classes\Directory\Background\shell\ZinniaCompress`.
+
+Install and update delete the `run.rosie.zinnia.<ext>` keys that earlier betas
+wrote. Uninstall removes those keys too, and never deletes a bare extension
+class, because other apps use it.
 
 When modern packages register successfully, keep ProgId **Open with Zinnia**
 only; Extract/Compress come from the sparse packages.
+
+## Default Apps
+
+The NSIS install registers Zinnia for Windows Default Apps for the current user:
+
+- `HKCU\Software\Zinnia\Capabilities` holds the application name. Its
+  `FileAssociations` values map each archive extension, such as `.zip`, to the
+  bare extension class that holds the Open with Zinnia verb, such as `zip`. The
+  list includes `.zst` and `.tzst`.
+- `HKCU\Software\RegisteredApplications` has a `Zinnia` value that points to
+  that Capabilities key.
+
+Check with `reg query HKCU\Software\Zinnia\Capabilities /s` and
+`reg query HKCU\Software\RegisteredApplications /v Zinnia`. Uninstall removes
+both. In Zinnia, **Open Default Apps** opens `ms-settings:defaultapps?registeredAppUser=Zinnia`.
+A Windows build that rejects that parameter opens the plain Default apps page.
+Default app detection accepts whatever localized label `reg query` prints for the
+default value, so it works on a non-English Windows.
 
 ## Linux desktop integration
 
@@ -202,10 +239,12 @@ Wayland and X11 where the desktop environment supports them.
    the locally produced bundle (Zinnia is intentionally sideload-only).
 2. Confirm the launcher entry, icon, archive MIME association, and desktop
    actions **Open**, **Extract**, and **Compress** appear in the file manager.
-3. Exercise each action with ZIP, 7z, RAR, and TGZ archives, a normal file, a
-   folder, and an encrypted archive. Confirm TGZ publishes the inner TAR
-   contents in one operation, the destination is correct, and no action prompts
-   for network access.
+3. Exercise each action with ZIP, 7z, RAR, TGZ, and Zstandard (`.zst` and
+   `.tzst`) archives, a normal file, a folder, and an encrypted archive. Confirm
+   TGZ publishes the inner TAR contents in one operation, the destination is
+   correct, and no action prompts for network access. The desktop file lists
+   `application/zstd` and `application/x-zstd-compressed-tar`, so the file
+   manager should offer Zinnia for both.
 4. On Flatpak, confirm the selected archive and destination work through the
    intentional home-filesystem permission, then inspect
    `flatpak info --show-permissions run.rosie.zinnia` for only the documented filesystem, display,

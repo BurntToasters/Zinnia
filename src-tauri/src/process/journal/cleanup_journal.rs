@@ -106,6 +106,23 @@ impl ExtractStagePlacement {
 /// `format_version` is below this constant are refused the same way.
 pub(crate) const CLEANUP_JOURNAL_FORMAT_VERSION: u32 = 1;
 
+/// Format of a journal whose operation can replace existing files. Format 1
+/// builds refuse it as newer, so they keep the journal and its backups.
+pub(crate) const CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION: u32 = 2;
+
+/// The newest format this build reads. Everything from
+/// `CLEANUP_JOURNAL_FORMAT_VERSION` up to here is accepted.
+pub(crate) const CLEANUP_JOURNAL_MAX_FORMAT_VERSION: u32 = CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION;
+
+/// The format an extraction journal is written in. Only Replace moves to 2.
+pub(crate) fn extract_journal_format_version(replaces_files: bool) -> u32 {
+    if replaces_files {
+        CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION
+    } else {
+        CLEANUP_JOURNAL_FORMAT_VERSION
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CleanupJournal {
     /// Serialized format version. Missing (0) identifies a pre-0.7 journal that
@@ -159,6 +176,10 @@ pub(crate) struct CleanupJournal {
     /// orphan before any rollback touches the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) child_process: Option<ChildProcessRecord>,
+    /// Set when a committed Replace could not delete every backup. The next
+    /// attempt is the last one before recovery finishes without them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) backups_kept_once: bool,
 }
 
 /// Pid plus start time identify one process. A pid alone can be reused after a
@@ -468,6 +489,34 @@ pub(crate) struct MoveRecord {
     /// Recovery never removes a same-name object without matching this value.
     #[serde(default)]
     pub(crate) publish_identity: Option<FileIdentity>,
+    /// Replace only: the old object at `target`, renamed to `backup` before the
+    /// new object is published. Recovery restores it, and a committed run deletes
+    /// it. Absent for every other record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replaced: Option<ReplacedFile>,
+}
+
+/// The old file a Replace record moves aside. `backup` is
+/// `.zinnia-replaced-<32 hex>` in the target's folder, and `identity` is the
+/// old object's identity taken when the plan was made.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReplacedFile {
+    pub(crate) backup: std::path::PathBuf,
+    pub(crate) identity: FileIdentity,
+    /// The old object was a regular file of length 0. On exFAT a rename changes
+    /// the inode of an empty file, so such a backup is matched by its kind and
+    /// length instead of its identity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) empty: bool,
+    /// The entry's real name in the target folder. It differs from the target
+    /// name only by case or Unicode form on a folding volume. Rollback restores
+    /// the old file under this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) old_name: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub(crate) fn cleanup_journal_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -507,7 +556,7 @@ pub(crate) fn ensure_journal_format_supported(journal: &CleanupJournal) -> Resul
 pub(crate) fn check_journal_format_supported(
     journal: &CleanupJournal,
 ) -> Result<(), RecoveryFailure> {
-    if journal.format_version > CLEANUP_JOURNAL_FORMAT_VERSION {
+    if journal.format_version > CLEANUP_JOURNAL_MAX_FORMAT_VERSION {
         return Err(RecoveryFailure::new(
             RecoveryKind::Newer,
             format!(
@@ -515,7 +564,7 @@ pub(crate) fn check_journal_format_supported(
                  this build supports up to {}). The journal was preserved and no files were \
                  changed. Recover it with that newer Zinnia version, or accept it here to clear \
                  the marker without changing files.",
-                journal.format_version, CLEANUP_JOURNAL_FORMAT_VERSION
+                journal.format_version, CLEANUP_JOURNAL_MAX_FORMAT_VERSION
             ),
         ));
     }
@@ -645,10 +694,26 @@ pub(crate) fn ensure_journal_path_writable_at(path: &std::path::Path) -> Result<
     read_cleanup_journal_at(path).map(|_| ())
 }
 
+/// Records on a committed journal that a backup could not be deleted. The
+/// journal stays, and the next recovery makes its last attempt.
+pub(crate) fn mark_replaced_backups_kept(path: &std::path::Path) -> Result<(), String> {
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        "Extraction recovery journal disappeared before it was marked.".to_string()
+    })?;
+    journal.backups_kept_once = true;
+    let json = encode_cleanup_journal(&mut journal)?;
+    crate::settings_store::atomic_write_text(path, &json)
+}
+
 /// Serialize a journal in the format this build writes. Every write stamps the
 /// current format version, including rewrites of journals read from disk.
 pub(crate) fn encode_cleanup_journal(journal: &mut CleanupJournal) -> Result<String, String> {
-    journal.format_version = CLEANUP_JOURNAL_FORMAT_VERSION;
+    // A rewrite keeps the format of the operation: a Replace journal stays 2.
+    journal.format_version = if journal.format_version == CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION {
+        CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION
+    } else {
+        CLEANUP_JOURNAL_FORMAT_VERSION
+    };
     serde_json::to_string(journal).map_err(|error| error.to_string())
 }
 
@@ -668,13 +733,16 @@ pub(crate) fn captured_plan_stage_identity(
     Ok(identity.clone())
 }
 
-pub(crate) fn write_cleanup_journal(
+/// `replaces_files` is true when the operation's existing-file policy is Replace.
+pub(crate) fn write_cleanup_journal_with_policy(
     app: &tauri::AppHandle,
     plan: &CleanupPlan,
+    replaces_files: bool,
 ) -> Result<bool, String> {
     let journal = if let Some((stage, destination)) = &plan.staged_extract {
         Some(CleanupJournal {
-            format_version: CLEANUP_JOURNAL_FORMAT_VERSION,
+            backups_kept_once: false,
+            format_version: extract_journal_format_version(replaces_files),
             stage: stage.clone(),
             destination: destination.clone(),
             archive: false,
@@ -714,6 +782,7 @@ pub(crate) fn write_cleanup_journal(
             })
             .collect();
         Some(CleanupJournal {
+            backups_kept_once: false,
             format_version: CLEANUP_JOURNAL_FORMAT_VERSION,
             stage,
             destination: destination.clone(),
@@ -780,6 +849,7 @@ pub(crate) fn update_archive_journal(
         .map(|snapshot| snapshot.path.clone())
         .collect::<Vec<_>>();
     let mut journal = CleanupJournal {
+        backups_kept_once: false,
         format_version: CLEANUP_JOURNAL_FORMAT_VERSION,
         stage,
         destination: destination.clone(),
@@ -1404,5 +1474,76 @@ mod batch_tail_tests {
         std::fs::write(&path, bytes).expect("rewrite prefix");
         assert_eq!(fixture.effective(), fixture.expected);
         fixture.remove();
+    }
+}
+
+/// Format 2 marks a journal whose operation can replace files. Format 1 builds
+/// refuse it as newer and keep it, so no older build recovers a backup it does
+/// not know about.
+#[cfg(test)]
+mod format_version_tests {
+    use super::*;
+
+    fn journal(format_version: u32) -> CleanupJournal {
+        CleanupJournal {
+            backups_kept_once: false,
+            format_version,
+            stage: std::path::PathBuf::from(
+                "/out/.zinnia-extract-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            destination: std::path::PathBuf::from("/out"),
+            archive: false,
+            extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+            move_plan_sidecar: true,
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: None,
+            extract_phase: Some(ExtractJournalPhase::InProgress),
+            archive_phase: None,
+            child_process: None,
+        }
+    }
+
+    #[test]
+    fn journal_format_range_is_one_to_two() {
+        assert!(matches!(
+            check_journal_format_supported(&journal(0)),
+            Err(RecoveryFailure {
+                kind: RecoveryKind::Older,
+                ..
+            })
+        ));
+        assert!(check_journal_format_supported(&journal(1)).is_ok());
+        assert!(check_journal_format_supported(&journal(2)).is_ok());
+        assert!(matches!(
+            check_journal_format_supported(&journal(3)),
+            Err(RecoveryFailure {
+                kind: RecoveryKind::Newer,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn plain_operations_are_written_as_format_one() {
+        assert_eq!(extract_journal_format_version(false), 1);
+        let mut plain = journal(0);
+        let json = encode_cleanup_journal(&mut plain).expect("encode");
+        assert!(json.contains("\"format_version\":1"), "{json}");
+    }
+
+    #[test]
+    fn replace_operations_are_written_as_format_two_and_keep_it_on_rewrite() {
+        assert_eq!(extract_journal_format_version(true), 2);
+        let mut replace = journal(2);
+        let json = encode_cleanup_journal(&mut replace).expect("encode");
+        assert!(json.contains("\"format_version\":2"), "{json}");
+        let mut rewritten_plain = journal(1);
+        let json = encode_cleanup_journal(&mut rewritten_plain).expect("encode");
+        assert!(json.contains("\"format_version\":1"), "{json}");
     }
 }

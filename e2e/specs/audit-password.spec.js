@@ -30,6 +30,11 @@ const EXTRACT_TIMEOUT_MS = 60_000;
 
 const FIRST_PROMPT_LABEL = "This archive is encrypted. Enter password:";
 const RETRY_PROMPT_LABEL = "Incorrect password. Enter the archive password:";
+// Batch prompts name the archive. The first attempt after a carried password is
+// a first attempt for that archive, so it uses the first-time wording too.
+const batchFirstLabel = (name) => `"${name}" is encrypted. Enter its password:`;
+const batchRetryLabel = (name) =>
+  `Incorrect password for "${name}". Try again:`;
 const NOT_ARCHIVE_HINT =
   "The file is not a supported archive or is corrupted. Try testing the archive first.";
 const RAW_7Z_MARKERS = ["ERROR:", "Cannot open", "Can not open", "7-Zip ("];
@@ -285,7 +290,7 @@ describe("archive password retry and error hints", function () {
 
     await startPowerBatchExtract([archiveA, archiveB], dest);
     await waitForPromptLabel(
-      FIRST_PROMPT_LABEL,
+      batchFirstLabel("skip-a.7z"),
       "batch did not prompt for the first archive",
     );
     await browser.execute(() => {
@@ -297,7 +302,7 @@ describe("archive password retry and error hints", function () {
       "batch did not move on to the second archive after Skip",
     );
     await waitForPromptLabel(
-      FIRST_PROMPT_LABEL,
+      batchFirstLabel("skip-b.7z"),
       "second archive did not prompt for its own password",
     );
     await confirmInputModal(PASSWORD_B);
@@ -359,19 +364,30 @@ describe("archive password retry and error hints", function () {
 
     await startPowerBatchExtract([archiveA, archiveB], dest);
     await waitForPromptLabel(
-      FIRST_PROMPT_LABEL,
+      batchFirstLabel("pair-a.7z"),
       "batch did not prompt for the first archive",
     );
     await confirmInputModal(PASSWORD_A);
 
     // The first password is carried into the batch, so B's first attempt fails.
+    // That is a first attempt for B, not a typo, so it uses the first-time label.
     await waitForPromptOpenCount(
       2,
       "batch did not prompt for the second archive",
     );
     const secondLabel = await waitForPromptLabel(
-      RETRY_PROMPT_LABEL,
-      "second archive did not say the carried password was incorrect",
+      batchFirstLabel("pair-b.7z"),
+      "second archive did not prompt with the first-time label after a carried miss",
+    );
+    // A password typed in this prompt that is wrong keeps the named retry label.
+    await confirmInputModal(WRONG_ONE);
+    await waitForPromptOpenCount(
+      3,
+      "batch did not reopen the second archive prompt after a typed wrong password",
+    );
+    const thirdLabel = await waitForPromptLabel(
+      batchRetryLabel("pair-b.7z"),
+      "second archive did not say the typed password was incorrect",
     );
     await confirmInputModal(PASSWORD_B);
 
@@ -387,6 +403,7 @@ describe("archive password retry and error hints", function () {
       scenario: "batch-carry",
       inputs: [archiveA, archiveB],
       secondPromptLabel: secondLabel,
+      thirdPromptLabel: thirdLabel,
       destination: dest,
       tree: treeManifest(dest),
       durationMs: Date.now() - started,

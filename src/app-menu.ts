@@ -4,6 +4,7 @@ import { openLicensesModal } from "./licenses";
 import { checkUpdates } from "./updater";
 import { openExternalUrl } from "./external-links";
 import { isBlockingModalOpen } from "./power-helpers";
+import { openArchiveFromPicker } from "./files";
 
 /**
  * Runs one native menu action. Settings, Shortcuts and Licenses wait while a
@@ -13,6 +14,10 @@ export function handleAppMenuAction(action: string): void {
   switch (action) {
     case "menu-settings":
       if (!isBlockingModalOpen("settings-overlay")) openSettingsModal();
+      break;
+    case "menu-open-archive":
+      // The guard lives in openArchiveFromPicker, shared with the key.
+      void openArchiveFromPicker();
       break;
     case "menu-check-updates":
       void checkUpdates();

@@ -27,6 +27,7 @@ interface Run7zResult {
   stderr_truncated?: boolean;
   ioDiagnostics?: import("../archive/backend-ipc").ArchiveIoDiagnostics;
   passwordRequired?: boolean;
+  notices?: unknown[];
 }
 
 function isPasswordRequiredResult(result: Run7zResult): boolean {

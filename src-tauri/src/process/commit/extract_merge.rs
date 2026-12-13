@@ -4,11 +4,12 @@ use super::super::journal::{
     ensure_path_entry_identity, ensure_path_identity, ensure_retract_path_matches,
     file_identities_match, file_identity, identity_with_file_content,
     mark_archive_journal_committed, mark_extract_journal_committed, move_identity_log_path,
-    move_plan_path, path_identity, path_identity_with_fingerprint, record_archive_journal_backup,
-    record_archive_journal_published, remove_directory_if_matches, remove_regular_file_if_matches,
-    sync_directory, unregister_plan_stages, unregister_plan_stages_strict, update_archive_journal,
-    FileIdentity, MoveRecord, MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES,
-    MAX_MOVE_PLAN_BYTES, MOVE_IDENTITY_BATCH_RECORDS,
+    move_plan_path, path_entry_identity, path_identity, path_identity_with_fingerprint,
+    record_archive_journal_backup, record_archive_journal_published, remove_directory_if_matches,
+    remove_regular_file_if_matches, sync_directory, unregister_plan_stages,
+    unregister_plan_stages_strict, update_archive_journal, FileIdentity, MoveRecord, ReplacedFile,
+    MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES, MAX_MOVE_PLAN_BYTES,
+    MOVE_IDENTITY_BATCH_RECORDS,
 };
 use super::super::quota::MAX_EXTRACT_ENTRIES;
 use super::super::staging::assert_real_directory;
@@ -23,13 +24,29 @@ use super::publish::{
 };
 use super::staged_tree::{
     is_publish_temp_name, plan_staged_contents, sync_staged_tree_without_fingerprint,
-    validate_and_sync_staged_tree, MAX_EXTRACTED_BYTES,
+    validate_and_sync_staged_tree, ExistingReplaced, ExistingRules, ExistingSkips,
+    MAX_EXTRACTED_BYTES,
 };
 use super::sync_file_best_effort;
 use super::{
     assert_safe_extract_target_ancestors, is_apple_double_sidecar_name,
-    refresh_identity_after_first_write, remove_plan_stage_if_owned, PublishStrategy,
+    refresh_identity_after_first_write, remove_plan_stage_if_owned, ExistingPolicy,
+    PublishStrategy,
 };
+use crate::process::RunNotice;
+
+/// What a commit reports back to the run: the publish strategy, and a notice
+/// when Skip left out existing items.
+pub(crate) struct CommitOutcome {
+    pub(crate) strategy: Option<PublishStrategy>,
+    pub(crate) existing_skipped: Option<RunNotice>,
+    pub(crate) existing_replaced: Option<RunNotice>,
+    /// Backups of replaced files that could not be deleted after the commit.
+    pub(crate) replaced_backup_kept: Option<RunNotice>,
+    /// True when backups of replaced files could not be deleted after the commit.
+    /// The journal, plan and stage stay for the next attempt.
+    pub(crate) journal_retained: bool,
+}
 
 fn prepare_target_local_publish_paths(
     plan: &mut [MoveRecord],
@@ -294,8 +311,17 @@ fn hydrate_move_plan_identities(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MergeBatchEvent {
-    Journaled { len: usize },
-    Renamed { done: usize, len: usize },
+    Journaled {
+        len: usize,
+    },
+    Renamed {
+        done: usize,
+        len: usize,
+    },
+    /// A replaced record's old file is at its backup name and its new object is not yet published.
+    BackedUp,
+    /// A target-local copy is complete and journaled, before its target is moved aside.
+    CopyReady,
 }
 
 trait ExtractArtifactRecorder {
@@ -327,6 +353,370 @@ fn record_publish_identity<R: ExtractArtifactRecorder>(
     recorder.record_move_identity_log(&log_identity)?;
     plan[index].publish_identity = Some(identity.clone());
     Ok(())
+}
+
+/// Moves the old file of a replaced record aside to its backup name. The
+/// identity is checked directly before and after the rename, and a mismatch
+/// moves the object back with a no-replace rename before the error is returned.
+fn move_replaced_target_aside(record: &MoveRecord) -> Result<(), String> {
+    let Some(replaced) = &record.replaced else {
+        return Ok(());
+    };
+    let target = &record.target;
+    let backup = &replaced.backup;
+    let before = path_entry_identity(target).map_err(|error| {
+        format!(
+            "Extraction target changed before it was replaced: {} ({error})",
+            target.display()
+        )
+    })?;
+    if !file_identities_match(&before, &replaced.identity) {
+        return Err(format!(
+            "Extraction target changed before it was replaced: {}",
+            target.display()
+        ));
+    }
+    rename_file_no_replace(target, backup).map_err(|error| {
+        format!(
+            "Could not replace {}. It may be open in another program or protected. ({error})",
+            target.display()
+        )
+    })?;
+    // No sync here. The parent folders are synced once before the commit point.
+    if matches!(backup_is_old_object(replaced), Ok(true)) {
+        return Ok(());
+    }
+    // The name was swapped between the check and the rename. Put the foreign
+    // object back, and only then report the change.
+    match rename_file_no_replace(backup, target) {
+        Ok(()) => Err(format!(
+            "Extraction target changed while it was replaced and was preserved: {}",
+            target.display()
+        )),
+        Err(error) => Err(format!(
+            "Extraction target changed while it was replaced; the object was kept at {}: {error}",
+            backup.display()
+        )),
+    }
+}
+
+/// True when `path` names the object with `identity` right now.
+fn path_has_identity(path: &std::path::Path, identity: &FileIdentity) -> Result<bool, String> {
+    if !path_entry_exists(path)? {
+        return Ok(false);
+    }
+    Ok(path_entry_identity(path)
+        .map(|actual| file_identities_match(&actual, identity))
+        .unwrap_or(false))
+}
+
+/// Rolls back one replaced record in two steps: take the new object back, then
+/// restore the old one from its backup. A backup that is absent means the old
+/// file never moved, so there is nothing to restore.
+fn rollback_replaced_record(record: &MoveRecord, crash_recovery: bool) -> Result<(), String> {
+    let replaced = record
+        .replaced
+        .as_ref()
+        .ok_or_else(|| "Replaced extraction record has no backup.".to_string())?;
+    if let Some(publish_temp) = &record.publish_temp {
+        match &record.publish_identity {
+            Some(identity) => {
+                for path in [publish_temp, &record.target] {
+                    if path_has_identity(path, identity)? {
+                        if crash_recovery {
+                            ensure_retract_path_matches(path, identity)?;
+                        }
+                        remove_path_if_matches(path, identity)?;
+                    }
+                }
+            }
+            None => {
+                if path_entry_exists(publish_temp)? {
+                    return Err(format!(
+                        "Refusing to remove unverified extraction publish path: {}",
+                        publish_temp.display()
+                    ));
+                }
+            }
+        }
+    } else if let Some(identity) = &record.publish_identity {
+        if path_has_identity(&record.target, identity)? {
+            if crash_recovery {
+                ensure_retract_path_matches(&record.target, identity)?;
+            }
+            if path_entry_exists(&record.source)? {
+                return Err(format!(
+                    "Extraction source reappeared before its replaced target was taken back: {}",
+                    record.source.display()
+                ));
+            }
+            if let Some(parent) = record.source.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            rename_file_no_replace(&record.target, &record.source)?;
+        }
+    }
+
+    let restore_to = old_name_path(record, replaced);
+    match std::fs::symlink_metadata(&replaced.backup) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => {
+            if replaced.empty {
+                if !backup_is_old_object(replaced)? {
+                    return Err(format!(
+                        "The backup at {} is no longer the old file and was kept.",
+                        replaced.backup.display()
+                    ));
+                }
+            } else if crash_recovery {
+                ensure_retract_path_matches(&replaced.backup, &replaced.identity)?;
+            } else {
+                ensure_path_entry_identity(&replaced.backup, &replaced.identity)?;
+            }
+            if path_entry_exists(&restore_to)? {
+                return Err(format!(
+                    "The old file was kept at {} because {} is in use again.",
+                    replaced.backup.display(),
+                    restore_to.display()
+                ));
+            }
+            rename_file_no_replace(&replaced.backup, &restore_to).map_err(|error| {
+                format!(
+                    "Could not restore {} from {}: {error}",
+                    restore_to.display(),
+                    replaced.backup.display()
+                )
+            })?;
+            if let Some(parent) = restore_to.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// True when the backup is the old object. An empty old file is matched by its
+/// kind and length, because a rename on exFAT changes its inode. Any other old
+/// file is matched by its recorded identity. A link is never the old object.
+pub(crate) fn backup_is_old_object(replaced: &ReplacedFile) -> Result<bool, String> {
+    if !replaced.empty {
+        return path_has_identity(&replaced.backup, &replaced.identity);
+    }
+    match std::fs::symlink_metadata(&replaced.backup) {
+        Ok(meta) => {
+            Ok(meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta) && meta.len() == 0)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Where the old file goes back to: the name it had in the folder.
+fn old_name_path(record: &MoveRecord, replaced: &ReplacedFile) -> std::path::PathBuf {
+    match replaced.old_name.as_deref() {
+        Some(name) => record.target.with_file_name(name),
+        None => record.target.clone(),
+    }
+}
+
+fn is_replaced_backup_name(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(token) = name.strip_prefix(".zinnia-replaced-") else {
+        return false;
+    };
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A backup must sit in the target's own folder under a generated name, and no
+/// link may lie on the way to it. Every other path check still applies.
+fn validate_replaced_paths(
+    destination: &std::path::Path,
+    record: &MoveRecord,
+    replaced: &ReplacedFile,
+) -> Result<(), String> {
+    let backup = &replaced.backup;
+    if !crate::path_safety::path_is_under_or_equal(destination, backup)
+        || backup == &record.target
+        || backup.parent() != record.target.parent()
+        || !is_replaced_backup_name(backup)
+    {
+        return Err("Refusing unsafe extraction replaced-file backup path.".to_string());
+    }
+    if let Some(old) = replaced.old_name.as_deref() {
+        let mut parts = std::path::Path::new(old).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) && !old.contains(['/', '\\']);
+        let target_name = record
+            .target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !plain || fold_name_case(old) != fold_name_case(target_name) {
+            return Err("Refusing unsafe old name for a replaced extraction file.".to_string());
+        }
+    }
+    assert_safe_extract_target_ancestors(destination, backup)
+}
+
+/// The name as the volume compares it: case-folded where names fold.
+pub(super) fn fold_name_case(name: &str) -> String {
+    if cfg!(any(target_os = "macos", windows)) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Deletes the backups of a committed Replace. Every backup is tried, so one
+/// that cannot be deleted does not stop the others. A backup that is no longer
+/// the old object is not Zinnia's and is left alone. Returns the backups that
+/// were kept, each with its error. A validation error stops the whole pass.
+fn remove_committed_backups(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    plan: &[MoveRecord],
+) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+    let mut kept = Vec::new();
+    let mut removed_any = false;
+    for record in plan.iter().filter(|record| record.replaced.is_some()) {
+        validate_move_record(staged, destination, record)?;
+        assert_safe_extract_target_ancestors(destination, &record.target)?;
+        let Some(replaced) = &record.replaced else {
+            continue;
+        };
+        match remove_one_backup(replaced) {
+            Ok(true) => removed_any = true,
+            Ok(false) => {}
+            Err(error) => kept.push((replaced.backup.clone(), error)),
+        }
+    }
+    if removed_any {
+        // The backups are gone already. A failed sync is reported, not kept.
+        if let Err(error) = sync_replaced_parents(plan) {
+            eprintln!("Could not sync the folders of replaced files: {error}");
+        }
+    }
+    Ok(kept)
+}
+
+/// Deletes one backup while it is still the old object. Returns whether it was
+/// removed.
+fn remove_one_backup(replaced: &ReplacedFile) -> Result<bool, String> {
+    if !backup_is_old_object(replaced)? {
+        return Ok(false);
+    }
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("during-backup-delete");
+    if replaced.empty {
+        // Quarantining would change the inode of an empty file on exFAT, so the
+        // kind and length checked above are the whole test here.
+        std::fs::remove_file(&replaced.backup).map_err(|error| error.to_string())?;
+    } else {
+        let metadata =
+            std::fs::symlink_metadata(&replaced.backup).map_err(|error| error.to_string())?;
+        if crate::path_safety::is_link_or_reparse(&metadata) {
+            ensure_path_entry_identity(&replaced.backup, &replaced.identity)?;
+            std::fs::remove_file(&replaced.backup).map_err(|error| error.to_string())?;
+        } else {
+            remove_regular_file_if_matches(&replaced.backup, &replaced.identity)?;
+        }
+    }
+    // The backup is already gone, so a sidecar that stays is only reported.
+    if let Err(error) = remove_apple_double_sidecar(&replaced.backup) {
+        eprintln!(
+            "Could not remove the attributes file of {}: {error}",
+            replaced.backup.display()
+        );
+    }
+    Ok(true)
+}
+
+/// Removes the AppleDouble sidecar (`._<name>`) that carries a backup's
+/// extended attributes on exFAT. A sidecar that is not a regular file is left.
+fn remove_apple_double_sidecar(backup: &std::path::Path) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (backup.parent(), backup.file_name()) else {
+        return Ok(());
+    };
+    let mut sidecar_name = std::ffi::OsString::from("._");
+    sidecar_name.push(name);
+    let sidecar = parent.join(sidecar_name);
+    match std::fs::symlink_metadata(&sidecar) {
+        Ok(meta) if meta.is_file() && !crate::path_safety::is_link_or_reparse(&meta) => {
+            std::fs::remove_file(&sidecar).map_err(|error| error.to_string())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The distinct folders that hold a replaced record's backup and target.
+fn replaced_parents(plan: &[MoveRecord]) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut parents: Vec<std::path::PathBuf> = Vec::new();
+    for record in plan.iter().filter(|record| record.replaced.is_some()) {
+        if let Some(parent) = record.target.parent() {
+            if seen.insert(parent.to_path_buf()) {
+                parents.push(parent.to_path_buf());
+            }
+        }
+    }
+    parents
+}
+
+/// One sync per folder that holds a replaced file. Each backup rename and its
+/// publish share that folder, so this covers every name the plan changed.
+fn sync_replaced_parents(plan: &[MoveRecord]) -> Result<(), String> {
+    for parent in replaced_parents(plan) {
+        sync_directory(&parent)?;
+    }
+    Ok(())
+}
+
+/// Recovery entry point: deletes the backups named by a persisted plan. A
+/// missing plan has nothing to delete.
+pub(crate) fn delete_persisted_replaced_backups(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    move_plan_identity: Option<&FileIdentity>,
+    move_identity_log_identity: Option<&FileIdentity>,
+) -> Result<(), String> {
+    let Some(plan) =
+        load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)?
+    else {
+        return Ok(());
+    };
+    let kept = remove_committed_backups(staged, destination, &plan)?;
+    if kept.is_empty() {
+        return Ok(());
+    }
+    Err(kept
+        .iter()
+        .map(|(backup, error)| format!("Could not delete {}: {error}", backup.display()))
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// What one merge reports back: the published targets, the strategy, what
+/// Skip and Replace changed or left out, and whether the journal must stay for
+/// backups that could not be deleted after the commit.
+#[derive(Debug)]
+pub(crate) struct MergeOutcome {
+    pub(crate) promoted: Vec<std::path::PathBuf>,
+    pub(crate) strategy: PublishStrategy,
+    pub(crate) skips: ExistingSkips,
+    pub(crate) replaced: ExistingReplaced,
+    pub(crate) journal_retained: bool,
+    /// Backups that could not be deleted after the commit.
+    pub(crate) kept_backups: Vec<std::path::PathBuf>,
 }
 
 fn publish_target_local_copy<R: ExtractArtifactRecorder>(
@@ -415,6 +805,13 @@ fn publish_target_local_copy<R: ExtractArtifactRecorder>(
         ));
     }
     record_publish_identity(recorder, identity_log, plan, index, &published_snapshot)?;
+    if plan[index].replaced.is_some() {
+        recorder.observe_batch(MergeBatchEvent::CopyReady)?;
+        move_replaced_target_aside(&plan[index])?;
+        recorder.observe_batch(MergeBatchEvent::BackedUp)?;
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("after-backup-rename");
+    }
 
     // Created under the final parent, so rename preserves inherited ACL/mode
     // and still refuses an existing destination.
@@ -432,7 +829,8 @@ fn preflight_publish_target(
 ) -> Result<(), String> {
     validate_move_record(staged, destination, record)?;
     assert_safe_extract_target_ancestors(destination, &record.target)?;
-    if path_entry_exists(&record.target)? {
+    // A replaced target exists by design. Its identity is checked when it is moved aside.
+    if record.replaced.is_none() && path_entry_exists(&record.target)? {
         return Err(format!(
             "Extraction destination changed during commit: {}",
             record.target.display()
@@ -515,6 +913,12 @@ fn publish_direct_record<R: ExtractArtifactRecorder>(
         .publish_identity
         .clone()
         .ok_or_else(|| "Extraction publish identity was not journaled.".to_string())?;
+    if plan[index].replaced.is_some() {
+        move_replaced_target_aside(&plan[index])?;
+        recorder.observe_batch(MergeBatchEvent::BackedUp)?;
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("after-backup-rename");
+    }
     rename_file_no_replace(&source, &target)?;
     let actual = path_identity_with_fingerprint(&target)?;
     if actual.fingerprint() != expected.fingerprint() {
@@ -799,6 +1203,9 @@ pub(crate) fn validate_move_record(
     {
         return Err("Refusing unsafe extraction recovery move plan.".to_string());
     }
+    if let Some(replaced) = &record.replaced {
+        validate_replaced_paths(destination, record, replaced)?;
+    }
     if let Some(publish_temp) = &record.publish_temp {
         if publish_temp.parent() != record.target.parent()
             || !crate::path_safety::path_is_under_or_equal(destination, publish_temp)
@@ -932,6 +1339,12 @@ fn rollback_move_records_impl(
             failures.push(error);
             continue;
         }
+        if record.replaced.is_some() {
+            if let Err(error) = rollback_replaced_record(record, crash_recovery) {
+                failures.push(error);
+            }
+            continue;
+        }
         if record.publish_temp.is_some() {
             if let Err(error) = rollback_target_local_record(record, crash_recovery) {
                 failures.push(error);
@@ -1032,6 +1445,19 @@ pub(crate) fn rollback_persisted_move_plan(
     move_plan_identity: Option<&FileIdentity>,
     move_identity_log_identity: Option<&FileIdentity>,
 ) -> Result<(), String> {
+    match load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)? {
+        Some(plan) => rollback_move_records_impl(staged, destination, &plan, true),
+        None => Ok(()),
+    }
+}
+
+/// Reads and authenticates the persisted plan and its identity log. `None`
+/// means that no plan is present.
+fn load_persisted_move_plan(
+    staged: &std::path::Path,
+    move_plan_identity: Option<&FileIdentity>,
+    move_identity_log_identity: Option<&FileIdentity>,
+) -> Result<Option<Vec<MoveRecord>>, String> {
     let plan_path = move_plan_path(staged);
     let sibling_plan = match std::fs::symlink_metadata(&plan_path) {
         Ok(_) => {
@@ -1081,7 +1507,7 @@ pub(crate) fn rollback_persisted_move_plan(
                     .to_string(),
             );
         }
-        return Ok(());
+        return Ok(None);
     };
     let mut plan: Vec<MoveRecord> =
         serde_json::from_slice(&plan_bytes).map_err(|error| error.to_string())?;
@@ -1089,7 +1515,7 @@ pub(crate) fn rollback_persisted_move_plan(
         return Err("Extraction move plan exceeds its record safety limit.".to_string());
     }
     hydrate_move_plan_identities(log_bytes.as_deref(), &mut plan)?;
-    rollback_move_records_impl(staged, destination, &plan, true)
+    Ok(Some(plan))
 }
 
 #[cfg(windows)]
@@ -1183,9 +1609,10 @@ fn merge_staged_extract_recorded<R, F>(
     destination: &std::path::Path,
     expected_stage_identity: &FileIdentity,
     max_bytes: u64,
+    rules: ExistingRules<'_>,
     recorder: &mut R,
     mark_committed: F,
-) -> Result<(Vec<std::path::PathBuf>, PublishStrategy), String>
+) -> Result<MergeOutcome, String>
 where
     R: ExtractArtifactRecorder,
     F: FnOnce() -> Result<(), String>,
@@ -1278,15 +1705,27 @@ where
         }
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("after-commit");
-        return Ok((
-            vec![destination.to_path_buf()],
-            PublishStrategy::WholeStageRename,
-        ));
+        return Ok(MergeOutcome {
+            promoted: vec![destination.to_path_buf()],
+            strategy: PublishStrategy::WholeStageRename,
+            skips: ExistingSkips::default(),
+            replaced: ExistingReplaced::default(),
+            journal_retained: false,
+            kept_backups: Vec::new(),
+        });
     }
     assert_real_directory(destination)?;
     let mut reserved = std::collections::HashSet::new();
     let mut plan = Vec::new();
-    plan_staged_contents(staged, destination, &mut reserved, &mut plan)?;
+    let mut skips = ExistingSkips::default();
+    plan_staged_contents(
+        staged,
+        destination,
+        &rules,
+        &mut reserved,
+        &mut plan,
+        &mut skips,
+    )?;
     prepare_planned_links(staged, destination, &plan)?;
     prepare_target_local_publish_paths(
         &mut plan,
@@ -1401,6 +1840,9 @@ where
         }
         Ok(())
     });
+    // Each backup rename is not synced on its own. The folders that changed are
+    // synced here, before the commit point, once each.
+    let durability = durability.and_then(|()| sync_replaced_parents(&plan));
     if let Err(error) = durability {
         let rollback =
             rollback_move_records_impl(staged, destination, &plan, true).and_then(|()| {
@@ -1436,6 +1878,32 @@ where
     #[cfg(feature = "e2e")]
     crate::process::e2e_crash::crash_point("after-commit");
 
+    let replaced = ExistingReplaced::from_plan(staged, &plan);
+    // Backups go before the plan, because recovery needs the plan to find them.
+    // A backup that cannot be deleted keeps the journal, and the run still
+    // succeeds: the next attempt deletes it.
+    let kept = match remove_committed_backups(staged, destination, &plan) {
+        Ok(kept) => kept,
+        Err(error) => plan
+            .iter()
+            .filter_map(|record| record.replaced.as_ref())
+            .map(|replaced| (replaced.backup.clone(), error.clone()))
+            .collect(),
+    };
+    if !kept.is_empty() {
+        for (backup, error) in &kept {
+            eprintln!("Could not delete {}: {error}", backup.display());
+        }
+        return Ok(MergeOutcome {
+            promoted,
+            strategy: publish_strategy,
+            skips,
+            replaced,
+            journal_retained: true,
+            kept_backups: kept.into_iter().map(|(backup, _)| backup).collect(),
+        });
+    }
+
     // The journal now records a durable extraction commit. Cleanup remains an
     // owned recovery operation: return failure while preserving publication so
     // the journal, pending record, and process slot stay available for retry.
@@ -1451,7 +1919,14 @@ where
             "Extraction was committed, but recovery artifact cleanup failed; published files were preserved: {error}"
         )
     })?;
-    Ok((promoted, publish_strategy))
+    Ok(MergeOutcome {
+        promoted,
+        strategy: publish_strategy,
+        skips,
+        replaced,
+        journal_retained: false,
+        kept_backups: Vec::new(),
+    })
 }
 
 struct JournalExtractArtifactRecorder<'a> {
@@ -1502,10 +1977,14 @@ where
         destination,
         expected_stage_identity,
         max_bytes,
+        ExistingRules {
+            policy: ExistingPolicy::KeepBoth,
+            protected: &[],
+        },
         &mut recorder,
         mark_committed,
     )
-    .map(|(promoted, _)| promoted)
+    .map(|outcome| outcome.promoted)
 }
 
 #[cfg(test)]
@@ -1518,11 +1997,42 @@ pub(crate) fn merge_staged_extract(
     merge_staged_extract_with_commit(staged, destination, &stage_identity, max_bytes, || Ok(()))
 }
 
+/// Merge under an explicit policy, for tests of Skip. Returns the published
+/// targets and what Skip left out.
+#[cfg(test)]
+pub(crate) fn merge_staged_extract_with_policy(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    policy: ExistingPolicy,
+) -> Result<(Vec<std::path::PathBuf>, ExistingSkips), String> {
+    let stage_identity = path_identity(staged)?;
+    let mut recorder = TestExtractArtifactRecorder;
+    merge_staged_extract_recorded(
+        staged,
+        destination,
+        &stage_identity,
+        MAX_EXTRACTED_BYTES,
+        ExistingRules {
+            policy,
+            protected: &[],
+        },
+        &mut recorder,
+        || Ok(()),
+    )
+    .map(|outcome| (outcome.promoted, outcome.skips))
+}
+
 pub(crate) fn commit_cleanup(
     app: &tauri::AppHandle,
     plan: &CleanupPlan,
-) -> Result<Option<PublishStrategy>, String> {
+    policy: ExistingPolicy,
+    protected: &[FileIdentity],
+) -> Result<CommitOutcome, String> {
     let mut publish_strategy = None;
+    let mut existing_skipped = None;
+    let mut existing_replaced = None;
+    let mut journal_retained = false;
+    let mut replaced_backup_kept = None;
     let input_only = plan.staged_input_archive.is_some()
         && plan.staged_extract.is_none()
         && plan.staged_archive.is_none();
@@ -1538,16 +2048,45 @@ pub(crate) fn commit_cleanup(
             "Extraction stage has no creation-bound ownership identity.".to_string()
         })?;
         let mut recorder = JournalExtractArtifactRecorder { app, plan };
-        let (_, extraction_strategy) = merge_staged_extract_recorded(
+        let outcome = merge_staged_extract_recorded(
             staged,
             destination,
             stage_identity,
             plan.max_extract_bytes.unwrap_or(MAX_EXTRACTED_BYTES),
+            ExistingRules { policy, protected },
             &mut recorder,
             || mark_extract_journal_committed(app, plan),
         )
         .map_err(|e| format!("Could not promote staged extraction safely: {e}"))?;
-        publish_strategy = Some(extraction_strategy);
+        publish_strategy = Some(outcome.strategy);
+        if outcome.skips.count > 0 {
+            existing_skipped = Some(RunNotice::existing_skipped(
+                outcome.skips.count,
+                &outcome.skips.examples,
+                outcome.promoted.len() as u64,
+            ));
+        }
+        if outcome.replaced.count > 0 {
+            existing_replaced = Some(RunNotice::existing_replaced(
+                outcome.replaced.count,
+                &outcome.replaced.examples,
+            ));
+        }
+        journal_retained = outcome.journal_retained;
+        if !outcome.kept_backups.is_empty() {
+            let examples: Vec<String> = outcome
+                .kept_backups
+                .iter()
+                .map(|backup| backup.display().to_string())
+                .collect();
+            replaced_backup_kept = Some(RunNotice::replaced_backup_kept(
+                outcome.kept_backups.len() as u64,
+                &examples,
+            ));
+            super::super::journal::mark_replaced_backups_kept(
+                &super::super::journal::cleanup_journal_path(app)?,
+            )?;
+        }
         crate::launch::remember_openable_directory(app, destination);
     }
     if let Some((staged, destination)) = &plan.staged_archive {
@@ -1582,7 +2121,9 @@ pub(crate) fn commit_cleanup(
             crate::launch::remember_openable_directory(app, parent);
         }
     }
-    if plan.staged_extract.is_some() || plan.staged_archive.is_some() {
+    if journal_retained {
+        // The stage and its plan stay until the backups are gone, so the pending record stays too.
+    } else if plan.staged_extract.is_some() || plan.staged_archive.is_some() {
         unregister_plan_stages_strict(plan).map_err(|error| {
             format!(
                 "Transaction was committed, but recovery artifact cleanup failed; published output was preserved: {error}"
@@ -1591,7 +2132,13 @@ pub(crate) fn commit_cleanup(
     } else {
         unregister_plan_stages(plan);
     }
-    Ok(publish_strategy)
+    Ok(CommitOutcome {
+        strategy: publish_strategy,
+        existing_skipped,
+        existing_replaced,
+        replaced_backup_kept,
+        journal_retained,
+    })
 }
 
 #[cfg(test)]
@@ -1706,12 +2253,24 @@ mod batch_merge_tests {
     }
 
     fn run_merge(fixture: &Fixture, recorder: &mut BatchRecorder) -> Result<(), String> {
+        run_merge_with(fixture, recorder, ExistingPolicy::KeepBoth)
+    }
+
+    fn run_merge_with(
+        fixture: &Fixture,
+        recorder: &mut BatchRecorder,
+        policy: ExistingPolicy,
+    ) -> Result<(), String> {
         let stage_identity = path_identity(&fixture.staged)?;
         merge_staged_extract_recorded(
             &fixture.staged,
             &fixture.destination,
             &stage_identity,
             MAX_EXTRACTED_BYTES,
+            ExistingRules {
+                policy,
+                protected: &[],
+            },
             recorder,
             || Ok(()),
         )
@@ -1775,6 +2334,7 @@ mod batch_merge_tests {
             target: root.join(format!("target-{index}")),
             publish_temp: None,
             publish_identity: None,
+            replaced: None,
         }
     }
 
@@ -1840,7 +2400,9 @@ mod batch_merge_tests {
         let fixture = flat_fixture("zinnia-batch-journal-fail", 3);
         let hook: Hook = Box::new(|event| match event {
             MergeBatchEvent::Journaled { .. } => Err("injected journal failure".to_string()),
-            MergeBatchEvent::Renamed { .. } => Ok(()),
+            MergeBatchEvent::Renamed { .. }
+            | MergeBatchEvent::BackedUp
+            | MergeBatchEvent::CopyReady => Ok(()),
         });
         let mut recorder = BatchRecorder::new(&fixture, hook);
         let error = run_merge(&fixture, &mut recorder).expect_err("journal failure");
@@ -2028,6 +2590,45 @@ mod batch_merge_tests {
     }
 
     #[test]
+    fn merge_skip_crash_mid_batch_recovers_clean() {
+        let fixture = flat_fixture("zinnia-skip-crash-mid", 3);
+        // entry-0002 exists at the destination, so Skip leaves it out of the plan.
+        std::fs::write(fixture.destination.join("entry-0002.txt"), "existing\n")
+            .expect("existing entry");
+        let hook: Hook = Box::new(|event| {
+            if let MergeBatchEvent::Renamed { done: 1, .. } = event {
+                panic!("injected crash after the first skip-policy rename");
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_merge_with(&fixture, &mut recorder, ExistingPolicy::Skip)
+        }));
+        assert!(outcome.is_err(), "the injected crash must unwind");
+        let plan_identity = recorder.plan_identity.clone().expect("plan journaled");
+        let log_identity = recorder.journaled_log();
+        rollback_persisted_move_plan(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            Some(&log_identity),
+        )
+        .expect("recovery after a crash in a skip merge");
+        assert_original_stage(&fixture, 3);
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("entry-0002.txt"))
+                .expect("existing entry untouched"),
+            "existing\n"
+        );
+        assert_eq!(
+            entry_names(&fixture.destination),
+            vec!["entry-0002.txt".to_string(), "keep.txt".to_string()]
+        );
+        fixture.remove();
+    }
+
+    #[test]
     fn merge_mixes_target_local_and_batched_records() {
         let root = temp_root("zinnia-batch-mixed");
         let destination = root.join("out");
@@ -2084,6 +2685,7 @@ mod batch_merge_tests {
                 target: destination.join(format!("extract-{index:06}.txt")),
                 publish_temp: None,
                 publish_identity: None,
+                replaced: None,
             })
             .collect();
         write_move_plan(&staged, &plan).expect("110k move plan within its byte limit");
@@ -2204,7 +2806,11 @@ mod batch_merge_tests {
             let link = fixture.destination.join("d").join(format!("l{index}"));
             assert_eq!(
                 std::fs::read_link(&link).expect("rewritten link"),
-                std::path::PathBuf::from(format!("../e/f{index}_1.txt"))
+                std::path::PathBuf::from(if cfg!(windows) {
+                    format!("../e/f{index} (2).txt")
+                } else {
+                    format!("../e/f{index} 2.txt")
+                })
             );
             assert_eq!(
                 std::fs::read_to_string(&link).expect("link content"),
@@ -2212,5 +2818,1191 @@ mod batch_merge_tests {
             );
         }
         fixture.remove();
+    }
+
+    // Replace (P22). A crash at each durable step is followed by recovery from
+    // the persisted plan, run twice. Old bytes must come back complete, the new
+    // bytes must never be left at a name a rollback cannot explain, and no
+    // `.zinnia-replaced-` or `.zinnia-publish-` name may survive.
+
+    const OLD_TEXT: &str = "old contents\n";
+
+    /// `entries` are staged file paths (`sub/x.txt`). `existing` are destination
+    /// names that already exist: a plain name holds `OLD_TEXT`, a name with a
+    /// trailing slash is a folder with one file inside.
+    fn replace_fixture(prefix: &str, entries: &[&str], existing: &[&str]) -> Fixture {
+        let root = temp_root(prefix);
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "f".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::write(destination.join("keep.txt"), "keep-me\n").expect("keep");
+        for name in existing {
+            if let Some(folder) = name.strip_suffix('/') {
+                std::fs::create_dir_all(destination.join(folder)).expect("existing folder");
+                std::fs::write(destination.join(folder).join("inside.txt"), "inside\n")
+                    .expect("inside");
+            } else {
+                let path = destination.join(name);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("existing parent");
+                std::fs::write(path, OLD_TEXT).expect("existing file");
+            }
+        }
+        for name in entries {
+            let path = staged.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("staged parent");
+            std::fs::write(path, format!("new {name}\n")).expect("staged entry");
+        }
+        Fixture {
+            root,
+            staged,
+            destination,
+        }
+    }
+
+    fn run_replace(
+        fixture: &Fixture,
+        recorder: &mut BatchRecorder,
+    ) -> Result<MergeOutcome, String> {
+        let stage_identity = path_identity(&fixture.staged)?;
+        merge_staged_extract_recorded(
+            &fixture.staged,
+            &fixture.destination,
+            &stage_identity,
+            MAX_EXTRACTED_BYTES,
+            ExistingRules {
+                policy: ExistingPolicy::Replace,
+                protected: &[],
+            },
+            recorder,
+            || Ok(()),
+        )
+    }
+
+    fn assert_no_replace_leftovers(root: &std::path::Path) {
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).expect("read directory") {
+                let entry = entry.expect("entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".zinnia-replaced-") && !name.starts_with(".zinnia-publish-"),
+                    "leftover replace name {name} in {}",
+                    directory.display()
+                );
+                let kind = entry.file_type().expect("file type");
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Old bytes at every replaced name, the new copy still in the stage, and
+    /// nothing at a name that was not in the destination before.
+    fn assert_replace_restored(fixture: &Fixture, entries: &[&str], existing: &[&str]) {
+        for name in entries {
+            assert_eq!(
+                std::fs::read_to_string(fixture.staged.join(name)).expect("stage copy"),
+                format!("new {name}\n"),
+                "stage keeps the new copy of {name}"
+            );
+            let target = fixture.destination.join(name);
+            if existing.contains(name) {
+                assert_eq!(
+                    std::fs::read_to_string(&target).expect("old entry restored"),
+                    OLD_TEXT,
+                    "old {name} is complete at its name"
+                );
+            } else {
+                assert!(
+                    std::fs::symlink_metadata(&target).is_err(),
+                    "{name} must not be published after rollback"
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("keep.txt")).expect("keep"),
+            "keep-me\n"
+        );
+        assert_no_replace_leftovers(&fixture.destination);
+    }
+
+    fn assert_replace_committed(fixture: &Fixture, entries: &[&str]) {
+        for name in entries {
+            assert_eq!(
+                std::fs::read_to_string(fixture.destination.join(name)).expect("new entry"),
+                format!("new {name}\n"),
+                "{name} holds the new bytes after commit"
+            );
+        }
+        assert_no_replace_leftovers(&fixture.destination);
+    }
+
+    /// Stops the merge at the `nth` event matching `pick`, as a crash would.
+    fn crash_at(
+        fixture: &Fixture,
+        pick: fn(&MergeBatchEvent) -> bool,
+        nth: usize,
+    ) -> BatchRecorder {
+        let mut seen = 0usize;
+        let hook: Hook = Box::new(move |event| {
+            if pick(&event) {
+                seen += 1;
+                if seen == nth {
+                    panic!("injected crash at matching event {nth}");
+                }
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(fixture, hook);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_replace(fixture, &mut recorder)
+        }));
+        assert!(outcome.is_err(), "the injected crash must unwind");
+        recorder
+    }
+
+    fn recover_replace_twice(fixture: &Fixture, recorder: &BatchRecorder) {
+        let plan_identity = recorder.plan_identity.clone().expect("plan journaled");
+        let log_identity = recorder.journaled_log();
+        for run in 1..=2 {
+            rollback_persisted_move_plan(
+                &fixture.staged,
+                &fixture.destination,
+                Some(&plan_identity),
+                Some(&log_identity),
+            )
+            .unwrap_or_else(|error| panic!("recovery run {run} failed: {error}"));
+        }
+    }
+
+    fn replace_event_count(entries: &[&str], existing: &[&str]) -> usize {
+        let fixture = replace_fixture("zinnia-replace-count", entries, existing);
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        run_replace(&fixture, &mut recorder).expect("clean replace");
+        let count = recorder.events.len();
+        fixture.remove();
+        count
+    }
+
+    /// One crash per durable event of a clean run, each followed by two
+    /// recovery runs. The events cover every journal write and every rename.
+    fn replace_crash_at_every_step(prefix: &str, entries: &[&str], existing: &[&str]) {
+        let total = replace_event_count(entries, existing);
+        assert!(total > 0, "a replace run emits durable events");
+        for nth in 1..=total {
+            let fixture = replace_fixture(prefix, entries, existing);
+            let recorder = crash_at(&fixture, |_| true, nth);
+            recover_replace_twice(&fixture, &recorder);
+            assert_replace_restored(&fixture, entries, existing);
+            fixture.remove();
+        }
+    }
+
+    #[test]
+    fn replace_crash_at_every_direct_step_recovers_old_bytes() {
+        replace_crash_at_every_step(
+            "zinnia-replace-direct",
+            &["a.txt", "b.txt", "c.txt", "d.txt"],
+            &["a.txt", "c.txt"],
+        );
+    }
+
+    #[test]
+    fn replace_crash_at_every_target_local_step_recovers_old_bytes() {
+        replace_crash_at_every_step(
+            "zinnia-replace-copy",
+            &["sub/x.txt", "sub/y.txt", "top.txt"],
+            &["sub/x.txt", "top.txt"],
+        );
+    }
+
+    #[test]
+    fn replace_crash_after_the_backup_rename_recovers_old_bytes() {
+        // Named case for the new crash point: the old file is at its backup
+        // name, the new copy is not yet published, and the target name is empty.
+        let entries = ["a.txt"];
+        let existing = ["a.txt"];
+        let fixture = replace_fixture("zinnia-replace-backup", &entries, &existing);
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        assert!(
+            std::fs::symlink_metadata(fixture.destination.join("a.txt")).is_err(),
+            "the target name is empty at the crash"
+        );
+        recover_replace_twice(&fixture, &recorder);
+        assert_replace_restored(&fixture, &entries, &existing);
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_success_publishes_new_bytes_and_leaves_no_backup_or_plan() {
+        let entries = ["a.txt", "b.txt", "sub/x.txt", "sub/y.txt"];
+        let existing = ["a.txt", "sub/x.txt"];
+        let fixture = replace_fixture("zinnia-replace-success", &entries, &existing);
+        std::fs::create_dir_all(fixture.destination.join("sub")).expect("sub");
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        let outcome = run_replace(&fixture, &mut recorder).expect("replace");
+        assert!(!outcome.journal_retained);
+        assert_eq!(outcome.replaced.count, 2);
+        assert_replace_committed(&fixture, &entries);
+        assert!(!fixture.staged.exists(), "the stage is removed");
+        assert!(
+            !move_plan_path(&fixture.staged).exists(),
+            "the plan is removed with the stage"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_mixed_plan_publishes_new_replaced_and_renamed_records() {
+        let mut entries: Vec<String> = (1..=300).map(|i| format!("entry-{i:04}.txt")).collect();
+        entries.push("folder".to_string());
+        let existing_owned: Vec<String> = (1..=300)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("entry-{i:04}.txt"))
+            .chain(["folder/".to_string()])
+            .collect();
+        let entry_refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let existing_refs: Vec<&str> = existing_owned.iter().map(String::as_str).collect();
+        let fixture = replace_fixture("zinnia-replace-mixed", &entry_refs, &existing_refs);
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        let outcome = run_replace(&fixture, &mut recorder).expect("mixed replace");
+        assert_eq!(outcome.replaced.count, 100, "every third entry is replaced");
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("folder 2")).expect("renamed"),
+            "new folder\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("folder").join("inside.txt"))
+                .expect("folder kept"),
+            "inside\n"
+        );
+        let replaced_names: Vec<&str> = existing_refs
+            .iter()
+            .copied()
+            .filter(|name| !name.ends_with('/'))
+            .collect();
+        let plain_entries: Vec<&str> = entry_refs
+            .iter()
+            .copied()
+            .filter(|name| *name != "folder")
+            .collect();
+        assert_replace_committed(&fixture, &plain_entries);
+        for name in replaced_names {
+            assert_eq!(
+                std::fs::read_to_string(fixture.destination.join(name)).expect("replaced"),
+                format!("new {name}\n")
+            );
+        }
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_crash_in_the_second_batch_recovers_old_bytes() {
+        let entries_owned: Vec<String> = (1..=300).map(|i| format!("entry-{i:04}.txt")).collect();
+        let existing_owned: Vec<String> = (1..=300)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("entry-{i:04}.txt"))
+            .collect();
+        let entries: Vec<&str> = entries_owned.iter().map(String::as_str).collect();
+        let existing: Vec<&str> = existing_owned.iter().map(String::as_str).collect();
+        let fixture = replace_fixture("zinnia-replace-second-batch", &entries, &existing);
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::Journaled { .. }),
+            2,
+        );
+        recover_replace_twice(&fixture, &recorder);
+        assert_replace_restored(&fixture, &entries, &existing);
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_refuses_a_changed_old_file_and_keeps_the_foreign_one() {
+        let entries = ["a.txt", "b.txt"];
+        let existing = ["a.txt", "b.txt"];
+        let fixture = replace_fixture("zinnia-replace-changed", &entries, &existing);
+        let target = fixture.destination.join("a.txt");
+        let swapped = target.clone();
+        let hook: Hook = Box::new(move |event| {
+            if let MergeBatchEvent::Journaled { .. } = event {
+                std::fs::remove_file(&swapped).expect("remove old");
+                std::fs::write(&swapped, "foreign\n").expect("foreign file");
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let error = run_replace(&fixture, &mut recorder).expect_err("a changed file is refused");
+        assert!(
+            error.contains("changed") || error.contains("Extraction"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("foreign kept"),
+            "foreign\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("b.txt")).expect("b untouched"),
+            OLD_TEXT
+        );
+        assert_original_names(&fixture, &entries);
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_refuses_a_vanished_old_file_without_creating_one() {
+        let entries = ["a.txt", "b.txt"];
+        let existing = ["a.txt", "b.txt"];
+        let fixture = replace_fixture("zinnia-replace-vanished", &entries, &existing);
+        let target = fixture.destination.join("a.txt");
+        let removed = target.clone();
+        let hook: Hook = Box::new(move |event| {
+            if let MergeBatchEvent::Journaled { .. } = event {
+                std::fs::remove_file(&removed).expect("user removes the old file");
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        assert!(run_replace(&fixture, &mut recorder).is_err());
+        assert!(
+            std::fs::symlink_metadata(&target).is_err(),
+            "nothing is created at the name"
+        );
+        assert_original_names(&fixture, &entries);
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    /// Only the staged names must be where they were before the merge.
+    fn assert_original_names(fixture: &Fixture, entries: &[&str]) {
+        for name in entries {
+            assert_eq!(
+                std::fs::read_to_string(fixture.staged.join(name)).expect("stage copy"),
+                format!("new {name}\n"),
+                "stage keeps {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_undoes_a_swap_between_check_and_rename() {
+        let root = temp_root("zinnia-replace-swap");
+        std::fs::create_dir_all(&root).expect("root");
+        let target = root.join("t.txt");
+        std::fs::write(&target, OLD_TEXT).expect("old");
+        let other = root.join("other.txt");
+        std::fs::write(&other, "other\n").expect("other");
+        let backup = root.join(format!(".zinnia-replaced-{}", "a".repeat(32)));
+        let record = MoveRecord {
+            source: root.join("s.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                empty: false,
+                old_name: None,
+                backup: backup.clone(),
+                identity: path_entry_identity(&other).expect("other identity"),
+            }),
+        };
+        assert!(move_replaced_target_aside(&record).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("restored"),
+            OLD_TEXT
+        );
+        assert!(std::fs::symlink_metadata(&backup).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_keeps_the_backup_when_the_old_name_is_taken() {
+        let entries = ["a.txt"];
+        let existing = ["a.txt"];
+        let fixture = replace_fixture("zinnia-replace-taken", &entries, &existing);
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        let plan = read_plan(&fixture.staged);
+        let backup = plan[0]
+            .replaced
+            .as_ref()
+            .expect("replaced record")
+            .backup
+            .clone();
+        std::fs::write(fixture.destination.join("a.txt"), "someone else\n").expect("taken");
+        let plan_identity = recorder.plan_identity.clone().expect("plan");
+        let log_identity = recorder.journaled_log();
+        for _ in 0..2 {
+            let error = rollback_persisted_move_plan(
+                &fixture.staged,
+                &fixture.destination,
+                Some(&plan_identity),
+                Some(&log_identity),
+            )
+            .expect_err("the old name is occupied");
+            assert!(
+                error.contains("kept") || error.contains(".zinnia-replaced-"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&backup).expect("backup kept"),
+            OLD_TEXT,
+            "the old bytes stay in the backup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("a.txt")).expect("other kept"),
+            "someone else\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn recovery_refuses_a_backup_whose_identity_changed() {
+        let entries = ["a.txt"];
+        let existing = ["a.txt"];
+        let fixture = replace_fixture("zinnia-replace-backup-id", &entries, &existing);
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        let plan = read_plan(&fixture.staged);
+        let backup = plan[0].replaced.as_ref().expect("replaced").backup.clone();
+        std::fs::remove_file(&backup).expect("remove backup");
+        std::fs::write(&backup, "replaced by another object\n").expect("new object");
+        let plan_identity = recorder.plan_identity.clone().expect("plan");
+        let log_identity = recorder.journaled_log();
+        assert!(rollback_persisted_move_plan(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            Some(&log_identity),
+        )
+        .is_err());
+        assert!(
+            backup.exists(),
+            "a backup with a changed identity is preserved"
+        );
+        assert!(std::fs::symlink_metadata(fixture.destination.join("a.txt")).is_err());
+        fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_backup_delete_failure_keeps_the_plan_and_recovery_finishes() {
+        // Root ignores directory permissions, so this check needs a normal user.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let entries = ["a.txt", "b.txt"];
+        let existing = ["a.txt", "b.txt"];
+        let fixture = replace_fixture("zinnia-replace-delete", &entries, &existing);
+        let destination = fixture.destination.clone();
+        let hook: Hook = Box::new(move |event| {
+            if let MergeBatchEvent::Renamed { done, len } = event {
+                if done == len {
+                    // Blocks the backup deletes that follow the commit point.
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+                        .expect("lock destination");
+                }
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let outcome = run_replace(&fixture, &mut recorder).expect("commit succeeds");
+        assert!(outcome.journal_retained, "the plan must stay for the retry");
+        assert!(move_plan_path(&fixture.staged).exists());
+        let backups = std::fs::read_dir(&fixture.destination)
+            .expect("read")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".zinnia-replaced-")
+            })
+            .count();
+        assert_eq!(backups, 2, "both old files wait in their backups");
+
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock destination");
+        let plan_identity = recorder.plan_identity.clone().expect("plan");
+        let log_identity = recorder.journaled_log();
+        delete_persisted_replaced_backups(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            Some(&log_identity),
+        )
+        .expect("the retry deletes the backups");
+        delete_persisted_replaced_backups(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            Some(&log_identity),
+        )
+        .expect("a second retry is a no-op");
+        assert_replace_committed(&fixture, &entries);
+        fixture.remove();
+    }
+
+    #[test]
+    fn committed_backup_with_changed_identity_is_kept() {
+        let root = temp_root("zinnia-replace-kept-backup");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "g".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::write(destination.join("a.txt"), OLD_TEXT).expect("old");
+        let old_identity = path_entry_identity(&destination.join("a.txt")).expect("old id");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+        std::fs::write(&backup, "not the old file\n").expect("impostor");
+        let plan = vec![MoveRecord {
+            source: staged.join("a.txt"),
+            target: destination.join("a.txt"),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                empty: false,
+                old_name: None,
+                backup: backup.clone(),
+                identity: old_identity,
+            }),
+        }];
+        let plan_identity = write_move_plan(&staged, &plan).expect("plan");
+        delete_persisted_replaced_backups(&staged, &destination, Some(&plan_identity), None)
+            .expect("an identity mismatch is not an error");
+        assert!(backup.exists(), "the impostor is not deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replaced_paths_are_validated_before_any_move() {
+        let root = temp_root("zinnia-replace-paths");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "c".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(destination.join("sub")).expect("sub");
+        std::fs::create_dir_all(root.join("outside")).expect("outside");
+        let hex = "d".repeat(32);
+        let good_backup = destination.join(format!(".zinnia-replaced-{hex}"));
+        let target = destination.join("a.txt");
+        let source = staged.join("a.txt");
+        let make = |target: std::path::PathBuf, backup: std::path::PathBuf| MoveRecord {
+            source: source.clone(),
+            target,
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                empty: false,
+                old_name: None,
+                backup,
+                identity: FileIdentity::Unix {
+                    device: 0,
+                    inode: 0,
+                    fingerprint: None,
+                },
+            }),
+        };
+        assert!(
+            validate_move_record(
+                &staged,
+                &destination,
+                &make(target.clone(), good_backup.clone())
+            )
+            .is_ok(),
+            "the well-formed backup is accepted"
+        );
+        let refused = [
+            (
+                "outside the destination",
+                make(
+                    target.clone(),
+                    root.join("outside").join(format!(".zinnia-replaced-{hex}")),
+                ),
+            ),
+            (
+                "wrong name",
+                make(target.clone(), destination.join(format!("replaced-{hex}"))),
+            ),
+            (
+                "short hex",
+                make(target.clone(), destination.join(".zinnia-replaced-abc")),
+            ),
+            (
+                "upper hex",
+                make(
+                    target.clone(),
+                    destination.join(format!(".zinnia-replaced-{}", "D".repeat(32))),
+                ),
+            ),
+            (
+                "other parent",
+                make(
+                    target.clone(),
+                    destination
+                        .join("sub")
+                        .join(format!(".zinnia-replaced-{hex}")),
+                ),
+            ),
+            (
+                "target outside",
+                make(root.join("elsewhere.txt"), good_backup.clone()),
+            ),
+        ];
+        for (label, record) in refused {
+            assert!(
+                validate_move_record(&staged, &destination, &record).is_err(),
+                "a backup path that is {label} must be refused"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_path_through_a_link_is_refused() {
+        let root = temp_root("zinnia-replace-link-path");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "e".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(root.join("outside")).expect("outside");
+        std::os::unix::fs::symlink(root.join("outside"), destination.join("linkdir"))
+            .expect("link");
+        let hex = "f".repeat(32);
+        let record = MoveRecord {
+            source: staged.join("a.txt"),
+            target: destination.join("linkdir").join("a.txt"),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                empty: false,
+                old_name: None,
+                backup: destination
+                    .join("linkdir")
+                    .join(format!(".zinnia-replaced-{hex}")),
+                identity: FileIdentity::Unix {
+                    device: 0,
+                    inode: 0,
+                    fingerprint: None,
+                },
+            }),
+        };
+        assert!(validate_move_record(&staged, &destination, &record).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_link_over_link_replaces_the_link_entry_not_its_target() {
+        let root = temp_root("zinnia-replace-links");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "h".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::write(destination.join("x.txt"), OLD_TEXT).expect("x");
+        std::fs::write(destination.join("elsewhere.txt"), "elsewhere\n").expect("elsewhere");
+        std::os::unix::fs::symlink("elsewhere.txt", destination.join("l")).expect("old link");
+        std::fs::write(staged.join("x.txt"), "new x\n").expect("staged x");
+        std::os::unix::fs::symlink("x.txt", staged.join("l")).expect("new link");
+        let fixture = Fixture {
+            root,
+            staged,
+            destination,
+        };
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        let outcome = run_replace(&fixture, &mut recorder).expect("link replace");
+        assert_eq!(
+            outcome.replaced.count, 2,
+            "the file and the link are both replaced"
+        );
+        assert_eq!(
+            std::fs::read_link(fixture.destination.join("l")).expect("link"),
+            std::path::PathBuf::from("x.txt")
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("elsewhere.txt")).expect("target"),
+            "elsewhere\n",
+            "the old link's target is never touched"
+        );
+        fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_new_file_has_extracted_mode_and_replaces_a_read_only_old_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = replace_fixture("zinnia-replace-mode", &["a.txt"], &["a.txt"]);
+        std::fs::set_permissions(
+            fixture.destination.join("a.txt"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .expect("old read-only");
+        std::fs::set_permissions(
+            fixture.staged.join("a.txt"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .expect("staged mode");
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        run_replace(&fixture, &mut recorder).expect("read-only old file is replaced");
+        let mode = std::fs::metadata(fixture.destination.join("a.txt"))
+            .expect("new")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "the new file keeps its extracted mode");
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("a.txt")).expect("bytes"),
+            "new a.txt\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_failure_in_the_middle_leaves_every_old_byte() {
+        // A folder the process cannot write into makes the second backup fail.
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+        }
+        let entries = ["sub/x.txt", "sub/y.txt", "a.txt"];
+        let existing = ["sub/x.txt", "sub/y.txt", "a.txt"];
+        let fixture = replace_fixture("zinnia-replace-middle", &entries, &existing);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                fixture.destination.join("sub"),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .expect("read-only subfolder");
+        }
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        let outcome = run_replace(&fixture, &mut recorder);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                fixture.destination.join("sub"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("restore subfolder");
+        }
+        assert!(outcome.is_err(), "the read-only subfolder stops the merge");
+        assert!(recorder.plan_identity.is_some());
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("sub").join("x.txt"))
+                .expect("x restored"),
+            OLD_TEXT
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("sub").join("y.txt"))
+                .expect("y restored"),
+            OLD_TEXT
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("a.txt")).expect("a restored"),
+            OLD_TEXT
+        );
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    #[test]
+    fn replace_keeps_both_for_a_file_over_a_folder() {
+        let fixture = replace_fixture("zinnia-replace-folder", &["folder"], &["folder/"]);
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        run_replace(&fixture, &mut recorder).expect("keep both for file over folder");
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("folder 2")).expect("renamed"),
+            "new folder\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("folder").join("inside.txt"))
+                .expect("folder kept"),
+            "inside\n"
+        );
+        fixture.remove();
+    }
+
+    /// The old object is an empty regular file whose inode changed on exFAT.
+    #[test]
+    fn replaced_empty_backup_counts_as_the_old_object_only_when_empty() {
+        let root = temp_root("zinnia-replace-empty-object");
+        std::fs::create_dir_all(&root).expect("root");
+        let backup = root.join(format!(".zinnia-replaced-{}", "e".repeat(32)));
+        std::fs::write(&backup, "").expect("empty backup");
+        let other = root.join("other.txt");
+        std::fs::write(&other, "other\n").expect("other");
+        let stale = path_entry_identity(&other).expect("stale identity");
+        let empty = ReplacedFile {
+            backup: backup.clone(),
+            identity: stale.clone(),
+            empty: true,
+            old_name: None,
+        };
+        let strict = ReplacedFile {
+            backup: backup.clone(),
+            identity: stale,
+            empty: false,
+            old_name: None,
+        };
+        assert!(
+            super::backup_is_old_object(&empty).expect("empty check"),
+            "an empty regular file is the old object"
+        );
+        assert!(
+            !super::backup_is_old_object(&strict).expect("strict check"),
+            "a file without the empty mark needs its recorded identity"
+        );
+        std::fs::write(&backup, "content\n").expect("content");
+        assert!(
+            !super::backup_is_old_object(&empty).expect("content check"),
+            "a file with content needs its recorded identity"
+        );
+        std::fs::remove_file(&backup).expect("remove backup");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &backup).expect("link backup");
+            assert!(
+                !super::backup_is_old_object(&empty).expect("link check"),
+                "a link is never the old object"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn committed_empty_backup_is_removed_after_its_inode_changed() {
+        let root = temp_root("zinnia-replace-empty-delete");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "j".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::write(destination.join("a.txt"), "").expect("old empty");
+        let other = root.join("other.txt");
+        std::fs::write(&other, "other\n").expect("other");
+        let stale = path_entry_identity(&other).expect("stale identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "a".repeat(32)));
+        std::fs::write(&backup, "").expect("empty backup");
+        let plan = vec![MoveRecord {
+            source: staged.join("a.txt"),
+            target: destination.join("a.txt"),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: stale,
+                empty: true,
+                old_name: None,
+            }),
+        }];
+        let plan_identity = write_move_plan(&staged, &plan).expect("plan");
+        delete_persisted_replaced_backups(&staged, &destination, Some(&plan_identity), None)
+            .expect("the empty old object is deleted");
+        assert!(
+            !backup.exists(),
+            "the empty backup is gone after the commit"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_persisted_replaced_backups_tries_every_backup() {
+        // Root ignores directory permissions, so this check needs a normal user.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let entries = ["a.txt", "b.txt"];
+        let fixture = replace_fixture("zinnia-replace-try-all", &entries, &entries);
+        let destination = fixture.destination.clone();
+        let hook: Hook = Box::new(move |event| {
+            if let MergeBatchEvent::Renamed { done, len } = event {
+                if done == len {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+                        .expect("lock destination");
+                }
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let outcome = run_replace(&fixture, &mut recorder).expect("commit succeeds");
+        assert_eq!(outcome.kept_backups.len(), 2, "both backups are reported");
+        let plan_identity = recorder.plan_identity.clone().expect("plan");
+        let log_identity = recorder.journaled_log();
+        let error = delete_persisted_replaced_backups(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            Some(&log_identity),
+        )
+        .expect_err("locked backups cannot be deleted");
+        assert!(
+            error.matches(".zinnia-replaced-").count() >= 2,
+            "the error names every backup that was kept: {error}"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock destination");
+        fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_backup_delete_failure_is_kept_once_then_finished() {
+        // Root ignores directory permissions, so this check needs a normal user.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let entries = ["a.txt"];
+        let fixture = replace_fixture("zinnia-replace-kept-once", &entries, &entries);
+        let destination = fixture.destination.clone();
+        let hook: Hook = Box::new(move |event| {
+            if let MergeBatchEvent::Renamed { done, len } = event {
+                if done == len {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+                        .expect("lock destination");
+                }
+            }
+            Ok(())
+        });
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let outcome = run_replace(&fixture, &mut recorder).expect("commit succeeds");
+        assert!(outcome.journal_retained, "the plan stays for the retry");
+        let journal_path = fixture.root.join("active-transaction.json");
+        let journal_json = serde_json::json!({
+            "format_version": 2,
+            "stage": fixture.staged,
+            "destination": fixture.destination,
+            "archive": false,
+            "extract_stage_placement": crate::process::journal::ExtractStagePlacement::from_paths(
+                &fixture.staged,
+                &fixture.destination,
+            )
+            .expect("placement"),
+            "move_plan_sidecar": true,
+            "previous_archive_family": [],
+            "extract_stage_identity": path_identity(&fixture.staged).expect("stage identity"),
+            "move_plan_identity": recorder.plan_identity.clone().expect("plan"),
+            "move_identity_log_identity": recorder.journaled_log(),
+            "extract_phase": "committed",
+        });
+        std::fs::write(&journal_path, journal_json.to_string()).expect("journal");
+        let journal: crate::process::journal::CleanupJournal =
+            serde_json::from_value(journal_json).expect("journal parses");
+
+        crate::process::recovery::finish_committed_extract(&journal, &journal_path)
+            .expect("the first failure is kept for the next attempt");
+        let kept = crate::process::journal::read_cleanup_journal_at(&journal_path)
+            .expect("journal reads")
+            .expect("journal stays");
+        assert!(kept.backups_kept_once, "the first failure is recorded");
+        assert!(move_plan_path(&fixture.staged).exists(), "the plan stays");
+
+        crate::process::recovery::finish_committed_extract(&kept, &journal_path)
+            .expect("the second failure does not block the app");
+        assert!(
+            !journal_path.exists(),
+            "the journal is cleared after the second failure"
+        );
+
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock destination");
+        fixture.remove();
+    }
+
+    /// Restores the real old name of a case-only replace after a rollback. Runs
+    /// only where names fold, because elsewhere the two names are different files.
+    #[test]
+    fn rollback_restores_the_real_old_name_after_a_case_only_replace() {
+        let fixture = replace_fixture("zinnia-replace-case-name", &["report.txt"], &["Report.txt"]);
+        if !fixture.destination.join("REPORT.TXT").exists() {
+            fixture.remove();
+            return;
+        }
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        recover_replace_twice(&fixture, &recorder);
+        let names: Vec<String> = std::fs::read_dir(&fixture.destination)
+            .expect("read destination")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"Report.txt".to_string()), "{names:?}");
+        assert!(!names.contains(&"report.txt".to_string()), "{names:?}");
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("Report.txt")).expect("old"),
+            OLD_TEXT
+        );
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    /// APFS stores the NFC and NFD spellings as one file. A Replace with the NFD
+    /// member commits one file with the new bytes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_form_replace_commits_one_file_with_the_new_bytes() {
+        let fixture = replace_fixture(
+            "zinnia-replace-nfd-commit",
+            &["cafe\u{301}.txt"],
+            &["caf\u{e9}.txt"],
+        );
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        run_replace(&fixture, &mut recorder).expect("clean replace");
+        let names: Vec<String> = std::fs::read_dir(&fixture.destination)
+            .expect("read destination")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| !name.starts_with(".zinnia-"))
+            .collect();
+        assert_eq!(names.len(), 2, "keep.txt and the replaced file: {names:?}");
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("caf\u{e9}.txt")).expect("new"),
+            "new cafe\u{301}.txt\n"
+        );
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    /// A rollback after the backup rename gives the NFC old file back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_form_rollback_restores_the_old_bytes() {
+        let fixture = replace_fixture(
+            "zinnia-replace-nfd-rollback",
+            &["cafe\u{301}.txt"],
+            &["caf\u{e9}.txt"],
+        );
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        recover_replace_twice(&fixture, &recorder);
+        assert_eq!(
+            std::fs::read_to_string(fixture.destination.join("caf\u{e9}.txt")).expect("old"),
+            OLD_TEXT
+        );
+        let names: Vec<String> = std::fs::read_dir(&fixture.destination)
+            .expect("read destination")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| !name.starts_with(".zinnia-"))
+            .collect();
+        assert_eq!(names.len(), 2, "keep.txt and the restored file: {names:?}");
+        assert_no_replace_leftovers(&fixture.destination);
+        fixture.remove();
+    }
+
+    /// The sidecar is only the AppleDouble copy of the backup's attributes. A
+    /// sidecar that cannot be removed must not report a deleted backup as kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_sidecar_does_not_fail_a_deleted_backup() {
+        let root = temp_root("zinnia-backup-sidecar");
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let name = format!(".zinnia-replaced-{}", "e".repeat(32));
+        let backup = destination.join(&name);
+        std::fs::write(&backup, OLD_TEXT).expect("backup");
+        let sidecar = destination.join(format!("._{name}"));
+        std::fs::write(&sidecar, "attributes").expect("sidecar");
+        let locked = std::process::Command::new("chflags")
+            .arg("uchg")
+            .arg(&sidecar)
+            .status()
+            .expect("chflags");
+        assert!(locked.success());
+        let replaced = ReplacedFile {
+            backup: backup.clone(),
+            identity: path_entry_identity(&backup).expect("identity"),
+            empty: false,
+            old_name: None,
+        };
+        let result = remove_one_backup(&replaced);
+        let _ = std::process::Command::new("chflags")
+            .arg("nouchg")
+            .arg(&sidecar)
+            .status();
+        assert_eq!(result, Ok(true));
+        assert!(!backup.exists(), "the backup is gone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replaced_old_name_must_fold_to_the_target_name() {
+        let root = temp_root("zinnia-replace-old-name");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "m".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::write(destination.join("x.txt"), OLD_TEXT).expect("x");
+        let identity = path_entry_identity(&destination.join("x.txt")).expect("identity");
+        let target = destination.join("report.txt");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "f".repeat(32)));
+        let mut cases = vec![
+            ("report.txt", true),
+            ("other.txt", false),
+            ("../report.txt", false),
+            ("sub/report.txt", false),
+            ("", false),
+        ];
+        if cfg!(any(target_os = "macos", windows)) {
+            cases.push(("Report.txt", true));
+        }
+        for (old, accepted) in cases {
+            let record = MoveRecord {
+                source: staged.join("report.txt"),
+                target: target.clone(),
+                publish_temp: None,
+                publish_identity: None,
+                replaced: Some(ReplacedFile {
+                    backup: backup.clone(),
+                    identity: identity.clone(),
+                    empty: false,
+                    old_name: Some(old.to_string()),
+                }),
+            };
+            let replaced = record.replaced.as_ref().expect("replaced");
+            let result = validate_replaced_paths(&destination, &record, replaced);
+            assert_eq!(result.is_ok(), accepted, "old name {old:?}: {result:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

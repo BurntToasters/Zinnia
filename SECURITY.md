@@ -44,20 +44,24 @@ operations:
   archive extracted into an existing folder stages in a hidden child of that
   folder so output inherits its ACL; only finished, validated entries are moved
   into place. Before extraction, Zinnia copies the
-  complete input volume family into a private, recovery-tracked snapshot.
+  complete input volume family into a private, recovery-tracked snapshot. When the folder beside the archive has
+  no room for that copy, the snapshot goes to the app cache.
   Member listing and extraction both use that same snapshot, so an ordinary
   source-file replacement cannot change what is extracted after preflight.
-  Zinnia lists members (`7z l -slt`) and rejects unsafe `Path =`,
-  `Symbolic Link =`, and `Hard Link =` fields. Parent-relative symbolic links
-  are resolved against their member directory so contained links remain valid.
+  Zinnia lists members (`7z l -slt`) and refuses unsafe `Path =` fields and hard
+  link targets that are absolute or escape the folder. A symbolic link whose
+  target is absolute or escapes is not refused in the listing; the link rule
+  below decides it. Parent-relative symbolic links are resolved against their
+  member directory so contained links remain valid.
   ZIP stores a link target in the member data, so its listing shows only a Unix
   `l` mode in `Attributes`; Zinnia flags those members as links (so link-safe
   staging and full scans apply), and their targets are judged by 7-Zip
   `-snld10` and the staged-tree checks below.
   Before promotion, Zinnia
   also snapshots sibling names in the stage parent (new names outside the stage
-  fail closed), walks the staged tree, rejects absolute or escaping symbolic
-  links and Windows reparse points (relative in-tree links used by macOS
+  fail closed), walks the staged tree, removes absolute and escaping symbolic
+  links as described below, refuses any unsafe link that remains, rejects
+  Windows reparse points (relative in-tree links used by macOS
   `.app` / `.framework` bundles are allowed), rejects hard links that alias
   inodes outside the stage, rejects unsupported file types, and applies
   entry-count and expanded-size ceilings. Windows existing-destination merges
@@ -70,9 +74,10 @@ operations:
   real files or directories, except for relative symlink _members_ under a
   managed convert temp directory. Archive inputs may be filesystem symlinks;
   Zinnia canonicalizes them to a regular-file target before snapshotting.
-  Nested Windows junctions / cloud placeholders inside a compress tree are
-  rejected (fail closed). ZIP, 7z, and TAR link trees are covered by real
-  bundled-sidecar round-trip tests.
+  Windows junctions inside a compress tree are left out and counted, and the
+  result says how many linked folders were skipped. Cloud placeholders and other
+  reparse points that are not symbolic links still fail closed. ZIP, 7z, and TAR
+  link trees are covered by real bundled-sidecar round-trip tests.
 - Caller-supplied `-sns` (NTFS alternate streams) and `-sni` (NT security
   descriptors) remain blocked: packing ADS / ACLs is a known hiding and
   privilege footgun. Windows extraction injects `-sns-` to explicitly disable
@@ -83,10 +88,23 @@ operations:
   link". Important: level 10 can also materialize some escaping relative
   symlink targets that default level would ignore, so Zinnia's staged-tree
   validation is mandatory before publish. It accepts contained relative links,
-  including intentional dangling links, while rejecting absolute and
-  OS-resolved escaping symlinks, plus hard links that alias inodes outside the
-  stage root. Never raise to `-snld20`. The webview cannot omit or raise
-  `-snld*`.
+  including intentional dangling links, while skipping absolute and
+  OS-resolved escaping symlinks (see the link rule below), plus refusing hard
+  links that alias inodes outside the stage root. Never raise to `-snld20`. The
+  webview cannot omit or raise `-snld*`.
+- Links that point outside the extract folder are skipped, not fatal. An
+  absolute target, or a relative target that leaves the folder, counts as
+  outside. A run is accepted when 7-Zip exits 2 and every problem it reports is a
+  `Dangerous link path was ignored` line for such a link, plus the metadata
+  warnings Zinnia allows, and the `Sub items Errors` count equals the number of
+  those lines. A run whose listing shows symbolic links, and whose exit code is 0
+  (or 1 with only metadata warnings), is accepted the same way. Each refused link
+  must match exactly one zero-byte file in the stage. That file and every absolute
+  or escaping symbolic link are removed; links that stay inside are kept, and a
+  link is never followed. The run is refused when a member lies below a removed
+  link, when nothing with content is left, or when a refusal cannot be matched.
+  Hard links with an absolute or escaping target, hard links that alias a file
+  outside the stage, and special files still refuse the whole archive.
 - On Windows extract, Zinnia preserves the source archive's Mark-of-the-Web in
   its private snapshot and injects 7-Zip `-snz` so `Zone.Identifier` propagates
   onto extracted files (SmartScreen / Office Protected View). A zip downloaded
@@ -114,15 +132,35 @@ operations:
 - Promotion resolves file/directory conflicts without overwriting unrelated
   destination content. A durable move plan and transaction journal allow an
   interrupted merge or split-archive promotion to be rolled back on restart.
+  The only choice that replaces an existing file is Replace. It moves each old
+  regular file or link aside to a hidden `.zinnia-replaced-<32 hex>` name,
+  replaces only a like-for-like entry, and keeps the old file until the whole
+  extraction is committed. Replace records its state in journal format 2. If the
+  run fails or stops, recovery puts the old files back before the next operation.
+  A backup that cannot be deleted after a committed run is reported once. The
+  next start or extraction tries once more. If that fails too, the backup stays
+  under its hidden name, and only the log names its path.
+- The backend rewrites the overwrite switch. Whatever policy the user chose, 7-Zip
+  receives `-aou`, and Zinnia makes the skip and replace decisions itself.
+- Archives are typed by their content. Before list or test, the backend reads the
+  file signature from one open handle and passes the content's own format switch
+  to 7-Zip, so a 7z file named `.zip` is not opened as ZIP. Adding files to such
+  an archive is refused until the file is renamed.
+- Compress can create an archive without the items it could not read. This is
+  allowed only for a plain create of 7z, ZIP or TAR. It is refused when 7-Zip's
+  report does not have the exact expected structure, and it is never used with
+  single-stream formats, update, or `-sse`. The result is reported as incomplete,
+  and an existing archive is never replaced by an incomplete one.
   An extraction that leaves an empty stage (exit 0 with no files written) is
   rejected instead of promoted as success, unless the archive's manifest
   declares zero entries.
 - Member-path safety: parent traversal (`..` with either separator) and
-  leading `/` are rejected on every platform. Windows-only rules (drive
-  prefixes, rooted `\` paths, trailing dots/spaces, NTFS streams, and reserved
-  device names such as `CON`/`NUL`/`COM1`) apply when the extraction runs on
-  Windows, where those names escape or collide; a Unix host keeps them as
-  literal names. Derived destination folder names reject the Windows-only
+  leading `/` are rejected on every platform. On Windows, where names can escape
+  or collide, rooted and drive paths and components made only of dots and spaces
+  are refused. Names that Win32 cannot store are corrected by 7-Zip on extract.
+  The device names that 7-Zip does not correct (`CONIN$`, `CONOUT$`, `CLOCK$`, and
+  `COM` or `LPT` with a superscript digit) are refused. A Unix host keeps all of
+  these as literal names. Derived destination folder names reject the Windows-only
   names and braced GUIDs (`name.{GUID}`, which Windows resolves as shell
   namespaces) on every platform, so an archive created on Linux cannot produce
   a folder that collides with a device, an ADS, or a shell view when opened on
@@ -139,10 +177,11 @@ operations:
 - Cancel/close keeps the global operation slot locked until the child has exited
   and staging cleanup has completed.
 - Extraction growth is limited by both expansion ratio and current free disk
-  space, with capacity reserved for the OS and other applications. Free space
-  is polled throughout extraction. Live size scans are skipped only for
-  link-free archives whose listed sizes are well under the limits; single-stream
-  formats (gzip, bzip2, xz) are always scanned because their listed size comes
+  space. Zinnia keeps back a reserve of one tenth of the free space, from 64 MiB
+  to 512 MiB, for the OS and other applications. Free space is polled throughout
+  extraction. Live size scans are skipped only for link-free archives whose listed
+  sizes are well under the limits. Single-stream formats (gzip, bzip2, xz, zstd)
+  and compressed TAR names are always scanned because their listed size comes
   from data the archive author controls. The final pre-publication scan always
   enforces the ratio limit.
 
@@ -277,7 +316,8 @@ output. A same-user process can still race the final rename or hard_link after
 that check. Fully eliminating that residual race requires platform-specific
 no-follow directory handles; it is tracked as architectural security debt.
 The current staging, canonical-path, symlink/reparse, and post-extraction
-validation checks remain mandatory defense in depth.
+validation checks remain mandatory defense in depth. The renames that Replace
+uses to move old files aside are subject to the same residual race.
 
 On Unix, promote opens use `O_NOFOLLOW` for the final path component. On
 Windows, `open_regular_file_nofollow` opens with `FILE_FLAG_OPEN_REPARSE_POINT`

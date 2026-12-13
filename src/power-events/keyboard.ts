@@ -7,6 +7,7 @@ import {
   closeCommandPreviewModal,
   closeSelectiveExtractModal,
 } from "../archive";
+import { openArchiveFromPicker } from "../files";
 import { closeLicensesModal } from "../licenses";
 import { getMode, getWorkspaceMode } from "../ui";
 import { getBasicView, syncBasicBeforeRun, type BasicView } from "../basic";
@@ -24,10 +25,25 @@ function runBasicPrimaryAction(): void {
   if (buttonId) document.getElementById(buttonId)?.click();
 }
 
+/** Cmd+O on macOS, Ctrl+O elsewhere. The other modifier does not count. */
+function isOpenArchiveChord(e: KeyboardEvent): boolean {
+  if (e.key.toLowerCase() !== "o" || e.shiftKey || e.altKey) return false;
+  return state.platformName === "macos"
+    ? e.metaKey && !e.ctrlKey
+    : e.ctrlKey && !e.metaKey;
+}
+
 export function wireGlobalKeyboardEvents(): void {
   document.addEventListener("keydown", (e) => {
     // A toast or the Recent menu already consumed this key.
     if (isKeyHandled(e)) return;
+    // Prevented before any guard, so the web view never shows its own open
+    // dialog, even while a modal or a run blocks the picker.
+    if (isOpenArchiveChord(e)) {
+      e.preventDefault();
+      void openArchiveFromPicker();
+      return;
+    }
     if (!$("setup-wizard-overlay").hidden) {
       if (e.key === "Escape") {
         markKeyHandled(e);

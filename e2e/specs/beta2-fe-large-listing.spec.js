@@ -375,7 +375,7 @@ describe("beta2 fe large listing", function () {
     assert.equal(initial.dataRows, BROWSE_PAGE);
     assert.equal(
       initial.notice,
-      `Showing the first ${pageText} of ${total} entries. Use selective extraction search to find other entries.`,
+      `Showing the first ${pageText} of ${total} entries. Use Extract selected to search for other entries.`,
     );
     assert.equal(initial.buttonHidden, false);
     assert.equal(initial.lastRowIsNotice, true);
@@ -387,7 +387,7 @@ describe("beta2 fe large listing", function () {
     assert.equal(second.dataRows, 2 * BROWSE_PAGE);
     assert.equal(
       second.notice,
-      `Showing the first ${secondPageText} of ${total} entries. Use selective extraction search to find other entries.`,
+      `Showing the first ${secondPageText} of ${total} entries. Use Extract selected to search for other entries.`,
     );
     assert.equal(second.activeIsShowMore, true, "focus left the button");
     assert.equal(second.lastRowIsNotice, true);

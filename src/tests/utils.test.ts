@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
+  describeRunNotices,
+  batchExistingSkipNotice,
+  batchSkipToastText,
+  nothingExtractedMessage,
   $,
   parseThreads,
   formatSize,
@@ -7,6 +11,7 @@ import {
   redactSensitiveText,
   safeHref,
   isArchiveFile,
+  isArchiveForRouting,
   assertRunResult,
   trapFocus,
   releaseFocusTrap,
@@ -84,6 +89,49 @@ describe("redactSensitiveText", () => {
   });
 });
 
+describe("isArchiveForRouting", () => {
+  it("routes a backend-accepted archive name as an archive", () => {
+    expect(isArchiveForRouting("/tmp/plain.zip", true)).toBe(true);
+    expect(isArchiveForRouting("C:\\Users\\me\\plain.7z", true)).toBe(true);
+    expect(isArchiveForRouting("/tmp/plain.zip", false)).toBe(false);
+  });
+
+  it("does not route ZIP-based documents as archives even when the backend opens them", () => {
+    for (const name of [
+      "memo.docx",
+      "sheet.xlsx",
+      "deck.pptx",
+      "lib.jar",
+      "book.epub",
+      "doc.odt",
+      "app.apk",
+    ]) {
+      expect(isArchiveForRouting(`/tmp/${name}`, true)).toBe(false);
+    }
+  });
+
+  it("accepts split volume names the backend accepts", () => {
+    for (const name of [
+      "set.7z.001",
+      "set.zip.001",
+      "set.part1.rar",
+      "set.z01",
+    ]) {
+      expect(isArchiveForRouting(`/tmp/${name}`, true)).toBe(true);
+    }
+  });
+
+  it("does not treat a plain numeric suffix as a split volume", () => {
+    expect(isArchiveForRouting("/tmp/report.2024", true)).toBe(false);
+  });
+
+  it("checks the file name only, so a folder named like an archive follows the backend", () => {
+    expect(isArchiveForRouting("/tmp/x.zip", true)).toBe(true);
+    expect(isArchiveForRouting("/tmp/x.zip", false)).toBe(false);
+    expect(isArchiveForRouting("/tmp/x.zip/data.txt", true)).toBe(false);
+  });
+});
+
 describe("isArchiveFile", () => {
   it("recognises known archive extensions", () => {
     expect(isArchiveFile("C:/tmp/file.7z")).toBe(true);
@@ -95,6 +143,13 @@ describe("isArchiveFile", () => {
     expect(isArchiveFile("file.rar")).toBe(true);
     expect(isArchiveFile("file.xz")).toBe(true);
     expect(isArchiveFile("file.bz2")).toBe(true);
+  });
+
+  it("recognises Zstandard files in any case", () => {
+    expect(isArchiveFile("C:/tmp/file.zst")).toBe(true);
+    expect(isArchiveFile("C:/tmp/file.tzst")).toBe(true);
+    expect(isArchiveFile("/home/user/file.tar.zst")).toBe(true);
+    expect(isArchiveFile("/home/user/FILE.TAR.ZST")).toBe(true);
   });
 
   it("rejects non-archive files", () => {
@@ -159,6 +214,28 @@ describe("assertRunResult", () => {
         stdout_truncated: false,
       }),
     ).not.toThrow();
+  });
+
+  it("accepts notices when present and when absent", () => {
+    expect(() =>
+      assertRunResult({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [
+          { kind: "unsafe-links-skipped", count: 1, examples: ["d/abs"] },
+        ],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertRunResult({ stdout: "", stderr: "", code: 0, notices: [] }),
+    ).not.toThrow();
+  });
+
+  it("rejects a notices value that is not a list", () => {
+    expect(() =>
+      assertRunResult({ stdout: "", stderr: "", code: 0, notices: "bad" }),
+    ).toThrow(/Unexpected run_7z response/);
   });
 
   it("rejects malformed payloads", () => {
@@ -412,5 +489,139 @@ describe("focus trap helpers", () => {
     releaseFocusTrap(lower);
     lower.remove();
     upper.remove();
+  });
+});
+
+describe("existing-replaced notices", () => {
+  const replaced = (count: number, examples: string[], published: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "existing-replaced", count, examples, published }],
+  });
+
+  it("names one replaced file", () => {
+    expect(describeRunNotices(replaced(1, ["report.txt"], 1))).toEqual([
+      "Replaced 1 existing file: report.txt.",
+    ]);
+  });
+
+  it("names the first three and counts the rest", () => {
+    expect(
+      describeRunNotices(replaced(5, ["a", "b", "c", "d", "e"], 5)),
+    ).toEqual(["Replaced 5 existing files: a, b, c and 2 more."]);
+  });
+
+  it("uses only the leaf name of a member path", () => {
+    expect(describeRunNotices(replaced(1, ["sub/deeper/b.txt"], 1))).toEqual([
+      "Replaced 1 existing file: b.txt.",
+    ]);
+  });
+
+  it("shows no notice when nothing was replaced", () => {
+    expect(describeRunNotices(replaced(0, [], 1))).toEqual([]);
+  });
+
+  it("batch Replace toast: one count sentence, singular for one", () => {
+    expect(batchSkipToastText(0, 0, 1)).toBe(
+      "Replaced 1 existing file. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 0, 3)).toBe(
+      "Replaced 3 existing files. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 2, 3)).toBe(
+      "Skipped 2 files that already exist. See the log for each archive. Replaced 3 existing files. See the log for each archive.",
+    );
+  });
+});
+
+describe("existing-skipped notices", () => {
+  const skipped = (count: number, examples: string[], published: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "existing-skipped", count, examples, published }],
+  });
+
+  it("names one skipped file", () => {
+    expect(describeRunNotices(skipped(1, ["report.txt"], 2))).toEqual([
+      "Skipped 1 file that already exists: report.txt.",
+    ]);
+  });
+
+  it("names the first three and counts the rest", () => {
+    expect(
+      describeRunNotices(skipped(5, ["a", "b", "c", "d", "e"], 1)),
+    ).toEqual(["Skipped 5 files that already exist: a, b, c and 2 more."]);
+  });
+
+  it("uses only the leaf name of a member path", () => {
+    expect(describeRunNotices(skipped(1, ["sub/deeper/b.txt"], 1))).toEqual([
+      "Skipped 1 file that already exists: b.txt.",
+    ]);
+  });
+
+  it("says nothing was extracted only when nothing was published", () => {
+    expect(nothingExtractedMessage(skipped(2, ["a", "b"], 0))).toBe(
+      "Nothing extracted. All files already exist.",
+    );
+    expect(nothingExtractedMessage(skipped(2, ["a", "b"], 1))).toBeNull();
+    expect(
+      nothingExtractedMessage({ stdout: "", stderr: "", code: 0 }),
+    ).toBeNull();
+  });
+
+  it("batch Skip toast: one count sentence per kind, singular for one", () => {
+    expect(batchExistingSkipNotice(1)).toBe(
+      "Skipped 1 file that already exists. See the log for each archive.",
+    );
+    expect(batchExistingSkipNotice(4)).toBe(
+      "Skipped 4 files that already exist. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 0)).toBe("");
+    expect(batchSkipToastText(0, 2)).toBe(
+      "Skipped 2 files that already exist. See the log for each archive.",
+    );
+    expect(batchSkipToastText(1, 1)).toBe(
+      "Skipped 1 link that points outside the archives in this batch. See the log for each archive. Skipped 1 file that already exists. See the log for each archive.",
+    );
+  });
+
+  it("ignores a notice with a malformed count", () => {
+    expect(
+      describeRunNotices({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [{ kind: "existing-skipped", count: 0, examples: [] }],
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("replaced-backup-kept notices", () => {
+  const kept = (count: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [
+      {
+        kind: "replaced-backup-kept",
+        count,
+        examples: ["/out/.zinnia-replaced-" + "a".repeat(32)],
+      },
+    ],
+  });
+
+  it("says the old copy could not be deleted and that the next start retries", () => {
+    expect(describeRunNotices(kept(1))).toEqual([
+      "Could not delete the old copy of 1 replaced file. Zinnia tries again at the next start or extraction.",
+    ]);
+  });
+
+  it("uses the plural for several old copies and never shows the paths", () => {
+    expect(describeRunNotices(kept(2))).toEqual([
+      "Could not delete the old copies of 2 replaced files. Zinnia tries again at the next start or extraction.",
+    ]);
   });
 });

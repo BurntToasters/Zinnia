@@ -33,7 +33,63 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 - **UI:** Browse no longer shows the rows of a previous archive after a failed listing, a cancelled password prompt or a change of the first input. Adding a second input in Power keeps the listing.
 - **UI:** After a Basic Browse listing, the password field shows "Needed to test or extract" without an Unlock button when the archive only encrypts file data, and hides when the listing was unlocked with a password. Test now reuses the password that unlocked the listing instead of prompting again.
 - **UI:** Clearer wording for the update setting and notification, local logging, Reset and restart, Encrypt and run, Test, then extract, the Basic drop zone, the Extract heading and the Windows 11 modern menu. Basic archive cards now announce "Choose archive" to screen readers, and text fields and selects keep a visible focus ring in forced colors mode.
-- **Codebase:** Refreshed in-range npm and Cargo dependencies, including `cookie` for RUSTSEC-2026-0594 and a replacement for the yanked `pin-project-lite` 0.2.18, and renewed the reviewed development-only npm advisory list until 2027-03-01.
+- **Codebase:** Refreshed in-range npm and Cargo dependencies, including `serde_json` 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650, `cookie` for RUSTSEC-2026-0594 and a replacement for the yanked `pin-project-lite` 0.2.18, and renewed the reviewed development-only npm advisory list until 2027-03-01.
+
+- **UI:** Only files with a known archive name and a valid archive signature open as archives. A dropped Word, Excel, PowerPoint, OpenDocument, JAR, EPUB or APK file goes to Compress instead of Browse.
+- **UI:** Several archives opened together from Finder or Explorer start extracting at once, each into its own folder beside the archives, with no extra click. Archives from different folders, or a batch that holds a file that is not an archive, only fill the form.
+- **UI:** New setting "When I open an archive". Extract it (the default) opens the quick extract window. Show its contents opens the main window in Browse.
+- **UI:** New setting "Notify when extraction finishes", off by default. It shows a system notification after a successful quick extraction and asks for notification permission only when you turn it on.
+- **UI:** Open Archive… picks an archive from a file dialog. It is Cmd+O on macOS and Ctrl+O on Windows and Linux.
+- **macOS:** Added a File menu with Open Archive… and Close Window.
+- **UI:** Shortcut hints show the keys of the current platform, Cmd on macOS and Ctrl on Windows and Linux. The setup wizard can be skipped, and archive listings can be reached with the keyboard.
+- **UI:** The update notification appears once per version. The update button still shows while an update is available.
+- **UI:** Power Extract has an "If a file already exists" choice. Keep both is the default and names the new copy `report 2.txt` on macOS and Linux, or `report (2).txt` on Windows. Skip keeps the existing file, and Replace is described below. Basic and quick extract always keep both.
+- **UI:** Replace asks first and replaces only a file with a file, or a link with a link. It never replaces the archive itself, and it is not remembered between runs.
+- **UI:** Replace keeps each old file under a hidden temporary name until the whole extraction is committed. An error or a crash puts the old files back, and recovery finishes an interrupted Replace before the next operation.
+- **UI:** Batch extraction asks about existing destination folders once for all archives, and only when a destination folder already exists.
+- **UI:** A `project.zip` that holds only a folder named `project` extracts to `project`, not `project/project`. A one-file archive such as `notes.txt.gz` extracts `notes.txt` beside the archive, with no extra folder.
+- **UI:** Read-only folders inside an archive extract on macOS. An extraction that would add files to an existing read-only folder is rolled back before anything is published, and the message names that folder.
+- **UI:** An archive with the wrong extension, such as a 7z file named `.zip`, opens by its content. Adding files to it is refused until the file is renamed, and the message says what the file holds.
+- **UI:** Basic asks for the password before it adds files to an encrypted archive.
+- **UI:** Quick extract explains failures in plain words for a file in use, a missing volume, a permission problem and an unsupported format. The message names the first file that failed, and Retry is the main button.
+- **UI:** Compress leaves out files it cannot read and creates the archive from the rest. The result says "Archive incomplete" and names what was left out. This works for 7z, ZIP and TAR only. Adding files to an archive stays strict, and an existing archive is never replaced by an incomplete one.
+- **UI:** Extraction and the safe copy of an archive keep a free-space reserve of one tenth of the free space, from 64 MiB to 512 MiB. The reserve was always 512 MiB before, which blocked small volumes.
+- **UI:** When the folder beside an archive has no room for the safe copy, Zinnia uses the app cache. Free-space messages name the volume that is short.
+- **UI:** Zstandard archives (`.zst`, `.tzst` and `.tar.zst`) open, test, browse, convert from and extract. Zinnia does not create them.
+- **UI:** After an update, Zinnia no longer opens the archive that started the previous run again.
+- **Security:** Links in an archive that point outside the extract folder are skipped, and a notice names them. The rest of the archive is extracted. Hard links, special files and every other unsafe entry still refuse the whole archive.
+- **Codebase:** Replace extractions write cleanup journal format 2. Recovery refuses a journal written by a newer Zinnia instead of guessing what to restore.
+- **Codebase:** Run results now carry notices with a kind, so skipped links, linked folders, existing files, replaced files and kept backups are reported in one shared way.
+- **Windows:** Explorer's Open with Zinnia, Extract with Zinnia and Compress with Zinnia verbs are written to the file classes Windows reads. Uninstall removes the older `run.rosie.zinnia` keys.
+- **Windows:** Zinnia is listed in Windows Default Apps for the archive types it supports. OS integration opens that page.
+- **Windows:** Default app detection no longer depends on the language of Windows, so it works on non-English systems.
+- **Windows:** Junctions inside a folder you compress are skipped and counted, and the result says how many linked folders were left out. Cloud placeholders and other reparse points still stop the compress.
+- **Windows:** Member names that Windows does not allow are extracted with corrected names. Names made only of dots and spaces are refused, and so are the console device names `CONIN$`, `CONOUT$` and `CLOCK$`.
+- **CI:** Windows ARM64 archive tests now include the 7-Zip DLL they need.
+- **macOS:** Folder access prompts say why Zinnia needs Desktop, Documents, Downloads, removable drives and network volumes.
+- **macOS:** Zstandard archives have their own file types, so Open With can offer Zinnia for `.zst` and `.tzst` files.
+- **Linux:** Zstandard archives are listed in the desktop file and the AppStream metadata. Make Zinnia default sets all twelve archive types through `xdg-mime` when a desktop session runs and the app is not a Flatpak.
+
+### Known issues
+
+- **Windows:** The new Windows parts have no real device test yet. This covers junctions, corrected names, Default Apps, the Explorer verbs and Replace on Windows. They were checked by reading the code and with tests on macOS only.
+- **Windows:** The classic Extract verb cleanup and the shell extension change are not tested on a signed installer. Check Show more options after a signed install over a classic-fallback install.
+- **Linux:** The read-only folder extraction path was reviewed but not run for this beta. Only the macOS runs have results.
+- **macOS:** Leaving out unreadable files was observed with 7-Zip 26.06 on Apple silicon only. Windows and Linux output for those cases is not checked.
+- **macOS:** On a Mac that has never seen Zstandard archives, the default app change for `.zst` may not stick. Use Finder's Get Info to set it.
+- **UI:** The notification after a quick extraction and the Open Archive menu item were checked with mocks and E2E hooks. The notification has not been seen on a real desktop.
+- **UI:** High Contrast and reduced motion styles were verified by reading the CSS only. The test harness cannot emulate forced colors or reduced motion.
+- **Codebase:** Incomplete split archives in partial compress are not covered by tests.
+- **Codebase:** Replace treats names that differ only in Unicode form (NFC or NFD) as the same file. Keep both and Skip are not tested with such names.
+- **Codebase:** If a replaced file's old copy cannot be deleted after a run, Zinnia reports it once and tries once more at the next start or extraction. If that attempt fails too, the copy stays under a name like `.zinnia-replaced-<32 hex>`, and only the log names its path. Delete it by hand after checking it.
+- **Codebase:** Very large archives are still slow. A 110,000-entry ZIP extracted into an existing folder took about four minutes in testing on Windows.
+- **Codebase:** Convert cannot handle archive listings larger than `64 MiB`.
+- **Codebase:** The main window has no read-only destination fallback. Choose a writable destination folder if extraction cannot write to the selected location; the quick extract window offers `Choose another folder` instead.
+- **Codebase:** Vendored crates are not watched by Dependabot. `npm run deps:vendored` reports `tauri-plugin-wdio-webdriver` `1.4.0` (latest `1.5.1`) and `tauri-plugin-updater` `2.10.1` (latest `2.14.1`).
+- **Codebase:** Linting still uses an explicit rule list; adopting `eslint:recommended` requires adding the `@eslint/js` development dependency first.
+
+> [!IMPORTANT]
+> **Note:** MSI builds are NOT provided for beta releases. Use the EXE installer.
 
 ## Changes in `v0.7.0-beta.3:`
 

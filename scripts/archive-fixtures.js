@@ -44,7 +44,10 @@ export const APP_TEST_SWITCHES = ["t", "-spd"];
 /** Add-to-existing from `addFilesToArchive`. */
 export const APP_UPDATE_SWITCHES = ["u", "-sse", "-snl", "-snh", "-spd"];
 
-/** Create/convert prefix from `buildArgs` / `convertArchive`. */
+/**
+ * Create prefix for the fixture generators. Not a mirror of the app's create:
+ * the app drops -sse for a plain create (partial compress) and keeps it for Convert.
+ */
 export const APP_CREATE_PREFIX = ["-sse", "-snl", "-snh", "-spd"];
 
 export function passwordArgs(password) {

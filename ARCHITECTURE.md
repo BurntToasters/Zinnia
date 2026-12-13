@@ -57,6 +57,24 @@ and one journal update per batch, with each rename still checked. The move-plan
 and identity-log sidecars are capped at 512 MiB and 1 GiB (`process/journal.rs`),
 and recovery accepts an unjournaled tail of up to one batch.
 
+### Run notices
+
+A run that succeeds can still report something the user should see. The backend
+sends these in `RunResult.notices`. Each notice is a `RunNotice` with a `kind`, a
+`count`, up to five example names, and, for `existing-skipped` only, the number
+of items that were published. The frontend maps each known kind to plain words in
+`src/utils.ts` and ignores kinds it does not know, so a new kind needs no wire
+change.
+
+| Kind                     | Sent when                                                                    |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `unsafe-links-skipped`   | Extraction skipped links that point outside the extract folder               |
+| `linked-folders-skipped` | Compress left out Windows junctions inside an input folder                   |
+| `inputs-skipped`         | Compress left out items it could not read; the archive is marked incomplete  |
+| `existing-skipped`       | Skip left existing items in place                                            |
+| `existing-replaced`      | Replace moved existing files aside and published the new copies             |
+| `replaced-backup-kept`   | An old copy from Replace could not be deleted after the commit               |
+
 ### Window glass and Basic chrome
 
 - Main window is configured with `transparent: true` and `macOSPrivateApi` so
@@ -106,6 +124,14 @@ communicate via direct calls and a few custom DOM events.
 | `power-logs.ts`        | Diagnostics log export / open / clear                                                                                           |
 | `selective-extract.ts` | Pure tree/selection model for the picker                                                                                        |
 | `os-integration.ts`    | Settings → OS Integration tab                                                                                                   |
+| `notifications.ts`     | System notifications. `notify` asks for permission first; `notifyIfGranted` sends only when permission already exists (new in 0.7.0) |
+| `app-menu.ts`          | Runs the native menu actions (Settings, Open Archive…, Shortcuts, Licenses, Support, Check for updates) with the same modal guards as the keys |
+| `files.ts`             | File and folder pickers, including `openArchiveFromPicker` for Open Archive…                                                    |
+| `incoming-paths.ts`    | Paths from the OS (Finder, Explorer, command line). Fills the inputs, or starts one batch when every path is an archive in one folder |
+| `extract-policy.ts`    | The "If a file already exists" choice (Keep both, Skip, Replace) and the one overwrite switch each choice sends to 7-Zip        |
+| `extract-destination.ts` | Destination checks and the confirmations for existing folders, single batches and Replace                                     |
+| `shortcuts.ts`         | Shortcut list. `Mod` is shown as Cmd on macOS and Ctrl elsewhere                                                                |
+| `power-events/keyboard.ts` | Global keys, including Cmd+O on macOS and Ctrl+O elsewhere                                                                 |
 | `styles/`              | `main-mid.css` and `basic-chrome.css` are `@import` aggregators over split part files                                           |
 
 ### Backend layout
@@ -115,6 +141,14 @@ communicate via direct calls and a few custom DOM events.
 | `process/`  | Journal, recovery, staging, commit/promote, `run_7z` / cancel / probe  |
 | `platform/` | OS integration status, defaults commands, xdg-mime / macOS UTI helpers |
 | `launch/`   | Open-path routing, extract window lifecycle, pending paths             |
+
+Archive open routing (`launch/open_routing.rs`) decides from the file name and
+the archive signature. A path opens as an archive only when its name is a known
+archive name and the backend accepts it, so a `.docx`, `.xlsx`, `.jar` or
+`.epub` goes to Compress. A lone archive with no command follows the
+`archiveOpenAction` setting: `extract` (default) opens the quick extract window,
+and `browse` opens the main window in Browse. Several archives handed off by the
+OS in extract mode are started as batches; each archive goes to its own folder.
 
 Within `process/`, large modules are split at stable seams (behavior unchanged):
 
@@ -160,21 +194,24 @@ re-exports from each crate module root.
 
 Supported formats are declared once in `archive-formats.json` at the repo root.
 Each format lists its extensions, MIME type, magic-byte family, and which
-layers include it on which platform. About 30 copies of these lists live in
-TypeScript, Rust, C++ (Win11 shell), Swift (Finder Sync), NSIS, the Tauri
-configs, and the Linux desktop/metainfo files, each with a different meaning
-(recognize, route, strip a folder suffix, create, register an OS association).
-`npm run check:archive-formats` (part of `npm run lint`) parses every copy and
-fails on any drift from the manifest. Intentional differences between layers
-are recorded in the manifest's `asymmetries` array.
+layers include it on which platform. The manifest has 17 formats and 18 layers.
+Its checker, `npm run check:archive-formats`, reads 33 source lists in TypeScript,
+Rust, C++ (Win11 shell), Swift (Finder Sync), NSIS, the Tauri configs, and the
+Linux desktop/metainfo files, on three platforms. Each list has a different
+meaning (recognize, route, strip a folder suffix, create, register an OS
+association). `npm run check:archive-formats` (part of `npm run lint`) parses every
+copy and fails on any drift from the manifest. Intentional differences between
+layers are recorded in the manifest's `asymmetries` array.
 
 `.rar` is recognized and routed on every platform: the bundled `7zz` (macOS,
 Linux) and `7z.exe` + `7z.dll` (Windows) both extract RAR. Zinnia never creates
 RAR archives.
 
-Base `src-tauri/tauri.conf.json` `bundle.fileAssociations` lists the same ten
+Base `src-tauri/tauri.conf.json` `bundle.fileAssociations` lists the same twelve
 extensions as `tauri.windows.conf.json`, `tauri.macos.conf.json`, and
-`tauri.linux.conf.json`, including `.rar`.
+`tauri.linux.conf.json`: `.7z`, `.zip`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`,
+`.xz`, `.txz`, `.zst`, `.tzst` and `.rar`. Compound `.tar.*` names are not
+registered, and `.001` split volumes have no file association.
 
 When adding a format, add it to `archive-formats.json` first, then run the
 checker and update each copy it names.
@@ -187,6 +224,10 @@ checker and update each copy it names.
   fail-closed (the on-disk journal is preserved). The app shows a recovery
   banner; finishing recovery on 0.6.2 or acknowledging the banner clears the
   marker.
+- Cleanup journal format 2 is written only by an extraction that uses Replace.
+  Format 1 is written by everything else. A reader refuses any journal whose
+  format is higher than it knows, so a journal from a newer Zinnia is never
+  guessed at.
 - Format-version 1 cleanup journals must carry explicit `archive_phase`,
   `extract_phase`, and (for extractions) `extract_stage_placement`. Recovery
   refuses journals that omit those fields instead of inferring legacy heuristics.

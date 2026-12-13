@@ -141,7 +141,7 @@ describe("V-osint: default-archiver button keeps its status-derived state", () =
       contextActionsKnown: true,
       defaultAppHelpAvailable: available,
       defaultArchiverActionAvailable: available,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: help,
       archiveDefaults: [],
     };
@@ -149,7 +149,7 @@ describe("V-osint: default-archiver button keeps its status-derived state", () =
 
   beforeEach(() => {
     document.body.innerHTML =
-      '<button id="open-os-integration-settings">Make Zinnia Default</button>';
+      '<button id="open-os-integration-settings">Make Zinnia default</button>';
     invokeMock.mockReset();
     invokeMock.mockResolvedValue("");
   });
@@ -180,7 +180,7 @@ describe("V-osint: default-archiver button keeps its status-derived state", () =
     await setZinniaDefaultArchiver(button);
 
     expect(button.disabled).toBe(false);
-    expect(button.textContent).toBe("Make Zinnia Default");
+    expect(button.textContent).toBe("Make Zinnia default");
   });
 });
 

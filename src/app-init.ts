@@ -268,7 +268,9 @@ export async function init() {
     }
     for (const batch of batches) {
       if (batch.paths.length > 0) {
-        await applyIncomingPaths(batch.paths, batch.mode, fileManagerName());
+        await applyIncomingPaths(batch.paths, batch.mode, fileManagerName(), {
+          autoStart: true,
+        });
       }
     }
   }
@@ -342,6 +344,15 @@ export async function init() {
   // Basic archive pickers need platform capability policy during their setup,
   // before the later version/package probes complete.
   state.platformName = platform;
+  if (platform === "macos") {
+    // Run and Extract tooltips show the Command key here; markup says Ctrl.
+    document
+      .getElementById("run-action")
+      ?.setAttribute("title", "Run operation (⌘+Enter)");
+    document
+      .getElementById("extract-run")
+      ?.setAttribute("title", "Extract archives (⌘+Enter)");
+  }
   wireTitlebar();
 
   try {
@@ -546,7 +557,11 @@ export async function init() {
     log(`Failed to read launch paths: ${msg}`, "error");
   }
   openPathsQueue = openPathsQueue
-    .then(() => applyIncomingPaths(initialPaths, initialMode, "launch args"))
+    .then(() =>
+      applyIncomingPaths(initialPaths, initialMode, "launch args", {
+        autoStart: true,
+      }),
+    )
     .catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Failed to process launch paths: ${msg}`, "error");

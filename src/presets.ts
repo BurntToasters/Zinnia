@@ -230,8 +230,11 @@ export function applyPreset(name: string) {
 
   $<HTMLSelectElement>("format").value = preset.format;
   updateCompressionOptionsForFormat(preset.format);
-  $<HTMLSelectElement>("level").value = preset.level;
   $<HTMLSelectElement>("method").value = preset.method;
+  // Dictionary and word-size enablement depend on the method (ZIP has a
+  // dictionary only with LZMA), so refresh them once the method is set.
+  updateCompressionOptionsForFormat(preset.format);
+  $<HTMLSelectElement>("level").value = preset.level;
   $<HTMLSelectElement>("dict").value = preset.dict;
   $<HTMLSelectElement>("word-size").value = preset.wordSize;
   const solidSelect = $<HTMLSelectElement>("solid");

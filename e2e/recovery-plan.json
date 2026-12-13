@@ -38,6 +38,63 @@
       "expect": "committed"
     },
     {
+      "id": "extract-skip-before-promote",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "conflict",
+      "policy": "skip",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-before-promote",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-after-backup",
+      "operation": "extract",
+      "point": "after-backup-rename",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-promotion",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-batch",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "replace-all",
+      "entries": 300,
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-after-commit",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-replace-during-delete",
+      "operation": "extract",
+      "point": "during-backup-delete",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
       "id": "create-after-journal",
       "operation": "create",
       "point": "after-journal",
@@ -110,7 +167,21 @@
     "./specs/beta2-copy-sweep.spec.js",
     "./specs/posix-backslash-names.spec.js",
     "./specs/stable-browse-state.spec.js",
-    "./specs/stable-copy-a11y.spec.js"
+    "./specs/stable-copy-a11y.spec.js",
+    "./specs/stable-routing.spec.js",
+    "./specs/stable-lenient-links.spec.js",
+    "./specs/stable-windows-junction.spec.js",
+    "./specs/stable-windows-names.spec.js",
+    "./specs/stable-snapshot-fallback.spec.js",
+    "./specs/stable-readonly-dirs.spec.js",
+    "./specs/stable-zstd.spec.js",
+    "./specs/stable-smart-unwrap.spec.js",
+    "./specs/stable-single-file-extract.spec.js",
+    "./specs/stable-open-action.spec.js",
+    "./specs/stable-partial-compress.spec.js",
+    "./specs/stable-detected-type.spec.js",
+    "./specs/stable-existing-files.spec.js",
+    "./specs/stable-replace-existing.spec.js"
   ],
-  "suiteCount": 64
+  "suiteCount": 92
 }

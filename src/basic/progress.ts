@@ -1,5 +1,11 @@
 import { listenToOwnWindow } from "../window-events";
-import { isSevenZipRunInFlight } from "../archive/runtime";
+import {
+  isSevenZipRunInFlight,
+  takeCompletionIncomplete,
+  takeCompletionNotices,
+} from "../archive/runtime";
+import { completionWithNotices } from "../utils";
+import { readSplitSize } from "../archive";
 import { state } from "../state";
 import { log, getWorkspaceMode, getMode, triggerIconRefresh } from "../ui";
 import { getBasicView } from "./sync";
@@ -535,6 +541,18 @@ function setBasicBrowseStatusMessage(
   if (tone === "success") statusEl.classList.add("is-success");
 }
 
+/**
+ * True when the real command writes split volumes. It reads the split size the
+ * same way, so an invalid or too-small custom size writes no `.001` volume.
+ */
+function splitVolumesApply(): boolean {
+  try {
+    return readSplitSize() !== "";
+  } catch {
+    return false;
+  }
+}
+
 export function updateBasicStatus(text: string, errorDetail?: string): void {
   if (getWorkspaceMode() !== "basic") return;
 
@@ -599,31 +617,48 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     let pathLabel =
       pathCandidates.find((candidate) => (candidate?.length ?? 0) > 0) ??
       undefined;
-    if (
-      section === "compress" &&
-      pathLabel &&
-      (document.getElementById("split-size") as HTMLSelectElement | null)?.value
-    ) {
+    if (section === "compress" && pathLabel && splitVolumesApply()) {
       pathLabel = `${pathLabel}.001`;
     }
     const partialSummary =
       section === "extract" ? (errorDetail?.trim() ?? "") : "";
+    // Notices from a successful run (for example skipped links) follow the
+    // success sentence in the same message. They never change the title.
+    const noticeLines = takeCompletionNotices();
+    const leftOut = takeCompletionIncomplete();
     if (partialSummary) {
       renderBasicCompletion(
         section,
         "partial",
         "Extraction incomplete",
-        partialSummary,
+        completionWithNotices(partialSummary, noticeLines),
         pathLabel,
       );
+    } else if (leftOut && section === "compress") {
+      // The archive exists and stays reachable, but it is not the whole
+      // selection. The completion stays until the user dismisses it.
+      renderBasicCompletion(
+        section,
+        "partial",
+        "Archive incomplete",
+        completionWithNotices(
+          "Archive created with items left out.",
+          noticeLines,
+        ),
+        pathLabel,
+      );
+      if (pathLabel) rememberRecentArchive(pathLabel);
     } else {
       showBasicCompletion(
         section,
         true,
         section === "compress" ? "Archive created" : "Extraction complete",
-        section === "compress"
-          ? "Your archive has been created successfully."
-          : "Files have been extracted successfully.",
+        [
+          section === "compress"
+            ? "Your archive has been created successfully."
+            : "Files have been extracted successfully.",
+          ...noticeLines,
+        ].join(" "),
         pathLabel,
       );
       if (section === "extract" && state.inputs[0]) {

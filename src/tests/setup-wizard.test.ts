@@ -35,6 +35,28 @@ vi.mock("../os-integration", () => ({
     mockRunDefaultArchiverAction(...args),
 }));
 
+// The shared setup DOM has step titles but no actions rows, so give each step
+// a row with a primary button. The wizard puts Skip setup into these rows.
+for (const step of document.querySelectorAll<HTMLElement>(
+  ".setup-wizard-step",
+)) {
+  if (step.querySelector(".setup-wizard-step__actions")) continue;
+  const row = document.createElement("div");
+  row.className = "setup-wizard-step__actions";
+  const primary = document.createElement("button");
+  primary.className = "btn btn--primary";
+  primary.id = `primary-step-${step.dataset.step}`;
+  primary.textContent = "Next";
+  row.append(primary);
+  step.append(row);
+}
+
+function skipButtonFor(step: number): HTMLButtonElement | null {
+  return document.getElementById(
+    `setup-skip-step-${step}`,
+  ) as HTMLButtonElement | null;
+}
+
 beforeEach(() => {
   state.currentSettings = { ...SETTING_DEFAULTS };
   state.settingsExtras = {};
@@ -265,5 +287,74 @@ describe("showSetupWizard", () => {
       updateChannel: "stable",
       osIntegrationDismissed: true,
     });
+  });
+});
+
+describe("setup wizard skip buttons", () => {
+  it("offers Skip setup on steps 1 to 3 and not on the last step", async () => {
+    const promise = showSetupWizard();
+
+    expect(skipButtonFor(1)).not.toBeNull();
+    expect(skipButtonFor(2)).not.toBeNull();
+    expect(skipButtonFor(3)).not.toBeNull();
+    expect(skipButtonFor(4)).toBeNull();
+
+    skipButtonFor(1)?.click();
+    expect(await promise).toBeNull();
+  });
+
+  it("puts Skip setup first in each actions row so the primary button stays last", async () => {
+    const promise = showSetupWizard();
+
+    for (const step of [1, 2, 3]) {
+      const row = document.querySelector<HTMLElement>(
+        `.setup-wizard-step[data-step="${step}"] .setup-wizard-step__actions`,
+      );
+      expect(row?.firstElementChild?.id).toBe(`setup-skip-step-${step}`);
+      expect(row?.lastElementChild?.id).toBe(`primary-step-${step}`);
+    }
+
+    skipButtonFor(1)?.click();
+    await promise;
+  });
+
+  it("does not add a second Skip setup button when the wizard is shown again", async () => {
+    const first = showSetupWizard();
+    skipButtonFor(2)?.click();
+    await first;
+
+    const second = showSetupWizard();
+    expect(document.querySelectorAll('[id="setup-skip-step-2"]').length).toBe(
+      1,
+    );
+    skipButtonFor(2)?.click();
+    await second;
+  });
+
+  it("closes the wizard from Skip setup on the theme step when updates are skipped", async () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const promise = showSetupWizard({ skipUpdates: true });
+
+    (
+      document.getElementById("setup-welcome-next") as HTMLButtonElement
+    ).click();
+    (
+      document.getElementById("setup-workspace-next") as HTMLButtonElement
+    ).click();
+    const themeStep = document.querySelector<HTMLElement>(
+      '.setup-wizard-step[data-step="2"]',
+    );
+    expect(themeStep?.hidden).toBe(false);
+
+    skipButtonFor(2)?.click();
+
+    expect(await promise).toBeNull();
+    expect(
+      (document.getElementById("setup-wizard-overlay") as HTMLElement).hidden,
+    ).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

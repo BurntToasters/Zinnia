@@ -19,5 +19,7 @@ zips/*.bz2 binary
 zips/*.tbz2 binary
 zips/*.xz binary
 zips/*.txz binary
+zips/*.zst binary
+zips/*.tzst binary
 zips/*.rar binary
 zips/*.bin binary

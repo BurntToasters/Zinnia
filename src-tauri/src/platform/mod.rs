@@ -9,7 +9,7 @@ mod relaunch;
 #[cfg(target_os = "macos")]
 mod macos_defaults;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod windows_defaults;
 
 #[cfg(target_os = "linux")]
@@ -30,7 +30,7 @@ pub struct ArchiveDefaultTarget {
     mime_type: &'static str,
 }
 
-pub(crate) const ARCHIVE_DEFAULT_TARGETS: [ArchiveDefaultTarget; 10] = [
+pub(crate) const ARCHIVE_DEFAULT_TARGETS: [ArchiveDefaultTarget; 12] = [
     ArchiveDefaultTarget {
         key: "zip",
         label: "ZIP",
@@ -84,6 +84,18 @@ pub(crate) const ARCHIVE_DEFAULT_TARGETS: [ArchiveDefaultTarget; 10] = [
         label: "TXZ",
         extension: "txz",
         mime_type: "application/x-xz-compressed-tar",
+    },
+    ArchiveDefaultTarget {
+        key: "zst",
+        label: "ZST",
+        extension: "zst",
+        mime_type: "application/zstd",
+    },
+    ArchiveDefaultTarget {
+        key: "tzst",
+        label: "TZST",
+        extension: "tzst",
+        mime_type: "application/x-zstd-compressed-tar",
     },
     ArchiveDefaultTarget {
         key: "rar",
@@ -222,9 +234,9 @@ pub(crate) fn fallback_archive_defaults(
     can_change: bool,
 ) -> Vec<ArchiveDefaultStatus> {
     let status = if !packaged {
-        "Install a packaged build first."
+        "Install Zinnia before changing archive defaults."
     } else if platform == "windows" {
-        "Choose in Windows Settings."
+        "Choose in Default Apps."
     } else {
         "Not verified yet."
     };
@@ -238,7 +250,7 @@ pub(crate) fn default_action_label(platform: &str) -> &'static str {
     if platform == "windows" {
         "Open Default Apps"
     } else {
-        "Make Zinnia Default"
+        "Make Zinnia default"
     }
 }
 
@@ -248,14 +260,12 @@ pub(crate) fn default_action_help(
     action_available: bool,
 ) -> &'static str {
     if !packaged {
-        return "Install a packaged build to register archive file types and menu actions.";
+        return "Install Zinnia to open archives with it and add right-click menu actions.";
     }
     match platform {
         "macos" => "macOS may ask you to confirm each archive type.",
-        "windows" => "Windows requires selecting defaults in Settings.",
-        "linux" if action_available => {
-            "Zinnia can ask xdg-mime to set archive defaults for this desktop session."
-        }
+        "windows" => "Choose Zinnia for each archive type in Default Apps.",
+        "linux" if action_available => "Zinnia can set archive defaults for this desktop session.",
         "linux" => "Use your desktop's Default Applications settings for archive file types.",
         _ => "Use your OS default-app settings to map archive files to Zinnia.",
     }
@@ -404,6 +414,24 @@ mod handler_tests {
     }
 
     #[test]
+    fn archive_default_targets_include_zstd_types() {
+        let zst = ARCHIVE_DEFAULT_TARGETS
+            .iter()
+            .find(|target| target.key == "zst")
+            .copied()
+            .expect("zst target");
+        assert_eq!(zst.extension, "zst");
+        assert_eq!(zst.mime_type, "application/zstd");
+        let tzst = ARCHIVE_DEFAULT_TARGETS
+            .iter()
+            .find(|target| target.key == "tzst")
+            .copied()
+            .expect("tzst target");
+        assert_eq!(tzst.extension, "tzst");
+        assert_eq!(tzst.mime_type, "application/x-zstd-compressed-tar");
+    }
+
+    #[test]
     fn archive_status_marks_windows_progid_as_default() {
         let zip = ARCHIVE_DEFAULT_TARGETS
             .iter()
@@ -421,6 +449,92 @@ mod handler_tests {
             status.current_handler.as_deref(),
             Some("run.rosie.zinnia.zip")
         );
+    }
+}
+
+#[cfg(test)]
+mod plain_text_tests {
+    use super::{default_action_help, default_action_label, defaults_cmds, integration_status};
+
+    const JARGON: &[&str] = &[
+        "sparse",
+        "integration package",
+        "shell dll",
+        "hkcu",
+        "verb",
+        "pluginkit",
+        "packaged build",
+        "signed installer",
+        "progid",
+        "hkey",
+    ];
+
+    fn assert_plain(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        for word in JARGON {
+            assert!(!lower.contains(word), "jargon {word:?} in {text:?}");
+        }
+        assert!(!text.contains('\u{2014}'), "em dash in {text:?}");
+    }
+
+    #[test]
+    fn user_visible_status_text_avoids_jargon() {
+        let mut texts = Vec::new();
+        for (platform, packaged) in [
+            ("windows", false),
+            ("windows", true),
+            ("macos", false),
+            ("linux", false),
+            ("linux", true),
+        ] {
+            let status = integration_status::os_integration_status_for(platform, packaged);
+            texts.push(status.default_archiver_action_label.clone());
+            texts.push(status.default_archiver_help.clone());
+            texts.push(status.finder_services_help.clone());
+            texts.push(status.finder_sync_help.clone());
+            texts.push(status.win11_modern_menu_help.clone());
+            for entry in &status.archive_defaults {
+                texts.push(entry.status.clone());
+            }
+            texts.push(default_action_label(platform).to_string());
+            texts.push(default_action_help(platform, packaged, false).to_string());
+        }
+        texts.push(defaults_cmds::WINDOWS_CHOOSE_MESSAGE.to_string());
+        texts.push(defaults_cmds::WINDOWS_RESET_MESSAGE.to_string());
+        texts.push(defaults_cmds::PACKAGED_REQUIRED_MESSAGE.to_string());
+        #[cfg(target_os = "macos")]
+        {
+            texts.push(defaults_cmds::FINDER_SYNC_ENABLE_FAILED_MESSAGE.to_string());
+            texts.push(defaults_cmds::FINDER_SYNC_TRANSLOCATED_MESSAGE.to_string());
+        }
+        for text in &texts {
+            assert_plain(text);
+        }
+    }
+
+    #[test]
+    fn windows_modern_menu_status_text_is_exact() {
+        let not_packaged = integration_status::os_integration_status_for("windows", false);
+        assert_eq!(
+            not_packaged.win11_modern_menu_help,
+            "Install Zinnia to add it to the Windows 11 right-click menu."
+        );
+        // Off Windows the probe cannot run, so a packaged build reports unknown.
+        // On Windows the probe runs for real, so this pin only applies elsewhere.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let unknown = integration_status::os_integration_status_for("windows", true);
+            assert_eq!(
+                unknown.win11_modern_menu_help,
+                "Could not check the Windows 11 right-click menu. Extract and Compress are also under Show more options."
+            );
+        }
+        assert_eq!(
+            default_action_label("windows"),
+            "Open Default Apps",
+            "Windows keeps the Default Apps page name"
+        );
+        assert_eq!(default_action_label("macos"), "Make Zinnia default");
     }
 }
 

@@ -96,7 +96,8 @@ function streamExtractMemberNames(entry) {
   if (
     entry.family !== "gzip" &&
     entry.family !== "bzip2" &&
-    entry.family !== "xz"
+    entry.family !== "xz" &&
+    entry.family !== "zstd"
   ) {
     return [];
   }
@@ -140,8 +141,15 @@ function testIntegrity(
 }
 
 function listingMembersFor(entry) {
-  // bzip2/xz streams have no stored member name in `l -slt` (including .tbz2/.txz).
-  if (entry.family === "bzip2" || entry.family === "xz") return [];
+  // bzip2, xz and zstd streams have no stored member name in `l -slt`
+  // (including .tbz2/.txz/.tzst). zstd also has no size before decoding.
+  if (
+    entry.family === "bzip2" ||
+    entry.family === "xz" ||
+    entry.family === "zstd"
+  ) {
+    return [];
+  }
   if (entry.compoundTar) return ["hello.tar"];
   return entry.members;
 }

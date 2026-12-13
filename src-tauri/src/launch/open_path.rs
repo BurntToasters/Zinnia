@@ -84,10 +84,23 @@ pub(crate) fn normalize_destination_path(
     }
 }
 
+/// True for a single-stream archive name. The rule lives in archive_detect, which
+/// the mismatch check also uses. Mirrors isSingleStreamArchive in src/extract-path.ts.
+pub(crate) fn is_single_stream_archive(name: &str) -> bool {
+    crate::archive_detect::is_single_stream_name(name)
+}
+
 /// Keep aligned with `src/extract-path.ts` deriveExtractDestinationPath + parent fallback.
 pub fn derive_extract_destination_path(archive_path: &str) -> Option<std::path::PathBuf> {
     if archive_path.is_empty() {
         return None;
+    }
+    // A one-file archive extracts beside itself. Without a parent part the folder
+    // rule below keeps today's result.
+    if is_single_stream_archive(&split_path_parts(archive_path).name) {
+        if let Some(parent) = parent_dir_path(archive_path) {
+            return Some(parent);
+        }
     }
     if let Some(derived) = derive_extract_folder_destination(archive_path) {
         return Some(derived);
@@ -256,26 +269,84 @@ fn shell_namespace_refusal(path: &str, windows: bool) -> Option<&'static str> {
     )
 }
 
-pub(crate) fn derive_extract_folder_name(archive_name: &str) -> Option<String> {
-    const SUFFIXES: &[&str] = &[
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz2", ".tgz", ".txz", ".7z", ".zip", ".rar", ".tar",
-        ".gz", ".bz2", ".xz",
-    ];
-    let cleaned = archive_name;
-    if cleaned.is_empty() {
+/// `name` without a known archive suffix, or None when there is no suffix or
+/// nothing would be left before it. Matches ASCII case-insensitively.
+fn strip_known_archive_suffix<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    let bytes = name.as_bytes();
+    suffixes.iter().find_map(|suffix| {
+        let keep = bytes.len().checked_sub(suffix.len())?;
+        (keep > 0 && bytes[keep..].eq_ignore_ascii_case(suffix.as_bytes())).then(|| &name[..keep])
+    })
+}
+
+/// Splits `name` at its last dot into (base, extension). The base must be
+/// non-empty.
+fn split_last_dot(name: &str) -> Option<(&str, &str)> {
+    let dot = name.rfind('.')?;
+    (dot > 0).then(|| (&name[..dot], &name[dot + 1..]))
+}
+
+fn is_ascii_digits(text: &str, min_len: usize) -> bool {
+    text.len() >= min_len && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `^(.+)\.part0*\d+\.rar$`, case-insensitive. Returns group 1.
+fn part_rar_base(archive_name: &str) -> Option<&str> {
+    let keep = archive_name.len().checked_sub(4)?;
+    if !archive_name.as_bytes()[keep..].eq_ignore_ascii_case(b".rar") {
         return None;
     }
-    let lower = cleaned.to_ascii_lowercase();
-    for suffix in SUFFIXES {
-        if lower.ends_with(suffix) && cleaned.len() > suffix.len() {
-            return Some(sanitize_extract_folder_name(
-                &cleaned[..cleaned.len() - suffix.len()],
-            ));
-        }
+    let (base, part) = split_last_dot(&archive_name[..keep])?;
+    if !part.get(..4)?.eq_ignore_ascii_case("part") {
+        return None;
     }
-    Some(sanitize_extract_folder_name(&format!(
-        "{cleaned}_extracted"
-    )))
+    is_ascii_digits(part.get(4..)?, 1).then_some(base)
+}
+
+/// `^(.+)\.z\d{2,}$`, case-insensitive. Returns group 1.
+fn zip_split_base(archive_name: &str) -> Option<&str> {
+    let (base, extension) = split_last_dot(archive_name)?;
+    let digits = extension.strip_prefix(['z', 'Z'])?;
+    is_ascii_digits(digits, 2).then_some(base)
+}
+
+/// `^(.+)\.\d{3,}$`, kept only when group 1 ends in a known archive suffix so
+/// `report.2024` is not a volume. Returns group 1.
+fn numeric_volume_base<'a>(archive_name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    let (base, extension) = split_last_dot(archive_name)?;
+    (is_ascii_digits(extension, 3) && strip_known_archive_suffix(base, suffixes).is_some())
+        .then_some(base)
+}
+
+/// Base name of a split volume (`a.7z.001`, `a.part1.rar`, `a.z01`), or None.
+/// Mirrors splitVolumeBaseName in src/extract-path.ts.
+fn split_volume_base_name<'a>(archive_name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    part_rar_base(archive_name)
+        .or_else(|| zip_split_base(archive_name))
+        .or_else(|| numeric_volume_base(archive_name, suffixes))
+}
+
+/// Default extract folder for an archive name. Mirrors deriveExtractFolderName
+/// in src/extract-path.ts.
+pub(crate) fn derive_extract_folder_name(archive_name: &str) -> Option<String> {
+    // Known archive suffixes, compound forms first. Mirrors KNOWN_ARCHIVE_SUFFIXES
+    // in src/extract-path.ts.
+    const SUFFIXES: &[&str] = &[
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tbz2", ".tgz", ".txz", ".tzst", ".7z",
+        ".zip", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst",
+    ];
+    if archive_name.is_empty() {
+        return None;
+    }
+    if let Some(base) = split_volume_base_name(archive_name, SUFFIXES) {
+        let stem = strip_known_archive_suffix(base, SUFFIXES).unwrap_or(base);
+        return Some(sanitize_extract_folder_name(stem));
+    }
+    let folder = match strip_known_archive_suffix(archive_name, SUFFIXES) {
+        Some(stem) => stem.to_string(),
+        None => format!("{archive_name}_extracted"),
+    };
+    Some(sanitize_extract_folder_name(&folder))
 }
 
 /// Ensure an extract window's `-o` / open path matches the destination bound at spawn.
@@ -343,6 +414,10 @@ pub(crate) fn destination_in_chosen_folder(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "The archive name is not valid text.".to_string())?;
+    // A one-file archive extracts into the chosen folder itself.
+    if is_single_stream_archive(name) {
+        return Ok(chosen.to_path_buf());
+    }
     let folder = derive_extract_folder_name(name)
         .ok_or_else(|| "Could not derive a folder name for this archive.".to_string())?;
     let destination = chosen.join(folder);
@@ -655,6 +730,131 @@ mod derived_folder_name_tests {
             Some("report.2026")
         );
     }
+
+    // Expected values mirror splitVolumeBaseName and deriveExtractFolderName in
+    // src/extract-path.ts.
+    #[test]
+    fn numeric_split_volumes_strip_to_the_archive_stem() {
+        assert_eq!(derive_extract_folder_name("a.7z.001").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("a.zip.001").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.tar.gz.001").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("x.tar.001").as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.gz.0001").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn part_and_zip_split_volumes_strip_to_the_archive_stem() {
+        assert_eq!(
+            derive_extract_folder_name("a.part1.rar").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.PART01.RAR").as_deref(),
+            Some("a")
+        );
+        assert_eq!(derive_extract_folder_name("a.z01").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.Z12").as_deref(), Some("a"));
+        // One digit is not a zip split volume.
+        assert_eq!(
+            derive_extract_folder_name("a.z1").as_deref(),
+            Some("a.z1_extracted")
+        );
+    }
+
+    #[test]
+    fn numeric_suffix_without_an_archive_base_is_not_a_volume() {
+        assert_eq!(
+            derive_extract_folder_name("report.2024").as_deref(),
+            Some("report.2024_extracted")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.001").as_deref(),
+            Some("a.001_extracted")
+        );
+        // Two digits is not a numeric volume.
+        assert_eq!(
+            derive_extract_folder_name("a.7z.01").as_deref(),
+            Some("a.7z.01_extracted")
+        );
+    }
+
+    #[test]
+    fn plain_archives_keep_their_suffix_rule() {
+        assert_eq!(derive_extract_folder_name("a.zip").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.tar.gz").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("a.tar.zst").as_deref(),
+            Some("a")
+        );
+        assert_eq!(derive_extract_folder_name("a.tzst").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.zst").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("A.TAR.ZST").as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            derive_extract_folder_name("report.2024.zst").as_deref(),
+            Some("report.2024")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.tar.zst.001").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn volume_suffix_without_a_base_is_not_stripped_to_an_empty_name() {
+        assert_eq!(
+            derive_extract_folder_name(".7z.001").as_deref(),
+            Some(".7z.001_extracted")
+        );
+        // No base before the part marker, so the plain `.rar` rule applies.
+        assert_eq!(
+            derive_extract_folder_name(".part1.rar").as_deref(),
+            Some(".part1")
+        );
+    }
+
+    #[test]
+    fn volume_bases_are_sanitized_like_any_other_folder() {
+        assert_eq!(
+            derive_extract_folder_name("CON.part1.rar").as_deref(),
+            Some("_extracted")
+        );
+        assert_eq!(
+            derive_extract_folder_name("notes:ads.7z.001").as_deref(),
+            Some("_extracted")
+        );
+    }
+
+    #[test]
+    fn non_ascii_volume_names_keep_their_characters() {
+        assert_eq!(
+            derive_extract_folder_name("résumé.7z.001").as_deref(),
+            Some("résumé")
+        );
+        assert_eq!(
+            derive_extract_folder_name("日本.part1.rar").as_deref(),
+            Some("日本")
+        );
+    }
+
+    #[test]
+    fn empty_archive_name_has_no_folder() {
+        assert_eq!(derive_extract_folder_name(""), None);
+    }
 }
 
 // Failure modes, written before the implementation:
@@ -962,6 +1162,40 @@ mod chosen_destination_tests {
     }
 
     #[test]
+    fn destination_in_chosen_folder_single_stream_is_the_folder() {
+        let scratch = Scratch::new("single-stream");
+        let chosen = scratch.chosen_folder("pick");
+        let derived = destination_in_chosen_folder(&chosen, Path::new("/data/notes.txt.gz"))
+            .expect("derived");
+        assert_eq!(derived, chosen);
+    }
+
+    #[test]
+    fn single_stream_chosen_link_is_still_refused() {
+        let scratch = Scratch::new("single-stream-link");
+        let target = scratch.chosen_folder("target");
+        let link = scratch.path().join("link");
+        make_directory_link(&link, &target);
+        let error = destination_in_chosen_folder(&link, Path::new("/data/notes.txt.gz"))
+            .expect_err("link folder");
+        assert!(error.contains("link"), "{error}");
+    }
+
+    #[test]
+    fn apply_picked_folder_binds_the_chosen_folder_for_a_single_stream_archive() {
+        let scratch = Scratch::new("single-stream-bind");
+        let chosen = scratch.chosen_folder("pick");
+        let mut bindings = HashMap::from([(
+            "extract-0".to_string(),
+            binding("/data/notes.txt.gz", "/data/notes.txt"),
+        )]);
+        let applied =
+            apply_picked_folder(&mut bindings, "extract-0", Some(chosen.clone())).expect("rebind");
+        assert_eq!(applied, Some(chosen.clone()));
+        assert_eq!(bindings["extract-0"].destination, chosen);
+    }
+
+    #[test]
     fn cancelled_pick_returns_none_and_keeps_the_binding() {
         let mut bindings = HashMap::from([(
             "extract-0".to_string(),
@@ -1029,5 +1263,97 @@ mod chosen_destination_tests {
         let mut bindings: HashMap<String, ExtractBoundPaths> = HashMap::new();
         assert!(apply_picked_folder(&mut bindings, "extract-9", Some(chosen)).is_err());
         assert!(bindings.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod single_stream_tests {
+    use super::{derive_extract_destination_path, is_single_stream_archive};
+    use std::path::PathBuf;
+
+    #[test]
+    fn single_stream_predicate_matches_frontend_rules() {
+        for name in [
+            "notes.txt.gz",
+            "a.bz2",
+            "a.xz",
+            "a.zst",
+            "NOTES.TXT.GZ",
+            "my.tar.gz.gz",
+        ] {
+            assert!(is_single_stream_archive(name), "{name}");
+        }
+        for name in [
+            "a.tar.gz",
+            "a.tar.bz2",
+            "a.tar.xz",
+            "a.tar.zst",
+            "A.TAR.ZST",
+            "a.tgz",
+            "a.tbz2",
+            "a.txz",
+            "a.tzst",
+            "a.gz.001",
+            "a.zst.001",
+            "a.zip",
+            "a.7z",
+            ".gz",
+            "a.tar",
+        ] {
+            assert!(!is_single_stream_archive(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn single_stream_destination_is_the_folder_that_holds_the_archive() {
+        assert_eq!(
+            derive_extract_destination_path("/data/notes.txt.gz"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/NOTES.TXT.GZ"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/a.zst"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path(r"C:\data\notes.gz"),
+            Some(PathBuf::from(r"C:\data"))
+        );
+    }
+
+    #[test]
+    fn compound_tar_and_split_volume_keep_their_folder() {
+        assert_eq!(
+            derive_extract_destination_path("/data/report.tar.gz"),
+            Some(PathBuf::from("/data/report"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/a.gz.001"),
+            Some(PathBuf::from("/data/a"))
+        );
+    }
+
+    #[test]
+    fn bare_single_stream_name_keeps_today_result() {
+        assert_eq!(
+            derive_extract_destination_path("notes.txt.gz"),
+            Some(PathBuf::from("notes.txt"))
+        );
+    }
+
+    #[test]
+    fn mismatch_snapshot_name_does_not_change_user_destination() {
+        // The destination comes from the user's name. The snapshot name is internal.
+        assert_eq!(
+            derive_extract_destination_path("/data/really.zip"),
+            Some(PathBuf::from("/data/really"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/bundle.tgz"),
+            Some(PathBuf::from("/data/bundle"))
+        );
     }
 }

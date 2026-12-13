@@ -15,6 +15,8 @@ const AUTO_CLOSE_CANCEL_EVENTS = ["keydown", "click"] as const;
 export type AutoCloseController = {
   beginAutoClose: () => void;
   cancelAutoClose: (resetLabel?: boolean) => void;
+  /** True from beginAutoClose until the countdown ends or any cancel. */
+  isActive: () => boolean;
 };
 
 export function createAutoCloseController(
@@ -52,7 +54,7 @@ export function createAutoCloseController(
     if (sec !== autoCloseLastAnnouncedSec) {
       autoCloseLastAnnouncedSec = sec;
       const statusEl = document.getElementById("extract-status");
-      if (statusEl) statusEl.textContent = `Closing in ${sec} s`;
+      if (statusEl) statusEl.textContent = `Closing in ${sec}s`;
     }
   };
 
@@ -141,5 +143,9 @@ export function createAutoCloseController(
     startAutoCloseCountdown();
   };
 
-  return { beginAutoClose, cancelAutoClose };
+  return {
+    beginAutoClose,
+    cancelAutoClose,
+    isActive: () => autoCloseListening,
+  };
 }

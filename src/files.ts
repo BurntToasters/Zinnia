@@ -2,12 +2,23 @@ import { open, save, type DialogFilter } from "@tauri-apps/plugin-dialog";
 import { $, ARCHIVE_EXTENSIONS } from "./utils";
 import { state } from "./state";
 import {
+  clearBrowsePasswordFields,
   getMode,
+  getWorkspaceMode,
   log,
   renderInputs,
   setBrowsePasswordFieldVisible,
+  setMode,
   setStatus,
 } from "./ui";
+import { isBlockingModalOpen } from "./power-helpers";
+import { browseArchive } from "./archive";
+import {
+  pickBasicBrowseArchive,
+  runBasicBrowseArchive,
+  setBasicBrowsePasswordVisible,
+  setBasicView,
+} from "./basic";
 import {
   archiveExtensionForFormat,
   deriveOutputArchivePath,
@@ -156,6 +167,88 @@ export async function chooseExtractIfCurrent(isCurrent: () => boolean) {
   } finally {
     if (!underPrep) releaseIncomingPathLock();
   }
+}
+
+/** True while the Open Archive picker this module opened is still on screen. */
+let archivePickerOpen = false;
+
+/**
+ * Every Open Archive entry point (Cmd/Ctrl+O, File > Open Archive…) shares this
+ * guard, so no key or menu action can start a second picker or run during
+ * work. The setup wizard counts as a blocking modal.
+ */
+function openArchiveBlocked(): boolean {
+  return (
+    archivePickerOpen ||
+    isBlockingModalOpen() ||
+    state.running ||
+    state.operationPreparing ||
+    state.incomingPathsApplying
+  );
+}
+
+function firstSelectedPath(
+  selection: string | string[] | null | undefined,
+): string | null {
+  if (Array.isArray(selection)) return selection[0] ?? null;
+  return typeof selection === "string" ? selection : null;
+}
+
+/** The Power picker, held under the applying lock so an OS handoff waits. */
+async function pickPowerArchive(): Promise<string | null> {
+  await acquireIncomingPathLock();
+  try {
+    const queued = takeE2eDialogResult();
+    if (queued) return firstSelectedPath(queued.result);
+    const selected = await open({
+      title: "Open archive",
+      multiple: false,
+      filters: archiveOpenFilters(),
+    });
+    return firstSelectedPath(selected);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Could not open the archive dialog: ${msg}`, "error");
+    setStatus("Could not open the file dialog", 3000);
+    return null;
+  } finally {
+    releaseIncomingPathLock();
+  }
+}
+
+/**
+ * Cmd/Ctrl+O and File > Open Archive…: asks for one archive and opens it in
+ * Browse of the current workspace. A cancelled picker changes nothing. The
+ * chosen file goes through the same Browse checks as the Browse button, so a
+ * file that is not an archive is reported there and never routed to Compress.
+ */
+export async function openArchiveFromPicker(): Promise<void> {
+  if (openArchiveBlocked()) return;
+  const basic = getWorkspaceMode() === "basic";
+  let path: string | null;
+  archivePickerOpen = true;
+  try {
+    path = basic ? await pickBasicBrowseArchive() : await pickPowerArchive();
+  } finally {
+    archivePickerOpen = false;
+  }
+  if (!path) return;
+
+  // Switch to Browse only now that a file was chosen.
+  setMode("browse");
+  if (basic) {
+    clearBrowsePasswordFields();
+    setBasicBrowsePasswordVisible(false);
+    state.inputs.splice(0, state.inputs.length, path);
+    renderInputs();
+    setBasicView("browse");
+    await runBasicBrowseArchive();
+    return;
+  }
+  setBrowsePasswordFieldVisible(false);
+  state.inputs.splice(0, state.inputs.length, path);
+  renderInputs();
+  await browseArchive();
 }
 
 function mergeAddedPaths(paths: string[]): {

@@ -194,6 +194,17 @@ describe("macOS compatibility", () => {
     expect(infoPlist).toContain("run.rosie.zinnia.split-volume");
     expect(infoPlist).toContain("<string>001</string>");
     expect(infoPlist).toContain("Extract with Zinnia");
+    for (const key of [
+      "NSDownloadsFolderUsageDescription",
+      "NSDesktopFolderUsageDescription",
+      "NSDocumentsFolderUsageDescription",
+      "NSRemovableVolumesUsageDescription",
+      "NSNetworkVolumesUsageDescription",
+    ]) {
+      expect(infoPlist).toMatch(
+        new RegExp(`<key>${key}</key>\\s*<string>[^<]+</string>`),
+      );
+    }
 
     const finderSyncInfoPlist = fs.readFileSync(
       path.resolve(
@@ -380,6 +391,108 @@ describe("macOS compatibility", () => {
     expect(finderSync).not.toContain("configuration.arguments");
     expect(finderSyncPlist).toContain("NSExtensionAttributes");
     expect(finderSyncPlist).toContain("ZinniaAppGroupIdentifier");
+  });
+
+  it.runIf(process.platform === "darwin")(
+    "imports UTIs for zstd and RAR, which a clean Mac does not declare",
+    () => {
+      type Declaration = {
+        UTTypeIdentifier: string;
+        UTTypeDescription: string;
+        UTTypeConformsTo: string[];
+        UTTypeTagSpecification: Record<string, string[]>;
+      };
+      type Service = { NSMessage?: string; NSSendFileTypes?: string[] };
+      const plist = JSON.parse(
+        execFileSync(
+          "plutil",
+          [
+            "-convert",
+            "json",
+            "-o",
+            "-",
+            path.resolve(process.cwd(), "src-tauri", "Info.plist"),
+          ],
+          { encoding: "utf8" },
+        ),
+      ) as {
+        UTImportedTypeDeclarations?: Declaration[];
+        UTExportedTypeDeclarations?: Declaration[];
+        NSServices: Service[];
+      };
+      const expected = [
+        {
+          id: "com.facebook.zstandard-archive",
+          ext: "zst",
+          mime: ["application/zstd"],
+          description: "Zstandard archive",
+        },
+        {
+          id: "com.facebook.zstandard-tar-archive",
+          ext: "tzst",
+          mime: ["application/x-zstd-compressed-tar"],
+          description: "Zstandard compressed TAR archive",
+        },
+        {
+          id: "com.rarlab.rar-archive",
+          ext: "rar",
+          mime: ["application/vnd.rar", "application/x-rar-compressed"],
+          description: "RAR archive",
+        },
+      ];
+      const imported = plist.UTImportedTypeDeclarations ?? [];
+      const exported = plist.UTExportedTypeDeclarations ?? [];
+      const extract = plist.NSServices.find(
+        (service) => service.NSMessage === "extractWithZinnia",
+      );
+      for (const want of expected) {
+        const declaration = imported.find(
+          (entry) => entry.UTTypeIdentifier === want.id,
+        );
+        expect(declaration, want.id).toBeDefined();
+        expect(declaration?.UTTypeDescription).toBe(want.description);
+        expect(declaration?.UTTypeConformsTo).toEqual(
+          expect.arrayContaining(["public.data", "public.archive"]),
+        );
+        expect(
+          declaration?.UTTypeTagSpecification["public.filename-extension"],
+        ).toEqual([want.ext]);
+        expect(declaration?.UTTypeTagSpecification["public.mime-type"]).toEqual(
+          want.mime,
+        );
+        expect(
+          exported.some((entry) => entry.UTTypeIdentifier === want.id),
+          want.id,
+        ).toBe(false);
+        expect(extract?.NSSendFileTypes, want.id).toContain(want.id);
+      }
+    },
+  );
+
+  it("routes zstd names in Finder Sync the way it routes xz", () => {
+    const finderSync = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src-tauri",
+        "macos",
+        "ZinniaFinderSync",
+        "FinderSync.swift",
+      ),
+      "utf8",
+    );
+    const set = finderSync.slice(
+      finderSync.indexOf("private let archiveExtensions"),
+      finderSync.indexOf("private let maximumPathsPerRequest"),
+    );
+    expect(set).toContain('"zst"');
+    expect(set).toContain('"xz"');
+    const isArchive = finderSync.slice(
+      finderSync.indexOf("private func isArchiveURL("),
+      finderSync.indexOf("private func launchHost("),
+    );
+    expect(isArchive).toContain('name.hasSuffix(".tzst")');
+    expect(isArchive).toContain('name.hasSuffix(".tar.zst")');
+    expect(isArchive).toContain('name.hasSuffix(".txz")');
   });
 
   it("preserves the outer app directory while backing up and replacing Contents", () => {

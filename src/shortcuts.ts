@@ -1,4 +1,9 @@
+import { state } from "./state";
+
 export type ShortcutWorkspace = "all" | "power" | "basic";
+
+/** Placeholder for the platform modifier: Command on macOS, Ctrl elsewhere. */
+const MOD = "Mod";
 
 export interface ShortcutEntry {
   readonly workspace: ShortcutWorkspace;
@@ -10,13 +15,18 @@ export interface ShortcutEntry {
 export const SHORTCUTS: readonly ShortcutEntry[] = [
   {
     workspace: "all",
-    keys: [["Ctrl", "⌘"], ["Enter"]],
+    keys: [[MOD], ["Enter"]],
     description: "Run the current operation",
   },
   {
     workspace: "all",
-    keys: [["Ctrl", "⌘"], [","]],
+    keys: [[MOD], [","]],
     description: "Open Settings",
+  },
+  {
+    workspace: "all",
+    keys: [[MOD], ["O"]],
+    description: "Open an archive",
   },
   {
     workspace: "all",
@@ -75,6 +85,10 @@ export const SHORTCUTS: readonly ShortcutEntry[] = [
   },
 ];
 
+function modifierKey(): string {
+  return state.platformName === "macos" ? "⌘" : "Ctrl";
+}
+
 function buildKeys(entry: ShortcutEntry): HTMLElement {
   const dt = document.createElement("dt");
   entry.keys.forEach((alternatives, slot) => {
@@ -82,7 +96,7 @@ function buildKeys(entry: ShortcutEntry): HTMLElement {
     alternatives.forEach((key, index) => {
       if (index > 0) dt.append("/");
       const kbd = document.createElement("kbd");
-      kbd.textContent = key;
+      kbd.textContent = key === MOD ? modifierKey() : key;
       dt.append(kbd);
     });
   });

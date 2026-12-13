@@ -89,6 +89,13 @@ pub(crate) use commit::{
     write_move_plan, MAX_EXTRACTED_BYTES,
 };
 #[cfg(test)]
+pub(crate) use commit::{
+    auto_rename_path, keep_both_candidate, merge_staged_extract_with_policy, reserve_target,
+    rewrite_overwrite_for_seven_zip, ExistingPolicy, ExistingSkips, NameStyle,
+};
+#[cfg(test)]
+pub(crate) use commit::{refuse_members_below_removed_links, scrub_skipped_links};
+#[cfg(test)]
 pub(crate) use journal::{
     cleanup_orphan_stages_at, is_safe_stage_dir_name, move_identity_log_path, move_plan_path,
     read_pending_stages, register_pending_stage, unregister_plan_stages, ArchiveJournalPhase,
@@ -127,6 +134,161 @@ pub struct RunResult {
     pub archive_identity_after: Option<String>,
     #[serde(rename = "ioDiagnostics", skip_serializing_if = "Option::is_none")]
     pub io_diagnostics: Option<ArchiveIoDiagnostics>,
+    /// Notes on a successful run, such as links that were skipped. Empty for
+    /// most runs and omitted from the JSON then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<RunNotice>,
+}
+
+/// Stable kind for links skipped because they point outside the archive.
+pub(crate) const NOTICE_UNSAFE_LINKS_SKIPPED: &str = "unsafe-links-skipped";
+/// Stable kind for Windows junctions and mount points left out of an archive.
+pub(crate) const NOTICE_LINKED_FOLDERS_SKIPPED: &str = "linked-folders-skipped";
+/// Stable kind for files and folders a create could not read and left out.
+pub(crate) const NOTICE_INPUTS_SKIPPED: &str = "inputs-skipped";
+/// Stable kind for extracted items left out because an item of that name exists.
+pub(crate) const NOTICE_EXISTING_SKIPPED: &str = "existing-skipped";
+pub(crate) const NOTICE_EXISTING_REPLACED: &str = "existing-replaced";
+/// Stable kind for old copies of replaced files that could not be deleted after the commit.
+pub(crate) const NOTICE_REPLACED_BACKUP_KEPT: &str = "replaced-backup-kept";
+const NOTICE_EXAMPLE_LIMIT: usize = 5;
+
+/// A user-facing note on a run that still succeeded. The frontend maps `kind`
+/// to text and ignores kinds it does not know, so new kinds need no wire change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunNotice {
+    pub kind: String,
+    pub count: u64,
+    /// Member paths, at most `NOTICE_EXAMPLE_LIMIT`, with control characters removed.
+    pub examples: Vec<String>,
+    /// Items that were published by the same run. Set only on `existing-skipped`,
+    /// so the frontend can say nothing was extracted when this is zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<u64>,
+}
+
+impl RunNotice {
+    pub(crate) fn unsafe_links_skipped(members: &[String]) -> Self {
+        Self {
+            kind: NOTICE_UNSAFE_LINKS_SKIPPED.to_string(),
+            count: members.len() as u64,
+            examples: members
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|member| crate::output::strip_control_chars(member))
+                .collect(),
+            published: None,
+        }
+    }
+
+    /// Replaced files are not counted against a published total: a replace
+    /// always publishes its new copy, so no `published` field is sent.
+    pub(crate) fn existing_replaced(count: u64, examples: &[String]) -> Self {
+        Self {
+            kind: NOTICE_EXISTING_REPLACED.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: None,
+        }
+    }
+
+    /// Old copies that could not be deleted. The examples are backup paths.
+    pub(crate) fn replaced_backup_kept(count: u64, examples: &[String]) -> Self {
+        Self {
+            kind: NOTICE_REPLACED_BACKUP_KEPT.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: None,
+        }
+    }
+
+    /// Items an extraction left out under Skip, with the number it published.
+    pub(crate) fn existing_skipped(count: u64, examples: &[String], published: u64) -> Self {
+        Self {
+            kind: NOTICE_EXISTING_SKIPPED.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: Some(published),
+        }
+    }
+
+    /// `examples` are the paths 7-Zip printed, relative to the selected input's parent.
+    pub(crate) fn inputs_skipped(count: u64, examples: &[String]) -> Self {
+        Self {
+            kind: NOTICE_INPUTS_SKIPPED.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: None,
+        }
+    }
+
+    /// `examples` are folder paths relative to the selected input.
+    pub(crate) fn linked_folders_skipped(count: u64, examples: &[String]) -> Self {
+        Self {
+            kind: NOTICE_LINKED_FOLDERS_SKIPPED.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: None,
+        }
+    }
+}
+
+impl RunResult {
+    /// Attach the linked-folder notice to a run that succeeded. A cancelled or
+    /// failed run never reports that folders were left out of its archive.
+    pub(crate) fn with_linked_folder_notice(
+        mut self,
+        was_cancelled: bool,
+        notice: Option<RunNotice>,
+    ) -> Self {
+        if let Some(notice) = notice {
+            if !was_cancelled && self.code == 0 {
+                self.notices.push(notice);
+            }
+        }
+        self
+    }
+
+    /// Apply the link-skip outcome to a finished run. An accepted skip is a
+    /// success (code 0, no warning code). A cancelled run reports no notices.
+    pub(crate) fn with_link_outcome(
+        mut self,
+        was_cancelled: bool,
+        accepted_skip: bool,
+        notices: Vec<RunNotice>,
+    ) -> Self {
+        if was_cancelled {
+            self.notices = Vec::new();
+            return self;
+        }
+        self.notices = notices;
+        if accepted_skip {
+            self.code = 0;
+            self.warning_code = None;
+        }
+        self
+    }
 }
 
 /// Optional, redacted archive I/O telemetry. Keep fields numeric and strategy
@@ -174,6 +336,9 @@ pub(crate) struct ArchiveManifestSummary {
     pub(crate) has_symbolic_links: bool,
     pub(crate) has_hard_links: bool,
     pub(crate) declared_size_untrusted: bool,
+    /// A listed member sits below a symbolic-link member that a later scrub may
+    /// remove. Its 7-Zip output could then be published under the stage.
+    pub(crate) member_below_link: bool,
 }
 
 impl ArchiveManifestSummary {
@@ -256,6 +421,19 @@ pub(crate) const UPDATE_RESERVATION_TTL: std::time::Duration = std::time::Durati
 
 /// Single identity so TTL, heartbeat, expiry, and Quit blocking cannot drift.
 pub(crate) const UPDATE_INSTALL_RESERVATION_REASON: &str = "Installing application update";
+
+const MIN_EXTRACT_DISK_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXTRACT_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Free bytes kept back from an extract or snapshot copy: a tenth of the free
+/// space, clamped to 64 MiB..=512 MiB. Shared by the extract plan and the
+/// archive snapshot copy so both gates refuse the same volumes.
+pub(crate) fn extract_disk_reserve_bytes(free_space: u64) -> u64 {
+    (free_space / 10).clamp(
+        MIN_EXTRACT_DISK_RESERVE_BYTES,
+        MAX_EXTRACT_DISK_RESERVE_BYTES,
+    )
+}
 
 impl ProcessState {
     pub fn idle() -> Self {
@@ -429,4 +607,26 @@ pub(crate) fn ensure_idle_mut(state: &mut ProcessState) -> Result<(), String> {
     state.reap_orphaned_child();
     state.expire_stale_update_reservation();
     ensure_idle(state)
+}
+
+#[cfg(test)]
+mod disk_reserve_tests {
+    use super::extract_disk_reserve_bytes;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn reserve_boundaries_clamp_a_tenth_to_64_and_512_mib() {
+        assert_eq!(extract_disk_reserve_bytes(0), 64 * MIB);
+        assert_eq!(extract_disk_reserve_bytes(100 * MIB), 64 * MIB);
+        assert_eq!(extract_disk_reserve_bytes(640 * MIB), 64 * MIB);
+        assert_eq!(extract_disk_reserve_bytes(5 * GIB), 512 * MIB);
+        assert_eq!(extract_disk_reserve_bytes(100 * GIB), 512 * MIB);
+    }
+
+    #[test]
+    fn reserve_is_a_tenth_between_the_clamps() {
+        assert_eq!(extract_disk_reserve_bytes(GIB), GIB / 10);
+    }
 }

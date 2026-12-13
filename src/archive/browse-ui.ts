@@ -150,7 +150,7 @@ function renderBrowseRows(
     const done = shown >= entries.length;
     notice.text.textContent = done
       ? `Showing all ${entries.length.toLocaleString()} entries.`
-      : `Showing the first ${shown.toLocaleString()} of ${entries.length.toLocaleString()} entries.${basicCap ? "" : " Use selective extraction search to find other entries."}`;
+      : `Showing the first ${shown.toLocaleString()} of ${entries.length.toLocaleString()} entries.${basicCap ? "" : " Use Extract selected to search for other entries."}`;
     notice.button.hidden = done;
   };
 

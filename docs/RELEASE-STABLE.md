@@ -288,8 +288,9 @@ condition.
    when the copy finishes, and Cancel still works.
 5. **C-09 exit-1 output (Windows and Linux).** Compress a folder that contains
    a file the user cannot read. Extract a ZIP with data after its end. Pass:
-   the compress run stops with the friendly error hint, and the raw 7-Zip text
-   is in the activity log only. The ZIP extracts with a warning and publishes
+   the compress run creates the archive without the unreadable file, the result
+   says "Archive incomplete" and names the file that was left out, and the raw
+   7-Zip text is in the activity log only. The ZIP extracts with a warning and publishes
    its files. Record the exit code and the 7-Zip text, because macOS could not
    produce a real exit-1 extraction.
 6. **B-11 macOS text fields.** Type `--` and quotes in the path, archive name,
@@ -304,6 +305,82 @@ condition.
    archive name, password and extra-arguments fields. Then right-click on a
    non-editable area. Pass: the native menu with Copy and Paste appears in the
    editable fields and does not appear elsewhere.
+9. **Windows Default Apps page (Windows 10 and 11).** In Zinnia, open Settings
+   → OS integration and click **Open Default Apps**. Then open Windows Settings
+   → Apps → Default apps by hand. Pass: the button opens the Default apps page,
+   and Zinnia is listed there with the archive types it supports.
+10. **Explorer verbs on the real classes (Windows).** Install the signed NSIS
+    build on a machine where Win11 package registration failed, so the classic
+    verbs are used. Run `reg query "HKCU\Software\Classes\zip\shell\open"`,
+    `reg query "HKCU\Software\Classes\SystemFileAssociations\.zip\shell\ZinniaExtract"`
+    and `reg query "HKCU\Software\Classes\*\shell\ZinniaCompress"`. Pass: the
+    Open with Zinnia verb is under the bare extension class, the Extract and
+    Compress verbs are under the keys named here, and no key that starts with
+    `run.rosie.zinnia` is used by a verb.
+11. **Uninstall leaves no Zinnia keys (Windows).** Uninstall Zinnia, then run
+    `reg query HKCU\Software\Classes /s /f run.rosie.zinnia` and
+    `reg query HKCU\Software\Zinnia\Capabilities`. Pass: the first query finds
+    no key or value named `run.rosie.zinnia*`, the second query fails because the
+    key is gone, and `RegisteredApplications` no longer lists Zinnia.
+12. **Default app detection on a non-English Windows.** Use a Windows display
+    language other than English. In Default Apps, choose Zinnia for `.zip`. Open
+    Zinnia's OS integration tab. Pass: the `.zip` row shows Zinnia as the default,
+    and the status is not "Choose in Default Apps".
+13. **Compress a Documents folder with junctions (Windows).** Compress a standard
+    Documents folder that holds its own junctions, such as My Music. Pass: the
+    compress completes, the result says how many linked folders were skipped and
+    names them, the listed archive has no entries below those junctions, and the
+    other files in Documents are present.
+14. **Corrected member names (Windows).** Create a ZIP that holds a folder named
+    `Acme Inc.` and a file named `aux.c`. Extract it in Power. Pass: the
+    extraction completes, both names are written with names Windows accepts, no
+    member is written outside the destination, and the result reports no refusal.
+    Record the corrected names that 7-Zip produced.
+15. **Symbolic link archive as a standard user (Windows and macOS).** Create a
+    TAR with a normal file, a link inside the archive, an absolute link and a
+    link that points to `../../../../etc/hosts`. Extract it while signed in as a
+    standard user. Pass: the normal file and the link inside extract, the two
+    outside links are skipped, the notice names them, nothing is written outside
+    the destination, and no administrator prompt appears.
+16. **Update does not open the file again (all platforms).**
+    Double-click an archive so that Zinnia starts with it. Install an update
+    from the Zinnia updater and let the app relaunch. Pass: after the relaunch
+    no archive is opened, and no extraction or compress starts.
+17. **Replace with a file open in another program (Windows).** Extract into a
+    folder that holds same-name files, with one of them open in another program
+    that locks it. Choose Replace and confirm. Pass: the extraction fails with a
+    message that names the locked file, every old file is back with its original
+    content, and no `.zinnia-replaced-` or `.zinnia-publish-` name is left.
+18. **Replace succeeds (Windows).** Repeat item 17 with no locked file. Pass:
+    the new copies replace the old files, the result reports the replaced files,
+    and no hidden `.zinnia-` name is left in the folder.
+19. **Double-click with the Browse setting.** Set "When I open an archive" to
+    "Show its contents", then double-click a ZIP. Pass: the main window opens in
+    Browse with the listing, and no extraction starts. Set the value back to
+    "Extract it" and double-click again. Pass: the quick extract window opens.
+20. **Notification after quick extraction.** Turn on "Notify when extraction
+    finishes" and extract an archive in the quick extract window. Pass: a system
+    notification appears after the extraction succeeds. With notifications
+    blocked in the system settings, the setting shows that they are blocked.
+21. **macOS folder access prompt on a clean user.** Sign in to a new macOS user
+    account, then compress a file from Documents. Pass: the system prompt reads
+    "Zinnia needs access to your Documents folder to open and create archives
+    there."
+22. **Make Zinnia default on a clean Mac.** On a Mac account that has never used
+    Zinnia, click **Make Zinnia default** in OS integration. Pass: the status lists
+    Zinnia for the supported types, or names each type that still needs attention,
+    and Finder's Get Info shows Zinnia as the Open with app for `.zip`, `.7z` and
+    `.zst`.
+23. **Packaged Windows ARM64 opens a 7z file.** Install the ARM64 build on a
+    Windows ARM64 device and double-click a `.7z` file. Pass: Zinnia opens the
+    archive, and the archive extracts without an error.
+24. **Zstandard association on all three systems.** Double-click a `.zst` file on
+    macOS, Windows and Linux. Pass: Zinnia opens it on each system, and the
+    archive type appears in the OS default-app list.
+25. **Three archives opened at once from Finder and Explorer.** Select three
+    archives in one folder and choose Extract with Zinnia on all of them. Pass:
+    each archive extracts into its own folder beside the archives without a
+    click, and no batch starts twice.
 
 ## 7. Verify the draft before publishing
 

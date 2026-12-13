@@ -1,13 +1,18 @@
 import { $, parseThreads, splitArgs } from "../utils";
 import { state } from "../state";
 import { getDefaultThreads } from "../window-events";
-import { getMode } from "../ui";
+import { getMode, getWorkspaceMode } from "../ui";
 import { validateExtraArgs } from "../archive-rules";
 import {
   normalizeCompressionSecurityOptions,
   validateCompressionSecurityOptions,
 } from "../compression-security";
 import { buildSelectiveExtractArgs } from "../selective-extract";
+import {
+  isExistingFilePolicy,
+  OVERWRITE_SWITCH_FOR_POLICY,
+  type ExistingFilePolicy,
+} from "../extract-policy";
 export { withPassword } from "../password-args";
 
 export function isEncryptedFlag(value: string): boolean {
@@ -28,6 +33,21 @@ export function methodLooksEncrypted(value: string): boolean {
     normalized.includes("aes") ||
     normalized.includes("zipcrypto")
   );
+}
+
+/**
+ * The Power choice for an existing item. Basic always keeps both, so a Basic
+ * run never depends on the Power select.
+ */
+export function currentExistingFilePolicy(): ExistingFilePolicy {
+  if (getWorkspaceMode() === "basic") return "keep-both";
+  const value = $<HTMLSelectElement>("extract-existing-policy").value;
+  if (!isExistingFilePolicy(value)) {
+    throw new Error(
+      'Choose "Keep both", "Skip" or "Replace" for "If a file already exists".',
+    );
+  }
+  return value;
 }
 
 export function buildExtractArgsFor(
@@ -52,6 +72,7 @@ export function buildExtractArgsFor(
     password,
     extraArgs,
     selectedPaths,
+    OVERWRITE_SWITCH_FOR_POLICY[currentExistingFilePolicy()],
   );
 }
 
@@ -136,13 +157,19 @@ const OUTPUT_SUFFIXES: Record<string, string[]> = {
   xz: [".xz"],
 };
 
+// Zstandard is extract-only. Checked before the compound list so a .tar.zst
+// name gets the Zstandard message, not the compound one.
+const ZSTD_OUTPUT_SUFFIXES = [".tar.zst", ".tzst", ".zst"];
+
 const COMPOUND_TAR_SUFFIXES = [
   ".tar.gz",
   ".tar.bz2",
   ".tar.xz",
+  ".tar.zst",
   ".tgz",
   ".tbz2",
   ".txz",
+  ".tzst",
 ];
 
 export function validateArchiveOutputExtension(
@@ -152,6 +179,9 @@ export function validateArchiveOutputExtension(
   const suffixes = OUTPUT_SUFFIXES[format];
   if (!suffixes) return `Unsupported archive format: ${format}`;
   const lower = outputPath.toLocaleLowerCase("en-US");
+  if (ZSTD_OUTPUT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return "Creating Zstandard output (.zst, .tzst or .tar.zst) is not supported. Zinnia extracts these archives only.";
+  }
   if (COMPOUND_TAR_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
     return "Creating compound TAR output (.tar.gz/.tgz, .tar.bz2/.tbz2, or .tar.xz/.txz) is not supported yet. Create a .tar archive first, then compress that one file.";
   }
@@ -178,7 +208,7 @@ export function buildArgs() {
     throw new Error("Choose an output archive path.");
   }
   if (state.inputs.length === 0) {
-    throw new Error("Add at least one input.");
+    throw new Error("Add at least one file or folder.");
   }
 
   const format = $<HTMLSelectElement>("format").value;
@@ -221,14 +251,16 @@ export function buildArgs() {
 
   // -snl/-snh preserve symlinks/hardlinks (macOS .app / .framework bundles).
   // -bsp1 sends progress lines to stdout so the UI can show a percent.
+  // No -sse: a create leaves out items it cannot read and reports them. Update
+  // keeps -sse below, so a locked file fails the add.
   const switches = [
-    "-sse",
     "-snl",
     "-snh",
     "-spd",
     "-bsp1",
     ...buildCompressionMethodSwitches(format),
   ];
+  if (updateMode) switches.push("-sse");
   if (password) switches.push(`-p${password}`);
   // ZIP defaults to weak ZipCrypto; upgrade to AES-256 when a password is set.
   if (password && format === "zip") switches.push("-mem=AES256");

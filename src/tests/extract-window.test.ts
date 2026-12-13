@@ -31,8 +31,8 @@ function mountExtractDom(): void {
         <button id="cancel-btn">Cancel</button>
         <button id="open-destination-btn" hidden>Open destination</button>
         <button id="choose-folder-btn" hidden>Choose another folder</button>
-        <button id="retry-btn" hidden>Retry</button>
-        <button id="close-btn" hidden>Close</button>
+        <button class="btn" id="retry-btn" hidden>Retry</button>
+        <button class="btn btn--close" id="close-btn" hidden>Close</button>
       </div>
     </div>
     <div id="input-modal-overlay" hidden>
@@ -385,7 +385,7 @@ describe("extract-window", () => {
       false,
     );
     expect(document.getElementById("error-detail")?.textContent).toContain(
-      "not a file, symbolic link, or reparse point",
+      "Choose a normal folder as the destination",
     );
   });
 
@@ -471,7 +471,7 @@ describe("extract-window", () => {
     ).toContain("missing sidecar");
   });
 
-  it("treats warning exits as failed extraction with warning detail", async () => {
+  it("V-exit1-no-hint: exit 1 without a hint says the archive stopped extraction and no files changed", async () => {
     await setupAndRun(async (cmd, payload) => {
       if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
       if (cmd === "probe_7z") return "25.01";
@@ -500,14 +500,34 @@ describe("extract-window", () => {
     expect(
       (document.getElementById("extract-error") as HTMLElement).hidden,
     ).toBe(false);
-    expect(
-      (document.getElementById("error-detail") as HTMLElement).textContent,
-    ).toContain(
-      "7-Zip stopped with warnings (exit code 1). Extraction was not completed.",
+    const visible =
+      (document.getElementById("error-detail") as HTMLElement).textContent ??
+      "";
+    expect(visible).toBe(
+      "Extraction stopped because of a problem in the archive. No files were changed.",
     );
+    expect(visible).not.toContain("exit code");
+    expect(visible).not.toContain("minor warning");
+  });
+
+  it("V-exit1-hint: exit 1 with a hint shows the hint, not the generic stop text", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return {
+          stdout: "",
+          stderr: "ERROR: CRC Failed : data.bin",
+          code: 1,
+        };
+      }
+      return undefined;
+    });
+
     expect(
       (document.getElementById("error-detail") as HTMLElement).textContent,
-    ).not.toContain("minor warning");
+    ).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy. First affected file: data.bin.",
+    );
   });
 
   it("includes copyable debug dump on extract failure when settings.debug is true", async () => {
@@ -601,7 +621,7 @@ describe("extract-window", () => {
         invokeMock.mock.calls.filter(([name]) => name === "run_7z"),
       ).toHaveLength(2);
       expect(document.getElementById("extract-status")?.textContent).toBe(
-        "Closing in 1 s",
+        "Closing in 1s",
       );
     });
   });
@@ -645,7 +665,7 @@ describe("extract-window", () => {
     );
   });
 
-  it("shows failure details for non-warning extraction failures", async () => {
+  it("V-other-code-no-hint: other exit codes without a hint ask the user to copy details", async () => {
     await setupAndRun(async (cmd, _payload) => {
       if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
       if (cmd === "run_7z") {
@@ -657,11 +677,154 @@ describe("extract-window", () => {
     expect(
       (document.getElementById("extract-status") as HTMLElement).textContent,
     ).toBe("Failed");
-    expect(
-      (document.getElementById("error-detail") as HTMLElement).textContent,
-    ).toBe(
-      "Extraction failed (exit code 2). Check the application log for details.",
+    const visible =
+      (document.getElementById("error-detail") as HTMLElement).textContent ??
+      "";
+    expect(visible).toBe(
+      "Extraction failed. Copy the details for more information.",
     );
+    expect(visible).not.toContain("exit code");
+    expect(visible).not.toContain("application log");
+  });
+
+  it("V-copy-details-exit-code: the copied details keep the exit code out of the visible text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await setupAndRun(async (cmd) => {
+        if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+        if (cmd === "run_7z") {
+          return { stdout: "", stderr: "fatal extraction error", code: 2 };
+        }
+        return undefined;
+      });
+
+      (
+        document.getElementById("copy-error-detail") as HTMLButtonElement
+      ).click();
+      await vi.waitFor(() => {
+        expect(writeText).toHaveBeenCalledOnce();
+      });
+      const copied = String(writeText.mock.calls[0]?.[0]);
+      expect(copied).toContain("Extraction failed. Copy the details");
+      expect(copied).toContain("Exit code: 2");
+      expect(
+        (document.getElementById("error-detail") as HTMLElement).textContent,
+      ).not.toContain("Exit code");
+    } finally {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("V-warning-finish: a success with metadata warnings says so and stays open", async () => {
+    vi.useFakeTimers();
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return { stdout: "", stderr: "", code: 0, warning_code: 1 };
+      }
+      return undefined;
+    });
+
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Finished with warnings. Check the extracted files.");
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+    expect(
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+    ).toBe(false);
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Finished with warnings. Check the extracted files.");
+  });
+
+  it("V-failure-primary-retry: after a failure Retry is the filled button and Close is plain", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return { stdout: "", stderr: "fatal extraction error", code: 2 };
+      }
+      return undefined;
+    });
+
+    const retry = document.getElementById("retry-btn") as HTMLButtonElement;
+    const close = document.getElementById("close-btn") as HTMLButtonElement;
+    const choose = document.getElementById(
+      "choose-folder-btn",
+    ) as HTMLButtonElement;
+    expect(retry.hidden).toBe(false);
+    expect(retry.classList.contains("btn--recommended")).toBe(true);
+    expect(close.classList.contains("btn--close")).toBe(false);
+    expect(choose.classList.contains("btn--recommended")).toBe(false);
+    expect(document.activeElement).toBe(retry);
+  });
+
+  it("V-failure-primary-choose: a permission failure makes Choose another folder the filled button", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return {
+          stdout: "",
+          stderr:
+            "ERROR: Cannot open output file : errno=13 : Permission denied : ro2/src.txt",
+          code: 2,
+        };
+      }
+      return undefined;
+    });
+
+    const retry = document.getElementById("retry-btn") as HTMLButtonElement;
+    const choose = document.getElementById(
+      "choose-folder-btn",
+    ) as HTMLButtonElement;
+    expect(choose.classList.contains("btn--recommended")).toBe(true);
+    expect(retry.classList.contains("btn--recommended")).toBe(false);
+    expect(document.activeElement).toBe(choose);
+  });
+
+  it("V-success-primary-close: success keeps Close filled", async () => {
+    await setupAndRun();
+
+    const close = document.getElementById("close-btn") as HTMLButtonElement;
+    expect(close.classList.contains("btn--close")).toBe(true);
+    expect(
+      document
+        .getElementById("retry-btn")
+        ?.classList.contains("btn--recommended"),
+    ).toBe(false);
+  });
+
+  it("V-failure-primary-reset: a retry that succeeds restores the success emphasis", async () => {
+    let runs = 0;
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        runs += 1;
+        return runs === 1
+          ? { stdout: "", stderr: "fatal extraction error", code: 2 }
+          : { stdout: "", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    (document.getElementById("retry-btn") as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(runs).toBe(2);
+      expect(
+        (document.getElementById("extract-status") as HTMLElement).textContent,
+      ).not.toBe("Failed");
+    });
+    const close = document.getElementById("close-btn") as HTMLButtonElement;
+    expect(close.classList.contains("btn--close")).toBe(true);
+    expect(
+      document
+        .getElementById("retry-btn")
+        ?.classList.contains("btn--recommended"),
+    ).toBe(false);
   });
 
   it("keeps successful extraction visible until the user acts", async () => {
@@ -671,7 +834,7 @@ describe("extract-window", () => {
 
     expect(
       (document.getElementById("extract-status") as HTMLElement).textContent,
-    ).toBe("Closing in 2 s");
+    ).toBe("Closing in 2s");
 
     vi.advanceTimersByTime(1201);
     await flushAsync();
@@ -707,7 +870,7 @@ describe("extract-window", () => {
     expect(appWindow.minimize).toHaveBeenCalledOnce();
   });
 
-  it("does not close after the user opens the destination", async () => {
+  it("V-open-closes-active: opening the destination during auto-close closes the window", async () => {
     vi.useFakeTimers();
 
     const { invokeMock } = await setupAndRun();
@@ -715,9 +878,11 @@ describe("extract-window", () => {
     (
       document.getElementById("open-destination-btn") as HTMLButtonElement
     ).click();
-    await flushAsync();
-    vi.advanceTimersByTime(1201);
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(
+        invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+      ).toBe(true);
+    });
 
     expect(invokeMock).toHaveBeenCalledWith("register_extract_open_path", {
       path: "/tmp/archive",
@@ -725,9 +890,88 @@ describe("extract-window", () => {
     expect(invokeMock).toHaveBeenCalledWith("open_path", {
       path: "/tmp/archive",
     });
+  });
+
+  it("V-open-inactive-no-close: opening the destination after auto-close was cancelled keeps the window", async () => {
+    vi.useFakeTimers();
+
+    const { invokeMock } = await setupAndRun();
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    (
+      document.getElementById("open-destination-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("open_path", {
+        path: "/tmp/archive",
+      });
+    });
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+
     expect(
       invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
     ).toBe(false);
+  });
+
+  it("V-open-inactive-no-close: auto-close off never closes after opening the destination", async () => {
+    vi.useFakeTimers();
+
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "load_settings") {
+        return JSON.stringify({ extractAutoCloseSeconds: -1 });
+      }
+      return undefined;
+    });
+
+    (
+      document.getElementById("open-destination-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("open_path", {
+        path: "/tmp/archive",
+      });
+    });
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+
+    expect(
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+    ).toBe(false);
+  });
+
+  it("V-open-fails-stays: a failed open during auto-close keeps the window with the error", async () => {
+    vi.useFakeTimers();
+
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "open_path") throw new Error("permission denied");
+      return undefined;
+    });
+
+    (
+      document.getElementById("open-destination-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(
+        (document.getElementById("extract-status") as HTMLElement).textContent,
+      ).toBe("Extracted, but the destination could not be opened.");
+    });
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+
+    expect(
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+    ).toBe(false);
+    expect(
+      (document.getElementById("extract-error") as HTMLElement).hidden,
+    ).toBe(false);
+    expect(
+      (document.querySelector(".extract-error-title") as HTMLElement)
+        .textContent,
+    ).toBe("Could not open destination");
+    expect(
+      (document.getElementById("error-detail") as HTMLElement).textContent,
+    ).toContain("permission denied");
   });
 
   it("cancels a running extraction via cancel_7z", async () => {
@@ -906,7 +1150,7 @@ describe("extract-window", () => {
     );
     expect(
       (document.getElementById("extract-status") as HTMLElement).textContent,
-    ).toBe("Done (open destination failed)");
+    ).toBe("Extracted, but the destination could not be opened.");
     expect(
       (document.querySelector(".extract-error-title") as HTMLElement)
         .textContent,
@@ -914,6 +1158,23 @@ describe("extract-window", () => {
     expect(
       (document.getElementById("error-detail") as HTMLElement).textContent,
     ).toContain("permission denied");
+  });
+});
+
+describe("auto-close controller", () => {
+  it("V-auto-close-is-active: reports armed only between begin and cancel", async () => {
+    mountExtractDom();
+    const { createAutoCloseController } =
+      await import("../extract-window/auto-close");
+    const closeBtn = document.getElementById("close-btn") as HTMLButtonElement;
+    const controller = createAutoCloseController(closeBtn, 5);
+
+    expect(controller.isActive()).toBe(false);
+    controller.beginAutoClose();
+    expect(controller.isActive()).toBe(true);
+    controller.cancelAutoClose(true);
+    expect(controller.isActive()).toBe(false);
+    expect(closeBtn.textContent).toBe("Close");
   });
 });
 
@@ -956,7 +1217,7 @@ describe("sanitizeStatusFileName", () => {
       expect.stringContaining("Could not drain quick-extract launch queue"),
     );
     expect(document.getElementById("extract-status")?.textContent).toBe(
-      "Closing in 2 s",
+      "Closing in 2s",
     );
     warning.mockRestore();
   });
@@ -989,5 +1250,197 @@ describe("formatEta", () => {
     const { formatEta } = await import("../extract-window");
     // 10% in 18s → total 180s, remaining 162s → 2m 42s
     expect(formatEta(18_000, 10)).toBe("~2m 42s left");
+  });
+});
+
+describe("quick extract notification", () => {
+  async function notificationApi() {
+    return import("@tauri-apps/plugin-notification");
+  }
+
+  function settingsWith(extra: Record<string, unknown>) {
+    return async (cmd: string) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "load_settings") {
+        return JSON.stringify({ extractAutoCloseSeconds: -1, ...extra });
+      }
+      return undefined;
+    };
+  }
+
+  beforeEach(async () => {
+    const api = await notificationApi();
+    vi.mocked(api.isPermissionGranted).mockReset();
+    vi.mocked(api.isPermissionGranted).mockResolvedValue(true);
+    vi.mocked(api.requestPermission).mockReset();
+    vi.mocked(api.requestPermission).mockResolvedValue("denied");
+    vi.mocked(api.sendNotification).mockReset();
+  });
+
+  it("sends one notification with the folder name after a success", async () => {
+    await setupAndRun(settingsWith({ extractNotify: true }));
+
+    const api = await notificationApi();
+    expect(api.sendNotification).toHaveBeenCalledTimes(1);
+    expect(api.sendNotification).toHaveBeenCalledWith({
+      title: "Extraction complete",
+      body: "Extracted to archive",
+    });
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Done");
+  });
+
+  it("uses the warnings text when the run reported a warning", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "run_7z") {
+        return { stdout: "", stderr: "", code: 0, warning_code: 1 };
+      }
+      return settingsWith({ extractNotify: true })(cmd);
+    });
+
+    const api = await notificationApi();
+    expect(api.sendNotification).toHaveBeenCalledWith({
+      title: "Extraction complete",
+      body: "Finished with warnings. Check the extracted files.",
+    });
+  });
+
+  it("uses the warnings text when a link was skipped", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "run_7z") {
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          notices: [{ kind: "unsafe-links-skipped", count: 1, names: ["x"] }],
+        };
+      }
+      return settingsWith({ extractNotify: true })(cmd);
+    });
+
+    const api = await notificationApi();
+    expect(api.sendNotification).toHaveBeenCalledWith({
+      title: "Extraction complete",
+      body: "Finished with warnings. Check the extracted files.",
+    });
+  });
+
+  it("sends nothing when the run fails", async () => {
+    await setupAndRun(async (cmd) => {
+      if (cmd === "run_7z") {
+        return { stdout: "", stderr: "fatal extraction error", code: 2 };
+      }
+      return settingsWith({ extractNotify: true })(cmd);
+    });
+
+    const api = await notificationApi();
+    expect(api.sendNotification).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when the user cancels before extracting", async () => {
+    await setupAndRun(
+      async (cmd) => {
+        if (cmd === "inspect_extract_destination") return "directory";
+        return settingsWith({ extractNotify: true })(cmd);
+      },
+      {
+        injected: {
+          archive: "/Downloads/packed.7z",
+          destination: "/Downloads/packed",
+        },
+        waitForSettle: false,
+      },
+    );
+    await vi.waitFor(() => {
+      expect(document.getElementById("input-modal-overlay")?.hidden).toBe(
+        false,
+      );
+    });
+    (
+      document.getElementById("input-modal-cancel") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("extract-status")?.textContent).toBe(
+        "Cancelled",
+      );
+    });
+
+    const api = await notificationApi();
+    expect(api.sendNotification).not.toHaveBeenCalled();
+  });
+
+  it("does nothing and does not check permission when the setting is off", async () => {
+    await setupAndRun(settingsWith({}));
+
+    const api = await notificationApi();
+    expect(api.isPermissionGranted).not.toHaveBeenCalled();
+    expect(api.sendNotification).not.toHaveBeenCalled();
+  });
+
+  it("never asks for permission from the extract window", async () => {
+    const api = await notificationApi();
+    vi.mocked(api.isPermissionGranted).mockResolvedValue(false);
+
+    await setupAndRun(settingsWith({ extractNotify: true }));
+
+    expect(api.requestPermission).not.toHaveBeenCalled();
+    expect(api.sendNotification).not.toHaveBeenCalled();
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Done");
+  });
+
+  it("keeps the result when the permission check rejects", async () => {
+    const api = await notificationApi();
+    vi.mocked(api.isPermissionGranted).mockRejectedValue(
+      new Error("no plugin"),
+    );
+
+    await setupAndRun(settingsWith({ extractNotify: true }));
+
+    expect(api.sendNotification).not.toHaveBeenCalled();
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Done");
+  });
+
+  it("keeps the result and the close when sending the notification rejects", async () => {
+    const api = await notificationApi();
+    vi.mocked(api.sendNotification).mockImplementation(() => {
+      throw new Error("notification server missing");
+    });
+
+    const { invokeMock } = await setupAndRun(
+      settingsWith({ extractNotify: true, extractAutoCloseSeconds: 0 }),
+    );
+
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Done");
+    await vi.waitFor(() => {
+      expect(
+        invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+      ).toBe(true);
+    });
+  });
+
+  it("a permission check that never settles cannot hold the close past one second", async () => {
+    vi.useFakeTimers();
+    const api = await notificationApi();
+    vi.mocked(api.isPermissionGranted).mockReturnValue(new Promise(() => {}));
+
+    const { invokeMock } = await setupAndRun(
+      settingsWith({ extractNotify: true, extractAutoCloseSeconds: 0 }),
+      { waitForSettle: false },
+    );
+    const closed = () =>
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window");
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(closed()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(closed()).toBe(true);
+    expect(api.sendNotification).not.toHaveBeenCalled();
   });
 });

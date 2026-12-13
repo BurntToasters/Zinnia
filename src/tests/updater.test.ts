@@ -90,6 +90,7 @@ function flushAsync(): Promise<void> {
 
 beforeEach(() => {
   discardPendingUpdate();
+  window.localStorage.removeItem("zinnia.lastAnnouncedUpdate");
   mockState.currentSettings.updateChannel = "stable";
 
   askMock.mockReset();
@@ -645,7 +646,7 @@ describe("autoCheckUpdates", () => {
     expect(update.install).not.toHaveBeenCalled();
     expect(askMock).not.toHaveBeenCalled();
     expect(sendNotificationMock).toHaveBeenCalledWith({
-      title: "Zinnia Update Available",
+      title: "Zinnia update available",
       body: "Version 0.5.0 is available. Use the update button in Zinnia to install.",
     });
     expect(requestPermissionMock).not.toHaveBeenCalled();
@@ -1001,5 +1002,76 @@ describe("parked background update", () => {
     indicatorButton().click();
     await vi.waitFor(() => expect(second.download).toHaveBeenCalledOnce());
     discardPendingUpdate();
+  });
+});
+
+describe("background update announcement", () => {
+  it("announces a version once across launches and keeps the in-app indicator", async () => {
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.0")));
+    isPermissionGrantedMock.mockResolvedValue(true);
+
+    await autoCheckUpdates();
+    discardPendingUpdate();
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.0")));
+    await autoCheckUpdates();
+
+    expect(sendNotificationMock).toHaveBeenCalledOnce();
+    expect(indicatorButton().hidden).toBe(false);
+    expect(indicatorButton().textContent).toBe(
+      "Update 0.5.0 available. Click to install",
+    );
+    discardPendingUpdate();
+  });
+
+  it("announces a newer version after an older one was announced", async () => {
+    isPermissionGrantedMock.mockResolvedValue(true);
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.0")));
+    await autoCheckUpdates();
+    discardPendingUpdate();
+
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.1")));
+    await autoCheckUpdates();
+
+    expect(sendNotificationMock).toHaveBeenCalledTimes(2);
+    expect(sendNotificationMock).toHaveBeenLastCalledWith({
+      title: "Zinnia update available",
+      body: "Version 0.5.1 is available. Use the update button in Zinnia to install.",
+    });
+    discardPendingUpdate();
+  });
+
+  it("still announces and keeps the indicator when localStorage throws", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage denied");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.2")));
+    isPermissionGrantedMock.mockResolvedValue(true);
+
+    await autoCheckUpdates();
+
+    expect(sendNotificationMock).toHaveBeenCalledOnce();
+    expect(indicatorButton().hidden).toBe(false);
+    discardPendingUpdate();
+  });
+
+  it("does not remember a version that was not announced, so a later grant announces it once", async () => {
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.3")));
+    isPermissionGrantedMock.mockResolvedValue(false);
+    await autoCheckUpdates();
+    discardPendingUpdate();
+    expect(sendNotificationMock).not.toHaveBeenCalled();
+
+    isPermissionGrantedMock.mockResolvedValue(true);
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.3")));
+    await autoCheckUpdates();
+    discardPendingUpdate();
+    checkMock.mockResolvedValue(asCheckResult(fakeUpdate("0.5.3")));
+    await autoCheckUpdates();
+    discardPendingUpdate();
+
+    expect(sendNotificationMock).toHaveBeenCalledOnce();
   });
 });

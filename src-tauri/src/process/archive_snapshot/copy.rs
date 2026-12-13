@@ -260,6 +260,37 @@ impl SnapshotCopyProgress {
     }
 }
 
+/// Why a snapshot copy stopped. Only `NoRoom` lets the caller try the app
+/// cache; `Other` is final.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SnapshotCopyError {
+    /// The volume cannot hold the copy. `free` is what the volume reported and
+    /// `needed` is the copy plus the extract reserve.
+    NoRoom {
+        free: u64,
+        needed: u64,
+    },
+    Other(String),
+}
+
+impl From<String> for SnapshotCopyError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+fn cancelled_error() -> std::io::Error {
+    std::io::Error::other(super::SNAPSHOT_CANCELLED)
+}
+
+/// Out-of-space write errors take the no-room path. Other write errors are final.
+fn is_out_of_space(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Chunked byte copy that keeps Cancel responsive. `on_bytes` receives the
 /// cumulative bytes copied so far from this file.
 fn copy_snapshot_bytes_with_progress(
@@ -267,56 +298,104 @@ fn copy_snapshot_bytes_with_progress(
     destination: &mut std::fs::File,
     should_cancel: &dyn Fn() -> bool,
     on_bytes: &mut dyn FnMut(u64),
-) -> Result<(), String> {
+) -> Result<(), std::io::Error> {
     use std::io::{Read as _, Write as _};
 
-    let cancelled = || "Archive operation was cancelled during input snapshot.".to_string();
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut copied = 0u64;
     loop {
         if should_cancel() {
-            return Err(cancelled());
+            return Err(cancelled_error());
         }
-        let read = source
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
+        let read = source.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        destination
-            .write_all(&buffer[..read])
-            .map_err(|error| error.to_string())?;
+        destination.write_all(&buffer[..read])?;
         copied += read as u64;
         on_bytes(copied);
     }
     if should_cancel() {
-        return Err(cancelled());
+        return Err(cancelled_error());
     }
     Ok(())
 }
 
+/// Maps a failed write to the outcome the caller acts on. Out of space reads
+/// the free figure now, after the failure, for the message.
+fn copy_failure(
+    error: std::io::Error,
+    required: u64,
+    destination: &std::path::Path,
+) -> SnapshotCopyError {
+    if !is_out_of_space(&error) {
+        return SnapshotCopyError::Other(error.to_string());
+    }
+    let free = super::snapshot_free_space(destination).unwrap_or(0);
+    SnapshotCopyError::NoRoom {
+        free,
+        needed: required.saturating_add(crate::process::extract_disk_reserve_bytes(free)),
+    }
+}
+
+/// Removes the partial snapshot after a failed copy and keeps the first error.
+/// A cleanup failure is appended and stays final, so no retry runs over it.
+fn remove_partial_snapshot(
+    destination: &std::path::Path,
+    error: SnapshotCopyError,
+) -> SnapshotCopyError {
+    match crate::fs_secure::remove_file_for_cleanup(destination) {
+        Ok(()) => error,
+        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
+        Err(cleanup_error) => {
+            let message = match error {
+                SnapshotCopyError::Other(message) => message,
+                SnapshotCopyError::NoRoom { .. } => {
+                    "Not enough free space to prepare this archive".to_string()
+                }
+            };
+            SnapshotCopyError::Other(format!(
+                "{message}; partial snapshot cleanup also failed: {cleanup_error}"
+            ))
+        }
+    }
+}
+
+/// `required` is the bytes this copy and every later volume of the family
+/// still need. The space check uses it, so a family is refused before its
+/// first volume is copied.
 pub(super) fn copy_archive_snapshot_file<C>(
     source: &mut std::fs::File,
     source_path: &std::path::Path,
     destination: &std::path::Path,
+    required: u64,
     should_cancel: &C,
     on_bytes: &mut dyn FnMut(u64),
-) -> Result<SnapshotStrategy, String>
+) -> Result<SnapshotStrategy, SnapshotCopyError>
 where
     C: Fn() -> bool,
 {
     if should_cancel() {
-        return Err("Archive operation was cancelled during input snapshot.".to_string());
+        return Err(SnapshotCopyError::Other(
+            super::SNAPSHOT_CANCELLED.to_string(),
+        ));
     }
     #[cfg(windows)]
     {
-        if try_copy_file2_snapshot(source_path, destination, should_cancel)? {
+        if super::fast_snapshot_paths_enabled()
+            && try_copy_file2_snapshot(source_path, destination, should_cancel)?
+        {
             return Ok(SnapshotStrategy::CopyFile2);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        match try_clone_snapshot_file(source, destination) {
+        let cloned = if super::fast_snapshot_paths_enabled() {
+            try_clone_snapshot_file(source, destination)
+        } else {
+            Ok(false)
+        };
+        match cloned {
             Ok(true) => {
                 // `clonefile`/`fclonefileat` preserves the *source* archive's
                 // mode bits, which can be more permissive than the private
@@ -337,42 +416,40 @@ where
                     Ok(())
                 })();
                 if let Err(error) = finalize {
-                    let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(match cleanup {
-                        Ok(()) => error,
-                        Err(cleanup_error)
-                            if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            error
-                        }
-                        Err(cleanup_error) => {
-                            format!(
-                                "{error}; partial snapshot cleanup also failed: {cleanup_error}"
-                            )
-                        }
-                    });
+                    return Err(remove_partial_snapshot(
+                        destination,
+                        SnapshotCopyError::Other(error),
+                    ));
                 }
                 return Ok(SnapshotStrategy::CowClone);
             }
             Ok(false) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(SnapshotCopyError::Other(error)),
         }
-        ensure_snapshot_byte_copy_space(source, destination)?;
+        ensure_snapshot_byte_copy_space(required, destination)?;
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    ensure_snapshot_byte_copy_space(source, destination)?;
+    ensure_snapshot_byte_copy_space(required, destination)?;
 
-    copy_archive_snapshot_bytes(source, source_path, destination, should_cancel, on_bytes)
+    copy_archive_snapshot_bytes(
+        source,
+        source_path,
+        destination,
+        required,
+        should_cancel,
+        on_bytes,
+    )
 }
 
 fn copy_archive_snapshot_bytes<C>(
     source: &mut std::fs::File,
     source_path: &std::path::Path,
     destination: &std::path::Path,
+    required: u64,
     should_cancel: &C,
     on_bytes: &mut dyn FnMut(u64),
-) -> Result<SnapshotStrategy, String>
+) -> Result<SnapshotStrategy, SnapshotCopyError>
 where
     C: Fn() -> bool,
 {
@@ -396,51 +473,39 @@ where
 
     let mut destination_file = options
         .open(destination)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SnapshotCopyError::Other(error.to_string()))?;
 
     #[cfg(target_os = "linux")]
     {
-        match try_clone_snapshot_file(source, &destination_file) {
+        let cloned = if super::fast_snapshot_paths_enabled() {
+            try_clone_snapshot_file(source, &destination_file)
+        } else {
+            Ok(false)
+        };
+        match cloned {
             Ok(true) => {
                 let result = crate::process::commit::sync_file_best_effort(&destination_file);
                 drop(destination_file);
                 if let Err(error) = result {
-                    let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(match cleanup {
-                        Ok(()) => error,
-                        Err(cleanup_error)
-                            if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            error
-                        }
-                        Err(cleanup_error) => {
-                            format!(
-                                "{error}; partial snapshot cleanup also failed: {cleanup_error}"
-                            )
-                        }
-                    });
+                    return Err(remove_partial_snapshot(
+                        destination,
+                        SnapshotCopyError::Other(error),
+                    ));
                 }
                 return Ok(SnapshotStrategy::CowClone);
             }
             Ok(false) => {
-                if let Err(error) = ensure_snapshot_byte_copy_space(source, destination) {
+                if let Err(error) = ensure_snapshot_byte_copy_space(required, destination) {
                     drop(destination_file);
-                    let _ = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(error);
+                    return Err(remove_partial_snapshot(destination, error));
                 }
             }
             Err(error) => {
                 drop(destination_file);
-                let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                return Err(match cleanup {
-                    Ok(()) => error,
-                    Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-                        error
-                    }
-                    Err(cleanup_error) => {
-                        format!("{error}; partial snapshot cleanup also failed: {cleanup_error}")
-                    }
-                });
+                return Err(remove_partial_snapshot(
+                    destination,
+                    SnapshotCopyError::Other(error),
+                ));
             }
         }
     }
@@ -449,30 +514,23 @@ where
     // filesystems where CoW cloning is unavailable.
     let result =
         copy_snapshot_bytes_with_progress(source, &mut destination_file, should_cancel, on_bytes)
-            .and_then(|()| crate::process::commit::sync_file_best_effort(&destination_file));
+            .map_err(|error| copy_failure(error, required, destination))
+            .and_then(|()| {
+                crate::process::commit::sync_file_best_effort(&destination_file)
+                    .map_err(SnapshotCopyError::Other)
+            });
     drop(destination_file);
 
     if let Err(error) = result {
-        let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-        return Err(match cleanup {
-            Ok(()) => error,
-            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
-            Err(cleanup_error) => {
-                format!("{error}; partial snapshot cleanup also failed: {cleanup_error}")
-            }
-        });
+        return Err(remove_partial_snapshot(destination, error));
     }
     #[cfg(windows)]
     {
         if let Err(error) = copy_windows_zone_identifier(source_path, destination) {
-            let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
-                Err(cleanup_error) => {
-                    format!("{error}; partial snapshot cleanup also failed: {cleanup_error}")
-                }
-            });
+            return Err(remove_partial_snapshot(
+                destination,
+                SnapshotCopyError::Other(error),
+            ));
         }
     }
     #[cfg(not(windows))]
@@ -481,19 +539,20 @@ where
 }
 
 fn ensure_snapshot_byte_copy_space(
-    source: &std::fs::File,
+    required: u64,
     destination: &std::path::Path,
-) -> Result<(), String> {
-    const MIN_SNAPSHOT_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
-    let required = source.metadata().map_err(|error| error.to_string())?.len();
-    let free_space = crate::process::available_space_for_path(destination)?;
-    let reserve = (free_space / 10).max(MIN_SNAPSHOT_DISK_RESERVE_BYTES);
+) -> Result<(), SnapshotCopyError> {
+    let free_space = super::snapshot_free_space(destination)?;
+    check_snapshot_copy_space(required, free_space)
+}
+
+fn check_snapshot_copy_space(required: u64, free_space: u64) -> Result<(), SnapshotCopyError> {
+    let reserve = crate::process::extract_disk_reserve_bytes(free_space);
     if required > free_space.saturating_sub(reserve) {
-        return Err(format!(
-            "Not enough free space to copy the archive snapshot ({} MiB required, {} MiB available).",
-            required / (1024 * 1024),
-            free_space / (1024 * 1024)
-        ));
+        return Err(SnapshotCopyError::NoRoom {
+            free: free_space,
+            needed: required.saturating_add(reserve),
+        });
     }
     Ok(())
 }
@@ -595,7 +654,7 @@ mod progress_tests {
 
 #[cfg(all(test, windows))]
 mod zone_cleanup_tests {
-    use super::copy_archive_snapshot_bytes;
+    use super::{copy_archive_snapshot_bytes, SnapshotCopyError};
 
     struct ScratchDir {
         path: std::path::PathBuf,
@@ -643,13 +702,76 @@ mod zone_cleanup_tests {
             &mut source_file,
             &source,
             &destination,
+            b"archive payload".len() as u64,
             &|| false,
             &mut |_: u64| {},
         )
         .expect_err("an invalid Zone.Identifier must fail the snapshot");
 
-        assert_eq!(error, "Archive Mark-of-the-Web has an invalid format.");
+        assert_eq!(
+            error,
+            SnapshotCopyError::Other("Archive Mark-of-the-Web has an invalid format.".to_string())
+        );
         let missing = std::fs::metadata(&destination).expect_err("snapshot must be removed");
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod out_of_space_tests {
+    use super::is_out_of_space;
+
+    #[test]
+    fn storage_full_and_quota_are_out_of_space_and_other_kinds_are_not() {
+        assert!(is_out_of_space(&std::io::Error::from(
+            std::io::ErrorKind::StorageFull
+        )));
+        assert!(is_out_of_space(&std::io::Error::from(
+            std::io::ErrorKind::QuotaExceeded
+        )));
+        assert!(!is_out_of_space(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::{check_snapshot_copy_space, SnapshotCopyError};
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn no_room_carries_the_free_space_and_the_needed_total_with_reserve() {
+        match check_snapshot_copy_space(36 * MIB + 1, 100 * MIB) {
+            Err(SnapshotCopyError::NoRoom { free, needed }) => {
+                assert_eq!(free, 100 * MIB);
+                assert_eq!(needed, 36 * MIB + 1 + 64 * MIB);
+            }
+            other => panic!("expected no room, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_copy_leaves_the_shared_reserve_free_at_each_boundary() {
+        // 100 MiB free: 64 MiB reserve, so 36 MiB may be copied.
+        assert!(check_snapshot_copy_space(36 * MIB, 100 * MIB).is_ok());
+        assert!(check_snapshot_copy_space(36 * MIB + 1, 100 * MIB).is_err());
+        // 640 MiB free: 64 MiB reserve, so 576 MiB may be copied.
+        assert!(check_snapshot_copy_space(576 * MIB, 640 * MIB).is_ok());
+        assert!(check_snapshot_copy_space(576 * MIB + 1, 640 * MIB).is_err());
+        // 5 GiB free: 512 MiB reserve.
+        assert!(check_snapshot_copy_space(5 * GIB - 512 * MIB, 5 * GIB).is_ok());
+        assert!(check_snapshot_copy_space(5 * GIB - 512 * MIB + 1, 5 * GIB).is_err());
+        // 100 GiB free: the reserve is capped at 512 MiB.
+        assert!(check_snapshot_copy_space(100 * GIB - 512 * MIB, 100 * GIB).is_ok());
+        assert!(check_snapshot_copy_space(100 * GIB - 511 * MIB, 100 * GIB).is_err());
+    }
+
+    #[test]
+    fn zero_free_space_refuses_any_bytes_and_accepts_an_empty_copy() {
+        assert!(check_snapshot_copy_space(1, 0).is_err());
+        assert!(check_snapshot_copy_space(0, 0).is_ok());
     }
 }

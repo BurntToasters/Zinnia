@@ -10,9 +10,11 @@ pub(crate) use archive_promote::archive_stage_has_recovery_backups;
 pub(crate) use archive_promote::commit_failure_should_scrub_staging;
 #[cfg(test)]
 pub(crate) use archive_promote::promote_archive_family;
+#[cfg(test)]
+pub(crate) use extract_merge::merge_staged_extract_with_policy;
 pub(crate) use extract_merge::{
-    clear_staged_directory_shell_attributes, commit_cleanup, ensure_extract_stage_has_output,
-    rollback_persisted_move_plan,
+    clear_staged_directory_shell_attributes, commit_cleanup, delete_persisted_replaced_backups,
+    ensure_extract_stage_has_output, rollback_persisted_move_plan,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{
@@ -25,19 +27,28 @@ pub(crate) use publish::copy_file_no_replace;
 #[cfg(test)]
 pub(crate) use publish::publish_file_no_replace;
 pub(crate) use publish::rename_file_no_replace;
+pub(crate) use staged_tree::ensure_merge_targets_writable;
+pub(crate) use staged_tree::flatten_redundant_stage_root;
+#[cfg(test)]
+pub(crate) use staged_tree::flatten_redundant_stage_root_with_hook;
 #[cfg(test)]
 pub(crate) use staged_tree::staged_tree_contains_symlink;
 pub(crate) use staged_tree::validate_staged_tree;
 #[cfg(test)]
+pub(crate) use staged_tree::ExistingSkips;
+#[cfg(test)]
 pub(crate) use staged_tree::MAX_EXTRACTED_BYTES;
+pub(crate) use staged_tree::{refuse_members_below_removed_links, scrub_skipped_links};
 
 pub(crate) use crate::fs_secure::sync_file_best_effort;
 
 use super::journal::{
-    file_identities_match, file_identity, unregister_plan_stages_strict, FileIdentity,
+    file_identities_match, file_identity, path_entry_identity, unregister_plan_stages_strict,
+    FileIdentity,
 };
 use super::staging::{assert_real_directory, path_entry_exists};
 use super::{ArchiveDestinationSnapshot, CleanupPlan};
+use crate::archive_detect::COMPOUND_TAR_SUFFIXES;
 
 /// FAT/exFAT store xattrs in `._<name>` AppleDouble sidecars that the OS
 /// regenerates. This is safe to treat as metadata because extraction passes
@@ -399,23 +410,382 @@ pub(crate) fn rollback_cleanup(plan: &CleanupPlan) -> Result<(), String> {
     }
 }
 
+/// Which keep-both name form the host uses. Finder and Explorer differ, so the
+/// form follows the platform the code is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameStyle {
+    /// `report 2.txt`, as Finder and Linux file managers name a copy.
+    Suffix,
+    /// `report (2).txt`, as Explorer names a copy.
+    Parenthesized,
+}
+
+impl NameStyle {
+    pub(crate) fn host() -> Self {
+        if cfg!(windows) {
+            Self::Parenthesized
+        } else {
+            Self::Suffix
+        }
+    }
+}
+
+/// What to do when an extracted item has the name of an existing item.
+/// `KeepBoth` renames the incoming item. `Skip` leaves the existing item and
+/// drops the incoming one. A third value belongs to the Replace piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExistingPolicy {
+    KeepBoth,
+    Skip,
+    /// Like-for-like files and links are moved aside and replaced. Everything
+    /// else is Keep both.
+    Replace,
+}
+
+impl ExistingPolicy {
+    /// The Power choice reaches the backend as `-aos` (Skip) or `-aoa`
+    /// (Replace). Only switches before `--` count, so a member that is literally
+    /// named like a switch is not one.
+    pub(crate) fn from_args(args: &[String]) -> Self {
+        let switches = switches_of(args);
+        if switches.iter().any(|arg| arg.eq_ignore_ascii_case("-aoa")) {
+            Self::Replace
+        } else if switches.iter().any(|arg| arg.eq_ignore_ascii_case("-aos")) {
+            Self::Skip
+        } else {
+            Self::KeepBoth
+        }
+    }
+
+    /// Replace journals are format 2, so an older build keeps them.
+    pub(crate) fn replaces_files(self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
+/// The identities of the archive being extracted and its volumes, as they are
+/// on disk now. Replace never touches an object with one of these identities.
+pub(crate) fn protected_archive_identities(
+    archive: Option<&std::path::Path>,
+) -> Result<Vec<FileIdentity>, String> {
+    let Some(archive) = archive else {
+        return Ok(Vec::new());
+    };
+    let mut identities = Vec::new();
+    // The input family, not the output family: a split input has its own volume
+    // names (`.7z.001`, `.part1.rar`, `.r00`, `.z01`).
+    for member in crate::process::archive_snapshot::archive_input_family(archive)? {
+        match std::fs::symlink_metadata(&member) {
+            Ok(_) => identities.push(path_entry_identity(&member)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not read the archive volume {} to protect it: {error}",
+                    member.display()
+                ))
+            }
+        }
+    }
+    Ok(identities)
+}
+
+/// 7-Zip only ever sees `-aou`. The merge applies the policy after 7-Zip has
+/// run, so two members with one name in one archive still both reach the
+/// stage and nothing is lost silently.
+pub(crate) fn rewrite_overwrite_for_seven_zip(args: &mut [String]) {
+    let switches = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    for arg in &mut args[..switches] {
+        if arg.eq_ignore_ascii_case("-aos") || arg.eq_ignore_ascii_case("-aoa") {
+            *arg = "-aou".to_string();
+        }
+    }
+}
+
+fn switches_of(args: &[String]) -> &[String] {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    &args[..end]
+}
+
+/// The longest name a volume accepts: 255 bytes on Unix, 255 UTF-16 units on Windows.
+const NAME_LIMIT: usize = 255;
+/// Candidates tried after the first before a name is reported as unavailable.
+const KEEP_BOTH_ATTEMPTS: u32 = 9_999;
+
+#[cfg(unix)]
+type NameUnit = u8;
+#[cfg(windows)]
+type NameUnit = u16;
+
+/// Names compare case-insensitively on the two platforms whose default volumes
+/// fold case. Linux keeps `a.txt` and `A.txt` apart.
+fn folds_names() -> bool {
+    cfg!(any(target_os = "macos", windows))
+}
+
+fn name_units(name: &std::ffi::OsStr) -> Vec<NameUnit> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        name.encode_wide().collect()
+    }
+}
+
+fn units_to_name(units: &[NameUnit]) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec(units.to_vec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        std::ffi::OsString::from_wide(units)
+    }
+}
+
+fn ascii_units(text: &str) -> Vec<NameUnit> {
+    text.bytes().map(|byte| byte as NameUnit).collect()
+}
+
+/// A cut may start at any unit that is not in the middle of a character.
+/// Non-UTF-8 Unix names are cut the same way, and their bytes are kept.
+fn may_start_at(unit: NameUnit) -> bool {
+    #[cfg(unix)]
+    {
+        unit & 0xC0 != 0x80
+    }
+    #[cfg(windows)]
+    {
+        !(0xDC00..=0xDFFF).contains(&unit)
+    }
+}
+
+/// The largest cut at or below `limit` that keeps a character whole. A name
+/// with no such cut is cut at `limit`.
+fn cut_point(units: &[NameUnit], limit: usize) -> usize {
+    let limit = limit.min(units.len());
+    (1..=limit)
+        .rev()
+        .find(|&index| index == units.len() || may_start_at(units[index]))
+        .unwrap_or(limit)
+}
+
+fn ends_with_ignore_ascii_case(units: &[NameUnit], suffix: &str) -> bool {
+    let suffix = ascii_units(suffix);
+    if units.len() <= suffix.len() {
+        return false;
+    }
+    let tail = &units[units.len() - suffix.len()..];
+    let upper_a = b'A' as NameUnit;
+    let upper_z = b'Z' as NameUnit;
+    let fold = |unit: NameUnit| {
+        if (upper_a..=upper_z).contains(&unit) {
+            unit + (b'a' as NameUnit - upper_a)
+        } else {
+            unit
+        }
+    };
+    tail.iter()
+        .zip(&suffix)
+        .all(|(left, right)| fold(*left) == fold(*right))
+}
+
+fn digit_value(unit: NameUnit) -> Option<u32> {
+    let zero = b'0' as NameUnit;
+    let nine = b'9' as NameUnit;
+    (zero..=nine)
+        .contains(&unit)
+        .then(|| u32::from(unit - zero))
+}
+
+/// Splits a file name into its base and its extension, the dot included.
+/// Compound archive suffixes stay together, a leading dot is part of the base,
+/// and a trailing dot is not an extension.
+fn split_extension(units: Vec<NameUnit>) -> (Vec<NameUnit>, Vec<NameUnit>) {
+    for suffix in COMPOUND_TAR_SUFFIXES {
+        if ends_with_ignore_ascii_case(&units, suffix) {
+            let cut = units.len() - ascii_units(suffix).len();
+            let (base, extension) = units.split_at(cut);
+            return (base.to_vec(), extension.to_vec());
+        }
+    }
+    let dot = b'.' as NameUnit;
+    let space = b' ' as NameUnit;
+    match units.iter().rposition(|unit| *unit == dot) {
+        // Text with a space after the last dot is prose, as in "Mr. Smith".
+        Some(index) if index > 0 && index + 1 < units.len() && !units[index..].contains(&space) => {
+            let (base, extension) = units.split_at(index);
+            (base.to_vec(), extension.to_vec())
+        }
+        _ => (units, Vec::new()),
+    }
+}
+
+/// A counter the name already ends with: ` 2` to ` 99` in the style's form,
+/// with no leading zero. Returns the length of the base before the counter
+/// and the number. Anything else, such as ` 2024` or ` 02`, is part of the name.
+fn trailing_counter(base: &[NameUnit], style: NameStyle) -> Option<(usize, u32)> {
+    let space = b' ' as NameUnit;
+    let (digits_end, separator) = match style {
+        NameStyle::Suffix => (base.len(), space),
+        NameStyle::Parenthesized => {
+            if base.last() != Some(&(b')' as NameUnit)) {
+                return None;
+            }
+            (base.len() - 1, space)
+        }
+    };
+    let open = match style {
+        NameStyle::Suffix => None,
+        NameStyle::Parenthesized => Some(b'(' as NameUnit),
+    };
+    let digits_start = match open {
+        Some(open) => base[..digits_end].iter().rposition(|unit| *unit == open)? + 1,
+        None => {
+            base[..digits_end]
+                .iter()
+                .rposition(|unit| *unit == separator)?
+                + 1
+        }
+    };
+    let digits = &base[digits_start..digits_end];
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    let mut number = 0u32;
+    for unit in digits {
+        number = number * 10 + digit_value(*unit)?;
+    }
+    if digits[0] == b'0' as NameUnit || !(2..=99).contains(&number) {
+        return None;
+    }
+    let separator_index = match open {
+        Some(_) => digits_start.checked_sub(2)?,
+        None => digits_start.checked_sub(1)?,
+    };
+    if base[separator_index] != separator || separator_index == 0 {
+        return None;
+    }
+    Some((separator_index, number))
+}
+
+struct NameParts {
+    base: Vec<NameUnit>,
+    extension: Vec<NameUnit>,
+    /// The number of the first candidate.
+    first: u32,
+}
+
+impl NameParts {
+    fn new(file_name: &std::ffi::OsStr, is_folder: bool, style: NameStyle) -> Self {
+        let units = name_units(file_name);
+        // A folder has no extension, so `my.folder` becomes `my.folder 2`.
+        let (mut base, extension) = if is_folder {
+            (units, Vec::new())
+        } else {
+            split_extension(units)
+        };
+        let first = match trailing_counter(&base, style) {
+            Some((length, number)) => {
+                base.truncate(length);
+                number + 1
+            }
+            None => 2,
+        };
+        Self {
+            base,
+            extension,
+            first,
+        }
+    }
+
+    fn candidate(&self, number: u32, style: NameStyle) -> std::ffi::OsString {
+        let mut tail = match style {
+            NameStyle::Suffix => ascii_units(" "),
+            NameStyle::Parenthesized => ascii_units(" ("),
+        };
+        tail.extend(ascii_units(&number.to_string()));
+        if style == NameStyle::Parenthesized {
+            tail.extend(ascii_units(")"));
+        }
+        let mut base = self.base.clone();
+        let mut extension = self.extension.clone();
+        // Keep at least one unit of base, then fit the base to what remains.
+        let max_extension = NAME_LIMIT.saturating_sub(tail.len() + 1);
+        if extension.len() > max_extension {
+            extension.truncate(cut_point(&extension, max_extension));
+        }
+        let max_base = NAME_LIMIT.saturating_sub(tail.len() + extension.len());
+        if base.len() > max_base {
+            base.truncate(cut_point(&base, max_base));
+        }
+        let mut name = base;
+        name.extend(tail);
+        name.extend(extension);
+        units_to_name(&name)
+    }
+}
+
+/// The name that keep-both gives an item: `attempt` 0 is the first candidate.
+#[cfg(test)]
+pub(crate) fn keep_both_candidate(
+    file_name: &std::ffi::OsStr,
+    is_folder: bool,
+    style: NameStyle,
+    attempt: u32,
+) -> std::ffi::OsString {
+    let parts = NameParts::new(file_name, is_folder, style);
+    parts.candidate(parts.first.saturating_add(attempt), style)
+}
+
+/// Records a planned target. On case-folding hosts the folded form is recorded
+/// too, so a later target that differs only by case is seen as taken.
+pub(crate) fn reserve_target(
+    reserved: &mut std::collections::HashSet<std::path::PathBuf>,
+    path: &std::path::Path,
+) {
+    reserved.insert(path.to_path_buf());
+    if folds_names() {
+        reserved.insert(staged_tree::fold_path_case(path));
+    }
+}
+
+pub(crate) fn is_reserved(
+    reserved: &std::collections::HashSet<std::path::PathBuf>,
+    path: &std::path::Path,
+) -> bool {
+    reserved.contains(path)
+        || (folds_names() && reserved.contains(&staged_tree::fold_path_case(path)))
+}
+
 pub(crate) fn auto_rename_path(
     path: &std::path::Path,
+    is_folder: bool,
     reserved: &std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, String> {
-    if !reserved.contains(path) && !path_entry_exists(path)? {
+    if !is_reserved(reserved, path) && !path_entry_exists(path)? {
         return Ok(path.to_path_buf());
     }
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or("file");
-    let extension = path.extension().and_then(|v| v.to_str());
-    for index in 1..10_000 {
-        let name = match extension {
-            Some(extension) => format!("{stem}_{index}.{extension}"),
-            None => format!("{stem}_{index}"),
-        };
-        let candidate = parent.join(name);
-        if !reserved.contains(&candidate) && !path_entry_exists(&candidate)? {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("Could not name a copy of {}.", path.display()))?;
+    let style = NameStyle::host();
+    let parts = NameParts::new(file_name, is_folder, style);
+    for attempt in 0..KEEP_BOTH_ATTEMPTS {
+        let candidate = parent.join(parts.candidate(parts.first + attempt, style));
+        if !is_reserved(reserved, &candidate) && !path_entry_exists(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -423,4 +793,65 @@ pub(crate) fn auto_rename_path(
         "Could not find a free conflict-safe name for {}.",
         path.display()
     ))
+}
+
+#[cfg(test)]
+mod protected_identity_tests {
+    use super::protected_archive_identities;
+
+    fn temp_root(prefix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}",
+            crate::process::staging::random_token().expect("random test token")
+        ))
+    }
+
+    #[test]
+    fn protected_identities_cover_a_7z_001_volume_set() {
+        let root = temp_root("zinnia-protect-7z");
+        std::fs::create_dir_all(&root).expect("root");
+        for number in 1..=3 {
+            std::fs::write(root.join(format!("a.7z.00{number}")), b"volume").expect("volume");
+        }
+        let identities = protected_archive_identities(Some(&root.join("a.7z.001")))
+            .expect("identities for the volume set");
+        assert_eq!(identities.len(), 3, "every numbered volume is protected");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protected_identities_cover_a_part1_rar_volume_set() {
+        let root = temp_root("zinnia-protect-rar");
+        std::fs::create_dir_all(&root).expect("root");
+        for part in 1..=2 {
+            std::fs::write(root.join(format!("a.part{part}.rar")), b"volume").expect("part");
+        }
+        let identities = protected_archive_identities(Some(&root.join("a.part1.rar")))
+            .expect("identities for the part set");
+        assert_eq!(identities.len(), 2, "every part is protected");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A volume whose identity cannot be read is an error, not a skipped volume.
+    #[cfg(unix)]
+    #[test]
+    fn protected_identity_read_failure_is_an_error() {
+        // Root ignores directory permissions, so this check needs a normal user.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp_root("zinnia-protect-unreadable");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("a.7z.001"), b"volume").expect("volume");
+        std::fs::write(root.join("a.7z.002"), b"volume").expect("volume");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
+            .expect("lock folder");
+        let result = protected_archive_identities(Some(&root.join("a.7z.001")));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("unlock folder");
+        assert!(result.is_err(), "an unreadable volume is an error");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

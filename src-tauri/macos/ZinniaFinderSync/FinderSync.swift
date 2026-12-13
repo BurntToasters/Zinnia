@@ -32,7 +32,7 @@ final class FinderSync: FIFinderSync {
   }()
 
   private let archiveExtensions: Set<String> = [
-    "7z", "zip", "tar", "gz", "bz2", "xz", "rar", "001",
+    "7z", "zip", "tar", "gz", "bz2", "xz", "zst", "rar", "001",
   ]
   private let maximumPathsPerRequest = 1_000
 
@@ -156,8 +156,9 @@ final class FinderSync: FIFinderSync {
     let name = url.lastPathComponent.lowercased()
     // Compound TAR families are first-class archives (backend + Services).
     if name.hasSuffix(".tar.gz") || name.hasSuffix(".tar.bz2") ||
-      name.hasSuffix(".tar.xz") || name.hasSuffix(".tgz") ||
-      name.hasSuffix(".tbz2") || name.hasSuffix(".txz")
+      name.hasSuffix(".tar.xz") || name.hasSuffix(".tar.zst") ||
+      name.hasSuffix(".tgz") || name.hasSuffix(".tbz2") ||
+      name.hasSuffix(".txz") || name.hasSuffix(".tzst")
     {
       return true
     }

@@ -7,6 +7,7 @@ import {
 } from "../state";
 import {
   getMode,
+  getWorkspaceMode,
   hideProgress,
   log,
   setBrowsePasswordFieldVisible,
@@ -122,6 +123,13 @@ export async function testArchive(): Promise<ArchiveTestResult> {
   state.batchCancelled = false;
   // Password fields are cleared only once 7-Zip has been started.
   let sevenZipStarted = false;
+  // Basic Browse keeps the password that unlocked the listing, so Extract all
+  // does not ask again after Test. Snapshot it before any clear and restore it
+  // in `finally` when the same archive is still the primary input.
+  const keptBrowseRecord =
+    getWorkspaceMode() === "basic" && getMode() === "browse"
+      ? currentBrowsedArchivePassword()
+      : null;
   try {
     const archive = state.inputs[0];
     if (!archive) {
@@ -248,6 +256,12 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     return "error";
   } finally {
     if (sevenZipStarted) clearPasswordFields();
+    if (
+      keptBrowseRecord !== null &&
+      state.inputs[0] === keptBrowseRecord.archive
+    ) {
+      restoreBrowsedArchivePassword(keptBrowseRecord);
+    }
     setRunning(false);
   }
 }

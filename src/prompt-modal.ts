@@ -266,6 +266,11 @@ interface ConfirmChoiceOptions {
   message: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  /**
+   * An action that removes files the user had. Cancel gets the focus, and Enter
+   * confirms only when the confirm button itself has the focus.
+   */
+  destructive?: boolean;
 }
 
 /**
@@ -337,7 +342,11 @@ export function confirmChoice(options: ConfirmChoiceOptions): Promise<boolean> {
         if (isImeComposing(e)) return;
         e.preventDefault();
         const target = e.target;
-        finish(target !== cancelBtn && target !== cancelX);
+        finish(
+          options.destructive
+            ? target === confirmBtn
+            : target !== cancelBtn && target !== cancelX,
+        );
       } else if (e.key === "Escape") {
         markKeyHandled(e);
         e.preventDefault();
@@ -356,6 +365,6 @@ export function confirmChoice(options: ConfirmChoiceOptions): Promise<boolean> {
 
     overlay.hidden = false;
     if (modal) trapFocus(modal);
-    confirmBtn.focus();
+    (options.destructive ? cancelBtn : confirmBtn).focus();
   });
 }

@@ -17,7 +17,15 @@ import type {
 } from "./e2e-archive-benchmark";
 
 export type E2eHook = {
-  applyIncomingPaths: (paths: string[], mode: string) => Promise<void>;
+  /**
+   * `options.autoStart` requests the OS-handoff start (see `applyIncomingPaths`).
+   * Without it the hook only fills the inputs, as before.
+   */
+  applyIncomingPaths: (
+    paths: string[],
+    mode: string,
+    options?: { autoStart?: boolean },
+  ) => Promise<void>;
   queueDialogResult: (result: string | string[] | null) => void;
   queueConfirmResult: (result: boolean) => void;
   readConfirmTitles: () => string[];
@@ -49,8 +57,10 @@ export async function installE2eHookIfEnabled(): Promise<void> {
   const { runArchiveBenchmarkOperation } =
     await import("./e2e-archive-benchmark");
   window.__ZINNIA_E2E__ = {
-    applyIncomingPaths: async (paths, mode) => {
-      await applyIncomingPaths(paths, mode, "e2e");
+    applyIncomingPaths: async (paths, mode, options) => {
+      await applyIncomingPaths(paths, mode, "e2e", {
+        autoStart: options?.autoStart === true,
+      });
       await waitUntilIncomingPathIdle();
     },
     queueDialogResult: queueE2eDialogResult,

@@ -252,3 +252,47 @@ describe("confirmChoice", () => {
     if (parent && field) parent.appendChild(field);
   });
 });
+
+describe("confirmChoice destructive", () => {
+  const options = {
+    title: "Replace existing files?",
+    message: "M",
+    confirmLabel: "Replace",
+    cancelLabel: "Cancel",
+    destructive: true,
+  };
+
+  it("focuses Cancel, so Enter from the page cancels", async () => {
+    const p = confirmChoice(options);
+    expect(document.activeElement).toBe(
+      document.getElementById("input-modal-cancel"),
+    );
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(await p).toBe(false);
+  });
+
+  it("Enter confirms only when the confirm button has the focus", async () => {
+    const p = confirmChoice(options);
+    const confirm = document.getElementById(
+      "input-modal-confirm",
+    ) as HTMLButtonElement;
+    confirm.focus();
+    confirm.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(await p).toBe(true);
+  });
+
+  it("keeps the confirm button focused for other dialogs", async () => {
+    const p = confirmChoice({ title: "T", message: "M" });
+    expect(document.activeElement).toBe(
+      document.getElementById("input-modal-confirm"),
+    );
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(await p).toBe(true);
+  });
+});

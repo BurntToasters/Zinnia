@@ -339,7 +339,9 @@ fn main() {
             // (and in emit_open_paths); collect_cli_context must not consume them
             // or warm-start Explorer selections are deleted by the secondary.
             let (initial_paths, initial_mode) = {
-                let resolved = launch::resolve_cli_context_with_handoffs();
+                let resolved = launch::resolve_cli_context_with_handoffs(
+                    settings_store::open_archive_action(app.handle()),
+                );
                 if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
                     *paths = resolved.0.clone();
                 }
@@ -360,17 +362,26 @@ fn main() {
                 // The queued request already created the appropriate Extract or
                 // Compress UI. Do not race it with the empty-launch fallback.
             } else if launch_extract_window {
-                spawn_extract_window(app.handle(), initial_paths.clone())
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                EXTRACT_ONLY_LAUNCH.store(true, Ordering::SeqCst);
-                // Extract-only never mounts main, so get_initial_paths would not
-                // consume these. Clear them now or a later warm main reopen would
-                // re-apply the same archive into the workspace.
-                if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
-                    paths.clear();
-                }
-                if let Ok(mut mode) = app.state::<InitialMode>().0.lock() {
-                    *mode = String::new();
+                match spawn_extract_window(app.handle(), initial_paths.clone()) {
+                    Ok(()) => {
+                        EXTRACT_ONLY_LAUNCH.store(true, Ordering::SeqCst);
+                        // Extract-only never mounts main, so get_initial_paths would not
+                        // consume these. Clear them now or a later warm main reopen would
+                        // re-apply the same archive into the workspace.
+                        if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
+                            paths.clear();
+                        }
+                        if let Ok(mut mode) = app.state::<InitialMode>().0.lock() {
+                            *mode = String::new();
+                        }
+                    }
+                    Err(e) => {
+                        // Keep InitialPaths and InitialMode set: the main workspace
+                        // mounts and picks the archive up from them.
+                        eprintln!("Failed to open extract window at launch: {e}");
+                        show_main_window(app.handle())
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
                 }
             } else if cfg!(target_os = "macos") && initial_paths.is_empty() {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();

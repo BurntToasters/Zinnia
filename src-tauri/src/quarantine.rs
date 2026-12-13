@@ -121,6 +121,22 @@ mod macos {
         }
     }
 
+    /// True for `._NAME` when `NAME` exists beside it. An orphan `._NAME` is
+    /// not skipped, so a name alone cannot hide an entry from the marker.
+    fn is_owned_sidecar(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let Some(owner) = name.as_bytes().strip_prefix(b"._") else {
+            return false;
+        };
+        if owner.is_empty() {
+            return false;
+        }
+        let owner_path = path.with_file_name(std::ffi::OsStr::from_bytes(owner));
+        std::fs::symlink_metadata(owner_path).is_ok()
+    }
+
     pub(crate) fn apply_quarantine_tree(
         root: &std::path::Path,
         value: &[u8],
@@ -137,6 +153,12 @@ mod macos {
                     "Refusing to quarantine an unsupported file type: {}",
                     path.display()
                 ));
+            }
+            // The volume's own copy of an owner's attributes. It moves with the
+            // owner, and exFAT/FAT refuse to tag it, so the owner is the entry
+            // to mark. The root is never skipped.
+            if metadata.is_file() && path.as_path() != root && is_owned_sidecar(&path) {
+                continue;
             }
             if metadata.is_dir() {
                 for entry in std::fs::read_dir(&path)
@@ -387,6 +409,92 @@ mod tests {
         assert!(validated_regular_file(&dir.to_string_lossy(), "source").is_err());
         assert!(validated_regular_file(&link.to_string_lossy(), "source").is_err());
         assert!(validated_regular_file("", "source").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_skips_sidecar_beside_owner_and_marks_owner() {
+        let dir = scratch_dir("sidecar-owner");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::write(tree.join("a.txt"), b"alpha").expect("owner");
+        std::fs::write(tree.join("._a.txt"), b"volume metadata").expect("sidecar");
+        let marker = b"0081;65f0a1b2;Safari;SIDECAR".to_vec();
+
+        apply_quarantine_tree(&tree, &marker).expect("exFAT-style tree marks");
+
+        assert_eq!(
+            read_quarantine(&tree.join("a.txt")).expect("read owner"),
+            Some(marker)
+        );
+        assert_eq!(
+            read_quarantine(&tree.join("._a.txt")).expect("read sidecar"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_still_marks_orphan_dot_underscore() {
+        let dir = scratch_dir("sidecar-orphan");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::write(tree.join("._b"), b"orphan").expect("orphan");
+        let marker = b"0081;65f0a1b2;Safari;ORPHAN".to_vec();
+
+        apply_quarantine_tree(&tree, &marker).expect("orphan is marked");
+
+        assert_eq!(
+            read_quarantine(&tree.join("._b")).expect("read orphan"),
+            Some(marker)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_skips_sidecar_beside_directory_and_marks_directory() {
+        let dir = scratch_dir("sidecar-dir");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("subfolder");
+        std::fs::write(tree.join("sub").join("x.txt"), b"x").expect("child");
+        std::fs::write(tree.join("._sub"), b"volume metadata").expect("sidecar");
+        let marker = b"0081;65f0a1b2;Safari;DIR".to_vec();
+
+        apply_quarantine_tree(&tree, &marker).expect("tree with dir sidecar marks");
+
+        // read_quarantine refuses folders, so ask xattr directly.
+        let shown = std::process::Command::new("xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(tree.join("sub"))
+            .output()
+            .expect("run xattr");
+        assert!(shown.status.success(), "the folder must be marked");
+        assert_eq!(
+            String::from_utf8_lossy(&shown.stdout).trim(),
+            String::from_utf8_lossy(&marker)
+        );
+        assert_eq!(
+            read_quarantine(&tree.join("._sub")).expect("read sidecar"),
+            None
+        );
+        assert_eq!(
+            read_quarantine(&tree.join("sub").join("x.txt")).expect("read child"),
+            Some(marker)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_never_skips_the_root_even_when_named_like_a_sidecar() {
+        let dir = scratch_dir("sidecar-root");
+        std::fs::write(dir.join("x"), b"owner").expect("owner");
+        let root = dir.join("._x");
+        std::fs::write(&root, b"root").expect("root");
+        let marker = b"0081;65f0a1b2;Safari;ROOT".to_vec();
+
+        apply_quarantine_tree(&root, &marker).expect("root marks");
+
+        assert_eq!(read_quarantine(&root).expect("read root"), Some(marker));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
