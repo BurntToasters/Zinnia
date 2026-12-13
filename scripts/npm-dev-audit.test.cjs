@@ -29,31 +29,31 @@ function advisoryUrl(id) {
 }
 
 test("reviewed WDIO advisory chains pass only when every node is dev-only", () => {
-  const deepmergeId = reviewedId("deepmerge-ts");
+  const cssWhatId = reviewedId("css-what");
   const report = {
     vulnerabilities: {
-      "deepmerge-ts": {
-        nodes: ["node_modules/deepmerge-ts"],
+      "css-what": {
+        nodes: ["node_modules/css-what"],
         via: [
           {
-            name: "deepmerge-ts",
-            url: advisoryUrl(deepmergeId),
+            name: "css-what",
+            url: advisoryUrl(cssWhatId),
           },
         ],
       },
-      webdriver: {
-        nodes: ["node_modules/webdriver"],
-        via: ["deepmerge-ts"],
+      "cheerio-select": {
+        nodes: ["node_modules/cheerio-select"],
+        via: ["css-what"],
       },
     },
   };
   const result = evaluateAudit(
     report,
-    lockFor("node_modules/deepmerge-ts", "node_modules/webdriver"),
+    lockFor("node_modules/css-what", "node_modules/cheerio-select"),
     BEFORE_EXPIRY,
   );
   assert.deepEqual(result.errors, []);
-  assert.deepEqual(result.reviewed, [[deepmergeId, "deepmerge-ts"]]);
+  assert.deepEqual(result.reviewed, [[cssWhatId, "css-what"]]);
   assert.deepEqual(result.unreviewed, []);
 });
 
