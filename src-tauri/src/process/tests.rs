@@ -8165,13 +8165,15 @@ fn real_7z_lists_dot_slash_members_as_written() {
         "7z list failed: {}",
         String::from_utf8_lossy(&list.stderr)
     );
-    // 7-Zip keeps the `./` prefix. Windows accepts a plain `.` component and
-    // 7-Zip drops it on extract.
+    // 7-Zip keeps the `./` prefix and lists it with the host separator. Windows
+    // accepts a plain `.` component and 7-Zip drops it on extract.
+    let expected = if cfg!(windows) {
+        r"Path = .\src\a.txt"
+    } else {
+        "Path = ./src/a.txt"
+    };
     let stdout = String::from_utf8_lossy(&list.stdout);
-    assert!(
-        stdout.lines().any(|line| line == "Path = ./src/a.txt"),
-        "{stdout}"
-    );
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
     std::fs::remove_dir_all(&root).expect("remove root");
 }
 
@@ -8710,19 +8712,13 @@ mod snapshot_fallback_tests {
         let archive = scratch.archive();
         let cache = scratch.cache();
         let source = scratch.canonical_source();
-        let changed = Arc::new(AtomicBool::new(false));
-        let mutating = changed.clone();
-        let archive_probe = archive.clone();
+        let refused = Arc::new(AtomicBool::new(false));
+        let refusing = refused.clone();
         let (source_probe, cache_probe) = (source.clone(), cache.clone());
         let _hook = install(
             Box::new(move |path: &Path| {
                 if path.starts_with(&source_probe) {
-                    if !mutating.swap(true, Ordering::SeqCst) {
-                        // Replace the archive with a different length while the
-                        // first attempt is refused.
-                        std::fs::write(&archive_probe, vec![9u8; ARCHIVE_BYTES * 2])
-                            .expect("replace archive");
-                    }
+                    refusing.store(true, Ordering::SeqCst);
                     Ok(0)
                 } else if path.starts_with(&cache_probe) {
                     Ok(GIB)
@@ -8733,9 +8729,23 @@ mod snapshot_fallback_tests {
             false,
         );
 
-        let error =
-            stage_extract_input_with_progress(&archive, Some(&cache), None, || false, |_: u8| {})
-                .expect_err("the archive changed between attempts");
+        // The cancel check between the attempts is the first call after the
+        // refusal. Windows locks the source during an attempt, so the archive
+        // can only change there.
+        let change_once = || {
+            if refused.swap(false, Ordering::SeqCst) {
+                std::fs::write(&archive, vec![9u8; ARCHIVE_BYTES * 2]).expect("replace archive");
+            }
+            false
+        };
+        let error = stage_extract_input_with_progress(
+            &archive,
+            Some(&cache),
+            None,
+            change_once,
+            |_: u8| {},
+        )
+        .expect_err("the archive changed between attempts");
         assert_eq!(
             error,
             "Archive changed before its private snapshot could be created; extraction was cancelled."

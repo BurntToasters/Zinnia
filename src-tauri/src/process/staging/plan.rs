@@ -603,7 +603,8 @@ mod disk_budget_tests {
     }
 }
 
-#[cfg(test)]
+// Windows cannot store `*` in a file or folder name, so this case is Unix only.
+#[cfg(all(test, unix))]
 mod detected_wildcard_tests {
     use super::compound_wildcard_refusal;
 

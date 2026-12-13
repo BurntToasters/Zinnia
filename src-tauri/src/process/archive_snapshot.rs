@@ -948,6 +948,8 @@ mod detected_snapshot_tests {
             .and_then(|name| name.to_str())
             .map(str::to_owned);
         let copied = std::fs::read(&staged.path).expect("snapshot bytes");
+        // Windows keeps the source open while its hard-link snapshot is in use.
+        super::release_snapshot_handles(staged.path.parent().expect("stage"));
         std::fs::remove_dir_all(&dir).expect("cleanup");
 
         assert_eq!(staged_name.as_deref(), Some("really.7z"));
