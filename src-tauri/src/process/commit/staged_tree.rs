@@ -1587,6 +1587,15 @@ mod replace_plan_tests {
         plan
     }
 
+    /// The first Keep both name on this host.
+    fn kept(stem: &str, extension: &str) -> String {
+        if cfg!(windows) {
+            format!("{stem} (2){extension}")
+        } else {
+            format!("{stem} 2{extension}")
+        }
+    }
+
     #[test]
     fn file_over_file_becomes_a_replaced_record_at_its_own_name() {
         let dirs = Dirs::new("zinnia-plan-file");
@@ -1618,7 +1627,7 @@ mod replace_plan_tests {
         put_file(&dirs.dest.join("a.txt").join("inside.txt"), "inside\n");
         let plan = plan_with(&dirs, &[], &[]);
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].target, dirs.dest.join("a 2.txt"));
+        assert_eq!(plan[0].target, dirs.dest.join(kept("a", ".txt")));
         assert!(plan[0].replaced.is_none());
     }
 
@@ -1629,7 +1638,7 @@ mod replace_plan_tests {
         put_file(&dirs.dest.join("d"), "a file\n");
         let plan = plan_with(&dirs, &[], &[]);
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].target, dirs.dest.join("d 2"));
+        assert_eq!(plan[0].target, dirs.dest.join(kept("d", "")));
         assert!(plan[0].replaced.is_none());
     }
 
@@ -1639,7 +1648,7 @@ mod replace_plan_tests {
         put_file(&dirs.stage.join("a.txt"), "new\n");
         put_file(&dirs.dest.join("a.txt"), "old\n");
         let plan = plan_with(&dirs, &[], &[dirs.dest.join("a.txt")]);
-        assert_eq!(plan[0].target, dirs.dest.join("a 2.txt"));
+        assert_eq!(plan[0].target, dirs.dest.join(kept("a", ".txt")));
         assert!(plan[0].replaced.is_none());
     }
 
@@ -1650,7 +1659,7 @@ mod replace_plan_tests {
         put_file(&dirs.dest.join("archive.7z"), "the archive\n");
         let protected = [path_entry_identity(&dirs.dest.join("archive.7z")).expect("id")];
         let plan = plan_with(&dirs, &protected, &[]);
-        assert_eq!(plan[0].target, dirs.dest.join("archive 2.7z"));
+        assert_eq!(plan[0].target, dirs.dest.join(kept("archive", ".7z")));
         assert!(plan[0].replaced.is_none());
         assert_eq!(
             std::fs::read_to_string(dirs.dest.join("archive.7z")).expect("archive"),
@@ -1698,7 +1707,7 @@ mod replace_plan_tests {
         // SAFETY: the path is NUL-terminated and names a path inside the test root.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
         let plan = plan_with(&dirs, &[], &[]);
-        assert_eq!(plan[0].target, dirs.dest.join("a 2.txt"));
+        assert_eq!(plan[0].target, dirs.dest.join(kept("a", ".txt")));
         assert!(plan[0].replaced.is_none());
     }
 

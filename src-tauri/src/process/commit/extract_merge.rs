@@ -2827,6 +2827,22 @@ mod batch_merge_tests {
 
     const OLD_TEXT: &str = "old contents\n";
 
+    /// The first Keep both name of an entry called `folder` on this host.
+    const KEPT_FOLDER: &str = if cfg!(windows) {
+        "folder (2)"
+    } else {
+        "folder 2"
+    };
+
+    /// Puts another file object at `path`. The new object is made while the old
+    /// one still exists, so a filesystem that reuses inodes cannot give it the
+    /// old identity.
+    fn swap_for_foreign_file(root: &std::path::Path, path: &std::path::Path, text: &str) {
+        let foreign = root.join("foreign.tmp");
+        std::fs::write(&foreign, text).expect("foreign file");
+        std::fs::rename(&foreign, path).expect("swap in the foreign file");
+    }
+
     /// `entries` are staged file paths (`sub/x.txt`). `existing` are destination
     /// names that already exist: a plain name holds `OLD_TEXT`, a name with a
     /// trailing slash is a folder with one file inside.
@@ -3073,7 +3089,7 @@ mod batch_merge_tests {
         let outcome = run_replace(&fixture, &mut recorder).expect("mixed replace");
         assert_eq!(outcome.replaced.count, 100, "every third entry is replaced");
         assert_eq!(
-            std::fs::read_to_string(fixture.destination.join("folder 2")).expect("renamed"),
+            std::fs::read_to_string(fixture.destination.join(KEPT_FOLDER)).expect("renamed"),
             "new folder\n"
         );
         assert_eq!(
@@ -3128,10 +3144,10 @@ mod batch_merge_tests {
         let fixture = replace_fixture("zinnia-replace-changed", &entries, &existing);
         let target = fixture.destination.join("a.txt");
         let swapped = target.clone();
+        let root = fixture.root.clone();
         let hook: Hook = Box::new(move |event| {
             if let MergeBatchEvent::Journaled { .. } = event {
-                std::fs::remove_file(&swapped).expect("remove old");
-                std::fs::write(&swapped, "foreign\n").expect("foreign file");
+                swap_for_foreign_file(&root, &swapped, "foreign\n");
             }
             Ok(())
         });
@@ -3276,8 +3292,7 @@ mod batch_merge_tests {
         );
         let plan = read_plan(&fixture.staged);
         let backup = plan[0].replaced.as_ref().expect("replaced").backup.clone();
-        std::fs::remove_file(&backup).expect("remove backup");
-        std::fs::write(&backup, "replaced by another object\n").expect("new object");
+        swap_for_foreign_file(&fixture.root, &backup, "replaced by another object\n");
         let plan_identity = recorder.plan_identity.clone().expect("plan");
         let log_identity = recorder.journaled_log();
         assert!(rollback_persisted_move_plan(
@@ -3570,7 +3585,8 @@ mod batch_merge_tests {
 
     #[test]
     fn replace_failure_in_the_middle_leaves_every_old_byte() {
-        // A folder the process cannot write into makes the second backup fail.
+        // Unix: a folder the process cannot write into makes a backup fail.
+        // Windows: a file another program holds open makes its backup fail.
         #[cfg(unix)]
         {
             // SAFETY: geteuid takes no arguments and cannot fail.
@@ -3590,8 +3606,20 @@ mod batch_merge_tests {
             )
             .expect("read-only subfolder");
         }
+        #[cfg(windows)]
+        let held_open = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(fixture.destination.join("sub").join("y.txt"))
+                .expect("hold y.txt open")
+        };
         let mut recorder = BatchRecorder::new(&fixture, no_hook());
         let outcome = run_replace(&fixture, &mut recorder);
+        #[cfg(windows)]
+        drop(held_open);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -3601,7 +3629,10 @@ mod batch_merge_tests {
             )
             .expect("restore subfolder");
         }
-        assert!(outcome.is_err(), "the read-only subfolder stops the merge");
+        assert!(
+            outcome.is_err(),
+            "a file that cannot be moved aside stops the merge"
+        );
         assert!(recorder.plan_identity.is_some());
         assert_eq!(
             std::fs::read_to_string(fixture.destination.join("sub").join("x.txt"))
@@ -3627,7 +3658,7 @@ mod batch_merge_tests {
         let mut recorder = BatchRecorder::new(&fixture, no_hook());
         run_replace(&fixture, &mut recorder).expect("keep both for file over folder");
         assert_eq!(
-            std::fs::read_to_string(fixture.destination.join("folder 2")).expect("renamed"),
+            std::fs::read_to_string(fixture.destination.join(KEPT_FOLDER)).expect("renamed"),
             "new folder\n"
         );
         assert_eq!(
