@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,10 @@ import {
   awaitStartupRecoveryStatus,
   bannerState,
   clickBasicRunExtract,
+  queueConfirmResult,
+  setSelectValue,
+  startPowerExtract,
+  switchToPowerWorkspace,
   dismissToasts,
   prepareBasicExtract,
   reloadMainWindow,
@@ -31,7 +36,51 @@ const ARCHIVE = path.join(ROOT, "hello.7z");
 const DEST = path.join(MOUNT, "extracted");
 const HELLO = "hello.txt";
 const PAYLOAD = "hello from an exFAT volume\n";
+const PAYLOAD_A = "quarantined alpha\n";
+const PAYLOAD_Z = "dot-file payload\n";
+const PAYLOAD_C = "nested c\n";
+const REPLACE_NEW = "replacement bytes\n";
+const OLD_TEXT = "old bytes\n";
+const QUARANTINE_MARKER = "0081;65f0a1b2;Safari;ZINNIA-E2E-EXFAT";
 const sidecar = requireHostSidecar();
+
+function sha256(text) {
+  return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+function hashAt(file) {
+  if (!fs.existsSync(file)) return null;
+  return crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(file))
+    .digest("hex");
+}
+
+async function assertRecoveryIsClean() {
+  await reloadMainWindow();
+  const recovery = await awaitStartupRecoveryStatus();
+  assert.equal(
+    recovery.error,
+    undefined,
+    `startup recovery status failed: ${recovery.error}`,
+  );
+  assert.equal(
+    recovery.value,
+    null,
+    `extraction left startup recovery state: ${JSON.stringify(recovery.value)}`,
+  );
+  await browser.pause(500);
+  const banner = await bannerState();
+  assert.equal(
+    banner.visible,
+    false,
+    `relaunch showed a recovery banner: ${banner.text}`,
+  );
+  return {
+    recoveryStatus: recovery.value,
+    recoveryBannerVisible: banner.visible,
+  };
+}
 
 let mounted = false;
 
@@ -240,6 +289,167 @@ describe("exFAT extraction recovery", function () {
       leftoverStagingEntries: leftovers,
       recoveryStatus: recovery.value,
       recoveryBannerVisible: banner.visible,
+    });
+  });
+
+  it("replaces an old empty file, a file with content and a file with an xattr on exFAT", async () => {
+    const dest = path.join(MOUNT, "replace");
+    fs.mkdirSync(dest, { recursive: true });
+    const empty = path.join(dest, "empty.txt");
+    const content = path.join(dest, "content.txt");
+    const attr = path.join(dest, "attr.txt");
+    fs.writeFileSync(empty, "");
+    fs.writeFileSync(content, OLD_TEXT);
+    fs.writeFileSync(attr, OLD_TEXT);
+    const set = spawnSync("xattr", ["-w", "com.zinnia.e2e", "old", attr], {
+      encoding: "utf8",
+    });
+    assert.equal(
+      set.status,
+      0,
+      `could not set an xattr on exFAT: ${describeFailure(set)}`,
+    );
+
+    const source = path.join(ROOT, "replace-source");
+    fs.rmSync(source, { recursive: true, force: true });
+    fs.mkdirSync(source, { recursive: true });
+    fs.writeFileSync(path.join(source, "empty.txt"), "");
+    fs.writeFileSync(path.join(source, "content.txt"), REPLACE_NEW);
+    fs.writeFileSync(path.join(source, "attr.txt"), REPLACE_NEW);
+    const archive = path.join(ROOT, "replace.zip");
+    fs.rmSync(archive, { force: true });
+    run7z(
+      requireHostSidecar(),
+      ["a", "-tzip", "-mx=0", archive, "empty.txt", "content.txt", "attr.txt"],
+      {
+        cwd: source,
+      },
+    );
+
+    await switchToPowerWorkspace();
+    await setSelectValue("#extract-existing-policy", "replace");
+    await queueConfirmResult(true);
+    await startPowerExtract(archive, dest);
+    await browser
+      .waitUntil(
+        async () =>
+          hashAt(content) === sha256(REPLACE_NEW) &&
+          hashAt(attr) === sha256(REPLACE_NEW),
+        { timeout: 150_000, interval: 250 },
+      )
+      .catch(() => {});
+    await waitForArchiveIdle();
+    assert.equal(hashAt(empty), sha256(""), "the empty old file is replaced");
+    assert.equal(
+      hashAt(content),
+      sha256(REPLACE_NEW),
+      "the file with content is replaced",
+    );
+    assert.equal(
+      hashAt(attr),
+      sha256(REPLACE_NEW),
+      "the file with an xattr is replaced",
+    );
+
+    const leftovers = walk(dest)
+      .map((entry) => path.relative(MOUNT, entry))
+      .filter((entry) => {
+        const name = path.basename(entry);
+        return name.startsWith(".zinnia-") || name.startsWith("._.zinnia");
+      });
+    assert.deepEqual(
+      leftovers,
+      [],
+      `exFAT replace left entries: ${JSON.stringify(leftovers)}`,
+    );
+
+    writeEvidence(EVIDENCE_DIR, "exfat-replace-old-objects", {
+      scenario: "exfat-replace-old-objects",
+      filesystem: "exFAT",
+      replacedEmptyFile: true,
+      replacedFileWithContent: true,
+      replacedFileWithXattr: true,
+      leftovers,
+    });
+  });
+
+  it("flattens a quarantined wrapper folder on exFAT without a rename collision", async () => {
+    // A download carries a quarantine attribute. Staging it on exFAT gives
+    // each staged file a `._NAME` sidecar that the volume moves with its
+    // owner. The flatten must cope with both orders.
+    const sourceDir = path.join(ROOT, "quarantined-source");
+    const archive = path.join(ROOT, "quarantined", "bundle.zip");
+    const dest = path.join(MOUNT, "bundle");
+    fs.mkdirSync(path.join(sourceDir, "bundle", "sub"), { recursive: true });
+    fs.mkdirSync(path.dirname(archive), { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, "bundle", "a.txt"), PAYLOAD_A);
+    fs.writeFileSync(path.join(sourceDir, "bundle", ".Zfile"), PAYLOAD_Z);
+    fs.writeFileSync(path.join(sourceDir, "bundle", "sub", "c.txt"), PAYLOAD_C);
+    run7z(sidecar, ["a", "-tzip", archive, "bundle"], { cwd: sourceDir });
+    const marked = spawnSync("xattr", [
+      "-w",
+      "com.apple.quarantine",
+      QUARANTINE_MARKER,
+      archive,
+    ]);
+    assert.equal(marked.status, 0, "could not quarantine the archive");
+
+    await switchToBasicWorkspace();
+    await dismissToasts();
+    await browser.execute(() => {
+      document.getElementById("clear-inputs")?.click();
+    });
+    await waitForInputListCleared();
+    await prepareBasicExtract(archive, dest);
+    await clickBasicRunExtract();
+
+    const marker = path.join(dest, "sub", "c.txt");
+    try {
+      await browser.waitUntil(() => fs.existsSync(marker), {
+        timeout: 120_000,
+        interval: 250,
+      });
+    } catch (error) {
+      throw new Error(
+        `quarantined exFAT flatten did not write ${marker}: ${error.message}; ${await uiDiagnostics()}`,
+        { cause: error },
+      );
+    }
+    await waitForArchiveIdle();
+
+    assert.equal(hashAt(path.join(dest, "a.txt")), sha256(PAYLOAD_A));
+    assert.equal(hashAt(path.join(dest, ".Zfile")), sha256(PAYLOAD_Z));
+    assert.equal(hashAt(marker), sha256(PAYLOAD_C));
+    assert.equal(
+      fs.existsSync(path.join(dest, "bundle")),
+      false,
+      "the wrapper folder was published as bundle/bundle",
+    );
+    const quarantine = spawnSync(
+      "xattr",
+      ["-p", "com.apple.quarantine", path.join(dest, "a.txt")],
+      { encoding: "utf8" },
+    );
+    assert.equal(
+      quarantine.status,
+      0,
+      "the quarantine attribute was lost on a.txt",
+    );
+    assert.equal(quarantine.stdout.trim(), QUARANTINE_MARKER);
+
+    const leftovers = walk(MOUNT)
+      .map((entry) => path.relative(MOUNT, entry))
+      .filter((entry) => path.basename(entry).startsWith(".zinnia-"));
+    assert.deepEqual(leftovers, [], `staging entries left: ${leftovers}`);
+    const recovery = await assertRecoveryIsClean();
+
+    writeEvidence(EVIDENCE_DIR, "exfat-extract-quarantined-wrapper", {
+      scenario: "exfat-extract-quarantined-wrapper",
+      filesystem: "exFAT",
+      destination: dest,
+      quarantineOnA: quarantine.stdout.trim(),
+      leftoverStagingEntries: leftovers,
+      ...recovery,
     });
   });
 });

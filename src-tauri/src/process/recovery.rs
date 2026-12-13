@@ -5,11 +5,12 @@ use tauri::Manager;
 use super::commit::{archive_backup_path, archive_family, rollback_persisted_move_plan};
 use super::journal::{
     cleanup_journal_path, clear_acknowledged_cleanup_journal_at, clear_cleanup_journal,
-    ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match,
-    is_safe_stage_dir_name, move_plan_path, read_cleanup_journal_any_version_at,
-    read_cleanup_journal_at, read_recoverable_cleanup_journal_at,
-    remove_recovery_regular_file_if_matches, ArchiveJournalPhase, CleanupJournal,
-    ExtractJournalPhase, FileIdentity, RecoveryFailure, RecoveryKind,
+    clear_cleanup_journal_at, ensure_path_identity, ensure_recovery_path_unchanged,
+    file_identities_match, is_safe_stage_dir_name, move_plan_path,
+    read_cleanup_journal_any_version_at, read_cleanup_journal_at,
+    read_recoverable_cleanup_journal_at, remove_recovery_regular_file_if_matches,
+    ArchiveJournalPhase, CleanupJournal, ExtractJournalPhase, FileIdentity, RecoveryFailure,
+    RecoveryKind,
 };
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -461,7 +462,7 @@ fn acknowledge_preserved_transaction_at(app: &tauri::AppHandle) -> Result<String
 }
 
 fn acknowledgment_outcome(journal: &CleanupJournal, recovery_failed: bool) -> String {
-    if journal.format_version > super::journal::CLEANUP_JOURNAL_FORMAT_VERSION {
+    if journal.format_version > super::journal::CLEANUP_JOURNAL_MAX_FORMAT_VERSION {
         "Recovery journal from a newer Zinnia version accepted; files were left unchanged and the recovery journal was cleared."
             .to_string()
     } else if journal.format_version < super::journal::CLEANUP_JOURNAL_FORMAT_VERSION {
@@ -598,6 +599,44 @@ fn stop_recorded_child(_journal: &CleanupJournal) -> Result<(), String> {
     Ok(())
 }
 
+/// Finishes a committed extraction. Backups of replaced files go first, since
+/// the plan that names them goes with the stage. A backup that cannot be
+/// deleted keeps the journal for the next attempt, which is the last one: then
+/// the stage, plan and log are removed, the paths go to stderr, and the journal
+/// is cleared so that nothing stays blocked. The publish is not in doubt.
+pub(crate) fn finish_committed_extract(
+    journal: &CleanupJournal,
+    journal_path: &std::path::Path,
+) -> Result<(), RecoveryFailure> {
+    // Format 1 never recorded a backup, so only the stage and sidecars remain.
+    if journal.format_version < super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION {
+        cleanup_extract_journal_artifacts(journal)?;
+        return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
+    }
+    match super::commit::delete_persisted_replaced_backups(
+        &journal.stage,
+        &journal.destination,
+        journal.move_plan_identity.as_ref(),
+        journal.move_identity_log_identity.as_ref(),
+    ) {
+        Ok(()) => {
+            cleanup_extract_journal_artifacts(journal)?;
+            clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
+        }
+        Err(error) if !journal.backups_kept_once => {
+            eprintln!("Replaced files are kept until the next start or extraction: {error}");
+            super::journal::mark_replaced_backups_kept(journal_path).map_err(RecoveryFailure::from)
+        }
+        Err(error) => {
+            eprintln!("Could not delete the old copies of replaced files; they were left in place: {error}");
+            if let Err(cleanup) = cleanup_extract_journal_artifacts(journal) {
+                eprintln!("Could not remove the extraction stage: {cleanup}");
+            }
+            clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
+        }
+    }
+}
+
 fn recover_journal_at(
     app: &tauri::AppHandle,
     path: &std::path::Path,
@@ -676,8 +715,7 @@ fn recover_journal_at(
     } else if extract_journal_is_committed(&journal) {
         // All targets crossed the durable extraction commit point. Preserve
         // them and remove only the source stage and recovery sidecars.
-        cleanup_extract_journal_artifacts(&journal)?;
-        return clear_cleanup_journal(app).map_err(RecoveryFailure::from);
+        return finish_committed_extract(&journal, path);
     } else {
         rollback_persisted_move_plan(
             &journal.stage,

@@ -265,6 +265,52 @@ describe("addFilesToArchive", () => {
     );
   });
 
+  it("surfaces a linked folder skipped by the add as a log line and a sticky toast", async () => {
+    const archive = uniqueArchivePath("add-files-linked");
+    state.inputs = [archive];
+    openMock.mockResolvedValue(["/tmp/Docs"]);
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") return "a".repeat(64);
+      if (command === "run_7z") {
+        const args = decodeRun7zInvokePayload(payload).args;
+        if (args[0] === "l") {
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return {
+          stdout: "Everything is Ok",
+          stderr: "",
+          code: 0,
+          notices: [
+            {
+              kind: "linked-folders-skipped",
+              count: 1,
+              examples: ["Docs/My Music"],
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    await addFilesToArchive();
+
+    const notice =
+      "Skipped 1 linked folder: My Music. Its contents were not added.";
+    expect(document.getElementById("log")?.textContent).toContain(notice);
+    const sticky = document.querySelector(
+      '#toast-region .toast--info[data-sticky="true"]',
+    );
+    expect(sticky?.textContent).toContain(notice);
+  });
+
   it("uses AES-256 when adding files to a password-protected ZIP", async () => {
     const archive = uniqueArchivePath("add-files-zip").replace(
       /\.7z$/i,
@@ -949,6 +995,79 @@ describe("archive test/browse/selective flows", () => {
     expect(toast?.textContent).toBe("Selected entries extracted.");
   });
 
+  it("selective Skip with every selected entry existing says nothing was extracted", async () => {
+    const archive = "/tmp/selected.7z";
+    state.inputs = [archive];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        const paths = pathsFromValidationPayload(payload);
+        return paths.map((path) => ({ path, valid: true }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") {
+        const args = decodeRun7zInvokePayload(payload).args;
+        if (args.includes("-slt")) {
+          return {
+            stdout: sltListing([
+              {
+                path: "docs/readme.md",
+                size: 11,
+                packedSize: 8,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+            ]),
+            stderr: "",
+            code: 0,
+            archiveIdentityAfter: `identity:${archive}`,
+          };
+        }
+        return {
+          stdout: "Everything is Ok",
+          stderr: "",
+          code: 0,
+          notices: [
+            {
+              kind: "existing-skipped",
+              count: 1,
+              examples: ["docs/readme.md"],
+              published: 0,
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    await browseArchive();
+    await openSelectiveExtractModal();
+    state.browseSelectionsByArchive.set(archive, new Set(["docs/readme.md"]));
+    (document.getElementById("selective-dest") as HTMLInputElement).value =
+      "/tmp/out";
+    (document.getElementById("extract-password") as HTMLInputElement).value =
+      "pw";
+
+    await runSelectiveExtractFromModal();
+
+    const runCall = invokeMock.mock.calls.find(([name, payload]) => {
+      if (name !== "run_7z") return false;
+      const args = decodeRun7zInvokePayload(payload).args;
+      return args[0] === "x" && args.includes("-spd");
+    });
+    const args = decodeRun7zInvokePayload(runCall?.[1]).args;
+    expect(args).toContain("-spd");
+    expect(args).toContain(archive);
+    expect(args).toContain("docs/readme.md");
+    expect(
+      (document.getElementById("selective-overlay") as HTMLElement).hidden,
+    ).toBe(true);
+    const toast = document.querySelector("#toast-region .toast--success");
+    expect(toast?.textContent).toBe(
+      "Nothing extracted. All files already exist.",
+    );
+  });
+
   it("returns null immediately when browseArchive is invoked while running", async () => {
     state.running = true;
     const result = await browseArchive();
@@ -1421,7 +1540,7 @@ describe("archive test/browse/selective flows", () => {
     expect(payload.expectedArchiveIdentity).toBe("absent");
     expect(messageMock).not.toHaveBeenCalled();
     expect(document.getElementById("toast-region")?.textContent).toContain(
-      "7-Zip stopped with warnings (exit code 1). Output was not published.",
+      "The operation stopped because of a warning, and nothing was saved. See the log for details.",
     );
     expect(document.getElementById("status")?.textContent).toContain("Error");
   });
@@ -2120,7 +2239,7 @@ describe("convertArchive", () => {
     ).toBe(false);
     expect(messageMock).not.toHaveBeenCalled();
     expect(document.getElementById("toast-region")?.textContent).toContain(
-      "7-Zip stopped with warnings (exit code 1). Output was not published.",
+      "The operation stopped because of a warning, and nothing was saved. See the log for details.",
     );
   });
 
@@ -2556,5 +2675,468 @@ describe("stable browse Test password carry", () => {
 
     expect(result).toBe("passed");
     expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
+  });
+});
+
+describe("P05 batch extract: one destination question and named password prompts", () => {
+  const FLOWS_A = "/tmp/flows-a.7z";
+  const FLOWS_B = "/tmp/flows-b.7z";
+  const OK_RESULT = { stdout: "", stderr: "", code: 0 };
+  const EXISTS_ONE_MESSAGE =
+    'The folder "flows-a" already exists. Existing items will be kept, and extracted items with matching names will be renamed. Continue?';
+  const EXISTS_TWO_MESSAGE =
+    "2 destination folders already exist. Existing items will be kept, and extracted items with matching names will be renamed. Continue?";
+  const REPLACE_ONE_MESSAGE =
+    'Files in "flows-a" that have the same names as extracted files will be replaced. This cannot be undone.';
+  const SKIP_ONE_MESSAGE =
+    'The folder "flows-a" already exists. Existing items will be kept, and extracted items with matching names will be skipped. Continue?';
+
+  function primeBatch(archives: string[]): void {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    app.dataset.workspaceMode = "power";
+    state.inputs = archives;
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/out";
+  }
+
+  function routeBatch(
+    handler: (command: string, payload?: unknown) => unknown,
+  ): void {
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      return handler(command, payload);
+    });
+  }
+
+  function destinationOf(payload: unknown): string {
+    return (payload as { path: string }).path;
+  }
+
+  function runCount(): number {
+    return invokeMock.mock.calls.filter(([name]) => name === "run_7z").length;
+  }
+
+  function overlayOpen(): boolean {
+    return (
+      (document.getElementById("input-modal-overlay") as HTMLElement).hidden ===
+      false
+    );
+  }
+
+  function modalLabel(): string {
+    return document.getElementById("input-modal-label")?.textContent ?? "";
+  }
+
+  function clickModal(id: string): void {
+    (document.getElementById(id) as HTMLButtonElement).click();
+  }
+
+  function answerPasswordPrompt(value: string): void {
+    (document.getElementById("input-modal-field") as HTMLInputElement).value =
+      value;
+    clickModal("input-modal-confirm");
+  }
+
+  async function waitForModalLabel(expected: string): Promise<void> {
+    await vi.waitFor(() => {
+      expect(overlayOpen()).toBe(true);
+      expect(modalLabel()).toBe(expected);
+    });
+  }
+
+  it("asks once and names the folder when one derived folder already exists", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-a"
+          ? "directory"
+          : "missing";
+      }
+      if (command === "run_7z") return OK_RESULT;
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(document.getElementById("input-modal-title")?.textContent).toBe(
+      "Destination already exists",
+    );
+    expect(modalLabel()).toBe(EXISTS_ONE_MESSAGE);
+    expect(document.getElementById("input-modal-confirm")?.textContent).toBe(
+      "Extract safely",
+    );
+    clickModal("input-modal-confirm");
+    await pending;
+
+    expect(runCount()).toBe(2);
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it("asks once with the count when several derived folders already exist", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    routeBatch((command) => {
+      if (command === "inspect_extract_destination") return "directory";
+      if (command === "run_7z") return OK_RESULT;
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(modalLabel()).toBe(EXISTS_TWO_MESSAGE);
+    clickModal("input-modal-confirm");
+    await pending;
+
+    expect(runCount()).toBe(2);
+  });
+
+  it("does not ask when only the parent folder exists", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out" ? "directory" : "missing";
+      }
+      if (command === "run_7z") return OK_RESULT;
+      return undefined;
+    });
+
+    await runBatchExtract();
+
+    expect(overlayOpen()).toBe(false);
+    expect(runCount()).toBe(2);
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it("names an invalid per-archive folder and starts no run", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-b"
+          ? "invalid"
+          : "directory";
+      }
+      if (command === "run_7z") return OK_RESULT;
+      return undefined;
+    });
+
+    await runBatchExtract();
+
+    expect(overlayOpen()).toBe(false);
+    expect(runCount()).toBe(0);
+    expect(
+      document.getElementById("toast-region")?.textContent ?? "",
+    ).toContain('Folder: "flows-b"');
+  });
+
+  it("cancelling the batch question cancels before any run", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-a"
+          ? "directory"
+          : "missing";
+      }
+      if (command === "run_7z") return OK_RESULT;
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    clickModal("input-modal-cancel");
+    await pending;
+
+    expect(runCount()).toBe(0);
+    expect(document.getElementById("status")?.textContent).toContain(
+      "Cancelled",
+    );
+  });
+
+  it("names the archive in batch password prompts and renders the name as text", async () => {
+    const archiveB = "/tmp/flows-<b>b.7z";
+    const labelA = '"flows-a.7z" is encrypted. Enter its password:';
+    const labelB = '"flows-<b>b.7z" is encrypted. Enter its password:';
+    primeBatch([FLOWS_A, archiveB]);
+    routeBatch((command, payload) => {
+      if (command !== "run_7z") return undefined;
+      const args = decodeRun7zInvokePayload(payload).args;
+      const archive = args[args.length - 1];
+      const sent = args.find((arg) => arg.startsWith("-p"))?.slice(2);
+      const expected = archive === FLOWS_A ? "pw-a" : "pw-b";
+      return sent === expected
+        ? OK_RESULT
+        : {
+            stdout: "",
+            stderr: "Cannot open encrypted archive. Wrong password?",
+            code: 2,
+          };
+    });
+
+    const pending = runBatchExtract();
+    await waitForModalLabel(labelA);
+    answerPasswordPrompt("pw-a");
+    await waitForModalLabel(labelB);
+    expect(
+      document.getElementById("input-modal-label")?.querySelector("b"),
+    ).toBeNull();
+    answerPasswordPrompt("pw-b");
+    await pending;
+
+    expect(runCount()).toBe(4);
+  });
+
+  it("shows a plain failure with the exit code when 7-Zip gives no hint", async () => {
+    primeBatch([FLOWS_A]);
+    routeBatch((command) => {
+      if (command === "run_7z") {
+        return { stdout: "", stderr: "bad", code: 2 };
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "The operation failed (code 2). See the log for details.",
+    );
+  });
+
+  it("shows the hint in the failure message when 7-Zip gives one", async () => {
+    primeBatch([FLOWS_A]);
+    routeBatch((command) => {
+      if (command === "run_7z") {
+        return { stdout: "", stderr: "No space left on device", code: 2 };
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "The operation failed. Not enough disk space at the destination. Free up space or choose another location.",
+    );
+  });
+
+  it("shows the hint in the warning message when 7-Zip gives one", async () => {
+    primeBatch([FLOWS_A]);
+    routeBatch((command) => {
+      if (command === "run_7z") {
+        return { stdout: "", stderr: "No space left on device", code: 1 };
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "The operation stopped and nothing was saved. Not enough disk space at the destination. Free up space or choose another location.",
+    );
+  });
+
+  it("Power Skip sends -aos for each archive and asks with the skip sentence", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "skip";
+    const batchArgs: string[][] = [];
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-a"
+          ? "directory"
+          : "missing";
+      }
+      if (command === "run_7z") {
+        batchArgs.push(decodeRun7zInvokePayload(payload).args);
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(modalLabel()).toBe(SKIP_ONE_MESSAGE);
+    clickModal("input-modal-confirm");
+    await pending;
+
+    expect(batchArgs).toHaveLength(2);
+    for (const args of batchArgs) {
+      expect(args).toContain("-aos");
+      expect(args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    }
+  });
+
+  it("Power Replace sends -aoa for each archive and asks with the replace sentence", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    const batchArgs: string[][] = [];
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-a"
+          ? "directory"
+          : "missing";
+      }
+      if (command === "run_7z") {
+        batchArgs.push(decodeRun7zInvokePayload(payload).args);
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(modalLabel()).toBe(REPLACE_ONE_MESSAGE);
+    clickModal("input-modal-confirm");
+    await pending;
+
+    expect(batchArgs).toHaveLength(2);
+    for (const args of batchArgs) {
+      expect(args).toContain("-aoa");
+      expect(args).not.toContain("-aos");
+      expect(args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    }
+  });
+
+  it("Power Replace: Cancel starts no archive", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    const batchArgs: string[][] = [];
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return destinationOf(payload) === "/tmp/out/flows-a"
+          ? "directory"
+          : "missing";
+      }
+      if (command === "run_7z") {
+        batchArgs.push(decodeRun7zInvokePayload(payload).args);
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    clickModal("input-modal-cancel");
+    await pending;
+
+    expect(batchArgs).toHaveLength(0);
+  });
+
+  function batchRun(notices: unknown[][]): void {
+    const runs = [...notices];
+    routeBatch((command) => {
+      if (command === "inspect_extract_destination") return "missing";
+      if (command === "run_7z") {
+        return { stdout: "", stderr: "", code: 0, notices: runs.shift() ?? [] };
+      }
+      return undefined;
+    });
+  }
+
+  it("batch Skip sums the skipped files into one sticky toast", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "skip";
+    batchRun([
+      [
+        {
+          kind: "existing-skipped",
+          count: 2,
+          examples: ["a.txt", "b.txt"],
+          published: 1,
+        },
+      ],
+      [
+        {
+          kind: "existing-skipped",
+          count: 2,
+          examples: ["c.txt", "d.txt"],
+          published: 1,
+        },
+      ],
+    ]);
+
+    await runBatchExtract();
+
+    const region = document.getElementById("toast-region");
+    expect(region?.textContent).toContain("Successfully extracted 2 archives.");
+    const sticky = region?.querySelector('.toast--info[data-sticky="true"]');
+    expect(sticky?.textContent).toBe(
+      "Skipped 4 files that already exist. See the log for each archive.",
+    );
+  });
+
+  it("batch Skip with links skipped too puts both sentences in one toast", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "skip";
+    batchRun([
+      [
+        {
+          kind: "existing-skipped",
+          count: 1,
+          examples: ["a.txt"],
+          published: 2,
+        },
+        { kind: "unsafe-links-skipped", count: 1, examples: ["x/link"] },
+      ],
+      [],
+    ]);
+
+    await runBatchExtract();
+
+    const sticky = document.querySelectorAll(
+      '#toast-region .toast--info[data-sticky="true"]',
+    );
+    expect(sticky).toHaveLength(1);
+    expect(sticky[0]?.textContent).toBe(
+      "Skipped 1 link that points outside the archives in this batch. See the log for each archive. Skipped 1 file that already exists. See the log for each archive.",
+    );
+  });
+
+  it("batch Skip that publishes nothing says so in the success toast", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "skip";
+    batchRun([
+      [
+        {
+          kind: "existing-skipped",
+          count: 1,
+          examples: ["a.txt"],
+          published: 0,
+        },
+      ],
+      [
+        {
+          kind: "existing-skipped",
+          count: 1,
+          examples: ["b.txt"],
+          published: 0,
+        },
+      ],
+    ]);
+
+    await runBatchExtract();
+
+    const region = document.getElementById("toast-region");
+    expect(region?.querySelector(".toast--success")?.textContent).toBe(
+      "Nothing extracted. All files already exist.",
+    );
+    const sticky = region?.querySelector('.toast--info[data-sticky="true"]');
+    expect(sticky?.textContent).toBe(
+      "Skipped 2 files that already exist. See the log for each archive.",
+    );
   });
 });

@@ -65,7 +65,7 @@ static bool EndsWithIgnoreCase(const std::wstring& value, const wchar_t* suffix)
 static bool LooksLikeArchiveExtension(const std::wstring& lower_or_path) {
   static const wchar_t* kExts[] = {
       L".7z", L".zip", L".rar",  L".tar",  L".gz",
-      L".tgz", L".bz2", L".tbz2", L".xz", L".txz"};
+      L".tgz", L".bz2", L".tbz2", L".xz", L".txz", L".zst", L".tzst"};
   for (const wchar_t* candidate : kExts) {
     if (EndsWithIgnoreCase(lower_or_path, candidate)) return true;
   }

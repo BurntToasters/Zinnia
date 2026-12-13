@@ -4,6 +4,16 @@
 <dict>
 	<key>CFBundleShortVersionString</key>
 	<string>0.7.0</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Zinnia needs access to your Downloads folder to open and create archives there.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Zinnia needs access to your Desktop folder to open and create archives there.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Zinnia needs access to your Documents folder to open and create archives there.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Zinnia needs access to removable drives to open and create archives there.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Zinnia needs access to network volumes to open and create archives there.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>
@@ -20,6 +30,76 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>001</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.facebook.zstandard-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Zstandard archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>zst</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/zstd</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.facebook.zstandard-tar-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Zstandard compressed TAR archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>tzst</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-zstd-compressed-tar</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.rarlab.rar-archive</string>
+			<key>UTTypeDescription</key>
+			<string>RAR archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.archive</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rar</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/vnd.rar</string>
+					<string>application/x-rar-compressed</string>
 				</array>
 			</dict>
 		</dict>
@@ -54,6 +134,8 @@
 				<string>org.gnu.gnu-zip-tar-archive</string>
 				<string>public.bzip2-archive</string>
 				<string>org.tukaani.xz-archive</string>
+				<string>com.facebook.zstandard-archive</string>
+				<string>com.facebook.zstandard-tar-archive</string>
 				<string>com.pkware.zip-archive</string>
 				<string>com.rarlab.rar-archive</string>
 				<string>run.rosie.zinnia.split-volume</string>

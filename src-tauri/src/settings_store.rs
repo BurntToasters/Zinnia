@@ -87,6 +87,48 @@ pub fn quick_extract_warm_prefs(app: &tauri::AppHandle) -> QuickExtractWarmPrefs
     }
 }
 
+/// What a single archive opened without a command does: the quick extract
+/// window, or the main window in Browse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenArchiveAction {
+    #[default]
+    Extract,
+    Browse,
+}
+
+pub fn parse_open_archive_action(json: &str) -> OpenArchiveAction {
+    let Ok(map) = parse_json_object(json) else {
+        return OpenArchiveAction::Extract;
+    };
+    match map
+        .get("archiveOpenAction")
+        .and_then(|value| value.as_str())
+    {
+        Some("browse") => OpenArchiveAction::Browse,
+        _ => OpenArchiveAction::Extract,
+    }
+}
+
+/// A missing, unreadable, or unparsable settings file opens the extract window,
+/// the same default a fresh install has.
+pub fn open_archive_action_from_read(read: Result<Option<String>, String>) -> OpenArchiveAction {
+    match read {
+        Ok(Some(raw)) => parse_open_archive_action(&raw),
+        Ok(None) | Err(_) => OpenArchiveAction::Extract,
+    }
+}
+
+/// Read on every open so a change in Settings applies to the next open.
+pub fn open_archive_action(app: &tauri::AppHandle) -> OpenArchiveAction {
+    let Ok(_guard) = lock_settings() else {
+        return OpenArchiveAction::Extract;
+    };
+    let Ok(path) = settings_path(app) else {
+        return OpenArchiveAction::Extract;
+    };
+    open_archive_action_from_read(read_bounded_settings_file(&path))
+}
+
 fn is_frontend_writable_reserved_key(key: &str) -> bool {
     key == "_setupWizardVersion"
 }
@@ -608,6 +650,58 @@ mod tests {
         assert_eq!(
             parse_quick_extract_warm_prefs(r#"{"quickExtractWarmIdleMinutes":"60"}"#).idle_secs,
             60 * 60
+        );
+    }
+
+    #[test]
+    fn parse_open_archive_action_reads_browse_and_defaults_to_extract() {
+        assert_eq!(parse_open_archive_action("{}"), OpenArchiveAction::Extract);
+        assert_eq!(
+            parse_open_archive_action(r#"{"archiveOpenAction":"extract"}"#),
+            OpenArchiveAction::Extract
+        );
+        assert_eq!(
+            parse_open_archive_action(r#"{"archiveOpenAction":"browse"}"#),
+            OpenArchiveAction::Browse
+        );
+    }
+
+    #[test]
+    fn parse_open_archive_action_unknown_values_mean_extract() {
+        for raw in [
+            r#"{"archiveOpenAction":"Browse"}"#,
+            r#"{"archiveOpenAction":""}"#,
+            r#"{"archiveOpenAction":null}"#,
+            r#"{"archiveOpenAction":1}"#,
+            r#"{"archiveOpenAction":["browse"]}"#,
+            r#"["browse"]"#,
+            r#""browse""#,
+            "{",
+            "",
+        ] {
+            assert_eq!(
+                parse_open_archive_action(raw),
+                OpenArchiveAction::Extract,
+                "{raw} must open the quick extract window"
+            );
+        }
+    }
+
+    #[test]
+    fn open_archive_action_from_read_missing_or_unreadable_means_extract() {
+        assert_eq!(
+            open_archive_action_from_read(Ok(None)),
+            OpenArchiveAction::Extract
+        );
+        assert_eq!(
+            open_archive_action_from_read(Err("permission denied".to_string())),
+            OpenArchiveAction::Extract
+        );
+        assert_eq!(
+            open_archive_action_from_read(Ok(Some(
+                r#"{"archiveOpenAction":"browse"}"#.to_string()
+            ))),
+            OpenArchiveAction::Browse
         );
     }
 

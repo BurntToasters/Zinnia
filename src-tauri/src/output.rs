@@ -278,6 +278,394 @@ impl WarningScan {
     }
 }
 
+/// Prefix of the stderr line 7-Zip prints for each escaping link it refuses to
+/// create. The rest of the line is `MEMBER : TARGET`.
+pub(crate) const DANGEROUS_LINK_STDERR_PREFIX: &str = "ERROR: Dangerous link path was ignored : ";
+
+impl WarningScan {
+    /// True when a scanned line is an unsafe marker or an unknown warning/error.
+    pub(crate) fn has_blocking_line(&self) -> bool {
+        self.unsafe_marker || self.unknown_stdout_line
+    }
+}
+
+/// A stderr line that only reports metadata 7-Zip could not restore.
+fn metadata_warning_line_allowed(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    !UNSAFE_WARNING_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        && ALLOWED_WARNING_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+/// Exit 2 where every problem is a refused escaping link (see the lenient-links
+/// failure inventory). Returns the `MEMBER : TARGET` remainder of each refusal
+/// line, or None when anything else is reported and the run must roll back.
+/// `output_complete` is false for truncated or unterminated output.
+pub(crate) fn dangerous_link_skip_candidates(
+    code: i32,
+    output_complete: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Option<Vec<String>> {
+    if code != 2 || !output_complete {
+        return None;
+    }
+    let mut refusals = Vec::new();
+    for line in stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(rest) = line.strip_prefix(DANGEROUS_LINK_STDERR_PREFIX) {
+            if !rest.contains(" : ") {
+                return None;
+            }
+            refusals.push(rest.to_string());
+        } else if !metadata_warning_line_allowed(line) {
+            return None;
+        }
+    }
+    if refusals.is_empty() {
+        return None;
+    }
+    let expected = refusals.len().to_string();
+    let mut counted = false;
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        // `-bb1` prints one "- MEMBER" line per file. A member name is not an
+        // error report, so it is not scanned.
+        if line.starts_with("- ") {
+            continue;
+        }
+        if let Some(count) = line.strip_prefix("Sub items Errors: ") {
+            if count != expected {
+                return None;
+            }
+            counted = true;
+            continue;
+        }
+        if line == "Archives with Errors: 1" {
+            continue;
+        }
+        let mut scan = WarningScan::default();
+        scan.push_line(line);
+        if scan.has_blocking_line() {
+            return None;
+        }
+    }
+    counted.then_some(refusals)
+}
+
+/// What a create run that exited 1 means. Only `Skipped` publishes; see the
+/// partial-compress failure inventory for each refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CreateSkipVerdict {
+    /// Not an accepted skip: the run keeps today's rollback.
+    Refused,
+    /// Every item was unreadable, so the archive would hold no regular entry.
+    NothingReadable,
+    /// The archive is complete except for these items, as 7-Zip printed them on
+    /// stderr (folders end with `/`).
+    Skipped(Vec<String>),
+}
+
+/// Words that mark a stdout line as a warning or error. Only the report
+/// structure below may contain them.
+const CREATE_MARKERS: [&str; 14] = [
+    "warn",
+    "err",
+    "cannot",
+    "fail",
+    "denied",
+    "unable",
+    "crc",
+    "unexpected",
+    "unsupported",
+    "corrupt",
+    "invalid",
+    "abort",
+    "no space",
+    "disk full",
+];
+
+/// Classify a create (`a`) run that exited 1. Every rule is structural: section
+/// labels, counts, the `WARNING: ` stderr prefix and exact `PATH : MESSAGE`
+/// entries. System messages are never read, because they are localized.
+pub(crate) fn create_skip_verdict(
+    args: &[String],
+    code: i32,
+    output_complete: bool,
+    stdout: &str,
+    stderr: &str,
+) -> CreateSkipVerdict {
+    if code != 1 || !output_complete || !create_skip_arguments_allowed(args) {
+        return CreateSkipVerdict::Refused;
+    }
+    let Some(paths) = parse_create_stderr(stderr) else {
+        return CreateSkipVerdict::Refused;
+    };
+    let Some(stored) = parse_create_stdout(stdout, &paths) else {
+        return CreateSkipVerdict::Refused;
+    };
+    // "Files read from disk" is not a reliable count of stored files: tar counts
+    // more than the files it stores, and an empty file is not counted at all.
+    // The planned count minus the unreadable entries decides.
+    if stored == 0 {
+        CreateSkipVerdict::NothingReadable
+    } else {
+        CreateSkipVerdict::Skipped(paths)
+    }
+}
+
+/// Only a plain create of a single-stream-free format may skip. `-sse` (kept by
+/// Convert and update), single-stream formats and `u` stay strict.
+fn create_skip_arguments_allowed(args: &[String]) -> bool {
+    if args.first().map(String::as_str) != Some("a") {
+        return false;
+    }
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return false;
+    };
+    let switches = &args[..separator];
+    if switches.iter().any(|arg| arg.eq_ignore_ascii_case("-sse")) {
+        return false;
+    }
+    let formats: Vec<String> = switches
+        .iter()
+        .filter_map(|arg| {
+            arg.to_ascii_lowercase()
+                .strip_prefix("-t")
+                .map(str::to_string)
+        })
+        .collect();
+    matches!(formats.as_slice(), [format] if matches!(format.as_str(), "7z" | "zip" | "tar"))
+}
+
+/// Each stderr report is a `WARNING: ` line followed directly by its path line.
+/// Blank lines separate reports. Returns the distinct paths, in order.
+fn parse_create_stderr(stderr: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = stderr
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let mut paths = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        let message = line.strip_prefix("WARNING: ")?;
+        if message.trim().is_empty() {
+            return None;
+        }
+        let path = lines.get(index + 1)?;
+        if path.trim().is_empty() {
+            return None;
+        }
+        paths.push((*path).to_string());
+        index += 2;
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    // A repeated path would make "distinct items" differ from the pair count.
+    if !paths.iter().all(|path| seen.insert(path.as_str())) {
+        return None;
+    }
+    Some(paths)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateSection {
+    None,
+    Folders,
+    Files,
+}
+
+/// Judge the stdout report against the stderr paths. Returns the regular files
+/// stored (planned files minus unreadable ones), or None when anything is unexplained.
+fn parse_create_stdout(stdout: &str, paths: &[String]) -> Option<u64> {
+    let index_of: std::collections::HashMap<&str, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_str(), index))
+        .collect();
+    let mut used = vec![false; paths.len()];
+    let mut section = CreateSection::None;
+    let mut files_read = None;
+    let mut planned = None;
+    let mut archive_size = None;
+    let mut folder_header = None;
+    let mut folder_count = None;
+    let mut folder_entries = 0_u64;
+    let mut file_header = None;
+    let mut file_count = None;
+    let mut file_entries = 0_u64;
+
+    // 7-Zip separates progress with CR and erases it with backspaces. Only the
+    // text after the last backspace is on screen, so erased paths are not judged.
+    for raw in stdout.split(['\n', '\r']) {
+        let visible = raw.rsplit('\u{8}').next().unwrap_or(raw);
+        let clean: String = visible.chars().filter(|ch| !ch.is_control()).collect();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() || is_progress_or_name_line(trimmed) {
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("Files read from disk: ") {
+            once(&mut files_read, parse_plain_count(value)?)?;
+            section = CreateSection::None;
+        } else if trimmed.starts_with("Archive size: ") {
+            once(&mut archive_size, ())?;
+            section = CreateSection::None;
+        } else if trimmed == "Scan WARNINGS for files and folders:" {
+            once(&mut folder_header, ())?;
+            section = CreateSection::Folders;
+        } else if trimmed == "WARNINGS for files:" {
+            once(&mut file_header, ())?;
+            section = CreateSection::Files;
+        } else if let Some(value) = trimmed.strip_prefix("Scan WARNINGS: ") {
+            once(&mut folder_count, parse_plain_count(value)?)?;
+            section = CreateSection::None;
+        } else if let Some(value) = trimmed.strip_prefix("WARNING: Cannot open ") {
+            once(&mut file_count, parse_cannot_open_count(value)?)?;
+            section = CreateSection::None;
+        } else if let Some(value) = trimmed.strip_prefix("Add new data to archive: ") {
+            once(&mut planned, parse_planned_files(value)?)?;
+            section = CreateSection::None;
+        } else if trimmed.starts_with("Creating archive: ") {
+            // The archive name is the caller's own text, not a report.
+        } else if trimmed.bytes().all(|byte| byte == b'-') {
+            // Section separator.
+        } else if section != CreateSection::None {
+            // Matched on the raw line, so a backspace in a name never joins two parts.
+            match_report_entry(raw.trim_end(), &index_of, &mut used)?;
+            match section {
+                CreateSection::Folders => folder_entries += 1,
+                CreateSection::Files => file_entries += 1,
+                CreateSection::None => {}
+            }
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            if CREATE_MARKERS.iter().any(|marker| lower.contains(marker)) {
+                return None;
+            }
+        }
+    }
+
+    // A header and its count line come together, and the counts equal the entries.
+    if folder_header.is_some() != folder_count.is_some()
+        || file_header.is_some() != file_count.is_some()
+    {
+        return None;
+    }
+    if folder_count.unwrap_or(0) != folder_entries
+        || file_count.unwrap_or(0) != file_entries
+        || folder_count == Some(0)
+        || file_count == Some(0)
+    {
+        return None;
+    }
+    // Every stderr report must have exactly one stdout entry.
+    if used.iter().any(|matched| !matched) {
+        return None;
+    }
+    files_read?;
+    archive_size?;
+    let planned = planned?;
+    planned.checked_sub(file_entries)
+}
+
+fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
+fn parse_plain_count(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// `1 file` or `N files` (N >= 2), as in `WARNING: Cannot open N files`.
+fn parse_cannot_open_count(value: &str) -> Option<u64> {
+    let (count, unit) = value.split_once(' ')?;
+    let count = parse_plain_count(count)?;
+    match (count, unit) {
+        (1, "file") => Some(1),
+        (n, "files") if n >= 2 => Some(n),
+        _ => None,
+    }
+}
+
+/// The file count in `Add new data to archive: 2 folders, 2 files, 13 bytes`.
+fn parse_planned_files(value: &str) -> Option<u64> {
+    let mut files = None;
+    for part in value.split(", ") {
+        let mut words = part.split_whitespace();
+        let (Some(count), Some(unit)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if unit == "file" || unit == "files" {
+            once(&mut files, parse_plain_count(count)?)?;
+        }
+    }
+    files
+}
+
+/// A `+ NAME` line, or progress made of percent and count tokens before one.
+/// Names are never reports, so these lines are not scanned.
+fn is_progress_or_name_line(line: &str) -> bool {
+    let mut rest = line;
+    loop {
+        let (token, after) = match rest.split_once(char::is_whitespace) {
+            Some((token, after)) => (token, after.trim_start()),
+            None => (rest, ""),
+        };
+        if token.is_empty() || token == "+" {
+            return true;
+        }
+        let digits = token.strip_suffix('%').unwrap_or(token);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        rest = after;
+    }
+}
+
+/// Match `PATH : MESSAGE` to one unused stderr path. The path is looked up at
+/// each ` : ` split, so a name that contains ` : ` still matches exactly.
+fn match_report_entry(
+    line: &str,
+    index_of: &std::collections::HashMap<&str, usize>,
+    used: &mut [bool],
+) -> Option<()> {
+    for (at, _) in line.match_indices(" : ") {
+        let Some(&index) = index_of.get(&line[..at]) else {
+            continue;
+        };
+        if used[index] || line[at + 3..].trim().is_empty() {
+            continue;
+        }
+        used[index] = true;
+        return Some(());
+    }
+    None
+}
+
 /// 7-Zip's end-of-run summary, e.g. `Archives with Warnings: 1`. Only that
 /// exact shape with a numeric count is exempt; any other "warning" line still
 /// fails closed. Expects a lowercased, trimmed line.
@@ -800,5 +1188,433 @@ mod listing_filter_tests {
     fn listing_filter_passes_text_through_when_no_entry_section_exists() {
         let input = "CRC = 1\nComment = 2\n";
         assert_eq!(filtered_whole(input), input);
+    }
+}
+
+/// Create-run tests: the captured 7-Zip output above, and the hostile shapes
+/// from the partial-compress failure inventory.
+#[cfg(test)]
+mod create_skip_tests {
+    use super::{create_skip_verdict, CreateSkipVerdict};
+
+    // Real 7-Zip 26.06 output (arm64, macOS). Backspaces are written as \u{8}.
+    const CAPTURED_NOSSE_OUT: &str = "\n7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06\n 64-bit arm_v:8.5-A locale=en_US.UTF-8 Threads:18 OPEN_MAX:1048576, ASM\n\nScanning the drive:\n  0M Scan \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}          \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}2 folders, 2 files, 13 bytes (1 KiB)\n\nCreating archive: nosse.7z\n\nAdd new data to archive: 2 folders, 2 files, 13 bytes (1 KiB)\n\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}+ in/locked.txt\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}+ in/ok.txt\n  0% 1\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}      \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\nFiles read from disk: 1\nArchive size: 188 bytes (1 KiB)\n\nScan WARNINGS for files and folders:\n\nin/closed/ : errno=13 : Permission denied\n----------------\nScan WARNINGS: 1\n\nWARNINGS for files:\n\nin/locked.txt : errno=13 : Permission denied\n----------------\nWARNING: Cannot open 1 file\n";
+    const CAPTURED_NOSSE_ERR: &str = "\nWARNING: errno=13 : Permission denied\nin/closed/\n\n\nWARNING: errno=13 : Permission denied\nin/locked.txt\n\n";
+    const CAPTURED_SSE_OUT: &str = "\n7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06\n 64-bit arm_v:8.5-A locale=en_US.UTF-8 Threads:18 OPEN_MAX:1048576, ASM\n\nScanning the drive:\n  0M Scan \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}          \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}2 folders, 2 files, 13 bytes (1 KiB)\n\nCreating archive: sse.7z\n\nAdd new data to archive: 2 folders, 2 files, 13 bytes (1 KiB)\n\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}\nScan WARNINGS for files and folders:\n\nin/closed/ : errno=13 : Permission denied\n----------------\nScan WARNINGS: 1\n";
+    const CAPTURED_SSE_ERR: &str = "\nWARNING: errno=13 : Permission denied\nin/closed/\n\n\nWARNING: errno=13 : Permission denied\nin/locked.txt\n\n\n\nSystem ERROR:\nerrno=13 : Permission denied\n";
+    const CAPTURED_AB_OUT: &str = "\n7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06\n 64-bit arm_v:8.5-A locale=en_US.UTF-8 Threads:18 OPEN_MAX:1048576, ASM\n\nScanning the drive:\n  0M Scan \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}          \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}1 file, 2 bytes (1 KiB)\n\nCreating archive: allbad.7z\n\nAdd new data to archive: 1 file, 2 bytes (1 KiB)\n\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}  0% 1 + in2/locked.txt\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}                       \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\nFiles read from disk: 0\nArchive size: 59 bytes (1 KiB)\n\nWARNINGS for files:\n\nin2/locked.txt : errno=13 : Permission denied\n----------------\nWARNING: Cannot open 1 file\n";
+    const CAPTURED_AB_ERR: &str = "\nWARNING: errno=13 : Permission denied\nin2/locked.txt\n\n";
+    const CAPTURED_E_OUT: &str = "\n7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06\n 64-bit arm_v:8.5-A locale=en_US.UTF-8 Threads:18 OPEN_MAX:1048576, ASM\n\nScanning the drive:\n  0M Scan \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}          \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}2 files, 2 bytes (1 KiB)\n\nCreating archive: e.7z\n\nAdd new data to archive: 2 files, 2 bytes (1 KiB)\n\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}  0% 1 + in2/locked.txt\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}                       \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\nFiles read from disk: 0\nArchive size: 153 bytes (1 KiB)\n\nWARNINGS for files:\n\nin2/locked.txt : errno=13 : Permission denied\n----------------\nWARNING: Cannot open 1 file\n";
+    const CAPTURED_E_ERR: &str = "\nWARNING: errno=13 : Permission denied\nin2/locked.txt\n\n";
+    const CAPTURED_O_OUT: &str = "\n7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06\n 64-bit arm_v:8.5-A locale=en_US.UTF-8 Threads:18 OPEN_MAX:1048576, ASM\n\nScanning the drive:\n  0M Scan \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}          \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}1 folder, 0 files, 0 bytes\n\nCreating archive: o.7z\n\nAdd new data to archive: 1 folder, 0 files, 0 bytes\n\n  0%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}\nFiles read from disk: 0\nArchive size: 98 bytes (1 KiB)\n\nScan WARNINGS for files and folders:\n\nin2/closed/ : errno=13 : Permission denied\n----------------\nScan WARNINGS: 1\n";
+    const CAPTURED_O_ERR: &str = "\nWARNING: errno=13 : Permission denied\nin2/closed/\n\n";
+
+    fn args(switches: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = switches.iter().map(|s| s.to_string()).collect();
+        out.extend(["out.7z", "--", "in"].iter().map(|s| s.to_string()));
+        out
+    }
+
+    fn create_args() -> Vec<String> {
+        args(&["a", "-t7z", "-snl", "-snh", "-spd", "-bsp1"])
+    }
+
+    fn verdict(
+        args: &[String],
+        code: i32,
+        complete: bool,
+        out: &str,
+        err: &str,
+    ) -> CreateSkipVerdict {
+        create_skip_verdict(args, code, complete, out, err)
+    }
+
+    fn skipped(paths: &[&str]) -> CreateSkipVerdict {
+        CreateSkipVerdict::Skipped(paths.iter().map(|p| p.to_string()).collect())
+    }
+
+    #[test]
+    fn create_skip_accepts_the_captured_locked_file_and_closed_folder() {
+        assert_eq!(
+            verdict(
+                &create_args(),
+                1,
+                true,
+                CAPTURED_NOSSE_OUT,
+                CAPTURED_NOSSE_ERR
+            ),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_accepts_a_locked_file_beside_a_readable_empty_file() {
+        // An empty file is a stored regular entry, but 7-Zip does not count it
+        // as "read from disk", so the planned count decides.
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_E_OUT, CAPTURED_E_ERR),
+            skipped(&["in2/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_reports_nothing_readable_when_every_file_is_locked() {
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_AB_OUT, CAPTURED_AB_ERR),
+            CreateSkipVerdict::NothingReadable
+        );
+    }
+
+    #[test]
+    fn create_skip_reports_nothing_readable_for_a_closed_folder_only() {
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_O_OUT, CAPTURED_O_ERR),
+            CreateSkipVerdict::NothingReadable
+        );
+    }
+
+    #[test]
+    fn create_skip_accepts_with_bb1_name_lines_present() {
+        let with_bb1 = args(&["a", "-t7z", "-snl", "-snh", "-spd", "-bsp1", "-bb1"]);
+        assert_eq!(
+            verdict(&with_bb1, 1, true, CAPTURED_NOSSE_OUT, CAPTURED_NOSSE_ERR),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_sse_in_arguments() {
+        let strict = args(&["a", "-t7z", "-sse", "-bsp1"]);
+        assert_eq!(
+            verdict(&strict, 1, true, CAPTURED_NOSSE_OUT, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_exit_zero_and_exit_two() {
+        assert_eq!(
+            verdict(
+                &create_args(),
+                0,
+                true,
+                CAPTURED_NOSSE_OUT,
+                CAPTURED_NOSSE_ERR
+            ),
+            CreateSkipVerdict::Refused
+        );
+        assert_eq!(
+            verdict(
+                &create_args(),
+                2,
+                true,
+                CAPTURED_NOSSE_OUT,
+                CAPTURED_NOSSE_ERR
+            ),
+            CreateSkipVerdict::Refused
+        );
+        assert_eq!(
+            verdict(&create_args(), 2, true, CAPTURED_SSE_OUT, CAPTURED_SSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_truncated_or_unterminated_output() {
+        assert_eq!(
+            verdict(
+                &create_args(),
+                1,
+                false,
+                CAPTURED_NOSSE_OUT,
+                CAPTURED_NOSSE_ERR
+            ),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_the_captured_sse_system_error() {
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_SSE_OUT, CAPTURED_SSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_stderr_lines_that_are_not_warning_pairs() {
+        let err = format!("{CAPTURED_NOSSE_ERR}ERROR: Disk full\n");
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_NOSSE_OUT, &err),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_an_unpaired_stderr_path() {
+        let err = "\nWARNING: errno=13 : Permission denied\nin/closed/\n\nin/locked.txt\n";
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_NOSSE_OUT, err),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_a_stdout_count_that_does_not_match() {
+        let out = CAPTURED_NOSSE_OUT.replace("Scan WARNINGS: 1", "Scan WARNINGS: 2");
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_a_section_without_its_count_line() {
+        let out = CAPTURED_NOSSE_OUT.replace("WARNING: Cannot open 1 file", "");
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_duplicate_paths() {
+        let err = "\nWARNING: errno=13 : Permission denied\nin/locked.txt\n\nWARNING: errno=13 : Permission denied\nin/locked.txt\n";
+        let out = CAPTURED_NOSSE_OUT
+            .replace("in/closed/ : errno=13 : Permission denied\n----------------\nScan WARNINGS: 1\n", "")
+            .replace("Scan WARNINGS for files and folders:\n\n", "")
+            .replace("Scan WARNINGS: 1\n", "")
+            .replace("WARNING: Cannot open 1 file", "WARNING: Cannot open 2 files")
+            .replace(
+                "in/locked.txt : errno=13 : Permission denied\n",
+                "in/locked.txt : errno=13 : Permission denied\nin/locked.txt : errno=13 : Permission denied\n",
+            );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, err),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_an_error_line_anywhere() {
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Files read from disk",
+            "ERROR: Data Error : in/ok.txt\nFiles read from disk",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_a_name_that_forges_a_warning_line() {
+        // A name with a newline would print a second count line.
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Scan WARNINGS: 1",
+            "WARNING: Cannot open 9 files\nScan WARNINGS: 1",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_matches_names_that_contain_colon_separators() {
+        let err = "\nWARNING: errno=13 : Permission denied\nin/a : b.txt\n";
+        let out = "Files read from disk: 1\nArchive size: 100 bytes (1 KiB)\nAdd new data to archive: 2 files, 3 bytes (1 KiB)\n\nWARNINGS for files:\n\nin/a : b.txt : errno=13 : Permission denied\n----------------\nWARNING: Cannot open 1 file\n";
+        assert_eq!(
+            verdict(&create_args(), 1, true, out, err),
+            skipped(&["in/a : b.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_accepts_a_localized_system_message_because_only_structure_is_read() {
+        let err = "\nWARNING: Zugriff verweigert\nin/locked.txt\n";
+        let out = "Files read from disk: 1\nArchive size: 100 bytes (1 KiB)\nAdd new data to archive: 2 files, 3 bytes (1 KiB)\n\nWARNINGS for files:\n\nin/locked.txt : Zugriff verweigert\n----------------\nWARNING: Cannot open 1 file\n";
+        assert_eq!(
+            verdict(&create_args(), 1, true, out, err),
+            skipped(&["in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_ignores_name_lines_from_progress_and_bb1() {
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Files read from disk",
+            "  0% 1 + ERROR: fake WARNING: Cannot open 4 files\nFiles read from disk",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_does_not_flag_archive_names_with_error_words() {
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Creating archive: nosse.7z",
+            "Creating archive: error-warning.7z",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_single_stream_formats_and_update() {
+        for format in ["-tgzip", "-tbzip2", "-txz"] {
+            let single = args(&["a", format, "-bsp1"]);
+            assert_eq!(
+                verdict(&single, 1, true, CAPTURED_NOSSE_OUT, CAPTURED_NOSSE_ERR),
+                CreateSkipVerdict::Refused,
+                "{format}"
+            );
+        }
+        let update = args(&["u", "-t7z", "-bsp1"]);
+        assert_eq!(
+            verdict(&update, 1, true, CAPTURED_NOSSE_OUT, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_accepts_tar_and_zip_formats() {
+        for format in ["-ttar", "-tzip"] {
+            let archive = args(&["a", format, "-bsp1"]);
+            assert_eq!(
+                verdict(&archive, 1, true, CAPTURED_NOSSE_OUT, CAPTURED_NOSSE_ERR),
+                skipped(&["in/closed/", "in/locked.txt"]),
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_skip_refuses_missing_summary_lines() {
+        for line in [
+            "Files read from disk: 1\n",
+            "Archive size: 188 bytes (1 KiB)\n",
+            "Add new data to archive: 2 folders, 2 files, 13 bytes (1 KiB)\n",
+        ] {
+            let out = CAPTURED_NOSSE_OUT.replace(line, "");
+            assert_eq!(
+                verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+                CreateSkipVerdict::Refused,
+                "without {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_skip_refuses_an_extra_warning_summary_line() {
+        let out = format!("{CAPTURED_NOSSE_OUT}Archives with Warnings: 1\n");
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_empty_stderr() {
+        assert_eq!(
+            verdict(&create_args(), 1, true, CAPTURED_NOSSE_OUT, ""),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_accepts_a_file_that_vanished_before_it_was_opened() {
+        let err = "\nWARNING: errno=2 : No such file or directory\nin/gone.txt\n";
+        let out = "Files read from disk: 1\nArchive size: 100 bytes (1 KiB)\nAdd new data to archive: 2 files, 3 bytes (1 KiB)\n\nWARNINGS for files:\n\nin/gone.txt : errno=2 : No such file or directory\n----------------\nWARNING: Cannot open 1 file\n";
+        assert_eq!(
+            verdict(&create_args(), 1, true, out, err),
+            skipped(&["in/gone.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_an_entry_with_no_matching_stderr_pair() {
+        let out = CAPTURED_NOSSE_OUT.replace("in/locked.txt : errno", "in/other.txt : errno");
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    /// The captured output with its scan line replaced. Only the scan line's
+    /// erased path and tail change; everything else is the real capture.
+    fn with_scan_line(scan: &str) -> String {
+        let start = CAPTURED_NOSSE_OUT.find("  0M Scan ").unwrap();
+        let end = CAPTURED_NOSSE_OUT.find("2 folders, 2 files").unwrap();
+        format!(
+            "{}{}{}",
+            &CAPTURED_NOSSE_OUT[..start],
+            scan,
+            &CAPTURED_NOSSE_OUT[end..]
+        )
+    }
+
+    #[test]
+    fn create_skip_ignores_erased_progress_text_before_the_last_backspace() {
+        // 7-Zip writes the selected path, erases it with backspaces, then the
+        // totals. Words in the erased path must not refuse the run.
+        let erased = format!(
+            "  0M Scan  /Users/terry/errors/failed/invalid/in{}{}{}2 folders, 2 files, 13 bytes (1 KiB)",
+            "\u{8}".repeat(40),
+            " ".repeat(10),
+            "\u{8}".repeat(10)
+        );
+        assert_eq!(
+            verdict(
+                &create_args(),
+                1,
+                true,
+                &with_scan_line(&erased),
+                CAPTURED_NOSSE_ERR
+            ),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_an_error_after_the_last_backspace() {
+        // Text after the last backspace is what is on screen, so it stays strict.
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Files read from disk",
+            "  0%\u{8}\u{8}\u{8}  ERROR: read fault\nFiles read from disk",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
+    }
+
+    #[test]
+    fn create_skip_ignores_non_ascii_progress_names() {
+        // Backspace counts differ from character counts for these names, so
+        // only the last backspace is a reliable cut.
+        let out = CAPTURED_NOSSE_OUT.replace(
+            "Files read from disk",
+            "  0% 12362 + in/\u{f1}ame-\u{e9}rror.txt\u{8}\u{8}\u{8}\u{8}\u{8}  0% 27401 + \u{fc}n\u{ef}code/fail.txt\u{8}\u{8}\nFiles read from disk",
+        );
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            skipped(&["in/closed/", "in/locked.txt"])
+        );
+    }
+
+    #[test]
+    fn create_skip_refuses_a_report_name_with_a_backspace() {
+        // The report line's path has a backspace, so it is not the stderr path
+        // "in/locked.txt". Matching must not strip it into a match.
+        let out = CAPTURED_NOSSE_OUT.replace("in/locked.txt : errno", "in/lo\u{8}cked.txt : errno");
+        assert_eq!(
+            verdict(&create_args(), 1, true, &out, CAPTURED_NOSSE_ERR),
+            CreateSkipVerdict::Refused
+        );
     }
 }

@@ -507,7 +507,7 @@ function isExplicitPath(value: string, autoValue: string | null): boolean {
   return value !== "" && value !== autoValue;
 }
 
-function setAutoOutputPath(path: string | null): void {
+export function setAutoOutputPath(path: string | null): void {
   autoOutputPath = path;
   state.lastAutoOutputPath = path;
 }
@@ -720,26 +720,71 @@ export function updateBasicPasswordField(): void {
   }
 }
 
-export function syncBasicBeforeRun(): void {
-  if (getWorkspaceMode() !== "basic") return;
-  // Basic does not expose these Power-only controls. Clear them before every
-  // Basic run so a prior Power session cannot leak state into the args.
+const noop = (): void => undefined;
+
+/** Restore for the Power-only fields of the Basic run in progress, if any. */
+let pendingPowerOnlyRestore: (() => void) | null = null;
+
+/**
+ * Clears the Power-only run fields and returns a function that puts the values
+ * back. Writes use `.value` and `.checked`, so no input or change events run
+ * and nothing is saved as a Power setting.
+ */
+function clearPowerOnlyRunFields(): () => void {
   const updateMode = document.getElementById(
     "update-mode",
   ) as HTMLInputElement | null;
-  if (updateMode) updateMode.checked = false;
   const storeTimestamps = document.getElementById(
     "store-timestamps",
   ) as HTMLInputElement | null;
-  if (storeTimestamps) storeTimestamps.checked = false;
   const extraArgs = document.getElementById(
     "extra-args",
   ) as HTMLInputElement | null;
-  if (extraArgs) extraArgs.value = "";
   const extractExtraArgs = document.getElementById(
     "extract-extra-args",
   ) as HTMLInputElement | null;
+
+  const updateModeWas = updateMode?.checked ?? false;
+  const storeTimestampsWas = storeTimestamps?.checked ?? false;
+  const extraArgsWas = extraArgs?.value ?? "";
+  const extractExtraArgsWas = extractExtraArgs?.value ?? "";
+
+  if (updateMode) updateMode.checked = false;
+  if (storeTimestamps) storeTimestamps.checked = false;
+  if (extraArgs) extraArgs.value = "";
   if (extractExtraArgs) extractExtraArgs.value = "";
+
+  return () => {
+    if (updateMode) updateMode.checked = updateModeWas;
+    if (storeTimestamps) storeTimestamps.checked = storeTimestampsWas;
+    if (extraArgs) extraArgs.value = extraArgsWas;
+    if (extractExtraArgs) extractExtraArgs.value = extractExtraArgsWas;
+  };
+}
+
+/**
+ * Prepares Power state for a Basic run and returns the restore that the caller
+ * runs in `finally`, once the run has settled. Basic does not expose the
+ * Power-only run fields, so they are cleared for the run and put back after.
+ * Only the outermost call snapshots and clears; a nested call returns a no-op
+ * restore so it never captures values that are already cleared.
+ */
+export function syncBasicBeforeRun(): () => void {
+  if (getWorkspaceMode() !== "basic") return noop;
+
+  let restore: () => void = noop;
+  if (pendingPowerOnlyRestore === null) {
+    const restoreValues = clearPowerOnlyRunFields();
+    let restored = false;
+    restore = () => {
+      if (restored) return;
+      restored = true;
+      restoreValues();
+      pendingPowerOnlyRestore = null;
+    };
+    pendingPowerOnlyRestore = restore;
+  }
+
   const mode = getMode();
   if (mode === "add") {
     syncBasicToPower();
@@ -748,4 +793,5 @@ export function syncBasicBeforeRun(): void {
   } else if (mode === "browse") {
     syncBasicBrowsePasswordToPower();
   }
+  return restore;
 }

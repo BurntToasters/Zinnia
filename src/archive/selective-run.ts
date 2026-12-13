@@ -1,11 +1,18 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { $, pluralize } from "../utils";
+import { $, nothingExtractedMessage, pluralize } from "../utils";
 import { state, clearBrowseCache } from "../state";
-import { log, devLog, setStatus, hideProgress, setRunning } from "../ui";
+import {
+  getWorkspaceMode,
+  log,
+  devLog,
+  setStatus,
+  hideProgress,
+  setRunning,
+} from "../ui";
 import { ensureArchivePaths } from "../archive-rules";
 import { confirmExtractDestination } from "../extract-destination";
 import { showToast } from "../toast";
-import { buildExtractArgsFor } from "./args";
+import { buildExtractArgsFor, currentExistingFilePolicy } from "./args";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import {
@@ -16,6 +23,8 @@ import {
   logTruncationNotice,
   truncateForDialog,
   clearPasswordFields,
+  describeRunNotices,
+  setCompletionNotices,
   showOperationError,
 } from "./runtime";
 import {
@@ -114,7 +123,13 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       setStatus("Cancelled", 2000);
       return;
     }
-    if (!(await confirmExtractDestination(destination))) {
+    if (
+      !(await confirmExtractDestination(
+        destination,
+        archive,
+        currentExistingFilePolicy(),
+      ))
+    ) {
       setStatus("Cancelled", 2000);
       return;
     }
@@ -170,17 +185,25 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       hideProgress();
       showOperationError(result.code, result.stdout, result.stderr);
     } else {
+      const noticeLines = describeRunNotices(result);
+      for (const line of noticeLines) log(line);
+      if (getWorkspaceMode() === "basic") setCompletionNotices(noticeLines);
       setStatus("Done", 2000);
       hideProgress();
       if (isDebugEnabled()) {
         debugLog("Selective extract finished successfully.");
       }
       showToast(
-        selectedPaths.length > 0
-          ? "Selected entries extracted."
-          : "Extraction complete.",
+        nothingExtractedMessage(result) ??
+          (selectedPaths.length > 0
+            ? "Selected entries extracted."
+            : "Extraction complete."),
         "success",
       );
+      if (noticeLines.length > 0 && getWorkspaceMode() !== "basic") {
+        // Sticky until dismissed, so the skipped-link list is not lost.
+        showToast(noticeLines.join(" "), "info", 0);
+      }
       clearPasswordFields();
     }
   } catch (err) {

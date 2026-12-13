@@ -274,7 +274,15 @@ describe("Zinnia window lifecycle and incoming paths", function () {
     });
   });
 
-  it("keeps the Power window size when maximized and saves again after restore", async () => {
+  it("keeps the Power window size when maximized and saves again after restore", async function () {
+    // Bare Xvfb has no window manager, so maximize cannot run there.
+    if (process.platform === "linux" && process.env.ZINNIA_E2E_XVFB === "1") {
+      writeEvidence(EVIDENCE_DIR, "audit-lifecycle-window-size", {
+        scenario: "skipped-xvfb-no-window-manager",
+        platform: process.platform,
+      });
+      this.skip();
+    }
     await switchToPowerWorkspace();
     const beforeSaved = await readSavedPowerSize();
     const normal = await windowInnerSize();

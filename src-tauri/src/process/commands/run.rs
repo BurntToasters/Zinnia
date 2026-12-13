@@ -9,7 +9,9 @@ use super::super::commit::validate_staged_tree;
 use super::super::commit::{
     commit_cleanup, commit_failure_should_scrub_staging, rollback_cleanup, PublishStrategy,
 };
-use super::super::journal::{clear_cleanup_journal, write_cleanup_journal, CleanupJournalGuard};
+use super::super::journal::{
+    clear_cleanup_journal, write_cleanup_journal_with_policy, CleanupJournalGuard,
+};
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
     recover_interrupted_transaction, retract_scrub_archive_journal_or_fail,
@@ -24,12 +26,13 @@ use super::super::staging::{
 use super::super::{
     ensure_idle_mut, lock_process, release_preparation_failure_best_effort,
     release_prepare_slot_best_effort, release_snapshot_handles, ArchiveIoDiagnostics,
-    ArchiveManifestSummary, CleanupPlan, RunningProcess,
+    ArchiveManifestSummary, CleanupPlan, RunNotice, RunningProcess,
 };
 use super::argv::{apply_backend_link_switches, harden_7z_args, pin_existing_zip_output_type};
 use super::spawn::{
     collect_command_output, collect_command_output_filtered, complete_password_transport,
-    mask_password_arg_tokens, spawn_7z_noninteractive, terminate_registered_child_async,
+    mask_password_arg_tokens, spawn_7z_noninteractive, spawn_7z_with_linked_exclusions,
+    terminate_registered_child_async,
 };
 use super::{
     assert_probed_version_matches_bundle, parse_7z_version, parse_run_7z_request, Run7zRequest,
@@ -67,9 +70,10 @@ pub(super) fn archive_path_from_args(args: &[String]) -> Option<std::path::PathB
 pub(super) fn relocate_extract_stage_inside_destination(
     app: &tauri::AppHandle,
     plan: &mut CleanupPlan,
+    replaces_files: bool,
 ) -> Result<(), String> {
     relocate_extract_stage_inside_destination_with_journal(plan, |plan| {
-        write_cleanup_journal(app, plan).map(|_| ())
+        write_cleanup_journal_with_policy(app, plan, replaces_files).map(|_| ())
     })
 }
 
@@ -163,6 +167,8 @@ where
 pub(super) struct CompressInputPreflight {
     pub(super) input_scan_ms: u64,
     pub(super) input_scan_strategy: Option<String>,
+    /// Junctions and mount points left out of the archive, and their exclusions.
+    pub(super) linked_folders: super::super::compress_preflight::LinkedFolderPlan,
 }
 
 fn compress_input_scan_strategy(args: &[String]) -> Option<String> {
@@ -281,19 +287,19 @@ where
             }
         }
     }
-    if !needs_recursive_probe {
-        return Ok(CompressInputPreflight {
-            input_scan_ms: elapsed_ms(input_scan_started),
-            input_scan_strategy: compress_input_scan_strategy(args),
-        });
-    }
-    super::super::compress_preflight::assert_compress_inputs_safe_with_cancel(
-        &inputs,
-        should_cancel,
-    )?;
+    let linked = if needs_recursive_probe {
+        super::super::compress_preflight::assert_compress_inputs_safe_with_cancel(
+            &inputs,
+            should_cancel,
+        )?
+    } else {
+        Vec::new()
+    };
+    let linked_folders = super::super::compress_preflight::linked_folder_plan(&inputs, &linked)?;
     Ok(CompressInputPreflight {
         input_scan_ms: elapsed_ms(input_scan_started),
         input_scan_strategy: compress_input_scan_strategy(args),
+        linked_folders,
     })
 }
 
@@ -408,20 +414,36 @@ where
     operation_result
 }
 
-pub(crate) fn is_compound_tar_operation(args: &[String]) -> bool {
-    if !matches!(args.first().map(String::as_str), Some("x" | "l" | "t")) {
-        return false;
+/// Compound TAR is decided once, by archive_detect, from the name and the
+/// content read through one open handle.
+pub(crate) fn is_compound_tar_operation(args: &[String]) -> Result<bool, String> {
+    crate::archive_detect::compound_tar_for_archive_args(args)
+}
+
+/// An update to a mismatched archive is refused before anything is written.
+/// Create writes a complete new archive over the old file, so it is allowed.
+pub(crate) fn mismatch_mutation_refusal(args: &[String]) -> Result<(), String> {
+    if !matches!(args.first().map(String::as_str), Some("u")) {
+        return Ok(());
     }
     let Some(separator) = args.iter().position(|arg| arg == "--") else {
-        return false;
+        return Ok(());
     };
-    let Some(path) = args.get(separator + 1) else {
-        return false;
+    let Some(archive) = args[1..separator].iter().find(|arg| !arg.starts_with('-')) else {
+        return Ok(());
     };
-    let lower = path.to_ascii_lowercase();
-    [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    let path = std::path::Path::new(archive);
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let detection = crate::archive_detect::detect_archive(path)?;
+    match detection.mismatch {
+        Some(found) => Err(crate::archive_detect::mismatch_refusal_message(
+            detection.file_name(),
+            found,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// 7-Zip exit 1 is publishable only for known metadata-only warnings. Data,
@@ -676,6 +698,9 @@ pub(super) async fn run_7z_inner(
         mark_of_the_web_source,
     } = parse_run_7z_request(&request_json)?;
     drop(request_json);
+    // Read from the caller's switches before any rewrite. The merge applies it
+    // after 7-Zip has run.
+    let existing_policy = super::super::commit::ExistingPolicy::from_args(&args);
     let mark_of_the_web_source = match mark_of_the_web_source {
         Some(source) => Some(crate::quarantine::validated_mark_of_the_web_source(
             &source,
@@ -714,7 +739,7 @@ pub(super) async fn run_7z_inner(
     })
     .await;
     abort_cancelled_preparation(&state)?;
-    let mut args = match preflight_result {
+    let (mut args, linked_folders) = match preflight_result {
         Ok((args, Ok(preflight))) => {
             if let Some(diagnostics) = io_diagnostics.as_mut() {
                 let total = elapsed_ms(validation_started);
@@ -722,7 +747,7 @@ pub(super) async fn run_7z_inner(
                 diagnostics.phase_times.validation = total.saturating_sub(preflight.input_scan_ms);
                 diagnostics.strategies.input_scan = preflight.input_scan_strategy.clone();
             }
-            args
+            (args, preflight.linked_folders)
         }
         Ok((_args, Err(error))) => {
             release_prepare_slot_best_effort(&state);
@@ -736,7 +761,13 @@ pub(super) async fn run_7z_inner(
     pin_existing_zip_output_type(&mut args);
     harden_7z_args(&mut args);
     apply_backend_link_switches(&mut args);
-    let compound_tar_operation = is_compound_tar_operation(&args);
+    let compound_tar_operation = match is_compound_tar_operation(&args) {
+        Ok(value) => value,
+        Err(error) => {
+            release_prepare_slot_best_effort(&state);
+            return Err(error);
+        }
+    };
     let command_output_limit = output_limit_for_command(args.first().map(String::as_str));
     // Listing and test commands do not create a cleanup plan, so retain the
     // identity proof explicitly. The frontend uses this value to reject a
@@ -745,6 +776,10 @@ pub(super) async fn run_7z_inner(
     let mut non_mutating_archive_proof: Option<(std::path::PathBuf, String)> = None;
     let mut archive_quarantine: Option<Vec<u8>> = None;
 
+    if let Err(error) = mismatch_mutation_refusal(&args) {
+        release_prepare_slot_best_effort(&state);
+        return Err(error);
+    }
     if let Some("x" | "l" | "t") = args.first().map(String::as_str) {
         let separator = match args.iter().position(|arg| arg == "--") {
             Some(separator) => separator,
@@ -790,16 +825,16 @@ pub(super) async fn run_7z_inner(
         }
         if matches!(args.first().map(String::as_str), Some("l" | "t")) {
             let archive_path = std::path::PathBuf::from(archive);
-            let initial_identity =
-                match super::super::archive_snapshot::archive_identity_token(&archive_path) {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        release_prepare_slot_best_effort(&state);
-                        return Err(format!(
-                            "Could not capture archive identity before listing/test: {error}"
-                        ));
-                    }
-                };
+            let detection = match crate::archive_detect::detect_archive(&archive_path) {
+                Ok(detection) => detection,
+                Err(error) => {
+                    release_prepare_slot_best_effort(&state);
+                    return Err(format!(
+                        "Could not capture archive identity before listing/test: {error}"
+                    ));
+                }
+            };
+            let initial_identity = detection.token.clone();
             if expected_archive_identity
                 .as_deref()
                 .is_some_and(|expected| expected != initial_identity)
@@ -810,6 +845,9 @@ pub(super) async fn run_7z_inner(
                     .to_string(),
             );
             }
+            // The content's switch makes 7-Zip open the file as its content.
+            // Browse, test and extract then read it the same way.
+            crate::archive_detect::add_list_type_switch(&mut args, &detection);
             non_mutating_archive_proof = Some((archive_path, initial_identity));
         }
     }
@@ -1005,7 +1043,7 @@ pub(super) async fn run_7z_inner(
     // A write error can occur after the atomic rename but during parent sync,
     // so treat the journal as possibly active until an explicit clear succeeds.
     let mut journal_guard = CleanupJournalGuard::new(app.clone(), true);
-    match write_cleanup_journal(&app, &cleanup_plan) {
+    match write_cleanup_journal_with_policy(&app, &cleanup_plan, existing_policy.replaces_files()) {
         Ok(active) => {
             journal_guard = CleanupJournalGuard::new(app.clone(), active);
             #[cfg(feature = "e2e")]
@@ -1090,7 +1128,11 @@ pub(super) async fn run_7z_inner(
             .as_ref()
             .is_some_and(|manifest| !manifest.has_links())
     {
-        if let Err(error) = relocate_extract_stage_inside_destination(&app, &mut cleanup_plan) {
+        if let Err(error) = relocate_extract_stage_inside_destination(
+            &app,
+            &mut cleanup_plan,
+            existing_policy.replaces_files(),
+        ) {
             return Err(finalize_preparation_error(
                 &state,
                 &cleanup_plan,
@@ -1119,6 +1161,7 @@ pub(super) async fn run_7z_inner(
     }
 
     let mut execution_args = args.clone();
+    super::super::commit::rewrite_overwrite_for_seven_zip(&mut execution_args);
     if let Some(staged_archive) = &cleanup_plan.staged_input_archive {
         if let Err(error) = rewrite_extract_archive(&mut execution_args, staged_archive) {
             return Err(finalize_preparation_error(
@@ -1174,18 +1217,22 @@ pub(super) async fn run_7z_inner(
 
     let seven_zip_started = std::time::Instant::now();
     let (mut rx, child) = {
-        let (rx, child, pending_password) =
-            match spawn_7z_noninteractive(&app, execution_args.clone(), &state) {
-                Ok(result) => result,
-                Err(e) => {
-                    return Err(finalize_preparation_error(
-                        &state,
-                        &cleanup_plan,
-                        Some(&mut journal_guard),
-                        e.to_string(),
-                    ));
-                }
-            };
+        let (rx, child, pending_password) = match spawn_7z_with_linked_exclusions(
+            &app,
+            execution_args.clone(),
+            &state,
+            &linked_folders.exclusions,
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(finalize_preparation_error(
+                    &state,
+                    &cleanup_plan,
+                    Some(&mut journal_guard),
+                    e.to_string(),
+                ));
+            }
+        };
 
         // The child's argv is already sanitized; drop the parent-side copies.
         mask_password_arg_tokens(&mut args);
@@ -1437,8 +1484,73 @@ pub(super) async fn run_7z_inner(
     let exit_code = collected.exit_code();
     let listing_or_test = matches!(args.first().map(String::as_str), Some("l" | "t"));
     let warning_code = ((cleanup_plan.staged_extract.is_some() || listing_or_test)
-        && collected.accepts_exit_one_with(extract_warning_is_metadata_only))
+        && collected.accepts_exit_one_with(|stdout, stderr| {
+            extract_warning_is_metadata_only(stdout, stderr)
+        }))
     .then_some(exit_code);
+    // Exit 2 whose only problems are refused escaping links is accepted for a
+    // private extract stage. The scrub below checks every refusal against a real
+    // stage file before anything is published.
+    let skipped_refusals = if cleanup_plan.staged_extract.is_some() {
+        crate::output::dangerous_link_skip_candidates(
+            exit_code,
+            collected.output_is_complete(),
+            &collected.stdout,
+            &collected.stderr,
+        )
+    } else {
+        None
+    };
+    let accepted_skip = skipped_refusals.is_some();
+    // A create that exits 1 may leave out items it could not read. The verdict
+    // is judged on the complete output, and only for a create run.
+    let create_verdict = if cleanup_plan.staged_archive.is_some() {
+        crate::output::create_skip_verdict(
+            &args,
+            exit_code,
+            collected.output_is_complete(),
+            &collected.stdout,
+            &collected.stderr,
+        )
+    } else {
+        crate::output::CreateSkipVerdict::Refused
+    };
+    let create_nothing_readable =
+        create_verdict == crate::output::CreateSkipVerdict::NothingReadable;
+    let create_skipped = match create_verdict {
+        crate::output::CreateSkipVerdict::Skipped(paths) => Some(paths),
+        _ => None,
+    };
+    let accepted_create_skip = create_skipped.is_some();
+    // Publishing a partial archive over an existing one could replace a complete
+    // archive, so the existing archive is kept.
+    let create_replace_refusal = create_skipped
+        .as_deref()
+        .filter(|_| !cleanup_plan.expected_archive_family.is_empty())
+        .map(|paths| {
+            format!(
+                "Some files could not be read, so the existing archive was not replaced. Left out: {}.",
+                left_out_list(paths)
+            )
+        });
+    let scrub_links = accepted_skip
+        || extract_manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.has_symbolic_links);
+    let below_link = extract_manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.member_below_link);
+    let finalize_refusals = skipped_refusals.unwrap_or_default();
+    let scrub_removed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let scrub_removed_slot = scrub_removed.clone();
+    let existing_skipped = Arc::new(Mutex::new(None::<RunNotice>));
+    let existing_skipped_slot = existing_skipped.clone();
+    let existing_replaced = Arc::new(Mutex::new(None::<RunNotice>));
+    let existing_replaced_slot = existing_replaced.clone();
+    let replaced_backup_kept = Arc::new(Mutex::new(None::<RunNotice>));
+    let replaced_backup_kept_slot = replaced_backup_kept.clone();
+    let journal_retained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let journal_retained_slot = journal_retained.clone();
 
     // Keep `cancelling` true as a general finalizing/busy marker until all
     // staged output has been committed or rolled back.
@@ -1467,6 +1579,9 @@ pub(super) async fn run_7z_inner(
     // `u` writes a complete new archive into the stage, which sheds the
     // original's quarantine / Zone.Identifier unless it is carried over.
     let finalize_carries_update_marker = args.first().map(String::as_str) == Some("u");
+    // The archive the user picked, not the private snapshot. Smart unwrap
+    // needs it to refuse an archive that sits inside the destination.
+    let finalize_original_archive = archive_path_from_args(&args);
     let finalize_update_marker_identity = finalize_carries_update_marker
         .then(|| {
             cleanup_plan
@@ -1494,14 +1609,25 @@ pub(super) async fn run_7z_inner(
     // The outer Result tracks whether cleanup is complete. The inner Result
     // preserves an operation error that is safe to return after ownership is
     // released (for example a commit error followed by a successful scrub).
-    let commit_ok = !was_cancelled && (exit_code == 0 || warning_code.is_some());
+    let commit_ok = !was_cancelled
+        && (exit_code == 0 || warning_code.is_some() || accepted_skip || accepted_create_skip);
     if !commit_ok {
         if let Err(error) = rollback_cleanup(&finalize_plan) {
             Err(format!("7z operation ended, but rollback failed: {error}"))
+        } else if create_nothing_readable && !was_cancelled {
+            Ok(Err(NOTHING_READABLE_MESSAGE.to_string()))
         } else {
             Ok(Ok(()))
         }
     } else {
+        if let Some(message) = create_replace_refusal {
+            return match rollback_cleanup(&finalize_plan) {
+                Ok(()) => Ok(Err(message)),
+                Err(rollback_error) => {
+                    Err(format!("{message}; rollback also failed: {rollback_error}"))
+                }
+            };
+        }
         if let Some((staged, destination)) = finalize_plan.staged_archive.as_ref() {
             let marker_result = if finalize_carries_update_marker {
                 Some(crate::quarantine::copy_mark_of_the_web_to_family_with_identity(
@@ -1525,6 +1651,36 @@ pub(super) async fn run_7z_inner(
                         Err(format!("{error}; rollback also failed: {rollback_error}"))
                     }
                 };
+            }
+        }
+        if let Some((stage, _)) = finalize_plan.staged_extract.as_ref() {
+            if scrub_links {
+                match super::super::commit::scrub_skipped_links(stage, &finalize_refusals) {
+                    Ok(removed) => {
+                        if let Err(error) = super::super::commit::refuse_members_below_removed_links(
+                            below_link,
+                            &removed,
+                        ) {
+                            return match rollback_cleanup(&finalize_plan) {
+                                Ok(()) => Ok(Err(error)),
+                                Err(rollback_error) => {
+                                    Err(format!("{error}; rollback also failed: {rollback_error}"))
+                                }
+                            };
+                        }
+                        if let Ok(mut slot) = scrub_removed_slot.lock() {
+                            *slot = removed;
+                        }
+                    }
+                    Err(error) => {
+                        return match rollback_cleanup(&finalize_plan) {
+                            Ok(()) => Ok(Err(error)),
+                            Err(rollback_error) => {
+                                Err(format!("{error}; rollback also failed: {rollback_error}"))
+                            }
+                        };
+                    }
+                }
             }
         }
         if let Some((stage, _)) = finalize_plan.staged_extract.as_ref() {
@@ -1567,6 +1723,38 @@ pub(super) async fn run_7z_inner(
                 };
             }
         }
+        if let Some((stage, destination)) = finalize_plan.staged_extract.as_ref() {
+            if let Err(error) = super::super::commit::flatten_redundant_stage_root(
+                stage,
+                destination,
+                finalize_original_archive.as_deref(),
+            ) {
+                return match rollback_cleanup(&finalize_plan) {
+                    Ok(()) => Ok(Err(format!(
+                        "{error} The extraction was rolled back so nothing was published."
+                    ))),
+                    Err(rollback_error) => {
+                        Err(format!("{error}; rollback also failed: {rollback_error}"))
+                    }
+                };
+            }
+        }
+        if let Some((stage, destination)) = finalize_plan.staged_extract.as_ref() {
+            if let Err(error) = super::super::commit::ensure_merge_targets_writable(
+                stage,
+                destination,
+                existing_policy,
+            ) {
+                return match rollback_cleanup(&finalize_plan) {
+                    Ok(()) => Ok(Err(format!(
+                        "{error} The extraction was rolled back so nothing was published."
+                    ))),
+                    Err(rollback_error) => {
+                        Err(format!("{error}; rollback also failed: {rollback_error}"))
+                    }
+                };
+            }
+        }
         let _ = finalize_emit.emit_to(
             finalize_target,
             "7z-progress-structured",
@@ -1578,11 +1766,49 @@ pub(super) async fn run_7z_inner(
         );
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("before-promote");
-        match commit_cleanup(&finalize_app, &finalize_plan) {
-            Ok(strategy) => {
-                if let Some(strategy) = strategy {
+        let protected = if existing_policy.replaces_files() {
+            match super::super::commit::protected_archive_identities(
+                finalize_original_archive.as_deref(),
+            ) {
+                Ok(identities) => identities,
+                Err(error) => {
+                    return match rollback_cleanup(&finalize_plan) {
+                        Ok(()) => Ok(Err(format!(
+                            "Could not identify the archive being extracted, so nothing was replaced: {error}"
+                        ))),
+                        Err(rollback_error) => Err(format!(
+                            "{error}; rollback also failed: {rollback_error}"
+                        )),
+                    };
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        match commit_cleanup(&finalize_app, &finalize_plan, existing_policy, &protected) {
+            Ok(outcome) => {
+                if let Some(notice) = outcome.existing_replaced {
+                    if let Ok(mut slot) = existing_replaced_slot.lock() {
+                        *slot = Some(notice);
+                    }
+                }
+                if let Some(notice) = outcome.replaced_backup_kept {
+                    if let Ok(mut slot) = replaced_backup_kept_slot.lock() {
+                        *slot = Some(notice);
+                    }
+                }
+                journal_retained_slot.store(
+                    outcome.journal_retained,
+                    std::sync::atomic::Ordering::Release,
+                );
+                if let Some(strategy) = outcome.strategy {
                     if let Ok(mut slot) = publish_strategy_slot.lock() {
                         *slot = Some(strategy);
+                    }
+                }
+                if let Some(notice) = outcome.existing_skipped {
+                    if let Ok(mut slot) = existing_skipped_slot.lock() {
+                        *slot = Some(notice);
                     }
                 }
                 Ok(Ok(()))
@@ -1616,6 +1842,14 @@ pub(super) async fn run_7z_inner(
                         )),
                     }
                 } else {
+                    // A failed extract whose rollback worked is finished now by the
+                    // recovery the next start runs, so no stage is left in the output.
+                    // If recovery fails, the stage stays for the next attempt.
+                    if finalize_plan.staged_extract.is_some()
+                        && recover_interrupted_transaction(&finalize_app).is_ok()
+                    {
+                        return Ok(Err(error));
+                    }
                     // Keep stage for journal recovery (update backups / extract merge).
                     Err(format!(
                         "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
@@ -1637,7 +1871,16 @@ pub(super) async fn run_7z_inner(
     // Keep the operation slot fail-closed until finalization and durable
     // journal removal both succeed. A cleanup-complete operation error is
     // returned only after the slot is released.
-    settle_archive_finalization(&state, finalize_result, || journal_guard.clear())?;
+    // A retained journal is the record of backups that still need deleting, so
+    // it stays for the next start, which finishes the job.
+    let keep_journal = journal_retained.load(std::sync::atomic::Ordering::Acquire);
+    settle_archive_finalization(&state, finalize_result, || {
+        if keep_journal {
+            Ok(())
+        } else {
+            journal_guard.clear()
+        }
+    })?;
     if let Some(diagnostics) = io_diagnostics.as_mut() {
         if let Ok(strategy) = finalization_publish_strategy.lock() {
             if let Some(strategy) = *strategy {
@@ -1682,12 +1925,71 @@ pub(super) async fn run_7z_inner(
     if let Some(diagnostics) = io_diagnostics.as_mut() {
         diagnostics.phase_times.total = elapsed_ms(operation_started);
     }
-    Ok(collected.into_run_result_with_metadata(
-        was_cancelled,
-        warning_code,
-        archive_identity_after,
-        io_diagnostics,
-    ))
+    let removed_links = scrub_removed
+        .lock()
+        .map(|removed| removed.clone())
+        .unwrap_or_default();
+    let mut notices = Vec::new();
+    if let Some(paths) = create_skipped.as_ref() {
+        notices.push(RunNotice::inputs_skipped(paths.len() as u64, paths));
+    }
+    if !removed_links.is_empty() {
+        notices.push(RunNotice::unsafe_links_skipped(&removed_links));
+    }
+    if let Some(notice) = existing_skipped
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        notices.push(notice);
+    }
+    if let Some(notice) = existing_replaced
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        notices.push(notice);
+    }
+    if let Some(notice) = replaced_backup_kept
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        notices.push(notice);
+    }
+    let linked_folder_notice = (linked_folders.count > 0)
+        .then(|| RunNotice::linked_folders_skipped(linked_folders.count, &linked_folders.examples));
+    Ok(collected
+        .into_run_result_with_metadata(
+            was_cancelled,
+            warning_code,
+            archive_identity_after,
+            io_diagnostics,
+        )
+        .with_link_outcome(
+            was_cancelled,
+            accepted_skip || accepted_create_skip,
+            notices,
+        )
+        .with_linked_folder_notice(was_cancelled, linked_folder_notice))
+}
+
+/// Shown when every selected item was unreadable. Nothing is published.
+const NOTHING_READABLE_MESSAGE: &str =
+    "None of the selected files could be read. No archive was created.";
+
+/// The first few left-out paths for a message, with control characters removed.
+fn left_out_list(paths: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let shown: Vec<String> = paths
+        .iter()
+        .take(SHOWN)
+        .map(|path| crate::output::strip_control_chars(path))
+        .collect();
+    match paths.len().saturating_sub(SHOWN) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 pub(super) async fn probe_7z_inner(
@@ -1906,5 +2208,104 @@ WARNING: Cannot open 1 file
     fn rejects_a_crc_failure_beside_the_summary_line() {
         let stdout = format!("{TRAILING_DATA_STDOUT}\nCRC Failed : src/ok.txt\n");
         assert!(!extract_warning_is_metadata_only(&stdout, ""));
+    }
+}
+
+#[cfg(test)]
+mod detected_type_command_tests {
+    use super::{is_compound_tar_operation, mismatch_mutation_refusal};
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zinnia-detected-run-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).expect("scratch dir");
+            Self(path)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("fixture");
+            path.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    const SEVEN_Z: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0, 0, 0, 0];
+    const ZIP: &[u8] = &[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00];
+    const GZIP: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00];
+
+    #[test]
+    fn mismatched_name_refuses_update_before_write() {
+        let scratch = Scratch::new("mutation");
+        let path = scratch.file("really.zip", SEVEN_Z);
+        let update = argv(&["u", &path, "--", "in.txt"]);
+        let error = mismatch_mutation_refusal(&update).expect_err("mismatch must be refused");
+        assert_eq!(
+            error,
+            "This file is named .zip but holds a 7z archive. Rename it before you change it."
+        );
+        assert_eq!(std::fs::read(&path).expect("bytes"), SEVEN_Z);
+    }
+
+    #[test]
+    fn create_over_mismatched_file_is_allowed() {
+        // Create writes a complete new archive and replaces the old file, so
+        // the old content does not need to agree with the name.
+        let scratch = Scratch::new("mutation-create");
+        let path = scratch.file("really.zip", SEVEN_Z);
+        assert!(mismatch_mutation_refusal(&argv(&["a", "-tzip", &path, "--", "in.txt"])).is_ok());
+    }
+
+    #[test]
+    fn mutation_refusal_allows_agreeing_and_new_targets() {
+        let scratch = Scratch::new("mutation-ok");
+        let agreeing = scratch.file("plain.zip", ZIP);
+        assert!(mismatch_mutation_refusal(&argv(&["u", &agreeing, "--", "x"])).is_ok());
+        let fresh = scratch.0.join("new.zip").to_string_lossy().to_string();
+        assert!(mismatch_mutation_refusal(&argv(&["a", "-tzip", &fresh, "--", "x"])).is_ok());
+    }
+
+    #[test]
+    fn compound_kind_is_read_from_disk_not_from_arguments() {
+        let scratch = Scratch::new("compound-disk");
+        let path = scratch.file("bundle.tar.gz", GZIP);
+        let args = argv(&["x", "-o/tmp/out", "--", &path]);
+        assert_eq!(is_compound_tar_operation(&args), Ok(true));
+        scratch.file("bundle.tar.gz", &plain_tar());
+        assert_eq!(is_compound_tar_operation(&args), Ok(false));
+    }
+
+    fn plain_tar() -> Vec<u8> {
+        let mut block = [0u8; 512];
+        block[..9].copy_from_slice(b"hello.txt");
+        block[124..136].copy_from_slice(b"00000000000\0");
+        block[136..148].copy_from_slice(b"00000000000\0");
+        block[156] = b'0';
+        for byte in &mut block[148..156] {
+            *byte = b' ';
+        }
+        let checksum: u64 = block.iter().map(|b| *b as u64).sum();
+        block[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        let mut bytes = block.to_vec();
+        bytes.extend_from_slice(&[0u8; 1024]);
+        bytes
     }
 }

@@ -365,3 +365,65 @@ describe("onCompressionOptionChange", () => {
     expect(getSelectValue("preset")).toBe("custom");
   });
 });
+
+describe("applyPreset end state", () => {
+  function readControls() {
+    return {
+      format: getSelectValue("format"),
+      level: getSelectValue("level"),
+      method: getSelectValue("method"),
+      dict: getSelectValue("dict"),
+      wordSize: getSelectValue("word-size"),
+      solid: getSelectValue("solid"),
+    };
+  }
+
+  it("P-builtin-end-state: every built-in preset ends with its own values from every other state", () => {
+    const names = Object.keys(PRESETS);
+    for (const from of names) {
+      for (const to of names) {
+        applyPreset(from);
+        applyPreset(to);
+        expect(readControls(), `${from} -> ${to}`).toEqual(PRESETS[to]);
+      }
+    }
+  });
+
+  it("P-zip-lzma-custom: a ZIP+LZMA custom preset enables dictionary and word size", () => {
+    setSelectValue("format", "zip");
+    setSelectValue("level", "5");
+    setSelectValue("method", "lzma");
+    setSelectValue("dict", "64m");
+    setSelectValue("word-size", "64");
+    setSelectValue("solid", "off");
+    saveCustomPreset("Zip LZMA");
+
+    applyPreset("ultra");
+    applyPreset("custom:Zip LZMA");
+
+    expect(readControls()).toEqual({
+      format: "zip",
+      level: "5",
+      method: "lzma",
+      dict: "64m",
+      wordSize: "64",
+      solid: "off",
+    });
+    expect(
+      (document.getElementById("dict") as HTMLSelectElement).disabled,
+    ).toBe(false);
+    expect(
+      (document.getElementById("word-size") as HTMLSelectElement).disabled,
+    ).toBe(false);
+    expect(detectPreset()).toBe("custom:Zip LZMA");
+  });
+
+  it("P-zip-deflate-dict-off: a ZIP+Deflate preset keeps the dictionary disabled and empty", () => {
+    applyPreset("quick");
+
+    expect(
+      (document.getElementById("dict") as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(getSelectValue("dict")).toBe("");
+  });
+});

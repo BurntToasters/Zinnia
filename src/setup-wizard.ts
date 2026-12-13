@@ -36,8 +36,11 @@ function $(id: string): HTMLElement {
   return el;
 }
 
-/** Steps after the welcome step get a Skip button, created here (markup is fixed). */
-const SKIPPABLE_STEPS = [1, 2, 3, 4] as const;
+/**
+ * Steps after the welcome step get a Skip button, created here (markup is
+ * fixed). The last step (OS integration) has none: it ends with Finish setup.
+ */
+const SKIPPABLE_STEPS = [1, 2, 3] as const;
 
 function skipButtonId(step: number): string {
   return `setup-skip-step-${step}`;
@@ -58,7 +61,8 @@ function ensureSkipButton(step: number): HTMLButtonElement | null {
   button.type = "button";
   button.className = "btn btn--ghost";
   button.textContent = "Skip setup";
-  actions.appendChild(button);
+  // First in the row, so the primary button stays last.
+  actions.prepend(button);
   return button;
 }
 

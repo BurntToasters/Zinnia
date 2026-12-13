@@ -78,6 +78,20 @@
         ],
         "mimeType": "application/x-xz-compressed-tar",
         "description": "XZ Compressed TAR Archive"
+      },
+      {
+        "ext": [
+          "zst"
+        ],
+        "mimeType": "application/zstd",
+        "description": "Zstandard Archive"
+      },
+      {
+        "ext": [
+          "tzst"
+        ],
+        "mimeType": "application/x-zstd-compressed-tar",
+        "description": "Zstandard Compressed TAR Archive"
       }
     ],
     "windows": {

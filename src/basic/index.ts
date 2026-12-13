@@ -66,4 +66,5 @@ export {
   wireBasicExtractEvents,
   wireBasicBrowseEvents,
   wireBasicKeyboardEvents,
+  pickBasicBrowseArchive,
 } from "./wire";

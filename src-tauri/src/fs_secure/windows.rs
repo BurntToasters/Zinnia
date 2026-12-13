@@ -1413,3 +1413,44 @@ pub(crate) fn create_private_dir_windows(path: &Path) -> io::Result<std::fs::Fil
     }
     result
 }
+
+/// True when Windows refuses to add files or folders to `path`. The folder is
+/// opened with only the add rights and closed again, so no probe file is made.
+/// Any other open error is left for the merge to report.
+#[cfg(windows)]
+pub(crate) fn folder_refuses_new_entries(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `path_wide` is NUL-terminated and alive for the call. The other
+    // arguments are constants or null, and no security attributes are passed.
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
+    }
+    // SAFETY: `handle` was returned by CreateFileW above and is closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    false
+}

@@ -1,7 +1,7 @@
 [package]
 name = "zinnia"
 version = "0.7.0-beta.4"
-description = "Cross-platform 7z GUI built with Tauri."
+description = "Fast, focused archive app for macOS, Windows and Linux"
 license = "MPL-2.0"
 authors = ["BurntToasters <code@rosie.run>"]
 edition = "2021"

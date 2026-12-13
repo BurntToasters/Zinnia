@@ -9,6 +9,10 @@ use std::process::Command;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::os_command::command_output_with_timeout;
+#[cfg(any(target_os = "windows", test))]
+use super::windows_defaults::command_launches_zinnia;
+#[cfg(target_os = "windows")]
+use super::windows_defaults::open_command_for_progid;
 use super::{
     default_action_help, default_action_label, fallback_archive_defaults, is_flatpak, is_packaged,
     linux_desktop_session_available, query_archive_defaults, OsIntegrationStatus,
@@ -170,19 +174,19 @@ fn macos_finder_services_info() -> FinderServicesInfo {
 
     let help = match (&override_state, registered) {
         (Some(FinderServicesOverride::Disabled), _) => {
-            "Extract / Compress with Zinnia are turned off. In Keyboard Shortcuts, click Services (not Login Items & Extensions) and enable both."
+            "Extract / Compress with Zinnia are turned off. In Keyboard Shortcuts, click Services (not Login Items & Extensions) and turn on both."
                 .to_string()
         }
         (_, Some(true)) => {
-            "Services are registered but not enabled yet. Click Enable…; Keyboard Shortcuts checkboxes alone may not update this status on current macOS."
+            "Services are registered but not turned on yet. Click Enable…; Keyboard Shortcuts checkboxes alone may not update this status on current macOS."
                 .to_string()
         }
         (_, Some(false)) => {
-            "Services are not enabled. Launch Zinnia once if menus are missing, then enable them under Keyboard Shortcuts → Services (not File Providers)."
+            "Services are not turned on. Open Zinnia once if menus are missing, then turn them on under Keyboard Shortcuts → Services (not File Providers)."
                 .to_string()
         }
         _ => {
-            "Services are not enabled. Open Keyboard Shortcuts → Services and turn on Extract with Zinnia and Compress with Zinnia."
+            "Services are not turned on. Open Keyboard Shortcuts → Services and turn on Extract with Zinnia and Compress with Zinnia."
                 .to_string()
         }
     };
@@ -241,17 +245,27 @@ fn windows_modern_menu_registered() -> Option<bool> {
     }
 }
 
+/// Decide whether the `7z` open verb is Zinnia's.
+///
+/// A bare `7z` class can belong to another app, so the key alone is not
+/// enough: its open command must launch `zinnia.exe`.
+#[cfg(any(target_os = "windows", test))]
+fn progid_open_is_zinnia(key_present: bool, open_command: Option<&str>) -> bool {
+    key_present && open_command.is_some_and(command_launches_zinnia)
+}
+
 /// Probe Explorer shell integration written by NSIS / Win11 sparse packages.
 ///
 /// After beta.21, classic Extract/Compress registry verbs are removed when the
 /// Win11 packages register successfully (they also appear under Show more
-/// options). Treat ProgId open + (classic compress OR modern menu) as Ready.
+/// options). Treat the Zinnia open verb + (classic compress OR modern menu) as Ready.
 #[cfg(target_os = "windows")]
 fn windows_classic_verbs_registered(modern_registered: Option<bool>) -> Option<bool> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PROGID_OPEN: &str = r"HKCU\Software\Classes\run.rosie.zinnia.7z\shell\open";
+    // Tauri registers each archive type under its bare extension class.
+    const PROGID_OPEN: &str = r"HKCU\Software\Classes\7z\shell\open";
     const CLASSIC_COMPRESS: &str = r"HKCU\Software\Classes\*\shell\ZinniaCompress";
 
     // Resolve the absolute System32 path rather than a bare "reg" name: NSIS
@@ -267,7 +281,9 @@ fn windows_classic_verbs_registered(modern_registered: Option<bool>) -> Option<b
             std::time::Duration::from_secs(5),
         )
         .ok()?;
-        output.status.success()
+        let key_present = output.status.success();
+        let open_command = open_command_for_progid("7z");
+        progid_open_is_zinnia(key_present, open_command.as_deref())
     };
     if !progid_open {
         return Some(false);
@@ -304,7 +320,7 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: false,
-            help: "Install a signed installer build to register the Windows 11 modern context menu (Windows integration package + shell DLL). Classic Explorer verbs still work without it.".to_string(),
+            help: "Install Zinnia to add it to the Windows 11 right-click menu.".to_string(),
         };
     }
 
@@ -318,19 +334,19 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: true,
-            help: "Windows 11 modern menu package is registered (Windows integration package only; Zinnia remains a normal installed app). Confirm Extract/Compress launch from the primary menu. Classic HKCU Extract/Compress verbs are removed on success so they do not stack under Show more options; they return only if package registration fails.".to_string(),
+            help: "Zinnia is in the Windows 11 right-click menu.".to_string(),
         },
         Some(false) => Win11ModernMenuInfo {
             available: true,
             known: true,
             registered: false,
-            help: "Windows 11 modern menu package is not registered. Classic Explorer verbs still work. Check zinnia-context-menu-register.log in the install folder, or reinstall a signed build.".to_string(),
+            help: "Zinnia is not in the Windows 11 right-click menu. Use Show more options, or reinstall Zinnia.".to_string(),
         },
         None => Win11ModernMenuInfo {
             available: true,
             known: false,
             registered: false,
-            help: "Could not verify Windows 11 modern menu package registration. Classic Explorer verbs should still work if this is a packaged install.".to_string(),
+            help: "Could not check the Windows 11 right-click menu. Extract and Compress are also under Show more options.".to_string(),
         },
     }
 }
@@ -522,7 +538,7 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
             available: true,
             known: true,
             enabled: false,
-            help: "Install a packaged build to embed the Finder Sync extension for primary Finder context menus.".to_string(),
+            help: "Install Zinnia to add Extract and Compress with Zinnia to Finder's right-click menu.".to_string(),
         };
     }
 
@@ -533,7 +549,7 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: false,
-                help: "Zinnia is running from a translocated copy, so Finder Sync cannot be registered. Move Zinnia.app to Applications, then reopen it.".to_string(),
+                help: "Zinnia is running from a temporary copy, so Finder cannot use it yet. Move Zinnia to Applications, then open it again.".to_string(),
             };
         }
         if macos_finder_sync_appex_path().is_none() {
@@ -541,7 +557,8 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: false,
-                help: "Finder Sync extension is missing from this install. Reinstall a current packaged build.".to_string(),
+                help: "The Finder right-click menu is missing from this install. Reinstall Zinnia."
+                    .to_string(),
             };
         }
         match macos_finder_sync_enabled() {
@@ -549,19 +566,19 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: true,
-                help: "Finder Sync is enabled. Extract / Compress with Zinnia appear in Finder's primary right-click menu on Desktop, Documents, Downloads, Movies, Music, Pictures, and mounted volumes. Use Finder Services elsewhere.".to_string(),
+                help: "The Finder right-click menu is on. Extract / Compress with Zinnia appear on Desktop, Documents, Downloads, Movies, Music, Pictures, and mounted volumes. Use Finder Services elsewhere.".to_string(),
             },
             Some(false) => FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: false,
-                help: "Finder Sync is installed but not enabled. Click Enable… or turn on Zinnia under System Settings → General → Login Items & Extensions → File Providers / Finder extensions.".to_string(),
+                help: "The Finder right-click menu is installed but not turned on. Click Enable… or turn on Zinnia under System Settings → General → Login Items & Extensions.".to_string(),
             },
             None => FinderSyncInfo {
                 available: true,
                 known: false,
                 enabled: false,
-                help: "Could not query Finder Sync status via pluginkit. Open Login Items & Extensions and enable Zinnia Finder.".to_string(),
+                help: "Could not check the Finder right-click menu. Open Login Items & Extensions and turn on Zinnia.".to_string(),
             },
         }
     }
@@ -571,7 +588,7 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
             available: true,
             known: true,
             enabled: true,
-            help: "Finder Sync is enabled. Extract / Compress with Zinnia appear in Finder's primary right-click menu.".to_string(),
+            help: "The Finder right-click menu is on. Extract / Compress with Zinnia appear in Finder's right-click menu.".to_string(),
         }
     }
 }
@@ -591,7 +608,9 @@ fn finder_services_status_for(platform: &str, packaged: bool) -> FinderServicesI
             available: true,
             known: true,
             enabled: false,
-            help: "Install a packaged build to register Extract / Compress with Zinnia in Finder's Services menu.".to_string(),
+            help:
+                "Install Zinnia to add Extract and Compress with Zinnia to Finder's Services menu."
+                    .to_string(),
         };
     }
 
@@ -762,7 +781,7 @@ mod tests {
         assert!(macos_dev.finder_sync_available);
         assert!(!macos_dev.finder_sync_enabled);
         assert!(!macos_dev.context_actions_known);
-        assert!(macos_dev.finder_services_help.contains("packaged"));
+        assert!(macos_dev.finder_services_help.contains("Install Zinnia"));
 
         // Packaged macOS: Open/extract actions track Finder Sync and/or Services.
         let macos_pkg = os_integration_status_for("macos", true);
@@ -903,5 +922,16 @@ mod tests {
             FinderServicesOverride::Indeterminate
         );
         assert_eq!(finder_services_enabled_from_pbs(&malformed), None);
+    }
+
+    #[test]
+    fn progid_open_requires_zinnia_command() {
+        let zinnia = r#""C:\Users\me\AppData\Local\Zinnia\zinnia.exe" "%1""#;
+        let other = r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#;
+        assert!(progid_open_is_zinnia(true, Some(zinnia)));
+        // A bare `7z` class can belong to another app.
+        assert!(!progid_open_is_zinnia(true, Some(other)));
+        assert!(!progid_open_is_zinnia(true, None));
+        assert!(!progid_open_is_zinnia(false, Some(zinnia)));
     }
 }

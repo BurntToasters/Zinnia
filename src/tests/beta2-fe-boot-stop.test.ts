@@ -628,6 +628,7 @@ describe("main window bootstrap ordering and banner", () => {
         ["/tmp/launch.7z"],
         "extract",
         "launch args",
+        { autoStart: true },
       ),
     );
     handlers.get("pending-paths-changed")?.({ payload: undefined });
@@ -639,6 +640,7 @@ describe("main window bootstrap ordering and banner", () => {
         ["/tmp/event.7z"],
         "extract",
         "Explorer",
+        { autoStart: true },
       ),
     );
     expect(maxInFlight).toBe(1);

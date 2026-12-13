@@ -412,7 +412,7 @@ describe("Archive operation flows", function () {
     );
     const message = await domText("#basic-compress-completion-msg");
     assert.ok(
-      String(message).includes("Add at least one input."),
+      String(message).includes("Add at least one file or folder."),
       `unexpected Basic validation message: ${message}`,
     );
 

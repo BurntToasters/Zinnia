@@ -579,7 +579,7 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
       "the panel is not the error variant",
     );
     assert.equal(completion.title, "Check your choices");
-    assert.equal(completion.body, "Add at least one input.");
+    assert.equal(completion.body, "Add at least one file or folder.");
     assert.equal(fs.existsSync(output), false, "an archive was written");
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-basic-sync-ctrl-enter-empty", {

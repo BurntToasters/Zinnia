@@ -223,6 +223,7 @@ addEl("input", "split-custom");
 // Extract form inputs
 addEl("input", "extract-path");
 addEl("input", "extract-password");
+addSelect("extract-existing-policy", ["keep-both", "skip", "replace"]);
 addEl("input", "extract-extra-args");
 addEl("button", "toggle-extract-password");
 
@@ -253,6 +254,13 @@ const sqekw = addEl("input", "s-quick-extract-keep-warm") as HTMLInputElement;
 sqekw.type = "checkbox";
 addSelect("s-quick-extract-warm-idle", ["5", "10", "30", "60"]);
 addSelect("s-extract-auto-close", ["-1", "0", "1.5", "3", "5", "10"]);
+addSelect("s-open-archive-action", ["extract", "browse"]);
+const sExtractNotify = addEl("input", "s-extract-notify") as HTMLInputElement;
+sExtractNotify.type = "checkbox";
+const sExtractNotifyBlocked = addEl("span", "s-extract-notify-blocked");
+sExtractNotifyBlocked.textContent =
+  "Notifications are blocked in the system settings.";
+sExtractNotifyBlocked.hidden = true;
 const sBasicFx = addEl("input", "s-basic-window-effects") as HTMLInputElement;
 sBasicFx.type = "checkbox";
 const basicFxRow = addEl("div", "setting-basic-window-effects");

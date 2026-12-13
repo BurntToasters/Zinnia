@@ -237,7 +237,7 @@ fn rename_between_compatibility_fallback(
     }
     rustix::fs::renameat(source_directory, source, target_directory, target)?;
     let target_stat = stat_named_entry(target_directory, target)?;
-    if !same_unix_object(&source_stat, &target_stat) {
+    if !renamed_entry_matches(&source_stat, &target_stat) {
         return Err(io::Error::other(
             "cleanup compatibility rename target was replaced",
         ));
@@ -298,6 +298,20 @@ pub(crate) fn stat_named_entry(
         name,
         rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
     )?)
+}
+
+/// The moved entry is the source object. exFAT gives an empty file a new inode
+/// on rename, so an empty regular file on the same device also matches.
+fn renamed_entry_matches(source: &rustix::fs::Stat, target: &rustix::fs::Stat) -> bool {
+    if same_unix_object(source, target) {
+        return true;
+    }
+    let regular = |stat: &rustix::fs::Stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG;
+    regular(source)
+        && regular(target)
+        && source.st_size == 0
+        && target.st_size == 0
+        && source.st_dev == target.st_dev
 }
 
 #[cfg(unix)]
@@ -560,4 +574,53 @@ pub(crate) fn copy_macos_quarantine_xattr(
         return Ok(());
     }
     Err(error)
+}
+
+/// True when the current user cannot add entries to `path`. Only the OS refusal
+/// counts. Any other error is left for the merge to report. Effective IDs are
+/// checked, so a setuid or setgid caller gets its own answer. Android has no
+/// effective-ID flag, so it falls back to the real IDs.
+pub(crate) fn folder_refuses_new_entries(path: &Path) -> bool {
+    use rustix::fs::Access;
+    let wanted = Access::WRITE_OK | Access::EXEC_OK;
+    #[cfg(not(target_os = "android"))]
+    let result = rustix::fs::accessat(rustix::fs::CWD, path, wanted, rustix::fs::AtFlags::EACCESS);
+    #[cfg(target_os = "android")]
+    let result = rustix::fs::access(path, wanted);
+    matches!(
+        result,
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS)
+    )
+}
+
+#[cfg(test)]
+mod rename_identity_tests {
+    use super::renamed_entry_matches;
+
+    /// exFAT gives an empty file a new inode on rename, so an empty regular file
+    /// counts as the same object when the moved entry is another empty regular
+    /// file on the same device. Any other pair of different objects does not.
+    #[test]
+    fn empty_regular_files_on_one_device_match_after_a_rename() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-fallback-identity-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let stat = |name: &str| rustix::fs::stat(root.join(name)).expect("stat");
+        std::fs::write(root.join("empty"), b"").expect("empty");
+        std::fs::write(root.join("other-empty"), b"").expect("other empty");
+        std::fs::write(root.join("content"), b"x").expect("content");
+        assert!(renamed_entry_matches(&stat("empty"), &stat("other-empty")));
+        assert!(!renamed_entry_matches(
+            &stat("content"),
+            &stat("other-empty")
+        ));
+        assert!(!renamed_entry_matches(&stat("empty"), &stat("content")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

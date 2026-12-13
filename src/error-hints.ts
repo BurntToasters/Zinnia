@@ -48,9 +48,62 @@ const NOT_AN_ARCHIVE_PATTERNS: readonly RegExp[] = [
   /\b(?:cannot|can not|can't) open (?:the )?(?:file )?as archive\b/,
 ];
 
+/** Hint for a file the user cannot read or write. Also used by the quick-extract window. */
+export const PERMISSION_DENIED_HINT =
+  "Zinnia does not have permission to read or write one of these files. Check the file and the destination folder.";
+
+const IN_USE_HINT = "A file is in use by another app. Close it and try again.";
+const DAMAGED_HINT =
+  "The archive appears damaged. Download it again or ask the sender for a new copy.";
+const MISSING_SPLIT_PART_HINT =
+  "A part of this split archive is missing. Put all parts in the same folder and try again.";
+const WINDOWS_LINK_PRIVILEGE_HINT =
+  "This archive contains links that Windows only lets administrators create. Turn on Developer Mode in Windows settings, or extract as an administrator.";
+
+// 7-Zip reports a member error as "ERROR: <reason> : <path>" with the path
+// last. Only these reasons name a member that the user can act on.
+const MEMBER_ERROR_LINE =
+  /^ERROR:\s+(?:CRC Failed|Data Error|Cannot open output file|Can not open output file|Access is denied|Permission denied|Operation not permitted|Sharing violation|The process cannot access the file)\b/i;
+const AFFECTED_FILE_MAX_CHARS = 80;
+const WINDOWS_LINK_PRIVILEGE_SIGNAL =
+  "a required privilege is not held by the client";
+const SPLIT_PART_NAME_PATTERN = /\.\d{3}(?![\w.])/;
+
+/**
+ * Base name of the one member that every member error names, or "" when the
+ * output names none or names more than one. Archive-level lines are skipped
+ * because their path comes first.
+ */
+function firstAffectedFileName(diagnostic: string): string {
+  const members = new Set<string>();
+  for (const line of diagnostic.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!MEMBER_ERROR_LINE.test(trimmed)) continue;
+    const parts = trimmed.split(" : ");
+    if (parts.length < 2) continue;
+    const member = (parts[parts.length - 1] ?? "").trim();
+    if (member) members.add(member);
+  }
+  if (members.size !== 1) return "";
+  const member = [...members][0] ?? "";
+  const name = (member.split(/[\\/]/).pop() ?? "").trim();
+  if (!name) return "";
+  const chars = [...name];
+  if (chars.length <= AFFECTED_FILE_MAX_CHARS) return name;
+  return `${chars.slice(0, AFFECTED_FILE_MAX_CHARS - 1).join("")}…`;
+}
+
+function withAffectedFile(hint: string, diagnostic: string): string {
+  const name = firstAffectedFileName(diagnostic);
+  return name ? `${hint} First affected file: ${name}.` : hint;
+}
+
 // Map common 7z failure output to a short, actionable hint. "" when unrecognized.
+// Matches only diagnostic lines, so a member named "disk full.txt" in the
+// listing cannot pick a hint.
 export function describe7zError(stdout: string, stderr: string): string {
-  const text = `${stdout}\n${stderr}`.toLowerCase();
+  const diagnostic = `${diagnosticStdout(stdout)}\n${stderr}`;
+  const text = diagnostic.toLowerCase();
 
   if (looksLikePasswordRequiredError(stdout, stderr)) {
     return "Wrong or missing password. Enter the archive password and try again.";
@@ -63,6 +116,13 @@ export function describe7zError(stdout: string, stderr: string): string {
     return "Not enough disk space at the destination. Free up space or choose another location.";
   }
   if (
+    text.includes("missing volume") ||
+    (text.includes("unexpected end of archive") &&
+      SPLIT_PART_NAME_PATTERN.test(text))
+  ) {
+    return MISSING_SPLIT_PART_HINT;
+  }
+  if (
     NOT_AN_ARCHIVE_PATTERNS.some((pattern) => pattern.test(text)) ||
     ((text.includes("can not open") || text.includes("cannot open")) &&
       text.includes("not supported"))
@@ -70,11 +130,24 @@ export function describe7zError(stdout: string, stderr: string): string {
     return "The file is not a supported archive or is corrupted. Try testing the archive first.";
   }
   if (
+    (text.includes("cannot create symbolic link") ||
+      text.includes("can not create symbolic link")) &&
+    text.includes(WINDOWS_LINK_PRIVILEGE_SIGNAL)
+  ) {
+    return WINDOWS_LINK_PRIVILEGE_HINT;
+  }
+  if (
     text.includes("unsupported method") ||
     text.includes("unsupported compression") ||
     text.includes("method is not supported")
   ) {
-    return "This archive uses a compression method 7-Zip can't decode here.";
+    return "This archive uses a compression method Zinnia does not support.";
+  }
+  if (
+    text.includes("being used by another process") ||
+    text.includes("sharing violation")
+  ) {
+    return withAffectedFile(IN_USE_HINT, diagnostic);
   }
   if (
     text.includes("crc failed") ||
@@ -82,15 +155,16 @@ export function describe7zError(stdout: string, stderr: string): string {
     text.includes("headers error") ||
     text.includes("unexpected end of")
   ) {
-    return "The archive appears damaged (CRC/data error). Re-download or repair it.";
+    return withAffectedFile(DAMAGED_HINT, diagnostic);
   }
   if (
     text.includes("access is denied") ||
     text.includes("permission denied") ||
+    text.includes("operation not permitted") ||
     text.includes("read-only") ||
     text.includes("read only")
   ) {
-    return "Permission denied writing to the destination. Pick a folder you can write to.";
+    return withAffectedFile(PERMISSION_DENIED_HINT, diagnostic);
   }
   // 7-Zip 26.06 reports "Cannot create output directory" with errno=17 ("File
   // exists") for a read-only parent too, so the text alone is not a permission

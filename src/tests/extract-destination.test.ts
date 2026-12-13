@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { confirmExtractDestination } from "../extract-destination";
+import {
+  confirmBatchExtractDestinations,
+  confirmExtractDestination,
+} from "../extract-destination";
+import { queueE2eConfirmResult, readE2eConfirmTitles } from "../e2e-dialog";
 
 const e2eEnv = vi.hoisted(() => ({
   isE2eFrontend: vi.fn(() => false),
@@ -14,6 +18,25 @@ vi.mock("../prompt-modal", () => ({
 }));
 
 const invokeMock = vi.mocked(invoke);
+
+const INVALID_MESSAGE = /Choose a normal folder as the destination/;
+const EXISTS_ONE =
+  'The folder "a" already exists. Existing items will be kept, and extracted items with matching names will be renamed. Continue?';
+const EXISTS_SUFFIX =
+  "Existing items will be kept, and extracted items with matching names will be renamed. Continue?";
+const SKIP_SUFFIX =
+  "Existing items will be kept, and extracted items with matching names will be skipped. Continue?";
+const EXISTS_TWO =
+  "2 destination folders already exist. Existing items will be kept, and extracted items with matching names will be renamed. Continue?";
+
+function statusByPath(statuses: Record<string, string | Error>): void {
+  invokeMock.mockImplementation((_command, payload) => {
+    const path = (payload as { path: string }).path;
+    const value = statuses[path] ?? "missing";
+    if (value instanceof Error) return Promise.reject(value);
+    return Promise.resolve(value);
+  });
+}
 
 describe("confirmExtractDestination", () => {
   beforeEach(() => {
@@ -45,7 +68,23 @@ describe("confirmExtractDestination", () => {
   it("rejects files, links, and other non-directory destinations", async () => {
     invokeMock.mockResolvedValue("invalid");
     await expect(confirmExtractDestination("/tmp/out")).rejects.toThrow(
-      /not a file, symbolic link, or reparse point/,
+      INVALID_MESSAGE,
+    );
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("names the folder check when the inspect call rejects", async () => {
+    invokeMock.mockRejectedValue(new Error("disk gone"));
+    await expect(confirmExtractDestination("/tmp/out")).rejects.toThrow(
+      "Could not check the destination folder: disk gone",
+    );
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("reports an unknown inspect status as a folder check failure", async () => {
+    invokeMock.mockResolvedValue("sideways");
+    await expect(confirmExtractDestination("/tmp/out")).rejects.toThrow(
+      "Could not check the destination folder.",
     );
     expect(confirmChoice).not.toHaveBeenCalled();
   });
@@ -62,5 +101,410 @@ describe("confirmExtractDestination", () => {
     invokeMock.mockResolvedValue("directory");
     await expect(confirmExtractDestination("/tmp/out")).resolves.toBe(true);
     expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("records the confirm title in E2E builds without showing a dialog", async () => {
+    e2eEnv.isE2eFrontend.mockReturnValue(true);
+    invokeMock.mockResolvedValue("directory");
+    await expect(confirmExtractDestination("/tmp/out")).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+    expect(readE2eConfirmTitles()).toContain("Destination already exists");
+  });
+
+  it("uses a queued E2E answer for the single-archive confirm", async () => {
+    e2eEnv.isE2eFrontend.mockReturnValue(true);
+    invokeMock.mockResolvedValue("directory");
+    queueE2eConfirmResult(false);
+    await expect(confirmExtractDestination("/tmp/out")).resolves.toBe(false);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+});
+
+describe("confirmBatchExtractDestinations", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("does not prompt when the parent is an existing directory and no folder exists", async () => {
+    statusByPath({ "/out": "directory" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a", "/out/b"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+    expect(
+      invokeMock.mock.calls.map(
+        ([, payload]) => (payload as { path: string }).path,
+      ),
+    ).toEqual(["/out", "/out/a", "/out/b"]);
+  });
+
+  it("does not prompt when the parent and every derived folder are missing", async () => {
+    statusByPath({});
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid parent without inspecting the derived folders", async () => {
+    statusByPath({ "/out": "invalid" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).rejects.toThrow(INVALID_MESSAGE);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("names the invalid derived folder and does not prompt", async () => {
+    statusByPath({ "/out/a": "directory", "/out/b": "invalid" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a", "/out/b"]),
+    ).rejects.toThrow(/Folder: "b"/);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("asks once with the singular message for one existing folder", async () => {
+    statusByPath({ "/out/a": "directory" });
+    confirmChoice.mockResolvedValue(true);
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a", "/out/b"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+    expect(confirmChoice).toHaveBeenCalledWith({
+      title: "Destination already exists",
+      message: EXISTS_ONE,
+      confirmLabel: "Extract safely",
+      cancelLabel: "Cancel",
+    });
+  });
+
+  it("returns false when the single batch confirm is cancelled", async () => {
+    statusByPath({ "/out/a": "directory" });
+    confirmChoice.mockResolvedValue(false);
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).resolves.toBe(false);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks once with the count message for several existing folders", async () => {
+    statusByPath({ "/out/a": "directory", "/out/b": "directory" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a", "/out/b", "/out/c"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({ message: EXISTS_TWO }),
+    );
+  });
+
+  it("rejects an empty parent before inspecting", async () => {
+    await expect(
+      confirmBatchExtractDestinations(" ", ["/out/a"]),
+    ).rejects.toThrow("Choose a destination folder.");
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("names the folder check when an inspect call rejects", async () => {
+    invokeMock.mockImplementation((_command, payload) => {
+      const path = (payload as { path: string }).path;
+      if (path === "/out/a") return Promise.reject(new Error("boom"));
+      return Promise.resolve("missing");
+    });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).rejects.toThrow("Could not check the destination folder: boom");
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("skips the dialog in E2E builds and records the title", async () => {
+    e2eEnv.isE2eFrontend.mockReturnValue(true);
+    statusByPath({ "/out/a": "directory" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+    expect(readE2eConfirmTitles()).toContain("Destination already exists");
+  });
+
+  it("uses a queued E2E answer for the batch confirm", async () => {
+    e2eEnv.isE2eFrontend.mockReturnValue(true);
+    statusByPath({ "/out/a": "directory" });
+    queueE2eConfirmResult(false);
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out/a"]),
+    ).resolves.toBe(false);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+});
+
+describe("single-stream archives in confirmExtractDestination", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("does not ask when the destination is the archive's own folder", async () => {
+    statusByPath({ "/dl": "directory" });
+    await expect(
+      confirmExtractDestination("/dl", "/dl/notes.txt.gz"),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("still asks about another existing folder", async () => {
+    statusByPath({ "/dl/other": "directory" });
+    confirmChoice.mockResolvedValue(false);
+    await expect(
+      confirmExtractDestination("/dl/other", "/dl/notes.txt.gz"),
+    ).resolves.toBe(false);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("still asks for the folder of a compound TAR archive", async () => {
+    statusByPath({ "/dl": "directory" });
+    confirmChoice.mockResolvedValue(false);
+    await expect(
+      confirmExtractDestination("/dl", "/dl/a.tar.gz"),
+    ).resolves.toBe(false);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks about a typed destination that differs only by a trailing slash", async () => {
+    statusByPath({ "/dl/": "directory" });
+    confirmChoice.mockResolvedValue(false);
+    await expect(
+      confirmExtractDestination("/dl/", "/dl/notes.txt.gz"),
+    ).resolves.toBe(false);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses an invalid destination without asking", async () => {
+    statusByPath({ "/dl": "invalid" });
+    await expect(
+      confirmExtractDestination("/dl", "/dl/notes.txt.gz"),
+    ).rejects.toThrow(INVALID_MESSAGE);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+});
+
+describe("single-stream archives in confirmBatchExtractDestinations", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("does not ask about the batch destination that a single-stream archive uses", async () => {
+    statusByPath({ "/out": "directory", "/out/bundle": "missing" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out", "/out/bundle"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("asks only about the existing folders of the other archives", async () => {
+    statusByPath({ "/out": "directory", "/out/bundle": "directory" });
+    await expect(
+      confirmBatchExtractDestinations("/out", ["/out", "/out/bundle"]),
+    ).resolves.toBe(true);
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: `The folder "bundle" already exists. ${EXISTS_SUFFIX}`,
+      }),
+    );
+  });
+});
+
+describe("linked archive folder", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("sends the archive with the destination check so its own linked folder can pass", async () => {
+    statusByPath({ "/dl": "directory" });
+    await expect(
+      confirmExtractDestination("/dl", "/dl/notes.txt.gz"),
+    ).resolves.toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith("inspect_extract_destination", {
+      path: "/dl",
+      archive: "/dl/notes.txt.gz",
+    });
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("sends no archive for a destination that was typed or picked", async () => {
+    statusByPath({ "/dl/other": "directory" });
+    await confirmExtractDestination("/dl/other");
+    expect(invokeMock).toHaveBeenCalledWith("inspect_extract_destination", {
+      path: "/dl/other",
+    });
+  });
+
+  it("sends the first archive that sits in the batch parent", async () => {
+    statusByPath({ "/dl": "directory" });
+    await expect(
+      confirmBatchExtractDestinations(
+        "/dl",
+        ["/dl", "/dl/bundle"],
+        ["/other/x.zip", "/dl/notes.txt.gz", "/dl/bundle.zip"],
+      ),
+    ).resolves.toBe(true);
+    expect(invokeMock.mock.calls[0]).toEqual([
+      "inspect_extract_destination",
+      { path: "/dl", archive: "/dl/notes.txt.gz" },
+    ]);
+    expect(invokeMock.mock.calls[1]).toEqual([
+      "inspect_extract_destination",
+      { path: "/dl/bundle" },
+    ]);
+  });
+
+  it("sends no archive for a batch parent that no listed archive sits in", async () => {
+    statusByPath({ "/dl": "directory" });
+    await confirmBatchExtractDestinations(
+      "/dl",
+      ["/dl/bundle"],
+      ["/other/x.zip"],
+    );
+    expect(invokeMock.mock.calls[0]).toEqual([
+      "inspect_extract_destination",
+      { path: "/dl" },
+    ]);
+  });
+});
+
+describe("existing folder question for the skip policy", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("names the skip behaviour when one destination exists", async () => {
+    invokeMock.mockResolvedValue("directory");
+    await confirmExtractDestination("/tmp/out", undefined, "skip");
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: `The destination folder already exists. ${SKIP_SUFFIX}`,
+      }),
+    );
+  });
+
+  it("keeps the rename sentence for keep both", async () => {
+    invokeMock.mockResolvedValue("directory");
+    await confirmExtractDestination("/tmp/out", undefined, "keep-both");
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining("will be renamed. Continue?"),
+      }),
+    );
+  });
+
+  it("names the skip behaviour for a batch of existing folders", async () => {
+    invokeMock.mockImplementation((_command, payload) => {
+      const path = (payload as { path: string }).path;
+      return Promise.resolve(
+        path.endsWith("/one") || path.endsWith("/two")
+          ? "directory"
+          : "missing",
+      );
+    });
+    await confirmBatchExtractDestinations(
+      "/tmp/out",
+      ["/tmp/out/one", "/tmp/out/two"],
+      [],
+      "skip",
+    );
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: `2 destination folders already exist. ${SKIP_SUFFIX}`,
+      }),
+    );
+  });
+});
+
+describe("replace question", () => {
+  const REPLACE_TITLE = "Replace existing files?";
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("asks before replacing when one destination exists", async () => {
+    invokeMock.mockResolvedValue("directory");
+    await confirmExtractDestination("/tmp/out", undefined, "replace");
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: REPLACE_TITLE,
+        message:
+          "Files in /tmp/out that have the same names as extracted files will be replaced. This cannot be undone.",
+        confirmLabel: "Replace",
+        cancelLabel: "Cancel",
+      }),
+    );
+  });
+
+  it("returns false when the user cancels, so nothing runs", async () => {
+    invokeMock.mockResolvedValue("directory");
+    confirmChoice.mockResolvedValue(false);
+    await expect(
+      confirmExtractDestination("/tmp/out", undefined, "replace"),
+    ).resolves.toBe(false);
+  });
+
+  it("does not ask when the destination is missing", async () => {
+    invokeMock.mockResolvedValue("missing");
+    await expect(
+      confirmExtractDestination("/tmp/out", undefined, "replace"),
+    ).resolves.toBe(true);
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("asks for a single-stream archive's own folder under Replace only", async () => {
+    invokeMock.mockResolvedValue("directory");
+    await confirmExtractDestination("/dl", "/dl/notes.txt.gz", "keep-both");
+    expect(confirmChoice).not.toHaveBeenCalled();
+    await confirmExtractDestination("/dl", "/dl/notes.txt.gz", "replace");
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({ title: REPLACE_TITLE }),
+    );
+  });
+
+  it("asks once for a batch and names the number of existing folders", async () => {
+    invokeMock.mockImplementation((_command, payload) => {
+      const path = (payload as { path: string }).path;
+      return Promise.resolve(
+        path.endsWith("/one") || path.endsWith("/two")
+          ? "directory"
+          : "missing",
+      );
+    });
+    await confirmBatchExtractDestinations(
+      "/tmp/out",
+      ["/tmp/out/one", "/tmp/out/two", "/tmp/out/three"],
+      [],
+      "replace",
+    );
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+    expect(confirmChoice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: REPLACE_TITLE,
+        message:
+          "Files in 2 folders that have the same names as extracted files will be replaced. This cannot be undone.",
+      }),
+    );
   });
 });

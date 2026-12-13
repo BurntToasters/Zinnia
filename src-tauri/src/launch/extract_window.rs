@@ -43,6 +43,7 @@ pub fn inspect_extract_destination(
     app: tauri::AppHandle,
     window: tauri::Window,
     path: String,
+    archive: Option<String>,
 ) -> Result<crate::path_safety::ExtractDestinationStatus, String> {
     if path.is_empty() {
         return Err("Choose a destination folder.".to_string());
@@ -54,7 +55,15 @@ pub fn inspect_extract_destination(
     if super::is_extract_window_label(window.label()) {
         super::open_path::assert_extract_bound_destination(&app, window.label(), &requested)?;
     }
-    crate::path_safety::classify_extract_destination(&requested)
+    // Only the archive's own folder may be a link; see destination_for_archive_folder.
+    let checked = match archive.as_deref() {
+        Some(archive) => crate::path_safety::destination_for_archive_folder(
+            &requested,
+            std::path::Path::new(archive),
+        ),
+        None => requested,
+    };
+    crate::path_safety::classify_extract_destination(&checked)
 }
 
 #[tauri::command]

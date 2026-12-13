@@ -391,11 +391,12 @@ export function buildSelectiveExtractArgs(
   password: string,
   extraArgs: string[],
   selectedPaths: string[],
+  overwriteMode: string = SAFE_EXTRACT_OVERWRITE_MODE,
 ): string[] {
   const args = [
     "x",
     `-o${destination}`,
-    SAFE_EXTRACT_OVERWRITE_MODE,
+    overwriteMode,
     "-bb1",
     "-spd",
     "-bsp1",

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { promptPassword } from "../prompt-modal";
 import {
@@ -404,5 +404,203 @@ describe("V-real-7z: real 7-Zip 26.06 output for the header-encrypted fixture", 
     expect(
       looksLikePasswordRequiredError(REAL_SUCCESS_EXTRACT_STDOUT, ""),
     ).toBe(false);
+  });
+});
+
+describe("P05 batch password labels: carried and typed passwords", () => {
+  const FIRST_PASSWORD_LABEL = "This archive is encrypted. Enter password:";
+  const BATCH_OPTIONS = { allowSkip: true, batch: true };
+  const CARRIED_OPTIONS = { ...BATCH_OPTIONS, passwordIsCarried: true };
+  const CARRIED_LABEL = '"flows-b.7z" is encrypted. Enter its password:';
+  const FIELD_RETRY_LABEL = 'Incorrect password for "flows-a.7z". Try again:';
+  const TYPED_RETRY_LABEL = 'Incorrect password for "flows-b.7z". Try again:';
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(promptPassword).mockReset();
+    vi.mocked(promptPassword).mockResolvedValue({ kind: "cancel" });
+  });
+
+  it("P-carried-miss: a carried password that misses uses the first-time label with the archive name", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+    const carry = { value: "carry" };
+
+    const result = await runWithPasswordRetry(
+      ["x", "-o/out/flows-b", "-pcarry", "--", "/in/flows-b.7z"],
+      true,
+      "Extract",
+      "identity-b",
+      carry,
+      CARRIED_OPTIONS,
+    );
+
+    expect(result.code).toBe(0);
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: CARRIED_LABEL,
+    });
+    expect(carry.value).toBe("right");
+  });
+
+  it("P-batch-field-miss: the first archive's typed field password keeps the incorrect-password label", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    await runWithPasswordRetry(
+      ["x", "-o/out/flows-a", "-pfield", "--", "/in/flows-a.7z"],
+      true,
+      "Extract",
+      "identity-a",
+      { value: "field" },
+      BATCH_OPTIONS,
+    );
+
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: FIELD_RETRY_LABEL,
+    });
+  });
+
+  it("P-typed-retry: after the user types a password for a carried miss, a later miss uses the incorrect-password label", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock
+      .mockResolvedValueOnce({ kind: "submit", value: "typed-wrong" })
+      .mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    const result = await runWithPasswordRetry(
+      ["x", "-o/out/flows-b", "-pcarry", "--", "/in/flows-b.7z"],
+      true,
+      "Extract",
+      "identity-b",
+      { value: "carry" },
+      CARRIED_OPTIONS,
+    );
+
+    expect(result.code).toBe(0);
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: CARRIED_LABEL,
+    });
+    expect(promptMock.mock.calls[1]?.[0]).toMatchObject({
+      label: TYPED_RETRY_LABEL,
+    });
+    expect(decodeRun7zInvokePayload(invokeMock.mock.calls[2]?.[1])).toEqual({
+      args: ["x", "-o/out/flows-b", "-pright", "--", "/in/flows-b.7z"],
+      expectedArchiveIdentity: "identity-b",
+    });
+  });
+
+  it("P-carried-no-switch: a carried password the runner adds is treated as carried", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    await runWithPasswordRetry(
+      ["x", "-o/out/flows-b", "--", "/in/flows-b.7z"],
+      true,
+      "Extract",
+      "identity-b",
+      { value: "carry" },
+      CARRIED_OPTIONS,
+    );
+
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: CARRIED_LABEL,
+    });
+  });
+
+  it("P-closed-stdin-guard: a closed-stdin abort after a sent password stops without another prompt", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock.mockResolvedValueOnce({
+      stdout: "",
+      stderr: "Break signaled",
+      code: 2,
+    });
+
+    const result = await runWithPasswordRetry(
+      ["x", "-o/out/flows-b", "-pcarry", "--", "/in/flows-b.7z"],
+      true,
+      "Extract",
+      "identity-b",
+      { value: "carry" },
+      CARRIED_OPTIONS,
+    );
+
+    expect(result.code).toBe(2);
+    expect(promptMock).not.toHaveBeenCalled();
+  });
+
+  it("P-skip: a batch skip still returns a skipped result", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock.mockRejectedValueOnce(new Error(ENTER_PASSWORD_HEADER));
+    promptMock.mockResolvedValueOnce({ kind: "skip" });
+
+    const result = await runWithPasswordRetry(
+      ["x", "-o/out/flows-b", "--", "/in/flows-b.7z"],
+      true,
+      "Extract",
+      "identity-b",
+      { value: "" },
+      BATCH_OPTIONS,
+    );
+
+    expect(result.skipped).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("P-single-labels: a single archive keeps the existing first-attempt wording", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(ENTER_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    await runWithPasswordRetry(
+      ["x", "-o/out", "--", "/in/single.7z"],
+      true,
+      "Extract",
+      "identity-single",
+    );
+
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: FIRST_PASSWORD_LABEL,
+    });
+  });
+
+  it("P-single-typed: a single explicit -p keeps the incorrect-password wording", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    await runWithPasswordRetry(
+      ["x", "-o/out", "-pwrong", "--", "/in/single.7z"],
+      true,
+      "Extract",
+      "identity-single",
+    );
+
+    expect(promptMock.mock.calls[0]?.[0]).toMatchObject({
+      label: RETRY_LABEL,
+    });
   });
 });

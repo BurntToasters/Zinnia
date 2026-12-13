@@ -325,7 +325,7 @@
                         >Update channel</span
                       >
                       <span class="setting-desc"
-                        >Auto follows this build; or pick Stable / Beta.</span
+                        >Auto uses the channel this version came from.</span
                       >
                     </div>
                     <select
@@ -455,15 +455,35 @@
 
                   <div class="setting-item">
                     <div class="setting-info">
+                      <span class="setting-title" id="title-open-archive-action"
+                        >When I open an archive</span
+                      >
+                      <span class="setting-desc"
+                        >Extract it opens the quick extract window. Show its
+                        contents opens the main window in Browse.</span
+                      >
+                    </div>
+                    <select
+                      id="s-open-archive-action"
+                      class="setting-select"
+                      aria-labelledby="title-open-archive-action"
+                    >
+                      <option value="extract" selected>Extract it</option>
+                      <option value="browse">Show its contents</option>
+                    </select>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
                       <span
                         class="setting-title"
                         id="title-quick-extract-keep-warm"
                         >Keep ready after quick extract</span
                       >
                       <span class="setting-desc"
-                        >Stay in the background after Open with Zinnia so the
-                        next archive opens faster. Shows a tray icon until idle
-                        timeout.</span
+                        >Stay in the background after opening an archive so the
+                        next one opens faster. Shows a tray icon, then quits
+                        when idle.</span
                       >
                     </div>
                     <label class="switch">
@@ -515,12 +535,39 @@
                       aria-labelledby="title-extract-auto-close"
                     >
                       <option value="-1">Never</option>
-                      <option value="0">Immediately (0s)</option>
+                      <option value="0">Immediately</option>
                       <option value="1.5">1.5 seconds</option>
                       <option value="3">3 seconds</option>
                       <option value="5">5 seconds</option>
                       <option value="10">10 seconds</option>
                     </select>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <span class="setting-title" id="title-extract-notify"
+                        >Notify when extraction finishes</span
+                      >
+                      <span class="setting-desc"
+                        >Show a system notification when a quick extraction
+                        succeeds.</span
+                      >
+                      <span
+                        class="setting-desc"
+                        id="s-extract-notify-blocked"
+                        role="status"
+                        hidden
+                        >Notifications are blocked in the system settings.</span
+                      >
+                    </div>
+                    <label class="switch">
+                      <input
+                        type="checkbox"
+                        id="s-extract-notify"
+                        aria-labelledby="title-extract-notify"
+                      />
+                      <span class="switch__track"></span>
+                    </label>
                   </div>
                 </section>
 
@@ -529,8 +576,11 @@
                   <div class="setting-item">
                     <div class="setting-info">
                       <span class="setting-title" id="title-local-logging"
-                        >Local logging: writes operations, paths and errors to a
-                        log file on this device</span
+                        >Local logging</span
+                      >
+                      <span class="setting-desc"
+                        >Writes operations, paths and errors to a log file on
+                        this device.</span
                       >
                       <span class="setting-desc"
                         >Export or clear logs in the row below.</span
@@ -831,8 +881,8 @@
                     <div class="setting-info">
                       <span class="setting-title">Finder context menu</span>
                       <span class="setting-desc" id="os-finder-sync-help"
-                        >Primary Finder right-click Extract / Compress via
-                        Finder Sync (Login Items &amp; Extensions).</span
+                        >Adds Extract and Compress to the Finder right-click
+                        menu. Turn it on in System Settings.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
@@ -853,8 +903,8 @@
                     <div class="setting-info">
                       <span class="setting-title">Finder services</span>
                       <span class="setting-desc" id="os-finder-services-help"
-                        >Extract / Compress with Zinnia under Keyboard Shortcuts
-                        → Services (not Login Items &amp; Extensions).</span
+                        >Adds Extract and Compress with Zinnia to the Services
+                        menu in Finder.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
@@ -875,8 +925,7 @@
                     <div class="setting-info">
                       <span class="setting-title">Windows 11 modern menu</span>
                       <span class="setting-desc" id="os-win11-menu-help"
-                        >Sparse identity package for the primary right-click
-                        menu (Zinnia stays a normal installed app).</span
+                        >Adds Zinnia to the Windows 11 right-click menu.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
@@ -892,13 +941,13 @@
                       class="btn btn--sm"
                       id="open-os-integration-settings"
                     >
-                      Open OS settings
+                      Open system settings
                     </button>
                     <button
                       class="btn btn--ghost btn--sm"
                       id="reset-os-integration-defaults"
                     >
-                      Reset preferred archiver to system archiver
+                      Restore the system default app
                     </button>
                     <button
                       class="btn btn--ghost btn--sm"
@@ -914,8 +963,7 @@
                   <div class="settings-note">
                     Zinnia only changes default archive apps when you choose it
                     here. Supported formats: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2,
-                    XZ/TXZ, and RAR. Compound TAR streams open and extract in
-                    one operation on every supported platform.
+                    XZ/TXZ, ZST/TZST, and RAR.
                   </div>
                 </section>
               </div>
@@ -941,11 +989,13 @@
                       draggable="false"
                       role="button"
                       tabindex="-1"
-                      aria-label="Toggle hidden debug mode (click five times)"
+                      aria-label="Zinnia logo"
                     />
                     <div>
                       <h3 class="about-name">Zinnia</h3>
-                      <span class="about-tagline">A fast, focused 7z GUI</span>
+                      <span class="about-tagline"
+                        >A fast, focused archive app</span
+                      >
                       <span class="about-credit"
                         >Made with
                         <i
@@ -1110,7 +1160,7 @@
             </div>
             <div class="selective-list" id="selective-list"></div>
             <div class="selective-hint">
-              No selection falls back to full extraction.
+              With no selection, Zinnia asks before it extracts every file.
             </div>
           </div>
           <div class="modal__footer">
@@ -1473,8 +1523,8 @@
               Updates
             </h2>
             <p class="setup-wizard-step__desc">
-              Control automatic update checks and channel. Auto follows this
-              build&apos;s channel.
+              Choose whether Zinnia checks for updates, and which channel it
+              uses. Auto uses the channel this version came from.
             </p>
             <div class="setup-wizard-updates">
               <label class="setup-wizard-checkbox">
@@ -1506,17 +1556,16 @@
               id="setup-wizard-title-4"
               tabindex="-1"
             >
-              OS integration
+              Make Zinnia your archive app
             </h2>
             <p class="setup-wizard-step__desc">
-              Make Zinnia your archive app when your platform supports it.
-              Zinnia can open archives directly and expose quick open/extract
-              actions after install.
+              Open archives with a double-click and use Extract and Compress
+              from the right-click menu.
             </p>
             <div class="setup-wizard-os-box">
               <span
                 >Supported types: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2, XZ/TXZ,
-                and RAR</span
+                ZST/TZST, and RAR</span
               >
             </div>
             <div class="setup-wizard-step__actions">
@@ -2267,7 +2316,12 @@
                 aria-live="polite"
                 aria-atomic="true"
               ></div>
-              <div class="basic-browse-table-wrap">
+              <div
+                class="basic-browse-table-wrap"
+                tabindex="0"
+                role="region"
+                aria-label="Archive contents"
+              >
                 <table>
                   <thead>
                     <tr>
@@ -2632,7 +2686,7 @@
                   <button
                     class="btn btn--primary btn--shortcut"
                     id="run-action"
-                    title="Run operation (Ctrl/⌘+Enter)"
+                    title="Run operation (Ctrl+Enter)"
                     aria-keyshortcuts="Control+Enter Meta+Enter"
                   >
                     Run
@@ -2703,6 +2757,16 @@
                       </div>
                     </div>
                     <div class="field">
+                      <label for="extract-existing-policy"
+                        >If a file already exists</label
+                      >
+                      <select id="extract-existing-policy">
+                        <option value="keep-both" selected>Keep both</option>
+                        <option value="skip">Skip</option>
+                        <option value="replace">Replace</option>
+                      </select>
+                    </div>
+                    <div class="field">
                       <label for="extract-extra-args">Extra arguments</label>
                       <input
                         type="text"
@@ -2721,7 +2785,7 @@
                   <button
                     class="btn btn--primary btn--shortcut"
                     id="extract-run"
-                    title="Extract archives (Ctrl/⌘+Enter)"
+                    title="Extract archives (Ctrl+Enter)"
                     aria-keyshortcuts="Control+Enter Meta+Enter"
                   >
                     Extract
@@ -2782,7 +2846,12 @@
                     aria-live="polite"
                     aria-atomic="true"
                   ></div>
-                  <div class="browse-table-wrap">
+                  <div
+                    class="browse-table-wrap"
+                    tabindex="0"
+                    role="region"
+                    aria-label="Archive contents"
+                  >
                     <table class="browse-table">
                       <thead>
                         <tr>

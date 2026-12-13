@@ -13,6 +13,8 @@ mod windows;
 pub use unix::apply_parent_directory_mode;
 #[cfg(target_os = "macos")]
 pub(crate) use unix::copy_macos_quarantine_xattr;
+#[cfg(unix)]
+pub(crate) use unix::folder_refuses_new_entries;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -22,6 +24,8 @@ pub(crate) use unix::copy_macos_quarantine_xattr;
 pub(crate) use unix::rename_no_replace_with_fallback;
 #[cfg(unix)]
 pub(crate) use unix::rename_relative_no_replace_with_fallback;
+#[cfg(windows)]
+pub(crate) use windows::folder_refuses_new_entries;
 #[cfg(windows)]
 pub(crate) use windows::{assert_handle_owned_by_current_user, system32_binary_path};
 

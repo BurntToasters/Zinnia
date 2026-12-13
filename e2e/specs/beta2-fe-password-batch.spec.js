@@ -748,7 +748,7 @@ describe("beta2 frontend password retry and batch extract", function () {
     await installPromptOpenCounter();
     await clickBasicRunExtract();
     await waitForPromptLabel(
-      FIRST_PROMPT_LABEL,
+      '"locked.7z" is encrypted. Enter its password:',
       "Basic batch did not prompt for the locked archive",
     );
     await browser.execute(() => {

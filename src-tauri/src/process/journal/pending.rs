@@ -6,7 +6,7 @@ use crate::process::CleanupPlan;
 
 use super::cleanup_journal::{
     cleanup_transaction_artifacts, move_identity_log_path, move_plan_path,
-    read_bounded_nofollow_text,
+    read_bounded_nofollow_text, read_cleanup_journal_at, ExtractJournalPhase,
 };
 use super::identity::{ensure_path_identity, file_identities_match, FileIdentity};
 use super::MAX_PENDING_STAGES_BYTES;
@@ -375,6 +375,22 @@ pub(crate) fn cleanup_orphan_stages_at(cache_dir: &std::path::Path) -> Result<()
     cleanup_orphan_stages_in(cache_dir)
 }
 
+/// True when the active journal is a committed extraction that still names
+/// `stage`: its backups could not all be deleted, and the stage holds the plan
+/// that names them. Orphan cleanup must leave that stage for the next attempt.
+pub(crate) fn stage_named_by_retained_journal(
+    cache_dir: &std::path::Path,
+    stage: &std::path::Path,
+) -> bool {
+    let Ok(Some(journal)) = read_cleanup_journal_at(&cache_dir.join("active-transaction.json"))
+    else {
+        return false;
+    };
+    !journal.archive
+        && journal.extract_phase == Some(ExtractJournalPhase::Committed)
+        && journal.stage == stage
+}
+
 fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
     let stages = read_pending_stage_records(cache_dir)?;
     if stages.is_empty() {
@@ -387,7 +403,7 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if !is_safe_stage_dir_name(name) {
+        if !is_safe_stage_dir_name(name) || stage_named_by_retained_journal(cache_dir, &path) {
             remaining.push(stage);
             continue;
         }
@@ -425,4 +441,44 @@ pub(crate) fn is_safe_stage_dir_name(name: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod retained_stage_tests {
+    use super::stage_named_by_retained_journal;
+
+    #[test]
+    fn retained_journal_keeps_its_stage_from_orphan_cleanup() {
+        let cache = std::env::temp_dir().join(format!(
+            "zinnia-retained-stage-{}",
+            crate::process::staging::random_token().expect("random test token")
+        ));
+        std::fs::create_dir_all(&cache).expect("cache");
+        let stage = cache.join(format!(".zinnia-extract-{}", "p".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let other = cache.join(format!(".zinnia-extract-{}", "q".repeat(32)));
+        let stage_identity = crate::process::journal::path_identity(&stage).expect("identity");
+        let journal = serde_json::json!({
+            "format_version": 1,
+            "stage": stage,
+            "destination": cache.join("out"),
+            "archive": false,
+            "extract_stage_placement": crate::process::journal::ExtractStagePlacement::from_paths(
+                &stage,
+                &cache.join("out"),
+            )
+            .expect("placement"),
+            "move_plan_sidecar": true,
+            "previous_archive_family": [],
+            "extract_stage_identity": stage_identity,
+            "extract_phase": "committed",
+        });
+        std::fs::write(cache.join("active-transaction.json"), journal.to_string())
+            .expect("journal");
+        assert!(stage_named_by_retained_journal(&cache, &stage));
+        assert!(!stage_named_by_retained_journal(&cache, &other));
+        std::fs::remove_file(cache.join("active-transaction.json")).expect("remove journal");
+        assert!(!stage_named_by_retained_journal(&cache, &stage));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 }

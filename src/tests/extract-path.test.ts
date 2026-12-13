@@ -1,9 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
+  deriveBatchExtractDestinations,
   deriveExtractDestinationPath,
   deriveExtractFolderName,
   deriveOutputArchivePath,
   isPreferredCompressParent,
+  isSingleStreamArchive,
   resolveExtractDestinationAutofill,
   resolveOutputArchiveAutofill,
   shouldAutofillExtractDestination,
@@ -82,6 +84,15 @@ describe("deriveExtractDestinationPath", () => {
 });
 
 describe("deriveExtractFolderName", () => {
+  it("strips Zstandard suffixes to the same folder as the other formats", () => {
+    expect(deriveExtractFolderName("a.tar.zst")).toBe("a");
+    expect(deriveExtractFolderName("a.tzst")).toBe("a");
+    expect(deriveExtractFolderName("a.zst")).toBe("a");
+    expect(deriveExtractFolderName("A.TAR.ZST")).toBe("A");
+    expect(deriveExtractFolderName("report.2024.zst")).toBe("report.2024");
+    expect(deriveExtractFolderName("a.tar.zst.001")).toBe("a");
+  });
+
   it("strips compound extensions", () => {
     expect(deriveExtractFolderName("archive.tar.bz2")).toBe("archive");
   });
@@ -337,5 +348,144 @@ describe("resolveOutputArchiveAutofill", () => {
 
   it("returns null for empty inputs", () => {
     expect(resolveOutputArchiveAutofill("", null, [], "7z")).toBeNull();
+  });
+});
+
+describe("isSingleStreamArchive", () => {
+  it("is true for single-stream gzip, bzip2, xz and zstd names in any case", () => {
+    for (const name of [
+      "notes.txt.gz",
+      "a.bz2",
+      "a.xz",
+      "a.zst",
+      "NOTES.TXT.GZ",
+      "my.tar.gz.gz",
+    ]) {
+      expect(isSingleStreamArchive(name), name).toBe(true);
+    }
+  });
+
+  it("is false for compound TAR names and the short TAR extensions", () => {
+    for (const name of [
+      "a.tar.gz",
+      "a.tar.bz2",
+      "a.tar.xz",
+      "a.tar.zst",
+      "A.TAR.ZST",
+      "a.tgz",
+      "a.tbz2",
+      "a.txz",
+      "a.tzst",
+    ]) {
+      expect(isSingleStreamArchive(name), name).toBe(false);
+    }
+  });
+
+  it("is false for split volumes, other formats, a bare suffix and a bare TAR", () => {
+    for (const name of [
+      "a.gz.001",
+      "a.zst.001",
+      "a.zip",
+      "a.7z",
+      ".gz",
+      "a.tar",
+    ]) {
+      expect(isSingleStreamArchive(name), name).toBe(false);
+    }
+  });
+});
+
+describe("deriveExtractDestinationPath for single-stream archives", () => {
+  it("uses the folder that holds the archive", () => {
+    expect(deriveExtractDestinationPath("/dl/notes.txt.gz")).toBe("/dl");
+    expect(deriveExtractDestinationPath("/dl/a.bz2")).toBe("/dl");
+    expect(deriveExtractDestinationPath("/dl/a.xz")).toBe("/dl");
+    expect(deriveExtractDestinationPath("/dl/a.zst")).toBe("/dl");
+    expect(deriveExtractDestinationPath("/dl/NOTES.TXT.GZ")).toBe("/dl");
+  });
+
+  it("uses the Windows folder that holds the archive", () => {
+    expect(deriveExtractDestinationPath("C:\\dl\\notes.txt.gz")).toBe("C:\\dl");
+    expect(
+      deriveExtractDestinationPath("\\\\server\\share\\folder\\a.gz"),
+    ).toBe("\\\\server\\share\\folder");
+  });
+
+  it("keeps the folder for compound TAR names and split volumes", () => {
+    expect(deriveExtractDestinationPath("/dl/a.tar.gz")).toBe("/dl/a");
+    expect(deriveExtractDestinationPath("/dl/a.gz.001")).toBe("/dl/a");
+  });
+
+  it("keeps today's result for a bare relative name", () => {
+    expect(deriveExtractDestinationPath("notes.txt.gz")).toBe("notes.txt");
+  });
+});
+
+describe("deriveBatchExtractDestinations with single-stream archives", () => {
+  it("sends a single-stream archive straight into the batch destination", () => {
+    expect(
+      deriveBatchExtractDestinations("/out", [
+        "/in/notes.txt.gz",
+        "/in/bundle.zip",
+      ]),
+    ).toEqual(["/out", "/out/bundle"]);
+  });
+
+  it("gives every single-stream archive the batch destination", () => {
+    expect(
+      deriveBatchExtractDestinations("/out", ["/in/a.gz", "/in/b.zst"]),
+    ).toEqual(["/out", "/out"]);
+  });
+
+  it("does not let a single-stream archive take a folder name", () => {
+    expect(
+      deriveBatchExtractDestinations("/out", ["/in/a.gz", "/in/a.zip"]),
+    ).toEqual(["/out", "/out/a"]);
+  });
+
+  it("keeps the numbering of duplicate folder names for the other archives", () => {
+    expect(
+      deriveBatchExtractDestinations("/out", [
+        "/in1/a.zip",
+        "/in2/a.zip",
+        "/in/b.gz",
+      ]),
+    ).toEqual(["/out/a", "/out/a (2)", "/out"]);
+  });
+});
+
+describe("destination autofill with archives that share a folder", () => {
+  it("fills the shared folder for each archive in it", () => {
+    expect(resolveExtractDestinationAutofill("", null, "/dl/a.gz")).toBe("/dl");
+    expect(resolveExtractDestinationAutofill("/dl", "/dl", "/dl/b.zst")).toBe(
+      "/dl",
+    );
+  });
+
+  it("keeps a typed destination when the archive changes", () => {
+    expect(
+      resolveExtractDestinationAutofill("/mine", "/dl", "/dl/b.gz"),
+    ).toBeNull();
+  });
+
+  it("refills the shared folder after the field is cleared", () => {
+    expect(resolveExtractDestinationAutofill("", "/dl", "/dl/b.gz")).toBe(
+      "/dl",
+    );
+  });
+
+  it("moves an automatic destination to the new archive's folder", () => {
+    expect(resolveExtractDestinationAutofill("/dl", "/dl", "/other/c.xz")).toBe(
+      "/other",
+    );
+  });
+
+  it("autofills the common parent for a batch of single-stream and other archives", () => {
+    expect(
+      resolveExtractDestinationAutofill("", null, "/dl/a.gz", [
+        "/dl/a.gz",
+        "/dl/b.zip",
+      ]),
+    ).toBe("/dl");
   });
 });

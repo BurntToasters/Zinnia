@@ -2,7 +2,7 @@
 
 use crate::output::MAX_OUTPUT_BYTES;
 use crate::output::{append_limited_output, sanitize_output, Utf8StreamDecoder, WarningScan};
-use crate::validation::archive_member_path_is_unsafe;
+use crate::validation::{archive_member_path_safety, MemberPathSafety};
 
 use crate::process::archive_snapshot::{archive_file_identity, ArchiveFileIdentity};
 use crate::process::commands::{
@@ -121,7 +121,10 @@ fn link_target_is_absolute(target: &str) -> bool {
         || (bytes.len() >= 2 && bytes[1] == b':')
 }
 
-fn symbolic_link_target_is_unsafe(member_path: &str, target: &str) -> bool {
+/// True when a symbolic link's target is absolute or resolves outside the
+/// folder that holds the link. Preflight no longer refuses on it; the stage scrub
+/// removes such links after extraction.
+pub(crate) fn symbolic_link_target_is_unsafe(member_path: &str, target: &str) -> bool {
     if target.is_empty() {
         return false;
     }
@@ -149,12 +152,44 @@ fn symbolic_link_target_is_unsafe(member_path: &str, target: &str) -> bool {
     false
 }
 
-fn hard_link_target_is_unsafe(target: &str) -> bool {
-    link_target_is_absolute(target) || archive_member_path_is_unsafe(target)
+fn unsupported_name_message(path: &str) -> String {
+    format!("Archive contains a file name that Windows cannot create safely: {path}")
+}
+
+/// Refusal for one listed member, or None when extraction may go on.
+fn member_refusal(path: &str, safety: MemberPathSafety) -> Option<String> {
+    match safety {
+        MemberPathSafety::Safe => None,
+        MemberPathSafety::Escapes => Some(format!(
+            "Archive contains an unsafe member path that could escape the extract folder: {path}"
+        )),
+        MemberPathSafety::UnsupportedName => Some(unsupported_name_message(path)),
+    }
+}
+
+/// Refusal for a hard-link target, or None when it may resolve inside the stage.
+fn hard_link_target_refusal(target: &str, safety: MemberPathSafety) -> Option<String> {
+    if link_target_is_absolute(target) || safety == MemberPathSafety::Escapes {
+        return Some(format!(
+            "Archive contains an unsafe link target that could escape the extract folder: {target}"
+        ));
+    }
+    (safety == MemberPathSafety::UnsupportedName).then(|| unsupported_name_message(target))
 }
 
 pub(crate) fn listing_preflight_exit_is_acceptable(code: i32, stdout: &str, stderr: &str) -> bool {
     code == 0 || (code == 1 && extract_warning_is_metadata_only(stdout, stderr))
+}
+
+/// Compare member paths the way the link rule needs: `/` separators, no `.`
+/// components, and no case differences.
+fn member_key(path: &str) -> String {
+    path.replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase()
 }
 
 /// True for a 10-character `ls`-style mode string whose type is a symlink,
@@ -244,6 +279,10 @@ pub(crate) struct SltManifestParser {
     summary: ArchiveManifestSummary,
     current_member: Option<String>,
     current_member_excluded: bool,
+    /// Normalized key of the current member, for the member-below-link rule.
+    current_member_key: Option<String>,
+    /// Normalized keys of the members that are symbolic links so far.
+    link_members: std::collections::HashSet<String>,
     pathless: PathlessRecord,
     warnings: WarningScan,
 }
@@ -270,6 +309,8 @@ impl SltManifestParser {
             summary: ArchiveManifestSummary::default(),
             current_member: None,
             current_member_excluded: false,
+            current_member_key: None,
+            link_members: std::collections::HashSet::new(),
             pathless: PathlessRecord::default(),
             warnings: WarningScan::default(),
         }
@@ -400,6 +441,30 @@ impl SltManifestParser {
         }
     }
 
+    /// Flag the current member when one of its ancestors is a symbolic link
+    /// seen earlier in the listing.
+    fn note_member_below_link(&mut self) {
+        let Some(key) = self.current_member_key.as_deref() else {
+            return;
+        };
+        let below = key
+            .match_indices('/')
+            .any(|(index, _)| self.link_members.contains(&key[..index]));
+        if below {
+            self.summary.member_below_link = true;
+        }
+    }
+
+    /// Remember that the current member is a symbolic link.
+    fn record_member_link(&mut self) {
+        if self.current_member_excluded {
+            return;
+        }
+        if let Some(key) = self.current_member_key.clone() {
+            self.link_members.insert(key);
+        }
+    }
+
     fn apply_manifest_line(&mut self, line: &str) -> Result<(), String> {
         if let Some(path) = line.strip_prefix("Path = ") {
             if path.is_empty() {
@@ -411,6 +476,7 @@ impl SltManifestParser {
             // archive basename; that name is a legal archive member.
             if path == self.archive_path {
                 self.current_member = None;
+                self.current_member_key = None;
                 return Ok(());
             }
             self.seen_member = true;
@@ -439,10 +505,12 @@ impl SltManifestParser {
                 }
             }
             self.current_member = Some(path.to_string());
-            if archive_member_path_is_unsafe(path) {
-                return Err(format!(
-                    "Archive contains an unsafe member path that could escape the extract folder: {path}"
-                ));
+            self.current_member_key = Some(member_key(path));
+            if !self.current_member_excluded {
+                self.note_member_below_link();
+            }
+            if let Some(error) = member_refusal(path, archive_member_path_safety(path)) {
+                return Err(error);
             }
             return Ok(());
         }
@@ -457,22 +525,17 @@ impl SltManifestParser {
                 .is_some_and(unix_mode_is_symlink)
             {
                 self.summary.has_symbolic_links = true;
+                self.record_member_link();
             }
             return Ok(());
         }
+        // An absolute or escaping symbolic-link target is not refused here. 7-Zip
+        // skips the escaping ones and the staged-link scrub removes both kinds
+        // after extraction, so the link must still be scanned.
         if let Some(target) = line.strip_prefix("Symbolic Link = ") {
             self.summary.has_symbolic_links = true;
-            if target.is_empty() {
-                return Ok(());
-            }
-            let member = self.current_member.as_deref().ok_or_else(|| {
-                "Could not associate an archive symbolic-link target with a member path."
-                    .to_string()
-            })?;
-            if symbolic_link_target_is_unsafe(member, target) {
-                return Err(format!(
-                    "Archive contains an unsafe link target that could escape the extract folder: {target}"
-                ));
+            if !target.is_empty() {
+                self.record_member_link();
             }
             return Ok(());
         }
@@ -487,10 +550,10 @@ impl SltManifestParser {
                         .to_string(),
                 );
             }
-            if hard_link_target_is_unsafe(target) {
-                return Err(format!(
-                    "Archive contains an unsafe link target that could escape the extract folder: {target}"
-                ));
+            if let Some(error) =
+                hard_link_target_refusal(target, archive_member_path_safety(target))
+            {
+                return Err(error);
             }
             return Ok(());
         }
@@ -884,9 +947,11 @@ pub(crate) async fn assert_extract_archive_members_safe_with_summary(
     }
     let mut manifest = listing.finish()?;
     let lower = archive.to_ascii_lowercase();
-    if [".gz", ".bz2", ".xz", ".tgz", ".tbz2", ".txz"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    if [
+        ".gz", ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz", ".tzst",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
     {
         manifest.declared_size_untrusted = true;
     }
@@ -1485,9 +1550,9 @@ mod streaming_listing_tests {
         assert!(mode_link.has_symbolic_links);
         let hard = parse_slt_archive_manifest(SAFE_HARD_LINK, ARCHIVE, None).expect("hard link");
         assert!(hard.has_hard_links);
-        assert!(parse_slt_archive_manifest(UNSAFE_SYMLINK, ARCHIVE, None)
-            .expect_err("absolute link target")
-            .contains("unsafe link target"));
+        let absolute = parse_slt_archive_manifest(UNSAFE_SYMLINK, ARCHIVE, None)
+            .expect("absolute link target is skipped after extraction, not refused");
+        assert!(absolute.has_symbolic_links);
         assert!(parse_slt_archive_manifest(UNSAFE_PATH, ARCHIVE, None)
             .expect_err("escaping member")
             .contains("unsafe member path"));
@@ -1505,6 +1570,21 @@ mod streaming_listing_tests {
         assert!(parse_slt_archive_manifest(PLAIN_ZIP, ARCHIVE, Some(7))
             .expect_err("declared bytes over the limit")
             .contains("Not enough free space"));
+    }
+
+    #[test]
+    fn zstd_pathless_record_is_one_untrusted_member() {
+        // 7-Zip prints an empty Size for zstd. That is one member of unknown
+        // size: the summary must not be trusted, so the quota scans stay on.
+        const ZSTD: &str = "Size = \nPacked Size = \n\n";
+        let summary = parse_slt_archive_manifest(ZSTD, "/tmp/payload.tar.zst", None)
+            .expect("zstd pathless record");
+        assert_eq!(summary.entry_count, 1);
+        assert!(summary.declared_size_untrusted);
+        assert!(!summary.has_links());
+        let tzst = parse_slt_archive_manifest(ZSTD, "/tmp/payload.tzst", None)
+            .expect("tzst pathless record");
+        assert!(tzst.declared_size_untrusted);
     }
 
     #[test]
@@ -1727,6 +1807,134 @@ mod streaming_listing_tests {
             .finish()
             .expect_err("unsafe member")
             .contains("../evil"));
+    }
+
+    #[test]
+    fn slt_symlink_escape_is_not_refused_but_flags_links() {
+        let listing = "Path = d/esc\nSymbolic Link = ../../../../etc/passwd\nSize = 0\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.tar", None)
+            .expect("an escaping link is skipped after extraction, not refused");
+        assert!(summary.has_symbolic_links);
+        assert!(!summary.has_hard_links);
+        assert_eq!(summary.entry_count, 1);
+    }
+
+    #[test]
+    fn slt_member_below_link_flagged_for_tar_listing() {
+        let listing = "Path = linkdir\nSymbolic Link = /private/tmp/outside\nSize = 0\n\nPath = ./LinkDir/escape.txt\nSize = 3\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.tar", None)
+            .expect("a member below a link still parses");
+        assert!(summary.member_below_link);
+    }
+
+    #[test]
+    fn slt_member_below_link_flagged_for_zip_listing() {
+        let listing = "Path = linkdir\nSize = 0\nAttributes = A_ lrwxrwxrwx\n\nPath = linkdir/escape.txt\nSize = 3\nAttributes = A_ -rw-r--r--\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.zip", None)
+            .expect("a member below a ZIP link still parses");
+        assert!(summary.member_below_link);
+    }
+
+    #[test]
+    fn slt_member_below_link_ignores_prefix_siblings() {
+        let listing = "Path = link\nSymbolic Link = /private/tmp/outside\nSize = 0\n\nPath = linkdir/x\nSize = 3\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.tar", None)
+            .expect("a sibling with a shared name prefix parses");
+        assert!(summary.has_symbolic_links);
+        assert!(!summary.member_below_link);
+    }
+
+    #[test]
+    fn slt_symlink_absolute_is_not_refused_but_flags_links() {
+        let listing = "Path = d/abs\nSymbolic Link = /etc/hosts\nSize = 0\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.7z", None)
+            .expect("an absolute link is skipped after extraction, not refused");
+        assert!(summary.has_symbolic_links);
+    }
+
+    #[test]
+    fn slt_hardlink_absolute_target_still_refused() {
+        let listing = "Path = twin.txt\nHard Link = /etc/passwd\nSize = 0\n\n";
+        let error = parse_slt_archive_manifest(listing, "/tmp/hard.tar", None)
+            .expect_err("hard link targets stay refused");
+        assert!(error.contains("unsafe link target"), "{error}");
+        assert!(error.contains("/etc/passwd"), "{error}");
+    }
+
+    #[test]
+    fn slt_unsafe_member_path_still_refused() {
+        let listing = "Path = d/ok.txt\nSize = 1\n\nPath = ../evil.txt\nSize = 1\n\n";
+        let error = parse_slt_archive_manifest(listing, "/tmp/evil.zip", None)
+            .expect_err("an unsafe member path stays refused");
+        assert!(error.contains("unsafe member path"), "{error}");
+        assert!(error.contains("../evil.txt"), "{error}");
+    }
+
+    #[test]
+    fn member_refusal_names_each_refusal() {
+        assert_eq!(member_refusal("notes.txt ", MemberPathSafety::Safe), None);
+        let escape = member_refusal("../x", MemberPathSafety::Escapes).expect("escape");
+        assert!(
+            escape.contains("could escape the extract folder"),
+            "{escape}"
+        );
+        assert_eq!(
+            member_refusal("CONIN$.dat", MemberPathSafety::UnsupportedName).expect("unsupported"),
+            "Archive contains a file name that Windows cannot create safely: CONIN$.dat"
+        );
+    }
+
+    #[test]
+    fn hard_link_target_refusal_keeps_escape_message() {
+        assert_eq!(
+            hard_link_target_refusal("ok.txt", MemberPathSafety::Safe),
+            None
+        );
+        let absolute = hard_link_target_refusal("/etc/passwd", MemberPathSafety::Safe)
+            .expect("absolute target");
+        assert!(absolute.contains("unsafe link target"), "{absolute}");
+        let escape = hard_link_target_refusal("x", MemberPathSafety::Escapes).expect("escape");
+        assert!(escape.contains("unsafe link target"), "{escape}");
+        let device = hard_link_target_refusal("CONIN$", MemberPathSafety::UnsupportedName)
+            .expect("device target");
+        assert!(device.contains("cannot create safely"), "{device}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn slt_posix_keeps_device_and_corrected_names_literal() {
+        let listing = "Path = CONIN$.dat\nSize = 1\n\nPath = Acme Inc./readme.txt\nSize = 1\n\n";
+        parse_slt_archive_manifest(listing, ARCHIVE, None).expect("literal names on POSIX");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slt_windows_corrected_member_names_are_accepted() {
+        let listing = "Path = Acme Inc./readme.txt\nSize = 1\n\nPath = notes.txt \nSize = 1\n\nPath = report:2026.txt\nSize = 1\n\nPath = src/aux.c\nSize = 1\n\n";
+        let summary = parse_slt_archive_manifest(listing, ARCHIVE, None)
+            .expect("7-Zip corrects these names on Windows");
+        assert_eq!(summary.entry_count, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slt_windows_accepts_plain_dot_components() {
+        let listing = "Path = .\nSize = 0\n\nPath = ./a.txt\nSize = 1\n\n";
+        let summary = parse_slt_archive_manifest(listing, ARCHIVE, None)
+            .expect("a plain `.` is this folder, dropped by 7-Zip");
+        assert_eq!(summary.entry_count, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slt_windows_refuses_unsupported_names_with_their_own_message() {
+        let device = "Path = CONIN$.dat\nSize = 1\n\n";
+        let error = parse_slt_archive_manifest(device, ARCHIVE, None).expect_err("CONIN$");
+        assert!(error.contains("cannot create safely"), "{error}");
+        assert!(error.contains("CONIN$.dat"), "{error}");
+        let escape = "Path = ...\nSize = 1\n\n";
+        let error = parse_slt_archive_manifest(escape, ARCHIVE, None).expect_err("dots only");
+        assert!(error.contains("could escape"), "{error}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ const MAX_7Z_ARGS: usize = 8192;
 const MAX_7Z_ARG_BYTES: usize = 8192;
 
 const ALLOWED_7Z_COMMANDS: &[&str] = &["a", "u", "x", "l", "t", "b"];
+const ZSTD_CREATE_REFUSED: &str = "Creating Zstandard output (.zst, .tzst or .tar.zst) is not supported. Zinnia extracts these archives only.";
 // Store symbolic/hard links as links on create/update (-snl/-snh). Frontend
 // also passes them; run_7z injects as defense in depth. Keep them out of
 // BLOCKED so those switches validate; frontend extra-args does not expose them.
@@ -17,7 +18,8 @@ mod switches;
 mod zip_policy;
 
 pub(crate) use members::{
-    archive_member_path_is_unsafe, has_parent_dir_component, windows_component_name_is_unsafe,
+    archive_member_path_is_unsafe, archive_member_path_safety, has_parent_dir_component,
+    windows_component_name_is_unsafe, MemberPathSafety,
 };
 pub(crate) use zip_policy::{
     archive_type_switches, is_password_protected_zip_create, is_zip_create_or_update,
@@ -286,7 +288,7 @@ pub fn validate_run_7z_args(args: &[String]) -> Result<(), String> {
             // Require a safe overwrite policy; never rely on interactive defaults.
             if overwrite_switches != 1 {
                 return Err(
-                    "Extraction command must include exactly one overwrite policy (-aou or -aos)."
+                    "Extraction command must include exactly one overwrite policy (-aou, -aos or -aoa)."
                         .to_string(),
                 );
             }
@@ -389,9 +391,19 @@ pub fn validate_run_7z_args(args: &[String]) -> Result<(), String> {
         }
         if let Some(output) = archive_output {
             let lower = output.to_ascii_lowercase();
-            if [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz"]
+            // Zstandard is extract-only. A .zst name would otherwise be written as
+            // another format under that name.
+            if [".zst", ".tzst", ".tar.zst"]
                 .iter()
                 .any(|suffix| lower.ends_with(suffix))
+            {
+                return Err(ZSTD_CREATE_REFUSED.to_string());
+            }
+            if [
+                ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst",
+            ]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
             {
                 return Err("Creating compound TAR output is not supported yet.".to_string());
             }
@@ -886,20 +898,49 @@ mod tests {
     }
 
     #[test]
-    fn validate_run_7z_args_rejects_overwrite_all_extract_modes() {
-        for bad in ["-aoa", "-aot"] {
-            let args = vec![
-                "x".to_string(),
-                "-o/tmp/out".to_string(),
-                bad.to_string(),
-                "--".to_string(),
-                "archive.7z".to_string(),
-            ];
+    fn validate_run_7z_args_accepts_replace_only_as_the_single_overwrite_switch() {
+        let replace = vec![
+            "x".to_string(),
+            "-o/tmp/out".to_string(),
+            "-aoa".to_string(),
+            "--".to_string(),
+            "archive.7z".to_string(),
+        ];
+        assert!(validate_run_7z_args(&replace).is_ok());
+        for other in ["-aou", "-aos"] {
+            let mut pair = replace.clone();
+            pair.insert(3, other.to_string());
             assert!(
-                validate_run_7z_args(&args).is_err(),
-                "expected {bad} to be rejected"
+                validate_run_7z_args(&pair).is_err(),
+                "-aoa with {other} must be refused"
             );
         }
+        let mut with_extra = replace.clone();
+        with_extra.insert(3, "-aoa".to_string());
+        assert!(validate_run_7z_args(&with_extra).is_err());
+        let compress = vec![
+            "a".to_string(),
+            "-aoa".to_string(),
+            "--".to_string(),
+            "out.7z".to_string(),
+            "in.txt".to_string(),
+        ];
+        assert!(validate_run_7z_args(&compress).is_err());
+    }
+
+    #[test]
+    fn validate_run_7z_args_rejects_overwrite_all_extract_modes() {
+        let bad = vec![
+            "x".to_string(),
+            "-o/tmp/out".to_string(),
+            "-aot".to_string(),
+            "--".to_string(),
+            "archive.7z".to_string(),
+        ];
+        assert!(
+            validate_run_7z_args(&bad).is_err(),
+            "expected -aot to be rejected"
+        );
         let ok = vec![
             "x".to_string(),
             "-o/tmp/out".to_string(),
@@ -953,20 +994,23 @@ mod tests {
         // are harmless locally and only matter on the Windows side.
         #[cfg(windows)]
         {
+            // Escapes and unsupported device names stay refused.
             assert!(archive_member_path_is_unsafe(r"C:\Windows\evil.dll"));
             assert!(archive_member_path_is_unsafe(r"\\server\share\file"));
             assert!(archive_member_path_is_unsafe("sub/.. "));
             assert!(archive_member_path_is_unsafe("sub/.. ."));
             assert!(archive_member_path_is_unsafe("..."));
-            assert!(archive_member_path_is_unsafe("notes.txt:evil"));
-            assert!(archive_member_path_is_unsafe("folder/CON"));
-            assert!(archive_member_path_is_unsafe("folder/aux.c"));
-            assert!(archive_member_path_is_unsafe("COM1.txt"));
-            assert!(archive_member_path_is_unsafe("COM0.txt"));
             assert!(archive_member_path_is_unsafe("conin$.dat"));
             assert!(archive_member_path_is_unsafe("COM¹.txt"));
-            assert!(archive_member_path_is_unsafe("notes.txt."));
-            assert!(archive_member_path_is_unsafe("notes.txt "));
+            // 7-Zip corrects these names, so they are accepted.
+            assert!(!archive_member_path_is_unsafe("notes.txt:evil"));
+            assert!(!archive_member_path_is_unsafe("folder/CON"));
+            assert!(!archive_member_path_is_unsafe("folder/aux.c"));
+            assert!(!archive_member_path_is_unsafe("COM1.txt"));
+            assert!(!archive_member_path_is_unsafe("COM0.txt"));
+            assert!(!archive_member_path_is_unsafe("notes.txt."));
+            assert!(!archive_member_path_is_unsafe("notes.txt "));
+            assert!(!archive_member_path_is_unsafe("Acme Inc./readme.txt"));
         }
         #[cfg(not(windows))]
         {
@@ -976,6 +1020,7 @@ mod tests {
             assert!(!archive_member_path_is_unsafe("folder/CON"));
             assert!(!archive_member_path_is_unsafe("folder/aux.c"));
             assert!(!archive_member_path_is_unsafe("COM1.txt"));
+            assert!(!archive_member_path_is_unsafe("conin$.dat"));
             assert!(!archive_member_path_is_unsafe("notes.txt."));
             assert!(!archive_member_path_is_unsafe("notes.txt "));
         }
@@ -1000,6 +1045,185 @@ mod tests {
         assert!(!windows_component_name_is_unsafe("name..bak.txt"));
     }
 
+    use super::members::member_path_safety_for;
+    use super::MemberPathSafety::{Escapes, Safe, UnsupportedName};
+
+    fn assert_safety(cases: &[(&str, MemberPathSafety)], win32: bool) {
+        for (path, expected) in cases {
+            assert_eq!(
+                member_path_safety_for(path, win32),
+                *expected,
+                "win32={win32} path={path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_path_safety_posix_rules_on_every_host() {
+        assert_safety(
+            &[
+                ("folder/file.txt", Safe),
+                ("name..bak.txt", Safe),
+                ("dots...and..spaces.txt", Safe),
+                ("a:b", Safe),
+                ("C:evil", Safe),
+                (r"C:\x", Safe),
+                ("c:/x", Safe),
+                (r"\\server\share", Safe),
+                ("1:2.txt", Safe),
+                ("./Acme Inc./x", Safe),
+                ("Acme Inc./readme.txt", Safe),
+                ("notes.txt ", Safe),
+                ("report:2026.txt", Safe),
+                ("src/aux.c", Safe),
+                ("COM¹.txt", Safe),
+                ("CONIN$.dat", Safe),
+                ("...", Safe),
+                (".. ", Safe),
+                (" ", Safe),
+                ("", Safe),
+                ("folder/", Safe),
+                ("a//b", Safe),
+                ("../x", Escapes),
+                ("a/../../b", Escapes),
+                (r"folder\..\literal", Escapes),
+                (r"..\x", Escapes),
+                ("/etc/passwd", Escapes),
+                ("/", Escapes),
+                ("..", Escapes),
+                ("./../x", Escapes),
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn member_path_safety_windows_refuses_escapes() {
+        assert_safety(
+            &[
+                (r"\\server\share\file", Escapes),
+                (r"\x", Escapes),
+                ("\\", Escapes),
+                (r"C:\x", Escapes),
+                ("c:/x", Escapes),
+                ("C:evil", Escapes),
+                ("a:b", Escapes),
+                ("C:", Escapes),
+                ("../x", Escapes),
+                (r"..\x", Escapes),
+                ("...", Escapes),
+                (".. ", Escapes),
+                (". .", Escapes),
+                (" ", Escapes),
+                ("folder/...", Escapes),
+                ("sub/.. ", Escapes),
+                ("sub/.. .", Escapes),
+                ("./...", Escapes),
+                ("./. ", Escapes),
+                ("./../x", Escapes),
+                ("/", Escapes),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn member_path_safety_windows_accepts_7zip_corrected_names() {
+        assert_safety(
+            &[
+                ("Acme Inc./readme.txt", Safe),
+                ("Acme Inc.", Safe),
+                ("notes.txt ", Safe),
+                ("notes.txt.", Safe),
+                ("report:2026.txt", Safe),
+                ("src/aux.c", Safe),
+                ("plain.txt", Safe),
+                ("COM1.txt", Safe),
+                ("COM0.txt", Safe),
+                ("lpt9.log", Safe),
+                ("CON", Safe),
+                ("prn.x", Safe),
+                ("NUL.tar.gz", Safe),
+                ("aUx.C", Safe),
+                ("con.txt", Safe),
+                ("folder/CON/", Safe),
+                ("name..bak.txt", Safe),
+                ("dots...and..spaces.txt", Safe),
+                ("a/b:c", Safe),
+                (r"folder\Acme Inc.\x", Safe),
+                ("trailing/", Safe),
+                ("", Safe),
+                // A plain `.` is this folder; 7-Zip drops it on extract.
+                (".", Safe),
+                ("./a.txt", Safe),
+                ("./Acme Inc./x", Safe),
+                ("./sub/b.txt", Safe),
+                ("a/./b", Safe),
+                (r".\a", Safe),
+                ("./C:x", Safe),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn member_path_safety_windows_refuses_unsupported_device_names() {
+        assert_safety(
+            &[
+                ("CONIN$", UnsupportedName),
+                ("conin$.dat", UnsupportedName),
+                ("CONOUT$", UnsupportedName),
+                ("conout$.txt", UnsupportedName),
+                ("CLOCK$", UnsupportedName),
+                ("clock$.x", UnsupportedName),
+                ("COM¹.txt", UnsupportedName),
+                ("com²", UnsupportedName),
+                ("LPT³", UnsupportedName),
+                ("lpt¹.log", UnsupportedName),
+                ("folder/COM¹/x", UnsupportedName),
+                (r"dir\COM².txt", UnsupportedName),
+                // Win32 ignores trailing spaces in the stem.
+                ("CONIN$ .txt", UnsupportedName),
+                ("COM¹ .log", UnsupportedName),
+                ("./CONIN$", UnsupportedName),
+                // An escape anywhere in the path wins over a device name.
+                ("COM¹/../x", Escapes),
+                ("../CONIN$", Escapes),
+                ("CONIN$/.. ", Escapes),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn member_path_safety_windows_drive_prefix_needs_an_ascii_letter() {
+        assert_safety(
+            &[
+                ("1:2.txt", Safe),
+                ("1:", Safe),
+                ("_:x", Safe),
+                ("folder/C:x", Safe),
+                ("Z:", Escapes),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn archive_member_path_safety_wrapper_follows_the_host() {
+        assert_eq!(
+            archive_member_path_safety("../x"),
+            MemberPathSafety::Escapes
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            archive_member_path_safety("CONIN$.dat"),
+            MemberPathSafety::UnsupportedName
+        );
+        #[cfg(not(windows))]
+        assert_eq!(archive_member_path_safety("CONIN$.dat"), Safe);
+    }
+
     #[test]
     fn validate_run_7z_args_rejects_password_line_breaks() {
         let err = validate_run_7z_args(&[
@@ -1012,6 +1236,23 @@ mod tests {
         ])
         .expect_err("line-break password");
         assert!(err.contains("line breaks"), "{err}");
+    }
+
+    #[test]
+    fn validate_run_7z_args_refuses_zstd_output_names_in_any_case() {
+        for output in ["x.zst", "x.tzst", "x.tar.zst", "X.TAR.ZST"] {
+            for format in ["-t7z", "-tzip", "-ttar"] {
+                let err = validate_run_7z_args(&[
+                    "a".to_string(),
+                    format.to_string(),
+                    output.to_string(),
+                    "--".to_string(),
+                    "in.txt".to_string(),
+                ])
+                .expect_err("zstd output must be refused");
+                assert!(err.contains("Zstandard"), "{output} {format}: {err}");
+            }
+        }
     }
 
     #[test]

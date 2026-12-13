@@ -161,7 +161,8 @@ pub(crate) fn archive_input_family(
     let split_base = numeric_suffix
         .then(|| &name[..name.len() - 4])
         .filter(|base| {
-            const KNOWN_ARCHIVE_SUFFIXES: &[&str] = &[".7z", ".zip", ".tar", ".gz", ".bz2", ".xz"];
+            const KNOWN_ARCHIVE_SUFFIXES: &[&str] =
+                &[".7z", ".zip", ".tar", ".gz", ".bz2", ".xz", ".zst"];
             let base_lower = base.to_ascii_lowercase();
             if KNOWN_ARCHIVE_SUFFIXES
                 .iter()

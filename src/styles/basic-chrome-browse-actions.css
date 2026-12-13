@@ -94,6 +94,17 @@
   box-shadow: var(--basic-glass-shadow) !important;
 }
 
+.basic-browse-table-wrap:focus-visible {
+  outline: 2px solid var(--accent-fg);
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .basic-browse-table-wrap:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 .basic-browse-table-wrap table {
   width: 100%;
   border-collapse: collapse;

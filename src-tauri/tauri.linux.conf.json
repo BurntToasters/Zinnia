@@ -47,6 +47,16 @@
         "description": "XZ Compressed TAR Archive"
       },
       {
+        "ext": ["zst"],
+        "mimeType": "application/zstd",
+        "description": "Zstandard Archive"
+      },
+      {
+        "ext": ["tzst"],
+        "mimeType": "application/x-zstd-compressed-tar",
+        "description": "Zstandard Compressed TAR Archive"
+      },
+      {
         "ext": ["rar"],
         "mimeType": "application/vnd.rar",
         "description": "RAR Archive"

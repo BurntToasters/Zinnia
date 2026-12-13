@@ -16,6 +16,7 @@ import { getDefaultThreads } from "./window-events";
 import { syncWorkspaceWindowFx } from "./window-fx";
 import { confirmWithE2eQueue } from "./e2e-dialog";
 import { confirmChoice } from "./prompt-modal";
+import { ensureNotificationPermission } from "./notifications";
 
 const METHOD_LABELS: Record<string, string> = {
   lzma2: "LZMA2",
@@ -290,6 +291,11 @@ export function populateSettingsModal() {
   $<HTMLSelectElement>("s-quick-extract-warm-idle").value = String(
     state.currentSettings.quickExtractWarmIdleMinutes,
   );
+  $<HTMLSelectElement>("s-open-archive-action").value =
+    state.currentSettings.archiveOpenAction;
+  $<HTMLInputElement>("s-extract-notify").checked =
+    state.currentSettings.extractNotify;
+  setExtractNotifyBlockedNote(false);
   $<HTMLSelectElement>("s-extract-auto-close").value = String(
     state.currentSettings.extractAutoCloseSeconds,
   );
@@ -362,6 +368,11 @@ export function readSettingsModal(): UserSettings {
       $<HTMLSelectElement>("s-quick-extract-warm-idle").value,
       SETTING_DEFAULTS.quickExtractWarmIdleMinutes,
     ),
+    archiveOpenAction:
+      $<HTMLSelectElement>("s-open-archive-action").value === "browse"
+        ? "browse"
+        : "extract",
+    extractNotify: $<HTMLInputElement>("s-extract-notify").checked,
     extractAutoCloseSeconds: normalizeAutoCloseDelay(
       $<HTMLSelectElement>("s-extract-auto-close").value,
       state.currentSettings.extractAutoCloseSeconds,
@@ -383,6 +394,38 @@ function parseWarmIdleMinutes(raw: string, fallback: number): number {
   const n = Number(raw);
   if (n === 5 || n === 10 || n === 30 || n === 60) return n;
   return fallback;
+}
+
+function setExtractNotifyBlockedNote(blocked: boolean): void {
+  const note = document.getElementById("s-extract-notify-blocked");
+  if (note) note.hidden = !blocked;
+}
+
+/**
+ * Turning notifications on asks the OS once. A refusal, or a failed check,
+ * turns the box back off so the saved value never claims a permission the
+ * app does not have.
+ */
+async function askForExtractNotifyPermission(
+  box: HTMLInputElement,
+): Promise<void> {
+  if (!box.checked) {
+    setExtractNotifyBlockedNote(false);
+    return;
+  }
+  let granted = false;
+  try {
+    granted = await ensureNotificationPermission();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`Could not check notification permission: ${msg}`);
+  }
+  if (granted) {
+    setExtractNotifyBlockedNote(false);
+    return;
+  }
+  box.checked = false;
+  setExtractNotifyBlockedNote(true);
 }
 
 export function syncQuickExtractWarmIdleControl(): void {
@@ -426,6 +469,15 @@ export function openSettingsModal() {
     keepWarm.dataset.warmIdleBound = "1";
     keepWarm.addEventListener("change", () => {
       syncQuickExtractWarmIdleControl();
+    });
+  }
+  const extractNotify = document.getElementById(
+    "s-extract-notify",
+  ) as HTMLInputElement | null;
+  if (extractNotify && !extractNotify.dataset.permissionBound) {
+    extractNotify.dataset.permissionBound = "1";
+    extractNotify.addEventListener("change", () => {
+      void askForExtractNotifyPermission(extractNotify);
     });
   }
   const basicFx = document.getElementById(

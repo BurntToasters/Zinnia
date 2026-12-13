@@ -4,7 +4,11 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { validateArchivePaths } from "../archive-rules";
 import { confirmExtractDestination } from "../extract-destination";
 import { deriveExtractDestinationPath } from "../extract-path";
-import { describe7zError, userFacingBackendError } from "../error-hints";
+import {
+  describe7zError,
+  PERMISSION_DENIED_HINT,
+  userFacingBackendError,
+} from "../error-hints";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { installWdioGuestPluginIfEnabled } from "../e2e-wdio-plugin";
 import { normalizeAutoCloseDelay, parseSettingsRaw } from "../settings-model";
@@ -14,7 +18,7 @@ import {
   SAFE_COPY_PROGRESS_LABEL,
   type ProgressUpdate,
 } from "../progress-update";
-import { redactSensitiveText } from "../utils";
+import { describeRunNotices, redactSensitiveText } from "../utils";
 import { sanitizeCommandArgsForPreview } from "../archive/command-sanitize";
 import {
   formatArchiveIoDiagnosticsForDebug,
@@ -47,8 +51,12 @@ import {
 import { readInjectedExtractSession } from "./injected-session";
 import { sanitizeStatusFileName } from "./status-sanitize";
 import { createAutoCloseController } from "./auto-close";
+import { notifyIfGranted } from "../notifications";
 
 type ExtractSettings = ReturnType<typeof parseSettingsRaw>["settings"];
+
+// A notification may not hold the window open for longer than this.
+const NOTIFY_WAIT_MS = 1000;
 
 /** Read settings once at startup; null when they cannot be loaded. */
 async function loadExtractSettings(): Promise<ExtractSettings | null> {
@@ -94,10 +102,14 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 const PERMISSION_FAILURE_PATTERN =
   /permission denied|access is denied|read-only|read only/i;
 const PERMISSION_FAILURE_TITLE =
-  "Permission denied: this folder is read-only or you cannot write to it.";
+  "Permission denied: Zinnia could not read or write one of these files.";
 
 function isPermissionFailure(detail: string): boolean {
-  return PERMISSION_FAILURE_PATTERN.test(detail);
+  return (
+    // The hint may end with " First affected file: ...", so match its start.
+    detail.startsWith(PERMISSION_DENIED_HINT) ||
+    PERMISSION_FAILURE_PATTERN.test(detail)
+  );
 }
 
 function selectTextForManualCopy(element: HTMLElement): void {
@@ -181,14 +193,66 @@ export async function runExtractWindow(): Promise<void> {
     ? normalizeAutoCloseDelay(settings.extractAutoCloseSeconds, 1.5)
     : -1;
   const debugMode = settings?.debug === true;
+  const extractNotify = settings?.extractNotify === true;
   setNativeWebviewContextMenuAllowed(debugMode);
   void syncExtractWindowFx(settings);
   followSystemThemeChanges(settings);
 
-  const { beginAutoClose } = createAutoCloseController(
-    closeBtn,
-    autoCloseDelay,
-  );
+  const autoClose = createAutoCloseController(closeBtn, autoCloseDelay);
+
+  // The recommended recovery action gets the filled style after a failure.
+  // Close is filled whenever no recovery action is recommended.
+  const setRecommendedAction = (recommended: HTMLButtonElement | null) => {
+    closeBtn.classList.toggle("btn--close", recommended === null);
+    retryBtn.classList.toggle("btn--recommended", recommended === retryBtn);
+    chooseFolderBtn.classList.toggle(
+      "btn--recommended",
+      recommended === chooseFolderBtn,
+    );
+  };
+
+  /** Visible failure text. copyExtra is added to the copied details only. */
+  const setErrorDetail = (text: string, copyExtra = "") => {
+    const detailEl = $("error-detail");
+    detailEl.textContent = text;
+    if (copyExtra) {
+      detailEl.dataset.copyExtra = copyExtra;
+    } else {
+      delete detailEl.dataset.copyExtra;
+    }
+  };
+
+  /**
+   * One success notification, sent only when Settings asked for it. A failure
+   * is logged at debug level and never changes the result; the wait is capped
+   * so the close is not held.
+   */
+  const notifyExtractionSucceeded = async (
+    withWarnings: boolean,
+  ): Promise<void> => {
+    if (!extractNotify) return;
+    const folder = basename(destination) || "the selected folder";
+    const body = withWarnings
+      ? "Finished with warnings. Check the extracted files."
+      : `Extracted to ${folder}`;
+    const sent = notifyIfGranted("Extraction complete", body).then(
+      () => undefined,
+      (err: unknown) => {
+        console.debug(
+          `Could not send extraction notification: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const capped = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, NOTIFY_WAIT_MS);
+    });
+    try {
+      await Promise.race([sent, capped]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const finish = (
     status: string,
@@ -196,6 +260,7 @@ export async function runExtractWindow(): Promise<void> {
     asError = false,
     allowOpenDestination = true,
     asCancelled = false,
+    allowAutoClose = true,
   ) => {
     operationFinished = true;
     $("extract-status").textContent = status;
@@ -226,13 +291,13 @@ export async function runExtractWindow(): Promise<void> {
       closeBtn.focus();
     }
 
-    if (!asError && !asCancelled && autoCloseDelay >= 0) {
+    if (!asError && !asCancelled && allowAutoClose && autoCloseDelay >= 0) {
       if (autoCloseDelay === 0) {
         void closeWindowSafely();
         return;
       }
 
-      beginAutoClose();
+      autoClose.beginAutoClose();
     }
   };
 
@@ -241,7 +306,10 @@ export async function runExtractWindow(): Promise<void> {
   ) as HTMLButtonElement | null;
   copyErrorBtn?.addEventListener("click", async () => {
     const detailEl = $("error-detail");
-    const text = detailEl.textContent ?? "";
+    const extra = detailEl.dataset.copyExtra ?? "";
+    const text = [detailEl.textContent ?? "", extra]
+      .filter((part) => part.length > 0)
+      .join("\n\n");
     if (!text.trim()) return;
     const copied = await copyTextToClipboard(text);
     if (!copied) selectTextForManualCopy(detailEl);
@@ -265,6 +333,7 @@ export async function runExtractWindow(): Promise<void> {
       rawDetail?: string;
     },
     offerRecovery = false,
+    copyExtra = "",
   ) => {
     $("extract-error").hidden = false;
     const detailEl = $("error-detail");
@@ -301,7 +370,8 @@ export async function runExtractWindow(): Promise<void> {
     } else {
       detailEl.classList.remove("extract-error-detail--debug");
     }
-    detailEl.textContent = text;
+    // The debug dump already carries the exit code, so only add it outside debug.
+    setErrorDetail(text, debugMode && debugDump ? "" : copyExtra);
     if (copyErrorBtn) copyErrorBtn.hidden = false;
     const permission = isPermissionFailure(detail);
     if (permission) {
@@ -311,6 +381,12 @@ export async function runExtractWindow(): Promise<void> {
       if (titleEl) titleEl.textContent = PERMISSION_FAILURE_TITLE;
     }
     finish("Failed", 100, true, false);
+    const recommended = offerRecovery
+      ? permission
+        ? chooseFolderBtn
+        : retryBtn
+      : null;
+    setRecommendedAction(recommended);
     if (offerRecovery) {
       retryBtn.disabled = false;
       retryBtn.hidden = false;
@@ -326,9 +402,10 @@ export async function runExtractWindow(): Promise<void> {
       ".extract-error-title",
     );
     if (titleEl) titleEl.textContent = "Could not choose another folder";
-    $("error-detail").textContent = userFacingBackendError(detail);
+    setErrorDetail(userFacingBackendError(detail));
     retryBtn.hidden = false;
     chooseFolderBtn.hidden = false;
+    setRecommendedAction(chooseFolderBtn);
     chooseFolderBtn.focus();
   };
 
@@ -357,7 +434,7 @@ export async function runExtractWindow(): Promise<void> {
         ".extract-error-title",
       );
       if (title) title.textContent = "Could not cancel safely";
-      $("error-detail").textContent = detail;
+      setErrorDetail(detail);
       $("extract-status").textContent =
         "Cancel requested; waiting for the current phase to stop";
     }
@@ -369,11 +446,15 @@ export async function runExtractWindow(): Promise<void> {
 
   openDestinationBtn.addEventListener("click", async () => {
     if (!destination) return;
+    // The window-level click listener cancels auto-close after this handler
+    // yields, so record whether it was armed before that happens.
+    const closeWhenOpened = autoClose.isActive();
     openDestinationBtn.disabled = true;
     try {
       await invoke("register_extract_open_path", { path: destination });
       await invoke("open_path", { path: destination });
       $("extract-status").textContent = "Destination opened.";
+      if (closeWhenOpened) await closeWindowSafely();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       $("extract-error").hidden = false;
@@ -381,8 +462,9 @@ export async function runExtractWindow(): Promise<void> {
         ".extract-error-title",
       );
       if (titleEl) titleEl.textContent = "Could not open destination";
-      $("error-detail").textContent = detail;
-      $("extract-status").textContent = "Done (open destination failed)";
+      setErrorDetail(detail);
+      $("extract-status").textContent =
+        "Extracted, but the destination could not be opened.";
     } finally {
       openDestinationBtn.disabled = false;
     }
@@ -397,7 +479,7 @@ export async function runExtractWindow(): Promise<void> {
 
   const runExtractionSteps = async (): Promise<void> => {
     try {
-      const proceed = await confirmExtractDestination(destination);
+      const proceed = await confirmExtractDestination(destination, archivePath);
       if (!proceed || cancelRequested) {
         finish("Cancelled", 0, false, false, true);
         return;
@@ -567,17 +649,54 @@ export async function runExtractWindow(): Promise<void> {
       }
 
       if (result.code !== 0) {
+        // Exit 1 is rolled back by the backend unless a metadata-only warning
+        // was accepted, and that case comes back as code 0, so a code 1 here
+        // changed no files.
         const hint = describe7zError(result.stdout ?? "", result.stderr ?? "");
         const userMessage =
-          result.code === 1
-            ? "7-Zip stopped with warnings (exit code 1). Extraction was not completed."
-            : hint ||
-              `Extraction failed (exit code ${result.code}). Check the application log for details.`;
-        showError(userMessage, { args, result }, true);
+          hint ||
+          (result.code === 1
+            ? "Extraction stopped because of a problem in the archive. No files were changed."
+            : "Extraction failed. Copy the details for more information.");
+        showError(
+          userMessage,
+          { args, result },
+          true,
+          `Exit code: ${result.code}`,
+        );
         return;
       }
 
-      finish(result.warning_code ? "Done (warnings)" : "Done", 100);
+      if (result.warning_code) {
+        await notifyExtractionSucceeded(true);
+        // The warning text must stay on screen, so the window stays open.
+        finish(
+          "Finished with warnings. Check the extracted files.",
+          100,
+          false,
+          true,
+          false,
+          false,
+        );
+        return;
+      }
+      const noticeLines = describeRunNotices(result);
+      if (noticeLines.length > 0) {
+        await notifyExtractionSucceeded(true);
+        // Keep the window open so the skipped-link note can be read. Open
+        // destination stays available, and auto-close does not run.
+        finish(
+          `Extracted. ${noticeLines.join(" ")}`,
+          100,
+          false,
+          true,
+          false,
+          false,
+        );
+        return;
+      }
+      await notifyExtractionSucceeded(false);
+      finish("Done", 100);
     } catch (err) {
       await removeProgressListeners();
       if (cancelRequested) {
@@ -606,6 +725,7 @@ export async function runExtractWindow(): Promise<void> {
     operationFinished = false;
     announcedStep = 0;
     hideRecoveryActions();
+    setRecommendedAction(null);
     $("extract-error").hidden = true;
     const errorTitle = $("extract-error").querySelector<HTMLElement>(
       ".extract-error-title",

@@ -299,6 +299,27 @@ describe("Tauri capability policy", () => {
     );
   });
 
+  it("grants the extract window only the notification calls it needs", () => {
+    const { permissions } = readCapability("extract");
+    const notification = permissions
+      .filter((permission) => permission.startsWith("notification:"))
+      .sort();
+    expect(notification).toEqual([
+      "notification:allow-is-permission-granted",
+      "notification:allow-notify",
+    ]);
+    expect(permissions).not.toContain("notification:allow-request-permission");
+  });
+
+  it("keeps requestPermission out of the extract window code", () => {
+    const runCore = fs.readFileSync(
+      path.resolve(process.cwd(), "src", "extract-window", "run-core.ts"),
+      "utf8",
+    );
+    expect(runCore).not.toMatch(/\brequestPermission\b/);
+    expect(runCore).toContain("notifyIfGranted");
+  });
+
   it("keeps the debug console window to listen plus an allowlisted signal relay", () => {
     const source = fs.readFileSync(
       path.resolve(process.cwd(), "src", "debug-console-window.ts"),

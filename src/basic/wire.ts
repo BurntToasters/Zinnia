@@ -36,6 +36,7 @@ import {
   chooseBasicOutputPath,
   renderBasicDestinations,
   syncBasicOutputForFormat,
+  setAutoOutputPath,
 } from "./sync";
 import {
   hideBasicCompletion,
@@ -91,6 +92,8 @@ const BASIC_ARCHIVE_EXTENSIONS = [
   "tbz2",
   "xz",
   "txz",
+  "zst",
+  "tzst",
   "rar",
   "001",
 ];
@@ -105,6 +108,28 @@ function basicArchiveOpenFilters(): DialogFilter[] {
     { name: "Archives", extensions: [...BASIC_ARCHIVE_EXTENSIONS] },
     { name: "All files", extensions: ["*"] },
   ];
+}
+
+/**
+ * Asks for one archive for Basic Browse. Holds Basic preparation while the
+ * dialog is open. Resolves to the chosen path, or null when cancelled, blocked
+ * or the dialog failed. The Browse card and Open Archive both use it.
+ */
+export async function pickBasicBrowseArchive(): Promise<string | null> {
+  const preparation = beginBasicPreparation();
+  if (!preparation) return null;
+  let selection: string | string[] | null = null;
+  try {
+    selection = await openBasicDialog({
+      title: "Open archive",
+      multiple: false,
+      filters: basicArchiveOpenFilters(),
+    });
+    if (!selection || !isBasicPreparationCurrent(preparation)) return null;
+  } finally {
+    finishBasicPreparation(preparation);
+  }
+  return typeof selection === "string" ? selection : (selection[0] ?? null);
 }
 
 export function initBasicWorkspace(): void {
@@ -233,20 +258,7 @@ export function initBasicWorkspace(): void {
   );
   if (browseArchiveInfo) {
     const chooseBrowseArchive = async () => {
-      const preparation = beginBasicPreparation();
-      if (!preparation) return;
-      let selection: string | string[] | null = null;
-      try {
-        selection = await openBasicDialog({
-          title: "Open archive",
-          multiple: false,
-          filters: basicArchiveOpenFilters(),
-        });
-        if (!selection || !isBasicPreparationCurrent(preparation)) return;
-      } finally {
-        finishBasicPreparation(preparation);
-      }
-      const path = typeof selection === "string" ? selection : selection[0];
+      const path = await pickBasicBrowseArchive();
       if (path) {
         clearBrowsePasswordFields();
         setBasicBrowsePasswordVisible(false);
@@ -532,7 +544,7 @@ export function wireBasicCompressEvents(): void {
       );
       if (next) {
         basicOutput.value = next;
-        state.lastAutoOutputPath = next;
+        setAutoOutputPath(next);
       }
     });
   }

@@ -219,11 +219,15 @@ mod tests {
         let defaults = linux_query_archive_defaults(&backend, true);
         let zip = defaults.iter().find(|entry| entry.key == "zip").unwrap();
         let xz = defaults.iter().find(|entry| entry.key == "xz").unwrap();
+        let zst = defaults.iter().find(|entry| entry.key == "zst").unwrap();
+        let tzst = defaults.iter().find(|entry| entry.key == "tzst").unwrap();
         let rar = defaults.iter().find(|entry| entry.key == "rar").unwrap();
 
         assert!(zip.is_default);
         assert_eq!(zip.current_handler.as_deref(), Some(ZINNIA_DESKTOP_ID));
         assert_eq!(xz.mime_type, "application/x-xz");
+        assert_eq!(zst.mime_type, "application/zstd");
+        assert_eq!(tzst.mime_type, "application/x-zstd-compressed-tar");
         assert!(!rar.is_default);
         assert!(rar.can_change);
     }

@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>run.rosie.zinnia</id>
   <name>Zinnia</name>
-  <summary>Cross-platform 7z GUI</summary>
+  <summary>Fast, focused archive app for macOS, Windows and Linux</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <developer id="run.rosie">
@@ -10,9 +10,9 @@
   </developer>
   <description>
     <p>
-      Zinnia is a fast, focused graphical front end for 7-Zip archives on
-      Windows, macOS, and Linux, with Basic and Power modes for everyday
-      extract, compress, browse, and convert workflows.
+      Zinnia is a fast, focused archive app for macOS, Windows, and Linux, with
+      Basic and Power modes for everyday extract, compress, browse, and convert
+      workflows.
     </p>
   </description>
   <launchable type="desktop-id">run.rosie.zinnia.desktop</launchable>
@@ -32,6 +32,8 @@
     <mediatype>application/x-bzip2-compressed-tar</mediatype>
     <mediatype>application/x-xz</mediatype>
     <mediatype>application/x-xz-compressed-tar</mediatype>
+    <mediatype>application/zstd</mediatype>
+    <mediatype>application/x-zstd-compressed-tar</mediatype>
     <mediatype>application/vnd.rar</mediatype>
   </provides>
   <content_rating type="oars-1.1" />

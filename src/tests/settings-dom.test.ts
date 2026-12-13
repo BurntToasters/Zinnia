@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
+  isPermissionGranted,
+  requestPermission,
+} from "@tauri-apps/plugin-notification";
+import {
   applyTheme,
   applySettingsToForm,
   populateSettingsModal,
@@ -409,5 +413,110 @@ describe("openSettingsModal / closeSettingsModal", () => {
     );
 
     expect(state.currentSettings.basicWindowEffects).toBe(true);
+  });
+});
+
+describe("open archive action and extraction notification controls", () => {
+  it("shows the saved values and reads back a change", () => {
+    state.currentSettings = {
+      ...SETTING_DEFAULTS,
+      archiveOpenAction: "browse",
+      extractNotify: true,
+    };
+    populateSettingsModal();
+    expect(getSelectValue("s-open-archive-action")).toBe("browse");
+    expect(getChecked("s-extract-notify")).toBe(true);
+
+    setSelectValue("s-open-archive-action", "extract");
+    setChecked("s-extract-notify", false);
+    const settings = readSettingsModal();
+    expect(settings.archiveOpenAction).toBe("extract");
+    expect(settings.extractNotify).toBe(false);
+  });
+
+  it("shows the defaults when nothing is stored", () => {
+    state.currentSettings = { ...SETTING_DEFAULTS };
+    populateSettingsModal();
+    expect(getSelectValue("s-open-archive-action")).toBe("extract");
+    expect(getChecked("s-extract-notify")).toBe(false);
+  });
+});
+
+describe("extraction notification permission from Settings", () => {
+  const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function turnNotifyOn(): void {
+    setChecked("s-extract-notify", true);
+    document
+      .getElementById("s-extract-notify")!
+      .dispatchEvent(new Event("change"));
+  }
+
+  beforeEach(() => {
+    vi.mocked(isPermissionGranted).mockReset();
+    vi.mocked(requestPermission).mockReset();
+    vi.mocked(isPermissionGranted).mockResolvedValue(false);
+    vi.mocked(requestPermission).mockResolvedValue("denied");
+    state.currentSettings = { ...SETTING_DEFAULTS };
+    populateSettingsModal();
+    openSettingsModal();
+  });
+
+  it("asks once when turned on and keeps it on when granted", async () => {
+    vi.mocked(requestPermission).mockResolvedValue("granted");
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(requestPermission).toHaveBeenCalledOnce();
+    expect(getChecked("s-extract-notify")).toBe(true);
+    expect(document.getElementById("s-extract-notify-blocked")!.hidden).toBe(
+      true,
+    );
+  });
+
+  it("turns the box back off and says notifications are blocked when refused", async () => {
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(getChecked("s-extract-notify")).toBe(false);
+    const blocked = document.getElementById("s-extract-notify-blocked")!;
+    expect(blocked.hidden).toBe(false);
+    expect(blocked.textContent).toContain(
+      "Notifications are blocked in the system settings",
+    );
+  });
+
+  it("treats a failed permission check as a refusal", async () => {
+    vi.mocked(isPermissionGranted).mockRejectedValue(new Error("no plugin"));
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(getChecked("s-extract-notify")).toBe(false);
+    expect(document.getElementById("s-extract-notify-blocked")!.hidden).toBe(
+      false,
+    );
+  });
+
+  it("does not ask again when permission is already granted", async () => {
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(getChecked("s-extract-notify")).toBe(true);
+  });
+
+  it("never asks when turned off", async () => {
+    setChecked("s-extract-notify", false);
+    document
+      .getElementById("s-extract-notify")!
+      .dispatchEvent(new Event("change"));
+    await flushPromises();
+
+    expect(isPermissionGranted).not.toHaveBeenCalled();
+    expect(requestPermission).not.toHaveBeenCalled();
   });
 });

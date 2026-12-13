@@ -21,6 +21,17 @@
   min-height: 0;
 }
 
+.browse-table-wrap:focus-visible {
+  outline: 2px solid var(--accent-fg);
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .browse-table-wrap:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 .browse-table {
   width: 100%;
   border-collapse: collapse;

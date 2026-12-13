@@ -116,9 +116,10 @@ pub(super) fn is_allowed_switch(cmd: &str, arg: &str) -> bool {
         "x" => {
             (lower.starts_with("-o") && lower.len() > 2)
                 || (lower.starts_with("-p") && lower.len() > 2)
-                // Only auto-rename / skip existing; never overwrite-all (-aoa) or
-                // rename-existing (-aot). Frontend default is -aou.
-                || matches!(lower.as_str(), "-aos" | "-aou")
+                // Auto-rename, skip, or replace existing; never rename-existing
+                // (-aot). Frontend default is -aou. -aoa only ever reaches 7-Zip
+                // as -aou, see commit::rewrite_overwrite_for_seven_zip.
+                || matches!(lower.as_str(), "-aos" | "-aou" | "-aoa")
                 || lower == "-y"
                 || lower == "-spd"
                 || lower == "-spod"

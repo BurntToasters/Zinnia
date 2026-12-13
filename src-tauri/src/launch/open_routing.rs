@@ -15,6 +15,7 @@ use super::{
     MAC_FALLBACK_MAIN_PENDING,
 };
 use crate::process::{running_process_is_busy, RunningProcess};
+use crate::settings_store::OpenArchiveAction;
 
 // Finder caps one request at 1,000 paths and Explorer may split one selection
 // across several 1,000-path launches. Keep the aggregate aligned with archive
@@ -139,7 +140,11 @@ pub(crate) fn enqueue_pending_batch(
     true
 }
 
-pub(crate) fn should_use_extract_window(paths: &[String], mode: &str) -> bool {
+pub(crate) fn should_use_extract_window(
+    paths: &[String],
+    mode: &str,
+    open_action: OpenArchiveAction,
+) -> bool {
     if mode == "compress" {
         return false;
     }
@@ -147,6 +152,11 @@ pub(crate) fn should_use_extract_window(paths: &[String], mode: &str) -> bool {
         return true;
     }
     if paths.len() != 1 {
+        return false;
+    }
+    // Only a lone archive with no command follows the Browse setting. Explicit
+    // extract commands above keep the extract window.
+    if mode.is_empty() && open_action == OpenArchiveAction::Browse {
         return false;
     }
 
@@ -164,7 +174,8 @@ pub(crate) fn should_queue_extract_to_main(
 
 pub(crate) fn looks_like_archive_extension(lower: &str) -> bool {
     let extensions: &[&str] = &[
-        ".7z", ".zip", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz",
+        ".7z", ".zip", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
+        ".tzst",
     ];
     extensions
         .iter()
@@ -376,16 +387,20 @@ pub(crate) fn load_shell_handoff(path: &str) -> Result<Vec<String>, String> {
 /// without reading or deleting the file. Secondary single-instance processes
 /// must use that mode so the primary can still load the handoff from forwarded
 /// argv (Tauri closes the secondary after forwarding).
-pub(crate) fn parse_open_request_args<I>(args: I) -> (Vec<String>, String)
+pub(crate) fn parse_open_request_args<I>(
+    args: I,
+    open_action: OpenArchiveAction,
+) -> (Vec<String>, String)
 where
     I: IntoIterator<Item = String>,
 {
-    parse_open_request_args_ex(args, true)
+    parse_open_request_args_ex(args, true, open_action)
 }
 
 pub(crate) fn parse_open_request_args_ex<I>(
     args: I,
     consume_shell_handoff: bool,
+    open_action: OpenArchiveAction,
 ) -> (Vec<String>, String)
 where
     I: IntoIterator<Item = String>,
@@ -441,25 +456,34 @@ where
         paths.push(path);
     }
 
-    let mode = resolve_open_mode(&paths, mode);
+    let mode = resolve_open_mode(&paths, mode, open_action);
     (paths, mode)
 }
 
 /// Mode selection shared by argv and Finder/`RunEvent::Opened` opens so both
 /// entry points pick the same mode for the same paths.
-pub(crate) fn resolve_open_mode(paths: &[String], mut mode: String) -> String {
+pub(crate) fn resolve_open_mode(
+    paths: &[String],
+    mut mode: String,
+    open_action: OpenArchiveAction,
+) -> String {
     if mode == "compress" {
         return mode;
     }
 
+    // A lone archive with no command keeps its empty mode under Browse, so the
+    // main window opens it like any other plain open.
+    let browse_lone_archive =
+        mode.is_empty() && paths.len() == 1 && open_action == OpenArchiveAction::Browse;
     if mode != "extract"
         && !paths.is_empty()
+        && !browse_lone_archive
         && paths.iter().all(|path| looks_like_archive_path(path))
     {
         mode = "extract".to_string();
     }
 
-    if should_use_extract_window(paths, &mode) || mode == "extract-explicit" {
+    if should_use_extract_window(paths, &mode, open_action) || mode == "extract-explicit" {
         mode = "extract".to_string();
     }
 
@@ -482,7 +506,8 @@ pub(crate) fn route_open_request(app: &tauri::AppHandle, paths: Vec<String>, mod
         return true;
     }
 
-    if should_use_extract_window(&paths, &mode) {
+    let open_action = crate::settings_store::open_archive_action(app);
+    if should_use_extract_window(&paths, &mode, open_action) {
         // Hold across the check-then-act below: two simultaneous Explorer/Finder
         // opens must not both see an idle slot and spawn competing windows.
         let _route_guard = OPEN_ROUTE_LOCK
@@ -522,14 +547,33 @@ pub(crate) fn route_open_request(app: &tauri::AppHandle, paths: Vec<String>, mod
                 let _ = tx.send(());
             }
         }
+        let retained_paths = paths.clone();
         let accepted = if let Err(e) = spawn_extract_window(app, paths) {
             eprintln!("Failed to open extract window: {e}");
+            EXTRACT_ONLY_LAUNCH.store(false, Ordering::SeqCst);
+            leave_extract_warm(app);
+            // Keep the request in the main window's pending FIFO instead of
+            // dropping it. The lock is released before the emit and the show.
+            let pending = app.state::<PendingPaths>();
+            let accepted = pending
+                .0
+                .lock()
+                .map(|mut queue| {
+                    enqueue_pending_batch(&mut queue, retained_paths, "extract".to_string())
+                })
+                .unwrap_or(false);
+            if !accepted {
+                eprintln!("Pending extract queue full, dropping open request");
+                let _ = app.emit(
+                    "open-paths-dropped",
+                    "Zinnia is busy and the pending extract queue is full. Try again shortly.",
+                );
+            }
+            let _ = app.emit("pending-paths-changed", ());
             if let Err(main_error) = show_main_window(app) {
                 eprintln!("Failed to open main window: {main_error}");
             }
-            EXTRACT_ONLY_LAUNCH.store(false, Ordering::SeqCst);
-            leave_extract_warm(app);
-            false
+            accepted
         } else if had_main_window {
             // Warm opens must not discard the user's active main workspace.
             EXTRACT_ONLY_LAUNCH.store(false, Ordering::SeqCst);
@@ -547,6 +591,9 @@ pub(crate) fn route_open_request(app: &tauri::AppHandle, paths: Vec<String>, mod
 
     EXTRACT_ONLY_LAUNCH.store(false, Ordering::SeqCst);
     leave_extract_warm(app);
+    // The main window now holds a queued open, so it is the user's workspace and
+    // a later extract must not treat it as a disposable cold-start fallback.
+    MAC_FALLBACK_MAIN_PENDING.store(false, Ordering::SeqCst);
 
     if let Ok(mut guard) = FILE_OPEN_SIGNAL.lock() {
         guard.take();
@@ -589,7 +636,8 @@ pub fn emit_open_urls(app: &tauri::AppHandle, urls: Vec<Url>) {
         .map(|path| path.to_string_lossy().to_string())
         .collect();
 
-    let mode = resolve_open_mode(&paths, String::new());
+    let open_action = crate::settings_store::open_archive_action(app);
+    let mode = resolve_open_mode(&paths, String::new(), open_action);
     let _ = route_open_request(app, paths, mode);
 }
 
@@ -626,7 +674,8 @@ pub(crate) fn resolve_open_args_against_cwd(argv: Vec<String>, cwd: &str) -> Vec
 
 pub fn emit_open_paths(app: &tauri::AppHandle, argv: Vec<String>) -> bool {
     // Primary (or sole) instance: consume Windows shell handoffs now.
-    let (paths, mode) = parse_open_request_args(argv.into_iter().skip(1));
+    let open_action = crate::settings_store::open_archive_action(app);
+    let (paths, mode) = parse_open_request_args(argv.into_iter().skip(1), open_action);
     emit_pending_shell_handoff_error(app);
     route_open_request(app, paths, mode)
 }
@@ -656,20 +705,27 @@ fn cli_args_resolved_against_current_dir() -> impl Iterator<Item = String> {
 pub fn collect_cli_context() -> (Vec<String>, String) {
     // Do not consume shell handoffs here. A secondary single-instance process
     // would delete the file before the primary receives forwarded argv.
-    parse_open_request_args_ex(cli_args_resolved_against_current_dir(), false)
+    // No app handle exists yet, so the mode is a placeholder: setup() resolves
+    // again with the saved setting before any window or command reads it.
+    parse_open_request_args_ex(
+        cli_args_resolved_against_current_dir(),
+        false,
+        OpenArchiveAction::Extract,
+    )
 }
 
 /// Resolve launch argv including Windows shell handoffs. Call only from the
 /// primary instance (app setup / open routing), never from a process that may
 /// exit as a single-instance secondary.
-pub fn resolve_cli_context_with_handoffs() -> (Vec<String>, String) {
-    parse_open_request_args_ex(cli_args_resolved_against_current_dir(), true)
+pub fn resolve_cli_context_with_handoffs(open_action: OpenArchiveAction) -> (Vec<String>, String) {
+    parse_open_request_args_ex(cli_args_resolved_against_current_dir(), true, open_action)
 }
 
 #[cfg(test)]
 mod cold_start_argv_tests {
     use super::{parse_open_request_args, resolve_cli_argv_against_current_dir};
     use crate::launch::open_path::{derive_extract_destination_path, normalize_destination_path};
+    use crate::settings_store::OpenArchiveAction;
     use std::path::Path;
 
     fn cwd_join(leaf: &str) -> String {
@@ -731,9 +787,23 @@ mod cold_start_argv_tests {
             resolve_cli_argv_against_current_dir(argv)
                 .into_iter()
                 .skip(1),
+            OpenArchiveAction::Extract,
         );
         assert_eq!(paths, vec![cwd_join("foo.zip")]);
         assert_eq!(mode, "extract");
+    }
+
+    #[test]
+    fn cold_start_relative_archive_with_browse_keeps_the_empty_mode() {
+        let argv = vec!["zinnia".to_string(), "foo.zip".to_string()];
+        let (paths, mode) = parse_open_request_args(
+            resolve_cli_argv_against_current_dir(argv)
+                .into_iter()
+                .skip(1),
+            OpenArchiveAction::Browse,
+        );
+        assert_eq!(paths, vec![cwd_join("foo.zip")]);
+        assert_eq!(mode, "");
     }
 
     #[test]
@@ -750,5 +820,88 @@ mod cold_start_argv_tests {
             .canonicalize()
             .expect("canonical cwd");
         assert_eq!(normalized, canonical_cwd.join("zinnia-beta2-cold-start"));
+    }
+}
+
+#[cfg(test)]
+mod pending_batch_tests {
+    use super::{enqueue_pending_batch, OpenPathsPayload, MAX_PENDING_PATHS};
+
+    fn paths(prefix: &str, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| format!("/archives/{prefix}-{index}.zip"))
+            .collect()
+    }
+
+    #[test]
+    fn paths_from_a_failed_extract_window_queue_as_an_extract_batch() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        let retained = paths("warm", 2);
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            retained.clone(),
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].mode, "extract");
+        assert_eq!(queue[0].paths, retained);
+    }
+
+    #[test]
+    fn retrying_already_queued_paths_is_an_accepted_no_op() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        let retained = paths("dup", 3);
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            retained.clone(),
+            "extract".to_string()
+        ));
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            retained,
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].paths.len(), 3);
+    }
+
+    #[test]
+    fn a_full_path_queue_rejects_new_paths_and_keeps_its_contents() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            paths("fill", MAX_PENDING_PATHS),
+            "extract".to_string()
+        ));
+        assert!(!enqueue_pending_batch(
+            &mut queue,
+            paths("extra", 1),
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].paths.len(), MAX_PENDING_PATHS);
+    }
+
+    #[test]
+    fn a_full_batch_queue_rejects_a_new_batch_of_another_mode() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        for index in 0..100 {
+            let mode = if index % 2 == 0 {
+                "extract"
+            } else {
+                "compress"
+            };
+            assert!(enqueue_pending_batch(
+                &mut queue,
+                paths(&format!("batch-{index}"), 1),
+                mode.to_string()
+            ));
+        }
+        assert!(!enqueue_pending_batch(
+            &mut queue,
+            paths("overflow", 1),
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 100);
     }
 }

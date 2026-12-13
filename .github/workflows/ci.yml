@@ -416,6 +416,7 @@ jobs:
 
   rust-check:
     strategy:
+      fail-fast: false
       matrix:
         # Pin macos-26 for the hosted smoke/E2E environment; the package floor is 15.0.
         # scripts/zip-macos.js checks every app, Finder Sync, and 7-Zip slice against it.

@@ -1,3 +1,6 @@
+import { splitVolumeBaseName } from "./extract-path";
+import { basename } from "./path-display";
+
 export const MAX_LOG_LINES = 1000;
 const SAFE_URL_PATTERN = /^https?:\/\//i;
 
@@ -11,6 +14,8 @@ export const ARCHIVE_EXTENSIONS = new Set([
   ".tbz2",
   ".xz",
   ".txz",
+  ".zst",
+  ".tzst",
   ".rar",
 ]);
 
@@ -302,6 +307,21 @@ export function isArchiveFile(path: string): boolean {
 }
 
 /**
+ * The one routing rule for "is this path an archive". The backend must accept
+ * it, and its file name (not its folder path) must be a known archive name or
+ * a split volume. ZIP-based documents (.docx, .xlsx, .jar, ...) pass the backend
+ * check but not the name check, so they route as ordinary files.
+ */
+export function isArchiveForRouting(
+  path: string,
+  backendValid: boolean,
+): boolean {
+  if (!backendValid) return false;
+  const name = path.split(/[\\/]/).pop() ?? "";
+  return isArchiveFile(name) || splitVolumeBaseName(name) !== null;
+}
+
+/**
  * Validate that a value from invoke() has the expected shape at runtime.
  * Throws with a clear message if the backend returned an unexpected payload.
  */
@@ -312,16 +332,323 @@ export function assertRunResult(value: unknown): asserts value is {
   warning_code?: number;
   stdout_truncated?: boolean;
   stderr_truncated?: boolean;
+  notices?: unknown[];
 } {
   if (
     !value ||
     typeof value !== "object" ||
     typeof (value as Record<string, unknown>).stdout !== "string" ||
     typeof (value as Record<string, unknown>).stderr !== "string" ||
-    typeof (value as Record<string, unknown>).code !== "number"
+    typeof (value as Record<string, unknown>).code !== "number" ||
+    // Notices are optional. A present value must be a list; entries are judged by describeRunNotices.
+    ("notices" in value &&
+      (value as Record<string, unknown>).notices !== undefined &&
+      !Array.isArray((value as Record<string, unknown>).notices))
   ) {
     throw new Error(
       `Unexpected run_7z response shape: ${JSON.stringify(value)?.slice(0, 200)}`,
     );
   }
+}
+
+/** Notice handling shared by the main window and the extract window. */
+const UNSAFE_LINKS_SKIPPED = "unsafe-links-skipped";
+const LINKED_FOLDERS_SKIPPED = "linked-folders-skipped";
+const INPUTS_SKIPPED = "inputs-skipped";
+const EXISTING_SKIPPED = "existing-skipped";
+const EXISTING_REPLACED = "existing-replaced";
+const REPLACED_BACKUP_KEPT = "replaced-backup-kept";
+const NOTICE_NAMES_SHOWN = 3;
+export const NOTHING_EXTRACTED_MESSAGE =
+  "Nothing extracted. All files already exist.";
+
+/** The count and display names of a notice of one kind, or null for any other. */
+function parseCountedNotice(
+  notice: unknown,
+  kind: string,
+  leafName: (item: string) => string,
+): { count: number; names: string[] } | null {
+  if (!notice || typeof notice !== "object") return null;
+  const record = notice as Record<string, unknown>;
+  if (record.kind !== kind) return null;
+  const count = record.count;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) {
+    return null;
+  }
+  const examples = Array.isArray(record.examples) ? record.examples : [];
+  const names = examples
+    .filter((item): item is string => typeof item === "string")
+    .map(leafName);
+  return { count, names };
+}
+
+function parseSkipNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(notice, UNSAFE_LINKS_SKIPPED, basename);
+}
+
+/** Linked folders are Windows-shaped paths on Windows, so split on both separators. */
+function parseLinkedFolderNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(
+    notice,
+    LINKED_FOLDERS_SKIPPED,
+    (item) => item.split(/[\\/]/).filter(Boolean).pop() ?? item,
+  );
+}
+
+/** Files and folders a create could not read. Folders keep their trailing `/` in the path. */
+function parseInputsSkippedNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(
+    notice,
+    INPUTS_SKIPPED,
+    (item) => item.split(/[\\/]/).filter(Boolean).pop() ?? item,
+  );
+}
+
+/** Items Skip left out because an item of that name already exists. */
+function parseExistingSkippedNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(
+    notice,
+    EXISTING_SKIPPED,
+    (item) => item.split(/[\\/]/).filter(Boolean).pop() ?? item,
+  );
+}
+
+function parseExistingReplacedNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(
+    notice,
+    EXISTING_REPLACED,
+    (item) => item.split(/[\\/]/).filter(Boolean).pop() ?? item,
+  );
+}
+
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function describeUnsafeLinksNotice(notice: unknown): string | null {
+  const parsed = parseSkipNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  const head = `Skipped ${count} ${count === 1 ? "link that points" : "links that point"} outside the archive`;
+  if (names.length === 0) return `${head}.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) return `${head}: ${shown.join(", ")} and ${more} more.`;
+  return `${head}: ${joinNames(shown)}.`;
+}
+
+function describeLinkedFoldersNotice(notice: unknown): string | null {
+  const parsed = parseLinkedFolderNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  if (count === 1) {
+    if (names.length === 0) {
+      return "Skipped 1 linked folder. Its contents were not added.";
+    }
+    return `Skipped 1 linked folder: ${names[0]}. Its contents were not added.`;
+  }
+  const head = `Skipped ${count} linked folders`;
+  if (names.length === 0) return `${head}. Their contents were not added.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) {
+    return `${head}: ${shown.join(", ")} and ${more} more. Their contents were not added.`;
+  }
+  return `${head}: ${joinNames(shown)}. Their contents were not added.`;
+}
+
+function describeInputsSkippedNotice(notice: unknown): string | null {
+  const parsed = parseInputsSkippedNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  const head = `Left out ${count} ${count === 1 ? "item" : "items"} that could not be read`;
+  if (names.length === 0) return `${head}.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) return `${head}: ${shown.join(", ")} and ${more} more.`;
+  return `${head}: ${joinNames(shown)}.`;
+}
+
+function describeExistingSkippedNotice(notice: unknown): string | null {
+  const parsed = parseExistingSkippedNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  const head = `Skipped ${count} ${count === 1 ? "file that already exists" : "files that already exist"}`;
+  if (names.length === 0) return `${head}.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) return `${head}: ${shown.join(", ")} and ${more} more.`;
+  return `${head}: ${joinNames(shown)}.`;
+}
+
+/** Old copies of replaced files that were not deleted; their paths are not shown. */
+function describeReplacedBackupKeptNotice(notice: unknown): string | null {
+  const parsed = parseCountedNotice(
+    notice,
+    REPLACED_BACKUP_KEPT,
+    (item) => item,
+  );
+  if (!parsed) return null;
+  const { count } = parsed;
+  const head =
+    count === 1
+      ? "Could not delete the old copy of 1 replaced file"
+      : `Could not delete the old copies of ${count} replaced files`;
+  return `${head}. Zinnia tries again at the next start or extraction.`;
+}
+
+function describeExistingReplacedNotice(notice: unknown): string | null {
+  const parsed = parseExistingReplacedNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  const head = `Replaced ${count} ${count === 1 ? "existing file" : "existing files"}`;
+  if (names.length === 0) return `${head}.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) return `${head}: ${shown.join(", ")} and ${more} more.`;
+  return `${head}: ${joinNames(shown)}.`;
+}
+
+function describeRunNotice(notice: unknown): string | null {
+  return (
+    describeUnsafeLinksNotice(notice) ??
+    describeLinkedFoldersNotice(notice) ??
+    describeInputsSkippedNotice(notice) ??
+    describeExistingSkippedNotice(notice) ??
+    describeExistingReplacedNotice(notice) ??
+    describeReplacedBackupKeptNotice(notice)
+  );
+}
+
+/**
+ * The toast for an extraction that published nothing because every item
+ * already existed. Null for any other run.
+ */
+export function nothingExtractedMessage(result: object): string | null {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return null;
+  for (const notice of notices) {
+    const published = (notice as Record<string, unknown> | null)?.published;
+    if (parseExistingSkippedNotice(notice) && published === 0) {
+      return NOTHING_EXTRACTED_MESSAGE;
+    }
+  }
+  return null;
+}
+
+/** The sentence for a batch that skipped links, with one link or several. */
+export function batchSkipNotice(count: number): string {
+  const verb = count === 1 ? "link that points" : "links that point";
+  return `Skipped ${count} ${verb} outside the archives in this batch. See the log for each archive.`;
+}
+
+/** A completion message: the lead sentence, then each notice, space-separated. */
+export function completionWithNotices(lead: string, notices: string[]): string {
+  return [lead, ...notices]
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+/**
+ * Plain-text lines for the notices of a run that still succeeded. Kinds this
+ * build does not know, and malformed entries, are skipped without error.
+ */
+export function describeRunNotices(result: object): string[] {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return [];
+  const lines: string[] = [];
+  for (const notice of notices) {
+    const line = describeRunNotice(notice);
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+/** Files and folders left out of a create, summed over one run's notices. */
+export function skippedInputCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total += parseInputsSkippedNotice(notice)?.count ?? 0;
+  }
+  return total;
+}
+
+/** Files that Replace overwrote, summed over one run's notices. */
+export function existingReplacedCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total += parseExistingReplacedNotice(notice)?.count ?? 0;
+  }
+  return total;
+}
+
+/** Files that already existed and were skipped, summed over one run's notices. */
+export function existingSkippedCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total += parseExistingSkippedNotice(notice)?.count ?? 0;
+  }
+  return total;
+}
+
+/** The batch sentence for files that were skipped because they already exist. */
+export function batchExistingSkipNotice(count: number): string {
+  const head =
+    count === 1
+      ? "Skipped 1 file that already exists"
+      : `Skipped ${count} files that already exist`;
+  return `${head}. See the log for each archive.`;
+}
+
+/** The batch sentence for files that Replace overwrote. */
+export function batchExistingReplaceNotice(count: number): string {
+  const head =
+    count === 1
+      ? "Replaced 1 existing file"
+      : `Replaced ${count} existing files`;
+  return `${head}. See the log for each archive.`;
+}
+
+/** The one sticky toast for a batch: the link, skip and replace sentences that apply. */
+export function batchSkipToastText(
+  links: number,
+  existing: number,
+  replaced = 0,
+): string {
+  return [
+    links > 0 ? batchSkipNotice(links) : "",
+    existing > 0 ? batchExistingSkipNotice(existing) : "",
+    replaced > 0 ? batchExistingReplaceNotice(replaced) : "",
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+/** Links skipped as pointing outside the archive, summed over one run's notices. */
+export function skippedLinkCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total += parseSkipNotice(notice)?.count ?? 0;
+  }
+  return total;
 }

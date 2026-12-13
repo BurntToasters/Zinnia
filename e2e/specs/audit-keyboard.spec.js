@@ -10,15 +10,18 @@ import {
   dispatchDocumentKey,
   domValue,
   preparePowerPresetPanel,
+  queueDialogResult,
   setSelectValue,
   isInputModalOpen,
   isShortcutsOverlayOpen,
   openBasicBrowseForArchive,
   openBasicRecentsMenu,
+  openBrowseArchive,
   openSettingsModal,
   prepareBasicExtract,
   setInputValue,
   switchToBasicWorkspace,
+  switchToPowerWorkspace,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForInputListCleared,
@@ -149,6 +152,96 @@ async function activeRecentIndex() {
     ];
     return items.indexOf(document.activeElement);
   });
+}
+
+/**
+ * Dispatch the Open Archive chord as a keydown. `modifier` is "primary" (Cmd on
+ * macOS, Ctrl elsewhere), "other" (the wrong one) or "none". Returns whether
+ * the page prevented the key's default action.
+ */
+async function dispatchOpenChord({
+  key = "o",
+  modifier = "primary",
+  shiftKey = false,
+  altKey = false,
+  targetId = null,
+} = {}) {
+  return browser.execute(
+    (nextKey, nextModifier, nextShift, nextAlt, nextTarget) => {
+      const mac = /Mac/.test(navigator.platform);
+      const primary = mac ? { metaKey: true } : { ctrlKey: true };
+      const other = mac ? { ctrlKey: true } : { metaKey: true };
+      const mods =
+        nextModifier === "primary"
+          ? primary
+          : nextModifier === "other"
+            ? other
+            : {};
+      const target = nextTarget
+        ? document.getElementById(nextTarget)
+        : document;
+      if (!target) throw new Error(`missing #${nextTarget}`);
+      target.focus?.();
+      const event = new KeyboardEvent("keydown", {
+        key: nextKey,
+        ...mods,
+        shiftKey: nextShift,
+        altKey: nextAlt,
+        bubbles: true,
+        cancelable: true,
+      });
+      return { prevented: !target.dispatchEvent(event) };
+    },
+    key,
+    modifier,
+    shiftKey,
+    altKey,
+    targetId,
+  );
+}
+
+/** Runs one native menu action through the E2E hook, as the menu listener does. */
+async function dispatchAppMenu(action) {
+  await waitForE2eHook();
+  await browser.execute((name) => {
+    window.__ZINNIA_E2E__.dispatchAppMenuAction(name);
+  }, action);
+}
+
+async function basicOpenViews() {
+  return browser.execute(() =>
+    [
+      ...document.querySelectorAll("#basic-workspace .basic-view.is-active"),
+    ].map((el) => el.id),
+  );
+}
+
+async function basicBrowseArchiveName() {
+  return browser.execute(
+    () =>
+      document
+        .getElementById("basic-browse-archive-name")
+        ?.textContent?.trim() ?? "",
+  );
+}
+
+async function powerModeAndListing() {
+  return browser.execute(() => ({
+    mode: document.getElementById("app")?.dataset.mode ?? "",
+    workspace: document.getElementById("app")?.dataset.workspaceMode ?? "",
+    listing: document.getElementById("browse-tbody")?.textContent ?? "",
+  }));
+}
+
+async function clearPowerInputsAndSetMode(mode) {
+  await switchToPowerWorkspace();
+  await waitForArchiveIdle();
+  await browser.execute(() => {
+    document.getElementById("clear-inputs")?.click();
+  });
+  await browser.execute((nextMode) => {
+    document.querySelector(`[data-mode-btn="${nextMode}"]`)?.click();
+  }, mode);
 }
 
 describe("audit keyboard", function () {
@@ -619,6 +712,313 @@ describe("audit keyboard", function () {
       scenario: "menu-actions-blocked-by-input-modal",
       blocked,
       afterCancel,
+    });
+  });
+
+  it("lets the Basic and Power archive listings take keyboard focus", async () => {
+    await openBasicBrowseForArchive(HELLO_7Z);
+    const basic = await browser.execute(() => {
+      const wrap = document.querySelector(".basic-browse-table-wrap");
+      if (!wrap) return { found: false };
+      wrap.focus();
+      return {
+        found: true,
+        focused: document.activeElement === wrap,
+        tabIndex: wrap.tabIndex,
+      };
+    });
+
+    await openBrowseArchive(HELLO_7Z, "hello");
+    const power = await browser.execute(() => {
+      const wrap = document.querySelector(".browse-table-wrap");
+      if (!wrap) return { found: false };
+      const visible = wrap.getClientRects().length > 0;
+      if (visible) wrap.focus();
+      return {
+        found: true,
+        visible,
+        focused: document.activeElement === wrap,
+        tabIndex: wrap.tabIndex,
+      };
+    });
+
+    assert.equal(basic.found, true, "the Basic listing wrapper is missing");
+    assert.equal(basic.focused, true, "the Basic listing did not take focus");
+    assert.equal(
+      basic.tabIndex,
+      0,
+      "the Basic listing is not in the tab order",
+    );
+    assert.equal(power.found, true, "the Power listing wrapper is missing");
+    assert.equal(power.visible, true, "the Power listing is not visible");
+    assert.equal(power.focused, true, "the Power listing did not take focus");
+    assert.equal(
+      power.tabIndex,
+      0,
+      "the Power listing is not in the tab order",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-listing-focus", {
+      scenario: "listing-wrapper-focus",
+      basic,
+      power,
+    });
+  });
+
+  it("Cmd or Ctrl+O in Basic opens the chosen archive in Browse and prevents the web view's dialog", async () => {
+    const leaf = path.basename(HELLO_7Z);
+    await loadCompressWithFile();
+    const before = await basicOpenViews();
+    await queueDialogResult(HELLO_7Z);
+    const press = await dispatchOpenChord();
+    await browser.waitUntil(
+      async () => (await basicOpenViews()).includes("basic-browse"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "Cmd or Ctrl+O did not open Basic Browse",
+      },
+    );
+    await waitForArchiveIdle();
+    const after = await basicOpenViews();
+    const archiveName = await basicBrowseArchiveName();
+
+    assert.equal(press.prevented, true, "the web view's open action ran");
+    assert.ok(
+      before.includes("basic-compress"),
+      "Basic did not start in Compress",
+    );
+    assert.ok(
+      archiveName.includes(leaf),
+      `Basic Browse shows ${archiveName}, not ${leaf}`,
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-basic", {
+      scenario: "open-archive-basic",
+      prevented: press.prevented,
+      viewsBefore: before,
+      viewsAfter: after,
+      archiveName,
+    });
+  });
+
+  it("Cmd or Ctrl+O in Power opens the chosen archive in Browse from Extract", async () => {
+    await clearPowerInputsAndSetMode("extract");
+    const before = await powerModeAndListing();
+    await queueDialogResult(HELLO_7Z);
+    const press = await dispatchOpenChord();
+    await browser.waitUntil(
+      async () => (await powerModeAndListing()).listing.includes("hello"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "Cmd or Ctrl+O did not list the archive in Power Browse",
+      },
+    );
+    await waitForArchiveIdle();
+    const after = await powerModeAndListing();
+
+    assert.equal(before.mode, "extract", "Power did not start in Extract");
+    assert.equal(after.mode, "browse", "Power did not switch to Browse");
+    assert.equal(press.prevented, true, "the web view's open action ran");
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-power", {
+      scenario: "open-archive-power",
+      prevented: press.prevented,
+      modeBefore: before.mode,
+      modeAfter: after.mode,
+    });
+  });
+
+  it("a cancelled Cmd or Ctrl+O changes nothing in Basic or Power", async () => {
+    await loadCompressWithFile();
+    const before = await basicOpenViews();
+    await queueDialogResult(null);
+    await dispatchOpenChord();
+    await browser.pause(500);
+    const basicAfterCancel = await basicOpenViews();
+
+    // The cancelled picker must have taken its answer. If it did not, this
+    // answer stays queued and this key press consumes the null instead.
+    await queueDialogResult(HELLO_7Z);
+    await dispatchOpenChord();
+    await browser.waitUntil(
+      async () => (await basicOpenViews()).includes("basic-browse"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "the picker did not take the queued answer after cancel",
+      },
+    );
+    await waitForArchiveIdle();
+
+    await clearPowerInputsAndSetMode("extract");
+    const powerBefore = await powerModeAndListing();
+    await queueDialogResult(null);
+    await dispatchOpenChord();
+    await browser.pause(500);
+    const powerAfterCancel = await powerModeAndListing();
+
+    assert.deepEqual(basicAfterCancel, before, "Basic views changed on cancel");
+    assert.equal(powerAfterCancel.mode, powerBefore.mode, "Power mode changed");
+    assert.equal(
+      powerAfterCancel.listing,
+      powerBefore.listing,
+      "Power listing changed on cancel",
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-cancel", {
+      scenario: "open-archive-cancel",
+      basicViewsBefore: before,
+      basicViewsAfterCancel: basicAfterCancel,
+      powerModeBefore: powerBefore.mode,
+      powerModeAfterCancel: powerAfterCancel.mode,
+    });
+  });
+
+  it("Cmd or Ctrl+O and the File menu action do nothing while Settings is open", async () => {
+    const leaf = path.basename(HELLO_7Z);
+    await loadCompressWithFile();
+    const before = await basicOpenViews();
+    await openSettingsModal();
+    await queueDialogResult(HELLO_7Z);
+    const blockedKey = await dispatchOpenChord();
+    await dispatchAppMenu("menu-open-archive");
+    await browser.pause(300);
+    const during = {
+      settingsOpen: await isSettingsOverlayOpen(),
+      views: await basicOpenViews(),
+    };
+
+    await dispatchDocumentKey("Escape");
+    await browser.waitUntil(async () => !(await isSettingsOverlayOpen()), {
+      timeout: 10_000,
+      timeoutMsg: "Esc did not close Settings",
+    });
+    // Still queued: the blocked key and menu action above did not take it.
+    const afterClose = await dispatchOpenChord();
+    await browser.waitUntil(
+      async () => (await basicOpenViews()).includes("basic-browse"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "the queued archive was not taken once Settings closed",
+      },
+    );
+    await waitForArchiveIdle();
+    const archiveName = await basicBrowseArchiveName();
+
+    assert.equal(
+      blockedKey.prevented,
+      true,
+      "the blocked key was not prevented",
+    );
+    assert.equal(during.settingsOpen, true, "Settings closed while blocked");
+    assert.ok(
+      during.views.includes("basic-compress"),
+      "the view changed while blocked",
+    );
+    assert.equal(
+      afterClose.prevented,
+      true,
+      "the key was not prevented after close",
+    );
+    assert.ok(archiveName.includes(leaf), `Basic Browse shows ${archiveName}`);
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-blocked", {
+      scenario: "open-archive-blocked-by-settings",
+      blockedKeyPrevented: blockedKey.prevented,
+      viewsBefore: before,
+      duringSettings: during,
+      archiveName,
+    });
+  });
+
+  it("the File menu Open Archive action opens the chosen archive in Power Browse", async () => {
+    await clearPowerInputsAndSetMode("extract");
+    await queueDialogResult(HELLO_7Z);
+    await dispatchAppMenu("menu-open-archive");
+    await browser.waitUntil(
+      async () => (await powerModeAndListing()).listing.includes("hello"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "the File menu action did not list the archive",
+      },
+    );
+    await waitForArchiveIdle();
+    const after = await powerModeAndListing();
+
+    assert.equal(
+      after.mode,
+      "browse",
+      "the menu action did not switch to Browse",
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-menu", {
+      scenario: "open-archive-menu-action",
+      modeAfter: after.mode,
+    });
+  });
+
+  it("Shift, Alt or the other modifier does not open the picker, and a typed upper-case O does", async () => {
+    await loadCompressWithFile();
+    await queueDialogResult(HELLO_7Z);
+    const shift = await dispatchOpenChord({ shiftKey: true });
+    const alt = await dispatchOpenChord({ altKey: true });
+    const wrongModifier = await dispatchOpenChord({ modifier: "other" });
+    await browser.pause(300);
+    const unchanged = await basicOpenViews();
+
+    // Caps Lock sends "O", typed while the output field has the focus.
+    const typed = await dispatchOpenChord({
+      key: "O",
+      targetId: "basic-output-path",
+    });
+    await browser.waitUntil(
+      async () => (await basicOpenViews()).includes("basic-browse"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "an upper-case O from a text field did not open the picker",
+      },
+    );
+    await waitForArchiveIdle();
+
+    assert.equal(shift.prevented, false, "Shift+O was prevented");
+    assert.equal(alt.prevented, false, "Alt+O was prevented");
+    assert.equal(
+      wrongModifier.prevented,
+      false,
+      "the other modifier was prevented",
+    );
+    assert.ok(
+      unchanged.includes("basic-compress"),
+      "a modified key changed the view",
+    );
+    assert.equal(typed.prevented, true, "the typed O was not prevented");
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-keys", {
+      scenario: "open-archive-modifiers",
+      shiftPrevented: shift.prevented,
+      altPrevented: alt.prevented,
+      otherModifierPrevented: wrongModifier.prevented,
+      typedUpperCasePrevented: typed.prevented,
+    });
+  });
+
+  it("a file that is not an archive goes to Basic Browse, not Compress", async () => {
+    const leaf = path.basename(HELLO_TXT);
+    await loadCompressWithFile();
+    await queueDialogResult(HELLO_TXT);
+    const press = await dispatchOpenChord();
+    await browser.waitUntil(
+      async () => (await basicOpenViews()).includes("basic-browse"),
+      {
+        timeout: 60_000,
+        timeoutMsg: "the non-archive file did not reach Basic Browse",
+      },
+    );
+    await waitForArchiveIdle();
+    const views = await basicOpenViews();
+
+    assert.equal(press.prevented, true, "the web view's open action ran");
+    assert.ok(
+      !views.includes("basic-compress"),
+      "the file was routed to Compress",
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-keyboard-open-archive-non-archive", {
+      scenario: "open-archive-non-archive",
+      file: leaf,
+      views,
     });
   });
 });

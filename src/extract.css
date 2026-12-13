@@ -367,7 +367,10 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   background: transparent;
 }
 
-.btn--close {
+/* Filled primary action. .btn--recommended is the recovery button after a
+   failure; run-core.ts moves the filled style from Close to it. */
+.btn--close,
+.btn--recommended {
   background: var(--accent);
   color: var(--text-on-accent);
   border-color: var(--accent-fg);
@@ -385,7 +388,8 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   color: var(--accent-fg-hover);
 }
 
-.btn--close:hover {
+.btn--close:hover,
+.btn--recommended:hover {
   background: var(--accent-hover);
   border-color: var(--accent-fg-hover);
 }
@@ -410,7 +414,8 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   color: var(--accent-fg);
 }
 
-.btn--close:disabled:hover {
+.btn--close:disabled:hover,
+.btn--recommended:disabled:hover {
   background: var(--accent);
   border-color: var(--accent-fg);
 }

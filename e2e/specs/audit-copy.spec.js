@@ -39,6 +39,7 @@ function readLabels() {
     basicChooseOutput: text("#basic-choose-output"),
     basicExtractLabel: text('label[for="basic-extract-path"]'),
     localLoggingTitle: text("#title-local-logging"),
+    localLoggingDesc: text("#title-local-logging ~ .setting-desc"),
   };
 }
 
@@ -68,9 +69,10 @@ describe("audit copy: terminology, settings wording, trigger and density semanti
     assert.equal(labels.basicOutputLabel, "Output archive");
     assert.equal(labels.basicChooseOutput, "Choose…");
     assert.equal(labels.basicExtractLabel, "Destination folder");
-    assert.match(
-      labels.localLoggingTitle ?? "",
-      /writes operations, paths and errors to a log file on this device/,
+    assert.equal(labels.localLoggingTitle, "Local logging");
+    assert.equal(
+      labels.localLoggingDesc,
+      "Writes operations, paths and errors to a log file on this device.",
     );
 
     writeEvidence(EVIDENCE_DIR, "audit-copy-terms", {

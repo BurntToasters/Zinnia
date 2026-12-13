@@ -23,6 +23,8 @@
     "allow-get-platform-info",
     "allow-load-settings",
     "allow-set-workspace-window-fx",
-    "allow-supports-workspace-window-fx"
+    "allow-supports-workspace-window-fx",
+    "notification:allow-is-permission-granted",
+    "notification:allow-notify"
   ]
 }

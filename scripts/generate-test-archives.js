@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -13,8 +14,55 @@ import {
 
 const writeRar = process.argv.includes("--write-rar");
 
+const ZSTD_FIXTURES = ["hello.zst", "hello.tar.zst", "hello.tzst"];
+
 function copyIfExists(from, to) {
   fs.copyFileSync(from, to);
+}
+
+function zstdInstalled() {
+  const probe = spawnSync("zstd", ["--version"], { encoding: "utf8" });
+  return probe.status === 0;
+}
+
+/**
+ * Writes hello.zst, hello.tar.zst and hello.tzst with the system zstd. When
+ * zstd is not installed, the committed fixtures stay; a missing one is an error.
+ */
+function writeZstdFixtures(payloadPath, innerTar, work) {
+  if (!zstdInstalled()) {
+    const missing = ZSTD_FIXTURES.filter(
+      (name) => !fs.existsSync(path.join(ZIPS_DIR, name)),
+    );
+    if (missing.length > 0) {
+      throw new Error(
+        `zstd is not installed and these committed fixtures are missing: ${missing.join(", ")}`,
+      );
+    }
+    console.log(
+      "generate-test-archives: zstd not installed; kept committed zstd fixtures",
+    );
+    return;
+  }
+  const runZstd = (input, output) => {
+    const result = spawnSync("zstd", ["-q", "-f", "-o", output, input], {
+      encoding: "utf8",
+    });
+    if (result.status !== 0) {
+      throw new Error(`zstd ${input} failed: ${result.stderr}`);
+    }
+  };
+  runZstd(payloadPath, path.join(work, "hello.zst"));
+  runZstd(innerTar, path.join(work, "hello.tar.zst"));
+  copyIfExists(path.join(work, "hello.zst"), path.join(ZIPS_DIR, "hello.zst"));
+  copyIfExists(
+    path.join(work, "hello.tar.zst"),
+    path.join(ZIPS_DIR, "hello.tar.zst"),
+  );
+  copyIfExists(
+    path.join(work, "hello.tar.zst"),
+    path.join(ZIPS_DIR, "hello.tzst"),
+  );
 }
 
 function generate() {
@@ -68,6 +116,9 @@ function generate() {
       copyIfExists(archive, path.join(ZIPS_DIR, out));
       copyIfExists(archive, path.join(ZIPS_DIR, alias));
     }
+
+    // 7-Zip decodes zstd but cannot write it, so the system zstd builds these.
+    writeZstdFixtures(payloadPath, innerTar, work);
 
     const nestedDir = path.join(work, "nested");
     fs.mkdirSync(nestedDir);

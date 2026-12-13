@@ -10,6 +10,17 @@ use super::{fallback_archive_defaults, is_packaged, DefaultArchiverResult};
 #[cfg(target_os = "linux")]
 use super::{is_flatpak, linux_desktop_session_available};
 
+// User-visible messages. Kept in one place so the plain-text test can check them.
+pub(super) const WINDOWS_CHOOSE_MESSAGE: &str = "Choose Zinnia in the Default Apps window.";
+pub(super) const WINDOWS_RESET_MESSAGE: &str =
+    "Choose the system archive app in the Default Apps window.";
+pub(super) const PACKAGED_REQUIRED_MESSAGE: &str =
+    "Install Zinnia before changing archive defaults.";
+#[cfg(target_os = "macos")]
+pub(super) const FINDER_SYNC_TRANSLOCATED_MESSAGE: &str = "Zinnia is running from a temporary copy. Move Zinnia to Applications, then open it again before turning on the Finder right-click menu.";
+#[cfg(target_os = "macos")]
+pub(super) const FINDER_SYNC_ENABLE_FAILED_MESSAGE: &str = "Could not turn on the Finder right-click menu. Turn it on in System Settings under Login Items & Extensions.";
+
 fn set_zinnia_default_archiver_blocking(
     app: tauri::AppHandle,
 ) -> Result<DefaultArchiverResult, String> {
@@ -22,13 +33,13 @@ fn set_zinnia_default_archiver_blocking(
         return Ok(DefaultArchiverResult {
             platform: platform.to_string(),
             changed: false,
-            message: "Windows requires choosing Zinnia in Default Apps settings.".to_string(),
+            message: WINDOWS_CHOOSE_MESSAGE.to_string(),
             results,
         });
     }
 
     if !packaged {
-        return Err("Install a packaged build before changing archive defaults.".to_string());
+        return Err(PACKAGED_REQUIRED_MESSAGE.to_string());
     }
 
     #[cfg(target_os = "macos")]
@@ -79,24 +90,23 @@ pub fn reset_preferred_archiver_to_system(
         return Ok(DefaultArchiverResult {
             platform: platform.to_string(),
             changed: false,
-            message: "Windows requires choosing the system archive app in Default Apps settings."
-                .to_string(),
+            message: WINDOWS_RESET_MESSAGE.to_string(),
             results,
         });
     }
 
     if !packaged {
-        return Err("Install a packaged build before changing archive defaults.".to_string());
+        return Err(PACKAGED_REQUIRED_MESSAGE.to_string());
     }
 
     #[cfg(target_os = "macos")]
     if platform == "macos" {
-        return Err("macOS does not expose a reliable universal 'system archiver' handler for every supported archive type. Use Finder's Get Info / Open With controls to choose a handler per extension.".to_string());
+        return Err("macOS has no single setting that picks one archive app for every file type. Use Finder's Get Info / Open With controls to choose an app for each file type.".to_string());
     }
 
     if platform == "linux" {
         return Err(
-            "Linux does not expose one universal system archiver. Use your desktop's Default Applications settings to choose an archive app for each file type."
+            "Linux has no single setting that picks one archive app. Use your desktop's Default Applications settings to choose an archive app for each file type."
                 .to_string(),
         );
     }
@@ -111,8 +121,11 @@ pub fn open_os_integration_settings(app: tauri::AppHandle) -> Result<(), String>
     #[cfg(target_os = "windows")]
     {
         use tauri_plugin_shell::ShellExt;
+        // Windows builds that know the parameter open Zinnia's own Default Apps
+        // page. Older builds reject it, so fall back to the plain page.
         app.shell()
-            .open("ms-settings:defaultapps", None)
+            .open("ms-settings:defaultapps?registeredAppUser=Zinnia", None)
+            .or_else(|_| app.shell().open("ms-settings:defaultapps", None))
             .map_err(|e| e.to_string())
     }
 
@@ -131,7 +144,10 @@ pub fn open_os_integration_settings(app: tauri::AppHandle) -> Result<(), String>
     #[cfg(target_os = "linux")]
     {
         let _ = app;
-        Err("Open your desktop's Default Applications settings, or run xdg-mime default run.rosie.zinnia.desktop for archive MIME types.".to_string())
+        Err(
+            "Open your desktop's Default Applications settings to choose Zinnia for archive types."
+                .to_string(),
+        )
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -187,7 +203,7 @@ pub fn open_finder_sync_settings(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        Err("Finder Sync settings are only available on macOS.".to_string())
+        Err("The Finder right-click menu settings are only available on macOS.".to_string())
     }
 }
 
@@ -204,10 +220,7 @@ pub async fn enable_finder_sync() -> Result<(), String> {
 
         tokio::task::spawn_blocking(|| {
             if super::integration_status::running_from_app_translocation() {
-                return Err(
-                    "Zinnia is running from a translocated copy. Move Zinnia.app to Applications, then reopen it before enabling Finder Sync."
-                        .to_string(),
-                );
+                return Err(FINDER_SYNC_TRANSLOCATED_MESSAGE.to_string());
             }
             register_macos_finder_sync();
             let output = command_output_with_timeout(
@@ -219,25 +232,28 @@ pub async fn enable_finder_sync() -> Result<(), String> {
                 ]),
                 std::time::Duration::from_secs(8),
             )
-            .map_err(|error| format!("Could not run pluginkit: {error}"))?;
+            .map_err(|error| {
+                eprintln!("Could not run pluginkit: {error}");
+                FINDER_SYNC_ENABLE_FAILED_MESSAGE.to_string()
+            })?;
             if output.status.success() {
                 Ok(())
             } else {
                 let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                Err(if detail.is_empty() {
-                    "pluginkit did not enable the Finder Sync extension.".to_string()
-                } else {
-                    format!("pluginkit did not enable the Finder Sync extension: {detail}")
-                })
+                eprintln!("pluginkit did not enable the Finder Sync extension: {detail}");
+                Err(FINDER_SYNC_ENABLE_FAILED_MESSAGE.to_string())
             }
         })
         .await
-        .map_err(|error| format!("Finder Sync enable worker failed: {error}"))??;
+        .map_err(|error| {
+            eprintln!("Finder Sync enable worker failed: {error}");
+            FINDER_SYNC_ENABLE_FAILED_MESSAGE.to_string()
+        })??;
         Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        Err("Finder Sync can only be enabled on macOS.".to_string())
+        Err("The Finder right-click menu can only be turned on for macOS.".to_string())
     }
 }

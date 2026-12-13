@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
   closeSettingsModalViaUi,
+  dispatchDocumentKey,
   openSettingsModal,
   setSelectValue,
   switchToBasicWorkspace,
@@ -18,6 +19,14 @@ function textOf(id) {
   return browser.execute((target) => {
     const el = document.getElementById(target);
     return el ? (el.textContent ?? "").replace(/\s+/g, " ").trim() : null;
+  }, id);
+}
+
+async function clickById(id) {
+  await browser.execute((target) => {
+    const el = document.getElementById(target);
+    if (!el) throw new Error(`missing #${target}`);
+    el.click();
   }, id);
 }
 
@@ -56,13 +65,13 @@ describe("stable copy and accessibility: sentence-case actions, archive chip nam
     );
     assert.equal(
       copy.localLoggingTitle,
-      "Local logging: writes operations, paths and errors to a log file on this device",
+      "Local logging",
       "the Local logging switch name changed",
     );
     assert.equal(
       copy.localLoggingDesc,
-      "Export or clear logs in the row below.",
-      "the local logging description still talks about session archives",
+      "Writes operations, paths and errors to a log file on this device.",
+      "the local logging description did not change",
     );
     assert.equal(
       copy.resetLabel,
@@ -234,6 +243,187 @@ describe("stable copy and accessibility: sentence-case actions, archive chip nam
     writeEvidence(EVIDENCE_DIR, "stable-copy-a11y-chips", {
       scenario: "archive-chip-names",
       cards,
+    });
+  });
+
+  it("uses plain copy for update channel, keep-ready, auto close, About, the settings note and shortcut tooltips", async () => {
+    await openSettingsModal();
+    const copy = await browser.execute(() => {
+      const text = (el) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const descOf = (titleId) =>
+        text(
+          document
+            .getElementById(titleId)
+            ?.closest(".setting-item")
+            ?.querySelector(".setting-desc"),
+        );
+      return {
+        updateChannelDesc: descOf("title-update-channel"),
+        keepReadyDesc: descOf("title-quick-extract-keep-warm"),
+        autoCloseImmediately: text(
+          document.querySelector('#s-extract-auto-close option[value="0"]'),
+        ),
+        settingsNote: text(
+          document.querySelector("#os-archive-default-list + .settings-note"),
+        ),
+        aboutTagline: text(document.querySelector(".about-tagline")),
+        logoLabel:
+          document
+            .getElementById("about-debug-toggle")
+            ?.getAttribute("aria-label") ?? null,
+        runTitle:
+          document.getElementById("run-action")?.getAttribute("title") ?? null,
+        extractTitle:
+          document.getElementById("extract-run")?.getAttribute("title") ?? null,
+        isMac: document.body.classList.contains("platform-macos"),
+      };
+    });
+    await closeSettingsModalViaUi();
+
+    const modifier = copy.isMac ? "⌘" : "Ctrl";
+    assert.equal(
+      copy.updateChannelDesc,
+      "Auto uses the channel this version came from.",
+    );
+    assert.equal(
+      copy.keepReadyDesc,
+      "Stay in the background after opening an archive so the next one opens faster. Shows a tray icon, then quits when idle.",
+    );
+    assert.equal(copy.autoCloseImmediately, "Immediately");
+    assert.equal(
+      copy.settingsNote,
+      "Zinnia only changes default archive apps when you choose it here. Supported formats: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2, XZ/TXZ, ZST/TZST, and RAR.",
+    );
+    assert.equal(copy.aboutTagline, "A fast, focused archive app");
+    assert.equal(copy.logoLabel, "Zinnia logo");
+    assert.equal(copy.runTitle, `Run operation (${modifier}+Enter)`);
+    assert.equal(copy.extractTitle, `Extract archives (${modifier}+Enter)`);
+
+    writeEvidence(EVIDENCE_DIR, "stable-copy-a11y-plain-copy", {
+      scenario: "plain-copy",
+      ...copy,
+    });
+  });
+
+  it("shows Skip setup on steps 1 to 3 only, first in each actions row, and plain wizard copy", async () => {
+    await openSettingsModal();
+    await clickById("rerun-setup-wizard");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () =>
+            document.getElementById("setup-wizard-overlay")?.hidden === false,
+        )) === true,
+      { timeout: 15_000, timeoutMsg: "the re-run wizard did not open" },
+    );
+
+    const wizard = await browser.execute(() => {
+      const text = (el) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const steps = [0, 1, 2, 3, 4].map((step) => {
+        const row = document.querySelector(
+          `.setup-wizard-step[data-step="${step}"] .setup-wizard-step__actions`,
+        );
+        const children = row ? [...row.children] : [];
+        return {
+          step,
+          first: children[0]?.id ?? null,
+          last: children.at(-1)?.id ?? null,
+          skipPresent:
+            document.getElementById(`setup-skip-step-${step}`) !== null,
+        };
+      });
+      return {
+        steps,
+        updatesDesc: text(
+          document.querySelector(
+            '.setup-wizard-step[data-step="3"] .setup-wizard-step__desc',
+          ),
+        ),
+        osTitle: text(document.getElementById("setup-wizard-title-4")),
+        osDesc: text(
+          document.querySelector(
+            '.setup-wizard-step[data-step="4"] .setup-wizard-step__desc',
+          ),
+        ),
+      };
+    });
+
+    await dispatchDocumentKey("Escape");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () =>
+            document.getElementById("setup-wizard-overlay")?.hidden === true,
+        )) === true,
+      { timeout: 15_000, timeoutMsg: "Escape did not close the re-run wizard" },
+    );
+
+    const byStep = Object.fromEntries(
+      wizard.steps.map((entry) => [entry.step, entry]),
+    );
+    for (const step of [1, 2, 3]) {
+      assert.equal(
+        byStep[step].first,
+        `setup-skip-step-${step}`,
+        `step ${step} does not start with Skip setup`,
+      );
+      assert.equal(
+        byStep[step].skipPresent,
+        true,
+        `step ${step} has no Skip setup`,
+      );
+    }
+    assert.equal(
+      byStep[4].skipPresent,
+      false,
+      "the last step offers Skip setup",
+    );
+    assert.equal(byStep[4].last, "setup-os-next", "Finish setup is not last");
+    assert.equal(
+      wizard.updatesDesc,
+      "Choose whether Zinnia checks for updates, and which channel it uses. Auto uses the channel this version came from.",
+    );
+    assert.equal(wizard.osTitle, "Make Zinnia your archive app");
+    assert.equal(
+      wizard.osDesc,
+      "Open archives with a double-click and use Extract and Compress from the right-click menu.",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "stable-copy-a11y-wizard-skip", {
+      scenario: "wizard-skip-order",
+      steps: wizard.steps,
+      osTitle: wizard.osTitle,
+    });
+  });
+
+  it("gives both archive listings a named region with a tab stop", async () => {
+    const wrappers = await browser.execute(() =>
+      [".basic-browse-table-wrap", ".browse-table-wrap"].map((selector) => {
+        const el = document.querySelector(selector);
+        return {
+          selector,
+          found: el !== null,
+          tabindex: el?.getAttribute("tabindex") ?? null,
+          role: el?.getAttribute("role") ?? null,
+          label: el?.getAttribute("aria-label") ?? null,
+        };
+      }),
+    );
+
+    for (const wrap of wrappers) {
+      assert.equal(wrap.found, true, `${wrap.selector} is missing`);
+      assert.equal(wrap.tabindex, "0", `${wrap.selector} has no tab stop`);
+      assert.equal(wrap.role, "region", `${wrap.selector} has no region role`);
+      assert.equal(
+        wrap.label,
+        "Archive contents",
+        `${wrap.selector} has no name`,
+      );
+    }
+
+    writeEvidence(EVIDENCE_DIR, "stable-copy-a11y-listing-region", {
+      scenario: "listing-wrapper-region",
+      wrappers,
     });
   });
 

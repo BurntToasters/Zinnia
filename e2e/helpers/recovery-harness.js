@@ -171,6 +171,11 @@ export function prepareCrashCase(profile, testCase) {
       `crash case ${testCase.id}: entries applies only to extract`,
     );
   }
+  if (testCase.policy !== undefined && testCase.operation !== "extract") {
+    throw new Error(
+      `crash case ${testCase.id}: policy applies only to extract`,
+    );
+  }
   const root = path.join(profile.work, "cases", testCase.id);
   fs.mkdirSync(root, { recursive: true });
   const info = {
@@ -201,10 +206,36 @@ export function prepareCrashCase(profile, testCase) {
     }
     info.destination = path.join(root, "out");
     info.destinationMode = testCase.destination;
+    // Every member name already exists with old bytes, so Replace replaces each one.
+    if (testCase.destination === "replace-all") {
+      fs.mkdirSync(info.destination, { recursive: true });
+      fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
+      const names = [profile.manifest.payloadFile];
+      for (let index = 1; index < (testCase.entries ?? 0); index += 1) {
+        names.push(`entry-${String(index).padStart(4, "0")}.txt`);
+      }
+      for (const name of names) {
+        fs.writeFileSync(
+          path.join(info.destination, name),
+          "previous contents\n",
+        );
+      }
+    }
     if (testCase.destination === "preexisting") {
       fs.mkdirSync(info.destination, { recursive: true });
       fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
     }
+    // A destination that already holds the archive's own member, so Skip has
+    // something to skip.
+    if (testCase.destination === "conflict") {
+      fs.mkdirSync(info.destination, { recursive: true });
+      fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
+      fs.writeFileSync(
+        path.join(info.destination, profile.manifest.payloadFile),
+        "previous contents\n",
+      );
+    }
+    info.policy = testCase.policy ?? "keep-both";
     info.afterOperation = path.join(root, "after");
   } else {
     const inputDir = path.join(root, "in");

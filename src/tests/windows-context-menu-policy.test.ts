@@ -31,6 +31,8 @@ const supportedArchiveTypes = [
   ".tgz",
   ".tbz2",
   ".txz",
+  ".zst",
+  ".tzst",
   ".001",
 ];
 
@@ -406,5 +408,214 @@ describe("Windows 11 context-menu manifest", () => {
     expect(shellSource).toContain("DirectoryNameStartsWithShellDash");
     expect(shellSource).toContain("if (length == 0) return std::wstring();");
     expect(shellSource).not.toContain('if (length == 0) return L"zinnia.exe";');
+  });
+});
+
+describe("Windows file associations and Default Apps registration", () => {
+  const hooks = fs.readFileSync(
+    path.resolve(process.cwd(), "src-tauri/windows/nsis-hooks.nsh"),
+    "utf8",
+  );
+  const macroBody = (name: string): string => {
+    const start = hooks.indexOf(`!macro ${name}`);
+    expect(start, `missing macro ${name}`).toBeGreaterThanOrEqual(0);
+    const end = hooks.indexOf("!macroend", start);
+    return hooks.slice(start, end);
+  };
+  const postInstall = () => macroBody("NSIS_HOOK_POSTINSTALL");
+  const postUninstall = () => macroBody("NSIS_HOOK_POSTUNINSTALL");
+  // The twelve extensions in ZINNIA_REGISTER_PROGID_OPEN. Tauri registers each
+  // one with its bare extension as the ProgId (zip, 7z, ..., zst, tzst).
+  const progIdExtensions = [
+    ".7z",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".bz2",
+    ".xz",
+    ".rar",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".zst",
+    ".tzst",
+  ];
+
+  it("writes the open verb to the bare extension class", () => {
+    const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
+    expect(body).toContain('StrCpy $R0 "${EXT}" "" 1');
+    expect(body).toContain(
+      '"Software\\Classes\\$R0\\shell\\open" "MUIVerb" "Open with Zinnia"',
+    );
+    expect(body).toContain(
+      '"Software\\Classes\\$R0\\shell\\open" "Icon" "$INSTDIR\\zinnia.exe"',
+    );
+    expect(body).toContain(
+      '"Software\\Classes\\$R0\\shell\\open" "MultiSelectModel" "Player"',
+    );
+    expect(body).not.toContain(
+      'WriteRegStr HKCU "Software\\Classes\\run.rosie',
+    );
+  });
+
+  it("derives the class without clobbering hook registers", () => {
+    const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
+    const push = body.indexOf("Push $R0");
+    const derive = body.indexOf('StrCpy $R0 "${EXT}" "" 1');
+    const pop = body.indexOf("Pop $R0");
+    expect(push).toBeGreaterThanOrEqual(0);
+    expect(derive).toBeGreaterThan(push);
+    expect(pop).toBeGreaterThan(
+      body.indexOf('"Software\\Zinnia\\Capabilities\\FileAssociations"'),
+    );
+  });
+
+  it("removes the orphan ProgId keys on install", () => {
+    const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
+    expect(body).toContain(
+      'DeleteRegKey HKCU "Software\\Classes\\run.rosie.zinnia${EXT}"',
+    );
+    expect(body.indexOf("DeleteRegKey")).toBeLessThan(
+      body.indexOf('WriteRegStr HKCU "Software\\Classes\\'),
+    );
+  });
+
+  it("removes the orphan ProgId keys on uninstall for every extension", () => {
+    const body = macroBody("ZINNIA_UNREGISTER_ARCHIVE_VERBS");
+    expect(body).toContain(
+      'DeleteRegKey HKCU "Software\\Classes\\run.rosie.zinnia${EXT}"',
+    );
+    expect(postUninstall()).toContain(
+      "!insertmacro ZINNIA_UNREGISTER_CLASSIC_EXTRACT_VERBS",
+    );
+    for (const ext of progIdExtensions) {
+      expect(hooks).toContain(
+        `!insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS "${ext}"`,
+      );
+    }
+  });
+
+  it("never deletes the bare extension classes", () => {
+    expect(hooks).not.toMatch(/DeleteRegKey[^\n]*Software\\Classes\\\$\{EXT\}/);
+    expect(hooks).not.toMatch(/DeleteRegKey[^\n]*Software\\Classes\\\$R0"/);
+    for (const ext of progIdExtensions) {
+      const bare = ext.slice(1);
+      expect(hooks).not.toContain(
+        `DeleteRegKey HKCU "Software\\Classes\\${bare}"`,
+      );
+    }
+  });
+
+  it("keeps the ProgId call lines the format checker parses", () => {
+    const install = postInstall();
+    for (const ext of progIdExtensions) {
+      expect(install).toContain(
+        `!insertmacro ZINNIA_REGISTER_PROGID_OPEN "${ext}"`,
+      );
+    }
+  });
+
+  it("registers and removes the classic verbs for zstd types", () => {
+    const fallback = macroBody("ZINNIA_POSTINSTALL_CLASSIC_EXTRACT_FALLBACK");
+    const unregister = macroBody("ZINNIA_UNREGISTER_CLASSIC_EXTRACT_VERBS");
+    for (const ext of [".zst", ".tzst"]) {
+      expect(fallback).toContain(
+        `!insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT "${ext}"`,
+      );
+      expect(unregister).toContain(
+        `!insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS "${ext}"`,
+      );
+      expect(itemTypeBody(extractManifest, ext)).toContain("ZinniaExtract");
+    }
+  });
+
+  it("gives every Win11 extract item its own verb id, including zstd", () => {
+    const ids = [
+      ...extractManifest.matchAll(/<desktop5:Verb Id="([^"]+)"/g),
+    ].map((match) => match[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("ZinniaExtractZst");
+    expect(ids).toContain("ZinniaExtractTzst");
+  });
+
+  it("lists zstd archives in the shell extension", () => {
+    expect(shellSource).toContain('L".zst"');
+    expect(shellSource).toContain('L".tzst"');
+  });
+
+  it("never writes UserChoice or an extension default key", () => {
+    // Zinnia only adds its own verbs and FileAssociations entries, as for .xz.
+    expect(hooks).not.toContain("UserChoice");
+    expect(hooks).not.toMatch(/Software\\Classes\\\./);
+  });
+
+  it("does not register compound .tar.zst names on Windows", () => {
+    expect(extractManifest).not.toContain(".tar.zst");
+    expect(hooks).not.toContain(".tar.zst");
+    expect(shellSource).not.toContain(".tar.zst");
+  });
+
+  it("registers Zinnia for Default Apps on install", () => {
+    const body = macroBody("ZINNIA_REGISTER_DEFAULT_APPS");
+    expect(body).toContain(
+      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities" "ApplicationName" "Zinnia"',
+    );
+    expect(body).toContain(
+      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities" "ApplicationDescription" "Open, extract and create archives."',
+    );
+    expect(body).toContain(
+      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities" "ApplicationIcon" "$INSTDIR\\zinnia.exe,0"',
+    );
+    expect(body).toContain(
+      'WriteRegStr HKCU "Software\\RegisteredApplications" "Zinnia" "Software\\Zinnia\\Capabilities"',
+    );
+    expect(postInstall()).toContain(
+      "!insertmacro ZINNIA_REGISTER_DEFAULT_APPS",
+    );
+  });
+
+  it("maps every archive extension in FileAssociations", () => {
+    const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
+    expect(body).toContain(
+      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities\\FileAssociations" "${EXT}" "$R0"',
+    );
+  });
+
+  it("notifies the shell after association changes", () => {
+    const register = macroBody("ZINNIA_REGISTER_DEFAULT_APPS");
+    const notify =
+      "System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'";
+    expect(register).toContain(notify);
+    expect(register.indexOf("RegisteredApplications")).toBeLessThan(
+      register.indexOf(notify),
+    );
+    expect(macroBody("ZINNIA_UNREGISTER_DEFAULT_APPS")).toContain(notify);
+  });
+
+  it("removes the Default Apps registration on real uninstall", () => {
+    const body = macroBody("ZINNIA_UNREGISTER_DEFAULT_APPS");
+    expect(body).toContain(
+      'DeleteRegValue HKCU "Software\\RegisteredApplications" "Zinnia"',
+    );
+    expect(body).toContain(
+      'DeleteRegKey HKCU "Software\\Zinnia\\Capabilities"',
+    );
+    expect(body).toContain('DeleteRegKey /ifempty HKCU "Software\\Zinnia"');
+    expect(
+      body.indexOf('DeleteRegKey HKCU "Software\\Zinnia\\Capabilities"'),
+    ).toBeLessThan(
+      body.indexOf('DeleteRegKey /ifempty HKCU "Software\\Zinnia"'),
+    );
+  });
+
+  it("removes the Default Apps registration unconditionally on uninstall and re-adds it on install", () => {
+    // An update that runs the old uninstaller is followed by POSTINSTALL,
+    // which writes the registration again, so no /UPDATE branch is needed.
+    const uninstall = postUninstall();
+    expect(uninstall).toContain("!insertmacro ZINNIA_UNREGISTER_DEFAULT_APPS");
+    expect(uninstall).not.toContain("/UPDATE");
+    expect(postInstall()).toContain(
+      "!insertmacro ZINNIA_REGISTER_DEFAULT_APPS",
+    );
   });
 });

@@ -97,35 +97,23 @@ pub(crate) fn rewrite_args_for_managed_listfile(
     Ok(selected)
 }
 
-pub(super) fn prepare_managed_listfile(
-    args: &mut Vec<String>,
-) -> Result<Option<ManagedListFile>, String> {
-    let Some(separator) = args.iter().position(|arg| arg == "--") else {
-        return Ok(None);
-    };
-    let selected_start = match args.first().map(String::as_str) {
-        Some("a" | "u") => separator + 1,
-        Some("x") => separator + 2,
-        _ => return Ok(None),
-    };
-    if selected_start >= args.len() {
-        return Ok(None);
-    }
+/// A new private directory and list-file path. The guard removes both.
+pub(crate) fn new_managed_listfile() -> Result<ManagedListFile, String> {
     let token = super::super::staging::random_token()?;
     let private_dir = std::env::temp_dir().join(format!("zinnia-7z-list-{token}"));
     crate::fs_secure::create_private_dir(&private_dir)
         .map_err(|error| format!("Could not secure the 7-Zip list directory: {error}"))?;
-    let listfile = ManagedListFile(private_dir.join("items.txt"));
-    let listfile_str = listfile
-        .0
-        .to_str()
-        .ok_or_else(|| "Temporary 7-Zip list path is not valid UTF-8.".to_string())?;
-    let neutralize_leading_dash = matches!(args.first().map(String::as_str), Some("a" | "u"));
-    let selected = rewrite_args_for_managed_listfile(args, format!("@{listfile_str}"))?;
-    if selected
-        .iter()
-        .any(|path| path.contains(['\r', '\n', '\0']))
-    {
+    Ok(ManagedListFile(private_dir.join("items.txt")))
+}
+
+/// Write one quoted line per name into a new list file, CRLF-terminated and
+/// UTF-8. 7-Zip trims spaces around each line and strips one pair of quotes, so
+/// quoting keeps leading and trailing spaces and any quotes the name holds.
+pub(crate) fn write_managed_listfile(
+    listfile: &ManagedListFile,
+    lines: &[String],
+) -> Result<(), String> {
+    if lines.iter().any(|line| line.contains(['\r', '\n', '\0'])) {
         return Err(
             "A selected path contains a line break or NUL character and cannot be placed in a managed 7-Zip list file."
                 .to_string(),
@@ -141,28 +129,79 @@ pub(super) fn prepare_managed_listfile(
     let mut file = options
         .open(&listfile.0)
         .map_err(|error| format!("Could not create a private 7-Zip list file: {error}"))?;
-    for path in &selected {
-        // Compress inputs are filesystem paths: a leading dash still has
-        // switch shape there, so `./` keeps it a path. Extract selections are
-        // archive member names matched literally, and `./-name` would never
-        // match the member `-name`, so they are written as-is. A leading `@`
-        // inside a listfile is a literal name (only command-line `@file`
-        // opens a second listfile), so preserve it in both cases.
-        let name = if neutralize_leading_dash && path.starts_with('-') {
-            format!("./{path}")
-        } else {
-            path.clone()
-        };
-        // 7-Zip trims spaces around each list line and strips one pair of
-        // surrounding quotes. Wrapping every line keeps leading and trailing
-        // spaces and any quotes the name itself contains.
-        let line = format!("\"{name}\"");
-        file.write_all(line.as_bytes())
+    for line in lines {
+        file.write_all(format!("\"{line}\"").as_bytes())
             .and_then(|_| file.write_all(b"\r\n"))
             .map_err(|error| format!("Could not write the 7-Zip list file: {error}"))?;
     }
     file.flush()
         .map_err(|error| format!("Could not finish the 7-Zip list file: {error}"))?;
+    Ok(())
+}
+
+pub(super) fn prepare_managed_listfile(
+    args: &mut Vec<String>,
+) -> Result<Option<ManagedListFile>, String> {
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return Ok(None);
+    };
+    let selected_start = match args.first().map(String::as_str) {
+        Some("a" | "u") => separator + 1,
+        Some("x") => separator + 2,
+        _ => return Ok(None),
+    };
+    if selected_start >= args.len() {
+        return Ok(None);
+    }
+    // The guard is created first, so a failure below removes its directory.
+    let listfile = new_managed_listfile()?;
+    let listfile_str = listfile
+        .0
+        .to_str()
+        .ok_or_else(|| "Temporary 7-Zip list path is not valid UTF-8.".to_string())?;
+    let neutralize_leading_dash = matches!(args.first().map(String::as_str), Some("a" | "u"));
+    let selected = rewrite_args_for_managed_listfile(args, format!("@{listfile_str}"))?;
+    let lines: Vec<String> = selected
+        .iter()
+        .map(|path| {
+            // Compress inputs are filesystem paths: a leading dash still has
+            // switch shape there, so `./` keeps it a path. Extract selections are
+            // archive member names matched literally, and `./-name` would never
+            // match the member `-name`, so they are written as-is. A leading `@`
+            // inside a listfile is a literal name (only command-line `@file`
+            // opens a second listfile), so preserve it in both cases.
+            if neutralize_leading_dash && path.starts_with('-') {
+                format!("./{path}")
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    write_managed_listfile(&listfile, &lines)?;
+    Ok(Some(listfile))
+}
+
+/// Write the linked-folder exclusions to their own list file and add `-x@` for
+/// it before `--`. The returned guard must live until 7-Zip has exited. An
+/// empty list adds nothing.
+pub(crate) fn add_linked_folder_exclusions(
+    args: &mut Vec<String>,
+    lines: &[String],
+) -> Result<Option<ManagedListFile>, String> {
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .ok_or_else(|| "The 7-Zip command is missing its path separator.".to_string())?;
+    let listfile = new_managed_listfile()?;
+    write_managed_listfile(&listfile, lines)?;
+    let listfile_str = listfile
+        .0
+        .to_str()
+        .ok_or_else(|| "Temporary 7-Zip list path is not valid UTF-8.".to_string())?;
+    args.insert(separator, format!("-x@{listfile_str}"));
     Ok(Some(listfile))
 }
 pub(crate) fn pin_existing_zip_output_type(args: &mut Vec<String>) {
@@ -431,5 +470,160 @@ mod tests {
         assert_eq!(selected, ["member"]);
         assert!(args.contains(&"./-archive.7z".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("@/tmp/items.txt"));
+    }
+
+    #[test]
+    fn exclusion_listfile_quotes_and_terminates_each_line() {
+        let mut args = owned(&["a", "-t7z", "/tmp/out.7z", "--", "/tmp/Docs"]);
+        let lines = owned(&["Docs/My Music", " spaced ", "Docs/M\u{fc}sic"]);
+        let guard = add_linked_folder_exclusions(&mut args, &lines)
+            .expect("exclusion list")
+            .expect("a guard for a non-empty list");
+        let body = std::fs::read(&guard.0).expect("read exclusion list");
+        assert_eq!(
+            body,
+            "\"Docs/My Music\"\r\n\" spaced \"\r\n\"Docs/M\u{fc}sic\"\r\n".as_bytes()
+        );
+        let switch = format!("-x@{}", guard.0.to_str().expect("utf-8 temp path"));
+        let separator = args.iter().position(|arg| arg == "--").expect("separator");
+        assert_eq!(args.iter().filter(|arg| arg.starts_with("-x@")).count(), 1);
+        assert!(args.iter().position(|arg| *arg == switch).expect("switch") < separator);
+    }
+
+    #[test]
+    fn exclusion_listfile_rejects_line_breaks_and_nul() {
+        for bad in ["bad\nname", "bad\rname", "bad\0name"] {
+            let mut args = owned(&["a", "-t7z", "/tmp/out.7z", "--", "/tmp/Docs"]);
+            assert!(
+                add_linked_folder_exclusions(&mut args, &owned(&[bad])).is_err(),
+                "name {bad:?} must not reach an exclusion list"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.starts_with("-x@")),
+                "a rejected list must not add a switch"
+            );
+        }
+    }
+
+    #[test]
+    fn exclusion_listfile_is_removed_with_its_guard() {
+        let mut args = owned(&["a", "-t7z", "/tmp/out.7z", "--", "/tmp/Docs"]);
+        let guard = add_linked_folder_exclusions(&mut args, &owned(&["Docs/My Music"]))
+            .expect("exclusion list")
+            .expect("a guard for a non-empty list");
+        let file = guard.0.clone();
+        let dir = file.parent().expect("private directory").to_path_buf();
+        assert!(file.is_file());
+        drop(guard);
+        assert!(!file.exists(), "the list file must be removed");
+        assert!(!dir.exists(), "the private directory must be removed");
+    }
+
+    #[test]
+    fn exclusion_switch_is_absent_without_links() {
+        let mut args = owned(&["a", "-t7z", "/tmp/out.7z", "--", "/tmp/Docs"]);
+        let before = args.clone();
+        assert!(add_linked_folder_exclusions(&mut args, &[])
+            .expect("no list")
+            .is_none());
+        assert_eq!(args, before);
+    }
+
+    #[test]
+    fn exclusion_switch_survives_managed_listfile_rewrite() {
+        let mut args = owned(&["a", "-t7z", "/tmp/out.7z", "--", "/tmp/Docs"]);
+        let _exclusions = add_linked_folder_exclusions(&mut args, &owned(&["Docs/My Music"]))
+            .expect("exclusion list")
+            .expect("a guard for a non-empty list");
+        let selected = prepare_managed_listfile(&mut args)
+            .expect("path list")
+            .expect("a path list for the selected inputs");
+        assert!(args.iter().any(|arg| arg.starts_with("-x@")));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(format!("@{}", selected.0.display()).as_str())
+        );
+    }
+
+    #[test]
+    fn real_7z_excludes_only_the_recorded_linked_folder() {
+        let Some(binary) = crate::process::tests::bundled_7z_test_binary() else {
+            eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+            return;
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-linked-folder-exclusion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let docs = root.join("Docs");
+        let other = root.join("Other");
+        for dir in [
+            docs.join("My Music"),
+            docs.join("a").join("My Music"),
+            other.join("My Music"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("song.txt"), b"song\n").expect("file");
+        }
+        std::fs::write(docs.join("keep.txt"), b"keep\n").expect("file");
+        let inputs = vec![
+            docs.to_string_lossy().to_string(),
+            other.to_string_lossy().to_string(),
+        ];
+        // The walk would record this junction. Here it is a real folder, which
+        // is enough to show what the generated list makes 7-Zip leave out.
+        let recorded = vec![docs.join("My Music")];
+        let plan = crate::process::compress_preflight::linked_folder_plan(&inputs, &recorded)
+            .expect("plan");
+        let archive = root.join("out.7z");
+        let mut args = owned(&["a", "-t7z"]);
+        args.push(archive.to_string_lossy().to_string());
+        args.push("--".to_string());
+        args.extend(inputs.iter().cloned());
+        let listfile = add_linked_folder_exclusions(&mut args, &plan.exclusions)
+            .expect("exclusion list")
+            .expect("a guard for the recorded folder");
+        let status = std::process::Command::new(&binary)
+            .args(&args)
+            .current_dir(&root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run 7z");
+        assert!(status.success(), "7z exited with {status}");
+        let listing = std::process::Command::new(&binary)
+            .args(["l", "-slt"])
+            .arg(&archive)
+            .output()
+            .expect("list archive");
+        drop(listfile);
+        let _ = std::fs::remove_dir_all(&root);
+        let paths: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("Path = ").map(str::to_string))
+            .collect();
+
+        let excluded = format!("Docs{sep}My Music");
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path == &excluded || path.starts_with(&format!("{excluded}{sep}"))),
+            "the recorded folder must be left out: {paths:?}"
+        );
+        assert!(paths.contains(&format!("Docs{sep}keep.txt")), "{paths:?}");
+        assert!(
+            paths.contains(&format!("Docs{sep}a{sep}My Music{sep}song.txt")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&format!("Other{sep}My Music{sep}song.txt")),
+            "{paths:?}"
+        );
     }
 }

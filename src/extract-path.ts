@@ -2,9 +2,11 @@ const KNOWN_ARCHIVE_SUFFIXES = [
   ".tar.gz",
   ".tar.bz2",
   ".tar.xz",
+  ".tar.zst",
   ".tbz2",
   ".tgz",
   ".txz",
+  ".tzst",
   ".7z",
   ".zip",
   ".rar",
@@ -12,7 +14,11 @@ const KNOWN_ARCHIVE_SUFFIXES = [
   ".gz",
   ".bz2",
   ".xz",
+  ".zst",
 ];
+
+// One-file formats. Keep in sync with archive_detect.rs SINGLE_STREAM_SUFFIXES.
+const SINGLE_STREAM_SUFFIXES = [".gz", ".bz2", ".xz", ".zst"];
 
 interface PathParts {
   parent: string;
@@ -28,7 +34,7 @@ export function looksLikeWindowsPath(path: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
 }
 
-function splitPathParts(rawPath: string): PathParts {
+export function splitPathParts(rawPath: string): PathParts {
   const archivePath = rawPath;
   if (!archivePath) return { parent: "", name: "", separator: "/" };
 
@@ -137,7 +143,7 @@ function sanitizeExtractFolderName(folder: string): string {
  * counts when the base already ends in a known archive extension, so a name
  * such as `report.2024` is left alone.
  */
-function splitVolumeBaseName(archiveName: string): string | null {
+export function splitVolumeBaseName(archiveName: string): string | null {
   const partMatch = archiveName.match(/^(.+)\.part0*\d+\.rar$/i);
   if (partMatch) return partMatch[1];
   const zipSplitMatch = archiveName.match(/^(.+)\.z\d{2,}$/i);
@@ -164,9 +170,29 @@ export function deriveExtractFolderName(archiveName: string): string {
   return sanitizeExtractFolderName(folder);
 }
 
+/**
+ * True for a single-stream archive name (`notes.txt.gz`, `a.zst`): one file, so
+ * no folder is needed. Compound TAR names (`a.tar.gz`) and split volumes
+ * (`a.gz.001`) are not. A bare suffix (`.gz`) has no stem, so it is not either.
+ * Mirrors is_single_stream_archive in open_path.rs.
+ */
+export function isSingleStreamArchive(name: string): boolean {
+  const lower = name.toLowerCase();
+  const suffix = SINGLE_STREAM_SUFFIXES.find((ext) => lower.endsWith(ext));
+  if (!suffix || name.length <= suffix.length) return false;
+  return !name
+    .slice(0, name.length - suffix.length)
+    .toLowerCase()
+    .endsWith(".tar");
+}
+
 export function deriveExtractDestinationPath(archivePath: string): string {
   const { parent, name, separator } = splitPathParts(archivePath);
   if (!name) return "";
+
+  // The archive's own folder: a one-file archive extracts beside itself.
+  // Without a parent part the folder rule below keeps today's result.
+  if (parent && isSingleStreamArchive(name)) return parent;
 
   const folderName = deriveExtractFolderName(name);
   if (!folderName) return "";
@@ -181,8 +207,10 @@ export function deriveBatchExtractDestinations(
   const { separator } = splitPathParts(destination);
   const used = new Set<string>();
   return archivePaths.map((archivePath) => {
-    const stem =
-      deriveExtractFolderName(splitPathParts(archivePath).name) || "_extracted";
+    const name = splitPathParts(archivePath).name;
+    // A single-stream archive writes into the batch folder and takes no name.
+    if (isSingleStreamArchive(name)) return destination;
+    const stem = deriveExtractFolderName(name) || "_extracted";
     let folder = stem;
     for (let n = 2; used.has(folder.toLowerCase()); n += 1) {
       folder = `${stem} (${n})`;

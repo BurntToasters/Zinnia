@@ -33,6 +33,7 @@ pub fn install_macos_app_menu(app: &AppHandle) -> Result<(), String> {
     use tauri::{Emitter, Manager};
 
     const MENU_CHECK_UPDATES: &str = "menu-check-updates";
+    const MENU_OPEN_ARCHIVE: &str = "menu-open-archive";
     const MENU_SETTINGS: &str = "menu-settings";
     const MENU_SHORTCUTS: &str = "menu-shortcuts";
     const MENU_SUPPORT: &str = "menu-support";
@@ -50,6 +51,15 @@ pub fn install_macos_app_menu(app: &AppHandle) -> Result<(), String> {
 
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))
         .map_err(|e| e.to_string())?;
+
+    let open_archive = MenuItem::with_id(
+        app,
+        MENU_OPEN_ARCHIVE,
+        "Open Archive…",
+        true,
+        Some("CmdOrCtrl+O"),
+    )
+    .map_err(|e| e.to_string())?;
 
     let shortcuts = MenuItem::with_id(
         app,
@@ -95,6 +105,13 @@ pub fn install_macos_app_menu(app: &AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
+    let file_submenu = SubmenuBuilder::new(app, "File")
+        .item(&open_archive)
+        .separator()
+        .close_window()
+        .build()
+        .map_err(|e| e.to_string())?;
+
     let edit_submenu = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -130,6 +147,7 @@ pub fn install_macos_app_menu(app: &AppHandle) -> Result<(), String> {
 
     let menu = MenuBuilder::new(app)
         .item(&app_submenu)
+        .item(&file_submenu)
         .item(&edit_submenu)
         .item(&window_submenu)
         .item(&help_submenu)
@@ -141,7 +159,8 @@ pub fn install_macos_app_menu(app: &AppHandle) -> Result<(), String> {
     app.on_menu_event(|app, event| {
         let id = event.id().as_ref();
         match id {
-            MENU_CHECK_UPDATES | MENU_SETTINGS | MENU_SHORTCUTS | MENU_SUPPORT | MENU_LICENSES => {
+            MENU_CHECK_UPDATES | MENU_OPEN_ARCHIVE | MENU_SETTINGS | MENU_SHORTCUTS
+            | MENU_SUPPORT | MENU_LICENSES => {
                 // A menu action is an explicit request for the full workspace.
                 // Leave extract-only mode so closing a quick-extract window
                 // does not destroy the main window this action opens.

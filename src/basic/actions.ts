@@ -12,7 +12,7 @@ import {
   triggerIconRefresh,
 } from "../ui";
 import { MAX_ARCHIVE_PATHS, validateArchivePaths } from "../archive-rules";
-import { pluralize } from "../utils";
+import { isArchiveForRouting, pluralize } from "../utils";
 import {
   runAction,
   browseArchive,
@@ -58,7 +58,11 @@ async function confirmBasicDrop(
   options: Parameters<typeof confirm>[1],
 ): Promise<boolean | null> {
   try {
-    return await confirmWithE2eQueue(() => confirm(text, options));
+    // The title is passed so E2E builds can record which dialog was shown.
+    return await confirmWithE2eQueue(
+      () => confirm(text, options),
+      typeof options === "object" ? options.title : undefined,
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Could not open Basic confirmation dialog: ${msg}`, "error");
@@ -110,7 +114,8 @@ export async function partitionByArchive(
     const archives: string[] = [];
     const others: string[] = [];
     for (const p of paths) {
-      if (validByPath.get(p)) archives.push(p);
+      // Backend acceptance alone would count ZIP-based documents (.docx, ...).
+      if (isArchiveForRouting(p, validByPath.get(p) === true)) archives.push(p);
       else others.push(p);
     }
     return { archives, others };
@@ -239,9 +244,9 @@ async function handleBasicDropOnce(
     const extractThem = await confirmBasicDrop(
       `You dropped ${pluralize(archives.length, "archive")} and ${pluralize(others.length, "other file")}. ${archives.length === 1 ? "Extract the archive?" : "Extract the archives?"}`,
       {
-        title: "Mixed selection",
-        okLabel: "Extract archives",
-        cancelLabel: "More options",
+        title: "Extract or compress?",
+        okLabel: archives.length === 1 ? "Extract archive" : "Extract archives",
+        cancelLabel: "Compress instead",
       },
     );
     if (!isBasicPreparationCurrent(preparation) || extractThem === null) return;
@@ -260,7 +265,7 @@ async function handleBasicDropOnce(
     const compressAll = await confirmBasicDrop(
       "Compress all dropped files into a new archive?",
       {
-        title: "Mixed selection",
+        title: "Compress everything?",
         okLabel: "Compress all",
         cancelLabel: "Cancel",
       },
@@ -331,7 +336,7 @@ async function handleBasicCompressActionOnce(
       "compress",
       false,
       "Check your choices",
-      "Add at least one input.",
+      "Add at least one file or folder.",
     );
     return;
   }
@@ -347,7 +352,7 @@ async function handleBasicCompressActionOnce(
       "compress",
       false,
       "Check your choices",
-      `${(formatEarly || "format").toUpperCase()} accepts exactly one input. Pick one file, or use 7z/ZIP/TAR.`,
+      `${(formatEarly || "format").toUpperCase()} can hold only one file. Pick one file, or use 7z, ZIP or TAR.`,
     );
     return;
   }
@@ -404,7 +409,7 @@ async function handleBasicCompressActionOnce(
         "compress",
         false,
         "Operation failed",
-        "Could not open the save dialog. Check the log and try again.",
+        "Could not open the save dialog. Try again, or switch to Power mode for details.",
       );
       return;
     }
@@ -428,19 +433,23 @@ async function handleBasicCompressActionOnce(
   }
 
   setMode("add");
-  syncBasicBeforeRun();
-  showBasicProgress("compress");
-  hideBasicCompletion("compress");
-  // Re-validate immediately before unlocking prep and starting the job so a
-  // late input mutation cannot slip past the post-save check.
-  if (!isBasicPreparationCurrent(preparation)) return;
-  // Unlock prep, then enter runAction synchronously so setRunning(true) closes
-  // the gap before any OS-handoff waiter can resume.
-  finishBasicPreparation(preparation);
-  if (chosenByNativeSave) {
-    await runActionAfterNativeSave();
-  } else {
-    await runAction();
+  const restorePowerOnlyFields = syncBasicBeforeRun();
+  try {
+    showBasicProgress("compress");
+    hideBasicCompletion("compress");
+    // Re-validate immediately before unlocking prep and starting the job so a
+    // late input mutation cannot slip past the post-save check.
+    if (!isBasicPreparationCurrent(preparation)) return;
+    // Unlock prep, then enter runAction synchronously so setRunning(true)
+    // closes the gap before any OS-handoff waiter can resume.
+    finishBasicPreparation(preparation);
+    if (chosenByNativeSave) {
+      await runActionAfterNativeSave();
+    } else {
+      await runAction();
+    }
+  } finally {
+    restorePowerOnlyFields();
   }
 }
 
@@ -606,7 +615,7 @@ async function handleBasicExtractActionOnce(
         "extract",
         false,
         "Operation failed",
-        "Could not open the folder dialog. Check the log and try again.",
+        "Could not open the folder dialog. Try again, or switch to Power mode for details.",
       );
       return;
     }
@@ -637,16 +646,20 @@ async function handleBasicExtractActionOnce(
   chooseBasicExtractDestination(output);
 
   setMode("extract");
-  syncBasicBeforeRun();
-  showBasicProgress("extract");
-  hideBasicCompletion("extract");
-  // Re-validate immediately before unlocking prep and starting the job so a
-  // late input mutation cannot apply a verified password to another archive.
-  if (!isBasicPreparationCurrent(preparation)) return;
-  // Unlock prep, then enter runAction synchronously so setRunning(true) closes
-  // the gap before any OS-handoff waiter can resume.
-  finishBasicPreparation(preparation);
-  await runAction();
+  const restorePowerOnlyFields = syncBasicBeforeRun();
+  try {
+    showBasicProgress("extract");
+    hideBasicCompletion("extract");
+    // Re-validate immediately before unlocking prep and starting the job so a
+    // late input mutation cannot apply a verified password to another archive.
+    if (!isBasicPreparationCurrent(preparation)) return;
+    // Unlock prep, then enter runAction synchronously so setRunning(true)
+    // closes the gap before any OS-handoff waiter can resume.
+    finishBasicPreparation(preparation);
+    await runAction();
+  } finally {
+    restorePowerOnlyFields();
+  }
 }
 
 export async function handleBasicExtractAction(

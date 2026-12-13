@@ -127,6 +127,7 @@ const mocks = vi.hoisted(() => {
       syncBasicBeforeRun: vi.fn(),
       syncBasicWorkspaceFromPower: vi.fn(),
       getBasicView: vi.fn(() => "home"),
+      handleBasicExtractAction: vi.fn().mockResolvedValue(undefined),
     },
   };
 });
@@ -259,6 +260,7 @@ vi.mock("../basic", () => ({
   syncBasicBeforeRun: mocks.basicUi.syncBasicBeforeRun,
   syncBasicWorkspaceFromPower: mocks.basicUi.syncBasicWorkspaceFromPower,
   getBasicView: mocks.basicUi.getBasicView,
+  handleBasicExtractAction: mocks.basicUi.handleBasicExtractAction,
 }));
 
 const invokeMock = vi.mocked(invoke);
@@ -640,6 +642,8 @@ beforeEach(async () => {
 
   mocks.basicUi.initBasicWorkspace.mockReset();
   mocks.basicUi.setBasicView.mockReset();
+  mocks.basicUi.handleBasicExtractAction.mockReset();
+  mocks.basicUi.handleBasicExtractAction.mockResolvedValue(undefined);
   mocks.basicUi.handleBasicDragDrop.mockReset();
   mocks.basicUi.syncBasicBeforeRun.mockReset();
   mocks.basicUi.syncBasicWorkspaceFromPower.mockReset();
@@ -1718,6 +1722,312 @@ describe("main bootstrap", () => {
     expect(state.inputs).toEqual(["/tmp/document.txt"]);
     expect(mocks.ui.setMode).toHaveBeenCalledWith("add");
     expect(mocks.basicUi.setBasicView).toHaveBeenCalledWith("compress");
+  });
+
+  describe("OS handoff auto-start", () => {
+    const zipOk = (paths: string[]) =>
+      paths.map((path) => ({ path, valid: true }));
+
+    async function freshHandoff() {
+      const { applyIncomingPaths } = await import("../incoming-paths");
+      const { state } = await import("../state");
+      state.inputs = [];
+      state.running = false;
+      state.operationPreparing = false;
+      state.incomingPathsApplying = false;
+      mocks.runtime.mode = "add";
+      mocks.runtime.workspaceMode = "power";
+      const extractPath = document.getElementById(
+        "extract-path",
+      ) as HTMLInputElement;
+      extractPath.value = "";
+      return { applyIncomingPaths, state, extractPath };
+    }
+
+    it("auto-starts a batch of archives in one folder into the common parent", async () => {
+      const { applyIncomingPaths, state, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.7z"],
+        "extract",
+        "Finder",
+        { autoStart: true },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.7z"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(extractPath.value).toBe("/tmp/pack");
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("auto-starts one archive into its derived sibling folder", async () => {
+      const { applyIncomingPaths, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(["/tmp/pack/plain.7z"], "extract", "Explorer", {
+        autoStart: true,
+      });
+
+      expect(extractPath.value).toBe("/tmp/pack/plain");
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("auto-starts Basic through the Basic extract action", async () => {
+      const { applyIncomingPaths } = await freshHandoff();
+      mocks.runtime.workspaceMode = "basic";
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(mocks.basicUi.handleBasicExtractAction).toHaveBeenCalledTimes(1);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("fills Extract without starting when the handoff has no auto-start option", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "e2e",
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start archives in different folders", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/a/x.zip", "/tmp/b/y.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/a/x.zip", "/tmp/b/y.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start a batch that holds a non-archive", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/memo.docx"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/memo.docx"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not refuse a .docx that explicit extract mode hands over", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(["/tmp/pack/memo.docx"], "extract", "Explorer");
+
+      expect(state.inputs).toEqual(["/tmp/pack/memo.docx"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start over the path limit", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      const many = Array.from(
+        { length: 4_097 },
+        (_, index) => `/tmp/big/archive-${index}.zip`,
+      );
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(many, "extract", "Finder", { autoStart: true });
+
+      expect(state.inputs).toHaveLength(4_096);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start while a modal is open", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      const modal = document.createElement("div");
+      modal.className = "modal-overlay";
+      modal.id = "routing-test-modal";
+      document.body.appendChild(modal);
+      try {
+        await applyIncomingPaths(
+          ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+          "extract",
+          "Finder",
+          {
+            autoStart: true,
+          },
+        );
+      } finally {
+        modal.remove();
+      }
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not overwrite a destination the user typed", async () => {
+      const { applyIncomingPaths, state, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      extractPath.value = "/custom/out";
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(extractPath.value).toBe("/custom/out");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("appends to the user's own extract list without auto-start", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      mocks.runtime.mode = "extract";
+      state.inputs = ["/tmp/own/mine.7z"];
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual([
+        "/tmp/own/mine.7z",
+        "/tmp/pack/a.zip",
+        "/tmp/pack/b.zip",
+      ]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("replaces the previous auto-started batch and starts the next one", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+      await applyIncomingPaths(
+        ["/tmp/pack/c.zip", "/tmp/pack/d.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/c.zip", "/tmp/pack/d.zip"]);
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not hold the OS queue while the started run is still going", async () => {
+      const { applyIncomingPaths } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      mocks.archive.runAction.mockReturnValueOnce(new Promise(() => {}));
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for Basic preparation to finish before it starts", async () => {
+      vi.useFakeTimers();
+      try {
+        const { applyIncomingPaths, state } = await freshHandoff();
+        mocks.archiveRules.validateArchivePaths.mockImplementation(
+          async (paths) => zipOk(paths as string[]),
+        );
+        state.operationPreparing = true;
+
+        const pending = applyIncomingPaths(
+          ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+          "extract",
+          "Finder",
+          { autoStart: true },
+        );
+        await vi.advanceTimersByTimeAsync(250);
+        expect(state.inputs).toEqual([]);
+        expect(mocks.archive.runAction).not.toHaveBeenCalled();
+
+        state.operationPreparing = false;
+        await vi.advanceTimersByTimeAsync(150);
+        await pending;
+
+        expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+        expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("adds platform-flatpak early and skips setup updates on Flatpak", async () => {

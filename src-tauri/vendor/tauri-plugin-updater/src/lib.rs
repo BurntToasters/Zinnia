@@ -84,9 +84,13 @@ impl<R: Runtime, T: Manager<R>> UpdaterExt<R> for T {
             builder = builder.target(target);
         }
 
+        // Pass only the program name. The relaunch after an update must not
+        // replay the original command line, such as the archive path that
+        // started the app. The Windows installer path drops argv[0], so the
+        // relaunch gets no arguments.
         let args = self.env().args_os;
         if !args.is_empty() {
-            builder = builder.current_exe_args(args);
+            builder = builder.current_exe_args(args.into_iter().take(1));
         }
 
         builder.version_comparator = version_comparator.clone();

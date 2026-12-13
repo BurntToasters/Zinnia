@@ -16,6 +16,13 @@ const READONLY_ARCHIVE = path.join(READONLY_DIR, "hello.7z");
 const READONLY_DESTINATION = path.join(READONLY_DIR, "hello");
 const LONG_DIR = path.join(ROOT, "long");
 const LONG_ARCHIVE_NAME = `${"q".repeat(197)}.7z`;
+const DAMAGED_DIR = path.join(ROOT, "damaged");
+const DAMAGED_ARCHIVE = path.join(DAMAGED_DIR, "damaged.7z");
+const DAMAGED_HINT =
+  /^The archive appears damaged\. Download it again or ask the sender for a new copy\.( First affected file: [^\n]+\.)?$/;
+// Byte 32 is the first byte of the packed stream in a 7z file, so flipping it
+// corrupts the data and leaves the header readable.
+const PACKED_STREAM_OFFSET = 32;
 const OPEN_REQUEST = path.join(WORK, "e2e-open-extract.json");
 const PICK_ANSWER = path.join(WORK, "e2e-extract-pick.txt");
 const QUICK_EXTRACT_TIMEOUT_MS = 60_000;
@@ -95,6 +102,7 @@ async function quickExtractState() {
         errorBox?.querySelector(".extract-error-title")?.textContent ?? null,
       errorDetail: (byId("error-detail")?.textContent ?? "").slice(0, 500),
       chooseHidden: byId("choose-folder-btn")?.hidden ?? null,
+      chooseClass: byId("choose-folder-btn")?.className ?? null,
       retryHidden: byId("retry-btn")?.hidden ?? null,
       closeHidden: byId("close-btn")?.hidden ?? null,
       focus: document.activeElement?.id ?? null,
@@ -249,11 +257,16 @@ describe("Zinnia beta 2 quick-extract recovery", function () {
       `Choose another folder was not offered after the read-only failure: ${JSON.stringify(state)}`,
     );
     assert.equal(state.retryHidden, false, "Retry was not offered");
+    assert.match(
+      state.chooseClass ?? "",
+      /\bbtn--recommended\b/,
+      `Choose another folder is not the filled button after a permission failure: ${state.chooseClass}`,
+    );
 
     const cause = (await $("#error-detail").getText()).trim();
     assert.match(
       cause,
-      /permission denied|read-only/i,
+      /Zinnia does not have permission to read or write one of these files\./,
       `failure does not name the cause: ${cause}`,
     );
 
@@ -512,6 +525,74 @@ describe("Zinnia beta 2 quick-extract recovery", function () {
       extractAppOverflowPx: metrics.appOverflowPx,
       bodyOverflowPx: metrics.bodyOverflowPx,
       statusOverflowPx: metrics.statusOverflowPx,
+    });
+  });
+
+  it("explains a damaged archive in plain words with Retry as the filled button", async function () {
+    fs.mkdirSync(DAMAGED_DIR, { recursive: true });
+    const bytes = fs.readFileSync(HELLO_7Z);
+    assert.ok(
+      bytes.length > PACKED_STREAM_OFFSET,
+      "hello.7z is too small to damage",
+    );
+    bytes[PACKED_STREAM_OFFSET] ^= 0xff;
+    fs.writeFileSync(DAMAGED_ARCHIVE, bytes);
+
+    const label = await openQuickExtract(DAMAGED_ARCHIVE);
+    const state = await waitForQuickExtractState(
+      (current) => current.title !== "Zinnia: Extracting",
+      "damaged quick extract never reached a final state",
+    );
+    assert.equal(
+      state.errorShown,
+      true,
+      `damaged archive showed no failure box: ${JSON.stringify(state)}`,
+    );
+    assert.equal(state.retryHidden, false, "Retry was not offered");
+
+    const detail = (await $("#error-detail").getText()).trim();
+    assert.match(
+      detail,
+      DAMAGED_HINT,
+      `damaged archive did not get the damaged hint: ${detail}`,
+    );
+    assert.doesNotMatch(
+      detail,
+      /exit code|application log/i,
+      `failure text still shows raw exit details: ${detail}`,
+    );
+
+    const emphasis = await browser.execute(() => {
+      const byId = (id) => document.getElementById(id);
+      return {
+        retryClass: byId("retry-btn")?.className ?? null,
+        closeClass: byId("close-btn")?.className ?? null,
+        retryBackground: getComputedStyle(byId("retry-btn")).backgroundColor,
+        closeBackground: getComputedStyle(byId("close-btn")).backgroundColor,
+      };
+    });
+    assert.match(
+      emphasis.retryClass ?? "",
+      /\bbtn--recommended\b/,
+      `Retry is not the filled button after a failure: ${emphasis.retryClass}`,
+    );
+    assert.doesNotMatch(
+      emphasis.closeClass ?? "",
+      /\bbtn--close\b/,
+      `Close kept the filled style after a failure: ${emphasis.closeClass}`,
+    );
+    assert.notEqual(
+      emphasis.retryBackground,
+      emphasis.closeBackground,
+      `Retry and Close render the same background: ${JSON.stringify(emphasis)}`,
+    );
+
+    writeEvidence(EVIDENCE_DIR, "beta2-quick-extract-damaged-failure", {
+      scenario: "damaged-archive-failure",
+      label,
+      finalTitle: state.title,
+      detail,
+      emphasis,
     });
   });
 });

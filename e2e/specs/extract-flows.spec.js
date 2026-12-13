@@ -252,8 +252,10 @@ describe("extract flows", function () {
     mkdirFresh(dest);
 
     await startPowerBatchExtract([archiveA, archiveB], dest);
-    const outA = path.join(dest, "batch-a", "batch-a", "from-a.txt");
-    const outB = path.join(dest, "batch-b", "batch-b", "from-b.txt");
+    // Each archive holds one folder named like its derived folder, so that
+    // folder's contents land directly in it (no batch-a/batch-a level).
+    const outA = path.join(dest, "batch-a", "from-a.txt");
+    const outB = path.join(dest, "batch-b", "from-b.txt");
     await browser.waitUntil(() => fs.existsSync(outA) && fs.existsSync(outB), {
       timeout: 120_000,
       timeoutMsg: `batch extract did not write both outputs; a=${fs.existsSync(outA)} b=${fs.existsSync(outB)}; ${await uiDiagnostics()}`,

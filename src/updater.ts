@@ -5,9 +5,9 @@ import { relaunchApp } from "./relaunch";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
   isPermissionGranted,
-  requestPermission,
   sendNotification,
 } from "@tauri-apps/plugin-notification";
+import { notify } from "./notifications";
 import { log, devLog, setStatus } from "./ui";
 import { state } from "./state";
 import { debugLog, isDebugEnabled } from "./debug-mode";
@@ -207,21 +207,17 @@ async function checkUpdateFeed(
   }
 }
 
-export async function notify(title: string, body: string) {
-  let granted = await isPermissionGranted();
-  if (!granted) {
-    const permission = await requestPermission();
-    granted = permission === "granted";
-  }
-  if (granted) {
-    sendNotification({ title, body });
-  }
-}
+export { notify };
 
-async function notifyIfAlreadyGranted(title: string, body: string) {
+/** Resolves true only when the notification was handed to the platform. */
+async function notifyIfAlreadyGranted(
+  title: string,
+  body: string,
+): Promise<boolean> {
   try {
     if (await isPermissionGranted()) {
       sendNotification({ title, body });
+      return true;
     }
   } catch (err) {
     // Notifications are an optional update hint. A platform permission query
@@ -230,6 +226,27 @@ async function notifyIfAlreadyGranted(title: string, body: string) {
     devLog(
       `Unable to send update notification: ${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+  return false;
+}
+
+const LAST_ANNOUNCED_UPDATE_KEY = "zinnia.lastAnnouncedUpdate";
+
+/** The version last announced by notification, or null when unknown. */
+function lastAnnouncedUpdate(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_ANNOUNCED_UPDATE_KEY);
+  } catch {
+    // Storage can be unavailable. Treat that as "nothing announced yet".
+    return null;
+  }
+}
+
+function rememberAnnouncedUpdate(version: string): void {
+  try {
+    window.localStorage.setItem(LAST_ANNOUNCED_UPDATE_KEY, version);
+  } catch {
+    // Without storage the version may be announced again on the next launch.
   }
 }
 
@@ -554,10 +571,15 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
         return;
       }
       checkedUpdate = null;
-      await notifyIfAlreadyGranted(
-        "Zinnia Update Available",
-        `Version ${candidate.version} is available. Use the update button in Zinnia to install.`,
-      );
+      // The indicator above shows every time. The notification is sent once
+      // per version, because this check runs on every launch.
+      if (lastAnnouncedUpdate() !== candidate.version) {
+        const announced = await notifyIfAlreadyGranted(
+          "Zinnia update available",
+          `Version ${candidate.version} is available. Use the update button in Zinnia to install.`,
+        );
+        if (announced) rememberAnnouncedUpdate(candidate.version);
+      }
       return;
     }
     setStatus("Downloading update");

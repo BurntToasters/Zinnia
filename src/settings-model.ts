@@ -7,6 +7,7 @@ export type UpdateChannel = "auto" | "stable" | "beta";
 type WorkingMode = "add" | "extract" | "browse";
 export type WorkspaceMode = "basic" | "power";
 export type UiDensity = "comfortable" | "compact";
+export type ArchiveOpenAction = "extract" | "browse";
 type AutoCloseDelay = -1 | 0 | 1.5 | 3 | 5 | 10;
 
 const POWER_WINDOW_WIDTH_MIN = 800;
@@ -51,6 +52,10 @@ export interface UserSettings {
   quickExtractKeepWarm: boolean;
   /** Idle minutes before warm-resident quick-extract exits (5/10/30/60). */
   quickExtractWarmIdleMinutes: number;
+  /** What one archive opened without a command does: quick extract or Browse. */
+  archiveOpenAction: ArchiveOpenAction;
+  /** Notify when a quick extraction succeeds. Asked for once, on turn-on. */
+  extractNotify: boolean;
   /**
    * macOS/Windows: translucent Basic window with OS-native blur.
    * Ignored on Linux (Basic stays opaque).
@@ -96,6 +101,8 @@ export const SETTING_DEFAULTS: UserSettings = {
   // Opt in via Settings for faster subsequent file-association opens.
   quickExtractKeepWarm: false,
   quickExtractWarmIdleMinutes: 10,
+  archiveOpenAction: "extract",
+  extractNotify: false,
   basicWindowEffects: true,
   customPresets: [],
   powerWindowWidth: 1100,
@@ -264,6 +271,8 @@ const USER_SETTING_KEYS = new Set<keyof UserSettings>([
   "osIntegrationDismissed",
   "quickExtractKeepWarm",
   "quickExtractWarmIdleMinutes",
+  "archiveOpenAction",
+  "extractNotify",
   "basicWindowEffects",
   "customPresets",
   "powerWindowWidth",
@@ -273,6 +282,7 @@ const USER_SETTING_KEYS = new Set<keyof UserSettings>([
 ]);
 
 const WARM_IDLE_MINUTES = new Set([5, 10, 30, 60]);
+const ARCHIVE_OPEN_ACTIONS = new Set<ArchiveOpenAction>(["extract", "browse"]);
 
 function asWarmIdleMinutes(value: unknown, fallback: number): number {
   const n =
@@ -495,6 +505,12 @@ export function normalizeUserSettings(
       settings.quickExtractWarmIdleMinutes,
       fallback.quickExtractWarmIdleMinutes,
     ),
+    archiveOpenAction: asSetValue(
+      settings.archiveOpenAction,
+      ARCHIVE_OPEN_ACTIONS,
+      fallback.archiveOpenAction,
+    ),
+    extractNotify: asBoolean(settings.extractNotify, fallback.extractNotify),
     basicWindowEffects: asBoolean(
       settings.basicWindowEffects,
       fallback.basicWindowEffects,

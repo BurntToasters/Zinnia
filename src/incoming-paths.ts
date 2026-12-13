@@ -8,20 +8,55 @@ import {
   getWorkspaceMode,
   setBrowsePasswordFieldVisible,
 } from "./ui";
-import { browseArchive } from "./archive";
-import { MAX_ARCHIVE_PATHS, validateArchivePaths } from "./archive-rules";
-import { setBasicView } from "./basic";
+import { browseArchive, runAction } from "./archive";
+import {
+  MAX_ARCHIVE_PATHS,
+  validateArchivePaths,
+  type ArchivePathValidation,
+} from "./archive-rules";
+import { handleBasicExtractAction, setBasicView } from "./basic";
 import { showToast } from "./toast";
-import { pluralize } from "./utils";
+import { isBlockingModalOpen } from "./power-helpers";
+import {
+  resolveExtractDestinationAutofill,
+  shouldAutofillExtractDestination,
+  splitPathParts,
+} from "./extract-path";
+import { isArchiveForRouting, pluralize } from "./utils";
 
-export async function allPathsAreArchives(
+/** Destination fields the extract run reads: Power and Basic. */
+const EXTRACT_DESTINATION_FIELD_IDS = ["extract-path", "basic-extract-path"];
+
+export interface IncomingPathOptions {
+  /**
+   * Start the extraction by itself once the inputs are set. Only the OS
+   * handoff (Finder/Explorer, the pending-paths queue, launch arguments) sets
+   * this. The rules for when a batch starts are in `canAutoStartBatch`.
+   */
+  autoStart?: boolean;
+}
+
+/**
+ * Inputs and destination of the last batch this module started by itself. A
+ * following batch that carries the same inputs replaces them instead of
+ * extracting the same archives again.
+ */
+let lastAutoStart: { inputs: string[]; destination: string } | null = null;
+
+async function allPathsMatch(
   paths: string[],
+  requireArchiveName: boolean,
 ): Promise<boolean | null> {
   if (paths.length === 0) return false;
   try {
-    const results = await validateArchivePaths(paths);
+    const results: ArchivePathValidation[] = await validateArchivePaths(paths);
     return (
-      results.length === paths.length && results.every((result) => result.valid)
+      results.length === paths.length &&
+      results.every((result) =>
+        requireArchiveName
+          ? isArchiveForRouting(result.path, result.valid)
+          : result.valid,
+      )
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -29,6 +64,16 @@ export async function allPathsAreArchives(
     // Fail closed: unknown must not route archives into Compress.
     return null;
   }
+}
+
+/**
+ * Auto-detect routing: the backend accepts every path and each file name is an
+ * archive name, so ZIP-based documents (.docx, .xlsx, ...) are not archives.
+ */
+export async function allPathsAreArchives(
+  paths: string[],
+): Promise<boolean | null> {
+  return allPathsMatch(paths, true);
 }
 
 /**
@@ -152,6 +197,7 @@ export async function applyIncomingPaths(
   paths: string[],
   mode: string,
   source: string,
+  options: IncomingPathOptions = {},
 ): Promise<void> {
   if (!paths.length) return;
 
@@ -159,18 +205,121 @@ export async function applyIncomingPaths(
   // Basic preparation. Keeping this promise pending also preserves file-open FIFO.
   notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
+  let startRun = false;
   try {
-    await applyIncomingPathsUnlocked(paths, mode, source);
+    startRun = await applyIncomingPathsUnlocked(
+      paths,
+      mode,
+      source,
+      options.autoStart === true,
+    );
   } finally {
     releaseIncomingPathLock();
   }
+  // Start in the same synchronous step as the release, so no other handoff can
+  // change the inputs between the two. The run sets `running` before its first
+  // await. This promise does not wait for the run, so the OS queue is not held
+  // behind a password or destination prompt.
+  if (startRun) {
+    void startAutoExtract().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`Could not start the extraction from ${source}: ${msg}`, "error");
+    });
+  }
 }
 
+/**
+ * Start the extract run through the same entry the Extract button uses: the
+ * Basic extract action in Basic (progress and completion show there), and the
+ * Power run otherwise. Both set `running` or the Basic preparation synchronously.
+ */
+async function startAutoExtract(): Promise<void> {
+  if (getWorkspaceMode() === "basic") {
+    await handleBasicExtractAction();
+    return;
+  }
+  await runAction();
+}
+
+function sameInputs(
+  a: readonly string[],
+  b: readonly string[] | null,
+): boolean {
+  return (
+    b !== null && a.length === b.length && a.every((path, i) => path === b[i])
+  );
+}
+
+/** Every path has the same parent folder (compared exactly). */
+function sameParentFolder(paths: readonly string[]): boolean {
+  const [first, ...rest] = paths.map((path) => splitPathParts(path).parent);
+  return Boolean(first) && rest.every((parent) => parent === first);
+}
+
+/** The destination the extract run would derive for these archives. */
+function derivedExtractDestination(inputs: readonly string[]): string {
+  return resolveExtractDestinationAutofill("", null, inputs[0], inputs) ?? "";
+}
+
+/**
+ * True when the destination fields still hold the derived value (empty, or the
+ * value autofill wrote). A destination the user typed is never overwritten.
+ */
+function extractDestinationIsAutomatic(): boolean {
+  return EXTRACT_DESTINATION_FIELD_IDS.every((id) => {
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (!field) return true;
+    return (
+      shouldAutofillExtractDestination(
+        field.value,
+        state.lastAutoExtractDestination,
+      ) || field.value === lastAutoStart?.destination
+    );
+  });
+}
+
+function setExtractDestinationFields(destination: string): void {
+  for (const id of EXTRACT_DESTINATION_FIELD_IDS) {
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field) field.value = destination;
+  }
+  state.lastAutoExtractDestination = destination;
+}
+
+/**
+ * An OS batch starts by itself only when all of these hold: it is an
+ * extract handoff, every path is an archive by name and by backend, all are in
+ * one folder, no blocking modal is open, the destination is the derived one,
+ * and the inputs were replaced (not appended to the user's own list). The
+ * limit check runs after the merge, in `applyIncomingPathsUnlocked`.
+ */
+function canAutoStartBatch(
+  paths: readonly string[],
+  mode: string,
+  archivesAccepted: boolean,
+  replacesInputs: boolean,
+): boolean {
+  return (
+    mode === "extract" &&
+    archivesAccepted &&
+    replacesInputs &&
+    paths.every((path) => isArchiveForRouting(path, true)) &&
+    sameParentFolder(paths) &&
+    !isBlockingModalOpen() &&
+    extractDestinationIsAutomatic()
+  );
+}
+
+/**
+ * Applies the handoff to the inputs and the UI. Returns true when the caller
+ * must start the extraction, after the lock is released.
+ */
 async function applyIncomingPathsUnlocked(
   paths: string[],
   mode: string,
   source: string,
-): Promise<void> {
+  autoStart: boolean,
+): Promise<boolean> {
   if (mode === "compress") {
     // Append only within an existing compress session; otherwise drop leftovers
     // from extract/browse before merging the new handoff.
@@ -185,7 +334,7 @@ async function applyIncomingPathsUnlocked(
     if (getWorkspaceMode() === "basic") {
       setBasicView("compress");
     }
-    return;
+    return false;
   }
 
   let allArchives: boolean | null;
@@ -193,8 +342,13 @@ async function applyIncomingPathsUnlocked(
   // preparation may start while that await is pending, so re-check and retry
   // before touching shared input. Wait only on job/prep; we already hold
   // incomingPathsApplying and must not deadlock on ourselves.
+  // An explicit extract request keeps the backend's answer alone: the user
+  // asked for extraction, so a name is not a reason to refuse it.
   for (;;) {
-    allArchives = await allPathsAreArchives(paths);
+    allArchives =
+      mode === "extract"
+        ? await allPathsMatch(paths, false)
+        : await allPathsAreArchives(paths);
     if (!isIncomingPathMutationBlocked()) break;
     await waitUntilJobOrPrepAllowsMutation();
   }
@@ -208,7 +362,7 @@ async function applyIncomingPathsUnlocked(
       "error",
       5000,
     );
-    return;
+    return false;
   }
   const shouldAutoBrowse =
     mode !== "extract" && paths.length === 1 && allArchives;
@@ -216,13 +370,24 @@ async function applyIncomingPathsUnlocked(
     mode === "extract" ||
     (mode !== "extract" && paths.length > 1 && allArchives);
   const shouldAutoCompress = !shouldAutoExtract && !shouldAutoBrowse;
+  // An OS batch with auto-start replaces the list when there is nothing of the
+  // user's to keep: empty, the previous auto-started batch, or not in Extract.
+  const replacesInputs =
+    autoStart &&
+    mode === "extract" &&
+    (state.inputs.length === 0 ||
+      getMode() !== "extract" ||
+      sameInputs(state.inputs, lastAutoStart?.inputs ?? null));
+  const startRun =
+    autoStart && canAutoStartBatch(paths, mode, allArchives, replacesInputs);
   if (shouldAutoExtract) {
     // Explicit extract handoffs may arrive as multiple Explorer/Finder batches.
     // Append only when the UI is already in extract; otherwise clear leftovers
     // from compress/browse so they are not mixed into the extract session.
     // Auto-detected extract (multi-archive drop without explicit mode) always
     // starts a fresh extract input list.
-    const keepExistingInputs = mode === "extract" && getMode() === "extract";
+    const keepExistingInputs =
+      mode === "extract" && getMode() === "extract" && !replacesInputs;
     if (!keepExistingInputs) {
       state.inputs.length = 0;
     }
@@ -243,6 +408,16 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     setBrowsePasswordFieldVisible(false);
   }
+  // The limit is an aggregate rule: a capped batch is filled, never started.
+  let startAfterRelease = false;
+  if (startRun && rejected === 0) {
+    const destination = derivedExtractDestination(state.inputs);
+    if (destination) {
+      setExtractDestinationFields(destination);
+      lastAutoStart = { inputs: [...state.inputs], destination };
+      startAfterRelease = true;
+    }
+  }
   renderInputs();
   devLog(`Received ${pluralize(paths.length, "path")} from ${source}.`);
   reportIncomingPathLimit(source, rejected);
@@ -258,4 +433,5 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     void browseArchive();
   }
+  return startAfterRelease;
 }
