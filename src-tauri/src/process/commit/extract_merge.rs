@@ -7,9 +7,9 @@ use super::super::journal::{
     move_plan_path, path_entry_identity, path_identity, path_identity_with_fingerprint,
     record_archive_journal_backup, record_archive_journal_published, remove_directory_if_matches,
     remove_regular_file_if_matches, sync_directory, unregister_plan_stages,
-    unregister_plan_stages_strict, update_archive_journal, FileIdentity, MoveRecord, ReplacedFile,
-    MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES, MAX_MOVE_PLAN_BYTES,
-    MOVE_IDENTITY_BATCH_RECORDS,
+    unregister_plan_stages_strict, update_archive_journal, FileIdentity, MoveRecord,
+    RecoveryFailure, ReplacedFile, MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES,
+    MAX_MOVE_PLAN_BYTES, MOVE_IDENTITY_BATCH_RECORDS,
 };
 use super::super::quota::MAX_EXTRACT_ENTRIES;
 use super::super::staging::assert_real_directory;
@@ -410,89 +410,414 @@ fn path_has_identity(path: &std::path::Path, identity: &FileIdentity) -> Result<
         .unwrap_or(false))
 }
 
-/// Rolls back one replaced record in two steps: take the new object back, then
-/// restore the old one from its backup. A backup that is absent means the old
-/// file never moved, so there is nothing to restore.
-fn rollback_replaced_record(record: &MoveRecord, crash_recovery: bool) -> Result<(), String> {
-    let replaced = record
-        .replaced
-        .as_ref()
-        .ok_or_else(|| "Replaced extraction record has no backup.".to_string())?;
-    if let Some(publish_temp) = &record.publish_temp {
-        match &record.publish_identity {
-            Some(identity) => {
-                for path in [publish_temp, &record.target] {
-                    if path_has_identity(path, identity)? {
-                        if crash_recovery {
-                            ensure_retract_path_matches(path, identity)?;
-                        }
-                        remove_path_if_matches(path, identity)?;
-                    }
-                }
-            }
-            None => {
-                if path_entry_exists(publish_temp)? {
-                    return Err(format!(
-                        "Refusing to remove unverified extraction publish path: {}",
-                        publish_temp.display()
-                    ));
-                }
-            }
+/// One typed reason startup recovery may finish while keeping a user change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryConflictKind {
+    /// Both the staged source and the published target are missing.
+    MissingPublishedObject,
+    /// A published target changed after publication and was kept.
+    ChangedPublishedTarget,
+    /// A Replace backup is missing while its new file is still present.
+    MissingReplacedBackup,
+}
+
+#[derive(Debug)]
+struct RecoveryConflict {
+    kind: RecoveryConflictKind,
+    paths: Vec<std::path::PathBuf>,
+    detail: String,
+}
+
+impl RecoveryConflict {
+    fn missing_published(source: &std::path::Path, target: &std::path::Path) -> Self {
+        Self {
+            kind: RecoveryConflictKind::MissingPublishedObject,
+            paths: vec![source.to_path_buf(), target.to_path_buf()],
+            detail: format!(
+                "Both extraction source and promoted target are missing: {}",
+                target.display()
+            ),
         }
-    } else if let Some(identity) = &record.publish_identity {
-        if path_has_identity(&record.target, identity)? {
-            if crash_recovery {
-                ensure_retract_path_matches(&record.target, identity)?;
+    }
+
+    fn changed_target(target: &std::path::Path, backup: Option<&std::path::Path>) -> Self {
+        let mut paths = vec![target.to_path_buf()];
+        if let Some(backup) = backup {
+            paths.push(backup.to_path_buf());
+        }
+        Self {
+            kind: RecoveryConflictKind::ChangedPublishedTarget,
+            paths,
+            detail: match backup {
+                Some(backup) => format!(
+                    "Extraction target changed after publication and was preserved: {}; the replaced original is at {}",
+                    target.display(),
+                    backup.display()
+                ),
+                None => format!(
+                    "Extraction target changed after publication and was preserved: {}",
+                    target.display()
+                ),
+            },
+        }
+    }
+
+    fn missing_backup(target: &std::path::Path, backup: &std::path::Path) -> Self {
+        Self {
+            kind: RecoveryConflictKind::MissingReplacedBackup,
+            paths: vec![target.to_path_buf(), backup.to_path_buf()],
+            detail: format!(
+                "The backup at {} is missing; the published file was kept: {}",
+                backup.display(),
+                target.display()
+            ),
+        }
+    }
+
+    /// One line for the startup status log. Every path appears once. Paired
+    /// conflicts name both the published side and the backup or staged side.
+    fn status_detail(&self) -> String {
+        let path_at = |index: usize| {
+            self.paths
+                .get(index)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(unknown path)".to_string())
+        };
+        match self.kind {
+            RecoveryConflictKind::MissingPublishedObject => format!(
+                "Recovery conflict: published file and staged copy are both missing: {} (staged copy: {})",
+                path_at(1),
+                path_at(0)
+            ),
+            RecoveryConflictKind::ChangedPublishedTarget => {
+                if self.paths.len() > 1 {
+                    format!(
+                        "Recovery conflict: published file changed after the interrupted extraction and was kept: {} (replaced original kept at: {})",
+                        path_at(0),
+                        path_at(1)
+                    )
+                } else {
+                    format!(
+                        "Recovery conflict: published file changed after the interrupted extraction and was kept: {}",
+                        path_at(0)
+                    )
+                }
             }
+            RecoveryConflictKind::MissingReplacedBackup => format!(
+                "Recovery conflict: replaced original is missing; published file was kept: {} (missing backup: {})",
+                path_at(0),
+                path_at(1)
+            ),
+        }
+    }
+}
+
+enum RollbackRecordOutcome {
+    RolledBack,
+    Conflict(RecoveryConflict),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecoveryObjectState {
+    Missing,
+    Matches,
+    Changed,
+}
+
+/// Classify one path against a recorded identity without string matching a
+/// lower-level error. A fingerprinted identity also requires unchanged bytes, so
+/// an in-place edit of the same inode is a change.
+fn recovery_object_state(
+    path: &std::path::Path,
+    expected: &FileIdentity,
+) -> Result<RecoveryObjectState, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryObjectState::Missing)
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let actual = if expected.fingerprint().is_some() {
+        path_identity_with_fingerprint(path)?
+    } else {
+        path_entry_identity(path)?
+    };
+    let matches = file_identities_match(&actual, expected)
+        && (expected.fingerprint().is_none() || actual.fingerprint() == expected.fingerprint());
+    Ok(if matches {
+        RecoveryObjectState::Matches
+    } else {
+        RecoveryObjectState::Changed
+    })
+}
+
+/// The old object is matched by kind and length when it was an empty file,
+/// because an exFAT rename changes the inode.
+fn replaced_old_object_state_at(
+    path: &std::path::Path,
+    replaced: &ReplacedFile,
+) -> Result<RecoveryObjectState, String> {
+    if !replaced.empty {
+        return recovery_object_state(path, &replaced.identity);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(
+            if metadata.is_file()
+                && !crate::path_safety::is_link_or_reparse(&metadata)
+                && metadata.len() == 0
+            {
+                RecoveryObjectState::Matches
+            } else {
+                RecoveryObjectState::Changed
+            },
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RecoveryObjectState::Missing)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Remove a publish copy only when it still matches the recorded new object.
+fn remove_verified_publish_temp(record: &MoveRecord, crash_recovery: bool) -> Result<(), String> {
+    let Some(publish_temp) = &record.publish_temp else {
+        return Ok(());
+    };
+    let Some(identity) = &record.publish_identity else {
+        return if path_entry_exists(publish_temp)? {
+            Err(format!(
+                "Refusing to remove unverified extraction publish path: {}",
+                publish_temp.display()
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    match recovery_object_state(publish_temp, identity)? {
+        RecoveryObjectState::Missing => Ok(()),
+        RecoveryObjectState::Matches => {
+            if crash_recovery {
+                ensure_retract_path_matches(publish_temp, identity)?;
+            }
+            remove_path_if_matches(publish_temp, identity)
+        }
+        RecoveryObjectState::Changed => Err(format!(
+            "Refusing to remove unverified extraction publish path: {}",
+            publish_temp.display()
+        )),
+    }
+}
+
+/// Take back the published new object of a replaced record without ever
+/// deleting or moving an object that no longer matches the journal.
+fn retract_published_object(
+    record: &MoveRecord,
+    crash_recovery: bool,
+) -> Result<RollbackRecordOutcome, String> {
+    remove_verified_publish_temp(record, crash_recovery)?;
+    let Some(identity) = &record.publish_identity else {
+        if path_entry_exists(&record.target)? {
+            return Err(format!(
+                "Refusing to retract published extraction target without a recorded identity: {}",
+                record.target.display()
+            ));
+        }
+        return Ok(RollbackRecordOutcome::RolledBack);
+    };
+    match recovery_object_state(&record.target, identity)? {
+        RecoveryObjectState::Missing => Ok(RollbackRecordOutcome::RolledBack),
+        RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
+            RecoveryConflict::changed_target(&record.target, None),
+        )),
+        RecoveryObjectState::Matches => {
             if path_entry_exists(&record.source)? {
-                return Err(format!(
-                    "Extraction source reappeared before its replaced target was taken back: {}",
-                    record.source.display()
-                ));
+                if crash_recovery {
+                    ensure_retract_path_matches(&record.target, identity)?;
+                }
+                remove_path_if_matches(&record.target, identity)?;
+                return Ok(RollbackRecordOutcome::RolledBack);
             }
             if let Some(parent) = record.source.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
             rename_file_no_replace(&record.target, &record.source)?;
+            Ok(RollbackRecordOutcome::RolledBack)
         }
     }
+}
 
+/// Restore the verified original from its backup under its real old name. The
+/// caller has already checked that the backup still matches the journal.
+fn restore_verified_backup(record: &MoveRecord, replaced: &ReplacedFile) -> Result<(), String> {
     let restore_to = old_name_path(record, replaced);
-    match std::fs::symlink_metadata(&replaced.backup) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-        Ok(_) => {
-            if replaced.empty {
-                if !backup_is_old_object(replaced)? {
-                    return Err(format!(
-                        "The backup at {} is no longer the old file and was kept.",
-                        replaced.backup.display()
-                    ));
-                }
-            } else if crash_recovery {
-                ensure_retract_path_matches(&replaced.backup, &replaced.identity)?;
-            } else {
-                ensure_path_entry_identity(&replaced.backup, &replaced.identity)?;
-            }
-            if path_entry_exists(&restore_to)? {
+    if path_entry_exists(&restore_to)? {
+        return Err(format!(
+            "The old file was kept at {} because {} is in use again.",
+            replaced.backup.display(),
+            restore_to.display()
+        ));
+    }
+    rename_file_no_replace(&replaced.backup, &restore_to).map_err(|error| {
+        format!(
+            "Could not restore {} from {}: {error}",
+            restore_to.display(),
+            replaced.backup.display()
+        )
+    })?;
+    if let Some(parent) = restore_to.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+/// Verify a present Replace publish temp before any branch may become
+/// acknowledgeable. A changed object or a present temp without an identity is
+/// blocking; a verified temp is left for the branch that retracts or restores.
+fn verify_replace_publish_temp(record: &MoveRecord) -> Result<(), String> {
+    let Some(publish_temp) = &record.publish_temp else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(publish_temp) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    }
+    let Some(identity) = &record.publish_identity else {
+        return Err(format!(
+            "Refusing to classify extraction publish temp without a recorded publish identity: {}",
+            publish_temp.display()
+        ));
+    };
+    match recovery_object_state(publish_temp, identity)? {
+        RecoveryObjectState::Missing | RecoveryObjectState::Matches => Ok(()),
+        RecoveryObjectState::Changed => Err(format!(
+            "Refusing to remove unverified extraction publish path: {}",
+            publish_temp.display()
+        )),
+    }
+}
+
+/// Rolls back one replaced record in two steps: take the new object back, then
+/// restore the old one from its backup. The backup is checked before any target
+/// action: a missing backup with a new object present must never cause that
+/// object to be retracted, and an altered backup is never restored over.
+fn rollback_replaced_record(
+    record: &MoveRecord,
+    crash_recovery: bool,
+    mode: RollbackMode,
+) -> Result<RollbackRecordOutcome, String> {
+    let replaced = record
+        .replaced
+        .as_ref()
+        .ok_or_else(|| "Replaced extraction record has no backup.".to_string())?;
+    let backup_state = replaced_old_object_state_at(&replaced.backup, replaced)?;
+    if backup_state == RecoveryObjectState::Changed {
+        return Err(format!(
+            "The backup at {} is no longer the old file and was kept.",
+            replaced.backup.display()
+        ));
+    }
+    verify_replace_publish_temp(record)?;
+
+    if backup_state == RecoveryObjectState::Matches {
+        if !path_entry_exists(&record.target)? {
+            // The target name is empty. Only a verified publish copy may be
+            // removed; then the original goes back.
+            remove_verified_publish_temp(record, crash_recovery)?;
+            let source_exists = path_entry_exists(&record.source)?;
+            if !source_exists && record.publish_identity.is_none() {
                 return Err(format!(
-                    "The old file was kept at {} because {} is in use again.",
-                    replaced.backup.display(),
-                    restore_to.display()
+                    "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+                    record.target.display()
                 ));
             }
-            rename_file_no_replace(&replaced.backup, &restore_to).map_err(|error| {
-                format!(
-                    "Could not restore {} from {}: {error}",
-                    restore_to.display(),
-                    replaced.backup.display()
-                )
-            })?;
-            if let Some(parent) = restore_to.parent() {
-                sync_directory(parent)?;
+            restore_verified_backup(record, replaced)?;
+            if !source_exists && mode == RollbackMode::Recovery {
+                return Ok(RollbackRecordOutcome::Conflict(
+                    RecoveryConflict::missing_published(&record.source, &record.target),
+                ));
             }
-            Ok(())
+            return Ok(RollbackRecordOutcome::RolledBack);
         }
+        // A backup and a target both exist. The target is not proof of an
+        // untouched original (a new empty file can look like an empty old one),
+        // so classify it only by the recorded publish identity.
+        let Some(identity) = &record.publish_identity else {
+            return Err(format!(
+                "Refusing to classify replaced extraction target without a recorded publish identity: {}",
+                record.target.display()
+            ));
+        };
+        return match recovery_object_state(&record.target, identity)? {
+            RecoveryObjectState::Matches => {
+                if let RollbackRecordOutcome::Conflict(_) =
+                    retract_published_object(record, crash_recovery)?
+                {
+                    return Ok(RollbackRecordOutcome::Conflict(
+                        RecoveryConflict::changed_target(&record.target, Some(&replaced.backup)),
+                    ));
+                }
+                restore_verified_backup(record, replaced)?;
+                Ok(RollbackRecordOutcome::RolledBack)
+            }
+            RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
+                RecoveryConflict::changed_target(&record.target, Some(&replaced.backup)),
+            )),
+            RecoveryObjectState::Missing => Err(format!(
+                "Extraction target disappeared while recovery was classifying it: {}",
+                record.target.display()
+            )),
+        };
+    }
+
+    // The backup is missing.
+    if !path_entry_exists(&record.target)? {
+        let source_exists = path_entry_exists(&record.source)?;
+        if source_exists {
+            remove_verified_publish_temp(record, crash_recovery)?;
+            return Ok(RollbackRecordOutcome::RolledBack);
+        }
+        if record.publish_identity.is_none() {
+            return Err(format!(
+                "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+                record.target.display()
+            ));
+        }
+        return if mode == RollbackMode::Recovery {
+            Ok(RollbackRecordOutcome::Conflict(
+                RecoveryConflict::missing_published(&record.source, &record.target),
+            ))
+        } else {
+            Ok(RollbackRecordOutcome::RolledBack)
+        };
+    }
+    let target_old_state = replaced_old_object_state_at(&record.target, replaced)?;
+    if target_old_state == RecoveryObjectState::Matches {
+        // An untouched original before the backup rename, or an original
+        // already restored by an earlier pass. With no backup this is not a
+        // missing original.
+        remove_verified_publish_temp(record, crash_recovery)?;
+        return Ok(RollbackRecordOutcome::RolledBack);
+    }
+    // A new or edited object is visible and its original is gone. Require the
+    // publish identity before deciding that this is really a new object.
+    let Some(identity) = &record.publish_identity else {
+        return Err(format!(
+            "Refusing to classify replaced extraction target without a recorded publish identity: {}",
+            record.target.display()
+        ));
+    };
+    match recovery_object_state(&record.target, identity)? {
+        RecoveryObjectState::Matches | RecoveryObjectState::Changed => {
+            Ok(RollbackRecordOutcome::Conflict(
+                RecoveryConflict::missing_backup(&record.target, &replaced.backup),
+            ))
+        }
+        RecoveryObjectState::Missing => Err(format!(
+            "Extraction target disappeared while recovery was classifying it: {}",
+            record.target.display()
+        )),
     }
 }
 
@@ -1323,122 +1648,398 @@ pub(crate) fn rollback_move_records(
     rollback_move_records_impl(staged, destination, plan, false)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RollbackMode {
+    /// In-process rollback and the existing strict recovery callers.
+    Strict,
+    /// Startup crash recovery, which may finish around proven user conflicts.
+    Recovery,
+}
+
+#[derive(Default)]
+struct RollbackReport {
+    hard_errors: Vec<String>,
+    conflicts: Vec<RecoveryConflict>,
+}
+
+impl RollbackReport {
+    fn text(&self) -> String {
+        let mut parts = self.hard_errors.clone();
+        parts.extend(
+            self.conflicts
+                .iter()
+                .map(|conflict| conflict.detail.clone()),
+        );
+        parts.join("; ")
+    }
+
+    fn conflict_details(&self) -> Vec<String> {
+        self.conflicts
+            .iter()
+            .map(|conflict| conflict.status_detail())
+            .collect()
+    }
+
+    fn into_string_result(self) -> Result<(), String> {
+        if self.hard_errors.is_empty() && self.conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(self.text())
+        }
+    }
+
+    fn into_recovery_result(self) -> Result<(), RecoveryFailure> {
+        let details = self.conflict_details();
+        if !self.hard_errors.is_empty() {
+            // Keep conflict paths out of this message: classify_recovery_failure
+            // tests it for an errno suffix, and a user path must not grant the
+            // acknowledgment escape. The details field carries the full list.
+            return Err(RecoveryFailure::error(self.hard_errors.join("; ")).with_details(details));
+        }
+        if self.conflicts.is_empty() {
+            return Ok(());
+        }
+        Err(
+            RecoveryFailure::acknowledgeable(recovery_conflict_message(&self.conflicts))
+                .with_details(details),
+        )
+    }
+}
+
+/// Counts and at most five example paths for the Ambiguous banner. Per-conflict
+/// details, including paired paths, go through the startup status log.
+fn recovery_conflict_message(conflicts: &[RecoveryConflict]) -> String {
+    let missing = conflicts
+        .iter()
+        .filter(|conflict| conflict.kind == RecoveryConflictKind::MissingPublishedObject)
+        .count();
+    let changed = conflicts
+        .iter()
+        .filter(|conflict| conflict.kind == RecoveryConflictKind::ChangedPublishedTarget)
+        .count();
+    let backup = conflicts
+        .iter()
+        .filter(|conflict| conflict.kind == RecoveryConflictKind::MissingReplacedBackup)
+        .count();
+    let mut counts = Vec::new();
+    if missing > 0 {
+        counts.push(format!(
+            "{missing} where the published file and staged copy were both missing"
+        ));
+    }
+    if changed > 0 {
+        counts.push(format!("{changed} changed published file kept"));
+    }
+    if backup > 0 {
+        counts.push(format!(
+            "{backup} kept because the replaced original is missing"
+        ));
+    }
+    let mut examples = Vec::new();
+    for conflict in conflicts {
+        for path in &conflict.paths {
+            if examples.len() == 5 {
+                break;
+            }
+            examples.push(path.display().to_string());
+        }
+        if examples.len() == 5 {
+            break;
+        }
+    }
+    format!(
+        "Recovery could not fully roll back the interrupted extraction: {}. Other interrupted items were rolled back where safe. Examples: {}. Accept to clear the recovery marker without changing the files named above and continue.",
+        counts.join("; "),
+        examples.join(", ")
+    )
+}
+
+/// Strict live rollback of a plain (not replaced) record.
+fn rollback_direct_record(record: &MoveRecord, crash_recovery: bool) -> Result<(), String> {
+    let source_exists = path_entry_exists(&record.source)?;
+    let target_metadata = match std::fs::symlink_metadata(&record.target) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(_target_metadata) = target_metadata else {
+        if !source_exists {
+            return Err(format!(
+                "Both extraction source and promoted target are missing: {}",
+                record.target.display()
+            ));
+        }
+        return Ok(());
+    };
+    if source_exists {
+        // Hard-link / exclusive-copy publish can leave the stage source while
+        // the target is already visible. Retract the published target so a
+        // failed commit does not leave partial extract output behind.
+        // (Rename-only publishes remove the source, so both existing means
+        // a non-move publish path ran.)
+        let Some(identity) = &record.publish_identity else {
+            return Err(format!(
+                "Refusing to retract published extraction target without a recorded identity: {}",
+                record.target.display()
+            ));
+        };
+        if crash_recovery {
+            ensure_retract_path_matches(&record.target, identity)?;
+        }
+        return remove_path_if_matches(&record.target, identity).map_err(|error| {
+            format!(
+                "Could not retract published extraction target {}: {error}",
+                record.target.display()
+            )
+        });
+    }
+    // Rename operates on the link/reparse entry itself and does not follow it.
+    // Ancestors were verified above, so links are safe to roll back.
+    let Some(identity) = &record.publish_identity else {
+        return Err(format!(
+            "Refusing to roll back an extraction target without a recorded identity: {}",
+            record.target.display()
+        ));
+    };
+    let unchanged = if crash_recovery {
+        ensure_retract_path_matches(&record.target, identity)
+    } else {
+        ensure_path_entry_identity(&record.target, identity)
+    };
+    if let Err(error) = unchanged {
+        return Err(format!(
+            "Extraction target changed after publication and was preserved: {} ({error})",
+            record.target.display()
+        ));
+    }
+    if let Some(parent) = record.source.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    rename_file_no_replace(&record.target, &record.source)
+        .map_err(|error| format!("Could not roll back {}: {error}", record.target.display()))
+}
+
+/// Startup recovery classification for a plain rename record.
+fn rollback_direct_record_recovery(
+    record: &MoveRecord,
+    crash_recovery: bool,
+) -> Result<RollbackRecordOutcome, String> {
+    let source_exists = path_entry_exists(&record.source)?;
+    let Some(identity) = &record.publish_identity else {
+        if path_entry_exists(&record.target)? {
+            return Err(format!(
+                "Refusing to roll back an extraction target without a recorded identity: {}",
+                record.target.display()
+            ));
+        }
+        return if source_exists {
+            Ok(RollbackRecordOutcome::RolledBack)
+        } else {
+            Err(format!(
+                "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+                record.target.display()
+            ))
+        };
+    };
+    match recovery_object_state(&record.target, identity)? {
+        RecoveryObjectState::Missing => {
+            if source_exists {
+                Ok(RollbackRecordOutcome::RolledBack)
+            } else {
+                Ok(RollbackRecordOutcome::Conflict(
+                    RecoveryConflict::missing_published(&record.source, &record.target),
+                ))
+            }
+        }
+        RecoveryObjectState::Matches => {
+            if source_exists {
+                if crash_recovery {
+                    ensure_retract_path_matches(&record.target, identity)?;
+                }
+                remove_path_if_matches(&record.target, identity)?;
+            } else {
+                if let Some(parent) = record.source.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                rename_file_no_replace(&record.target, &record.source)?;
+            }
+            Ok(RollbackRecordOutcome::RolledBack)
+        }
+        RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
+            RecoveryConflict::changed_target(&record.target, None),
+        )),
+    }
+}
+
+/// Startup recovery classification for a target-local copy record.
+fn rollback_target_local_record_recovery(
+    record: &MoveRecord,
+    crash_recovery: bool,
+) -> Result<RollbackRecordOutcome, String> {
+    let publish_temp = record
+        .publish_temp
+        .as_ref()
+        .ok_or_else(|| "Extraction publish path is missing.".to_string())?;
+    let source_exists = path_entry_exists(&record.source)?;
+    let target_exists = path_entry_exists(&record.target)?;
+    let temp_exists = path_entry_exists(publish_temp)?;
+    let Some(identity) = &record.publish_identity else {
+        if target_exists || temp_exists {
+            return Err(format!(
+                "Refusing to classify extraction publish path without a recorded publish identity: {}",
+                record.target.display()
+            ));
+        }
+        return if source_exists {
+            Ok(RollbackRecordOutcome::RolledBack)
+        } else {
+            Err(format!(
+                "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+                record.target.display()
+            ))
+        };
+    };
+    let temp_state = recovery_object_state(publish_temp, identity)?;
+    if temp_state == RecoveryObjectState::Changed {
+        // A changed publish copy is not ours and must stop recovery even when
+        // the source or target could otherwise be rolled back.
+        return Err(format!(
+            "Refusing to remove unverified extraction publish path: {}",
+            publish_temp.display()
+        ));
+    }
+    let target_state = recovery_object_state(&record.target, identity)?;
+
+    if source_exists {
+        // A target-local publish is a copy, so the source remains until the
+        // whole stage is committed. Remove only the recorded objects, but keep
+        // and report a target the user changed.
+        match target_state {
+            RecoveryObjectState::Missing => {}
+            RecoveryObjectState::Matches => {
+                if crash_recovery {
+                    ensure_retract_path_matches(&record.target, identity)?;
+                }
+                remove_path_if_matches(&record.target, identity)?;
+            }
+            RecoveryObjectState::Changed => {
+                return Ok(RollbackRecordOutcome::Conflict(
+                    RecoveryConflict::changed_target(&record.target, None),
+                ));
+            }
+        }
+        if temp_state == RecoveryObjectState::Matches {
+            if crash_recovery {
+                ensure_retract_path_matches(publish_temp, identity)?;
+            }
+            remove_path_if_matches(publish_temp, identity)?;
+        }
+        return Ok(RollbackRecordOutcome::RolledBack);
+    }
+
+    match target_state {
+        RecoveryObjectState::Matches => {
+            if let Some(parent) = record.source.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            rename_file_no_replace(&record.target, &record.source)?;
+            if temp_state == RecoveryObjectState::Matches {
+                if crash_recovery {
+                    ensure_retract_path_matches(publish_temp, identity)?;
+                }
+                remove_path_if_matches(publish_temp, identity)?;
+            }
+            Ok(RollbackRecordOutcome::RolledBack)
+        }
+        RecoveryObjectState::Changed => {
+            // Restore the staged copy from a verified temp when one exists, then
+            // report the changed target that remains at the destination.
+            if temp_state == RecoveryObjectState::Matches {
+                if let Some(parent) = record.source.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                rename_file_no_replace(publish_temp, &record.source)?;
+            }
+            Ok(RollbackRecordOutcome::Conflict(
+                RecoveryConflict::changed_target(&record.target, None),
+            ))
+        }
+        RecoveryObjectState::Missing => {
+            if temp_state == RecoveryObjectState::Matches {
+                if let Some(parent) = record.source.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                rename_file_no_replace(publish_temp, &record.source)?;
+                Ok(RollbackRecordOutcome::RolledBack)
+            } else {
+                Ok(RollbackRecordOutcome::Conflict(
+                    RecoveryConflict::missing_published(&record.source, &record.target),
+                ))
+            }
+        }
+    }
+}
+
+fn rollback_move_records_report(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    plan: &[MoveRecord],
+    crash_recovery: bool,
+    mode: RollbackMode,
+) -> RollbackReport {
+    let mut report = RollbackReport::default();
+    for record in plan.iter().rev() {
+        if let Err(error) = validate_move_record(staged, destination, record) {
+            report.hard_errors.push(error);
+            continue;
+        }
+        if let Err(error) = assert_safe_extract_target_ancestors(destination, &record.target) {
+            report.hard_errors.push(error);
+            continue;
+        }
+        let outcome = if record.replaced.is_some() {
+            rollback_replaced_record(record, crash_recovery, mode)
+        } else if record.publish_temp.is_some() {
+            match mode {
+                RollbackMode::Strict => rollback_target_local_record(record, crash_recovery)
+                    .map(|()| RollbackRecordOutcome::RolledBack),
+                RollbackMode::Recovery => {
+                    rollback_target_local_record_recovery(record, crash_recovery)
+                }
+            }
+        } else {
+            match mode {
+                RollbackMode::Strict => rollback_direct_record(record, crash_recovery)
+                    .map(|()| RollbackRecordOutcome::RolledBack),
+                RollbackMode::Recovery => rollback_direct_record_recovery(record, crash_recovery),
+            }
+        };
+        match outcome {
+            Ok(RollbackRecordOutcome::RolledBack) => {}
+            Ok(RollbackRecordOutcome::Conflict(conflict)) => report.conflicts.push(conflict),
+            Err(error) => report.hard_errors.push(error),
+        }
+    }
+    report
+}
+
 fn rollback_move_records_impl(
     staged: &std::path::Path,
     destination: &std::path::Path,
     plan: &[MoveRecord],
     crash_recovery: bool,
 ) -> Result<(), String> {
-    let mut failures = Vec::new();
-    for record in plan.iter().rev() {
-        if let Err(error) = validate_move_record(staged, destination, record) {
-            failures.push(error);
-            continue;
-        }
-        if let Err(error) = assert_safe_extract_target_ancestors(destination, &record.target) {
-            failures.push(error);
-            continue;
-        }
-        if record.replaced.is_some() {
-            if let Err(error) = rollback_replaced_record(record, crash_recovery) {
-                failures.push(error);
-            }
-            continue;
-        }
-        if record.publish_temp.is_some() {
-            if let Err(error) = rollback_target_local_record(record, crash_recovery) {
-                failures.push(error);
-            }
-            continue;
-        }
-        let source_exists = path_entry_exists(&record.source)?;
-        let target_metadata = match std::fs::symlink_metadata(&record.target) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                failures.push(error.to_string());
-                continue;
-            }
-        };
-        let Some(_target_metadata) = target_metadata else {
-            if !source_exists {
-                failures.push(format!(
-                    "Both extraction source and promoted target are missing: {}",
-                    record.target.display()
-                ));
-            }
-            continue;
-        };
-        if source_exists {
-            // Hard-link / exclusive-copy publish can leave the stage source while
-            // the target is already visible. Retract the published target so a
-            // failed commit does not leave partial extract output behind.
-            // (Rename-only publishes remove the source, so both existing means
-            // a non-move publish path ran.)
-            if path_entry_exists(&record.target).unwrap_or(false) {
-                let Some(identity) = &record.publish_identity else {
-                    failures.push(format!(
-                        "Refusing to retract published extraction target without a recorded identity: {}",
-                        record.target.display()
-                    ));
-                    continue;
-                };
-                if crash_recovery {
-                    if let Err(error) = ensure_retract_path_matches(&record.target, identity) {
-                        failures.push(error);
-                        continue;
-                    }
-                }
-                if let Err(error) = remove_path_if_matches(&record.target, identity) {
-                    failures.push(format!(
-                        "Could not retract published extraction target {}: {error}",
-                        record.target.display()
-                    ));
-                }
-            }
-            continue;
-        }
-        // Rename operates on the link/reparse entry itself and does not follow
-        // it. Ancestors were verified above, so links are safe to roll back.
-        let Some(identity) = &record.publish_identity else {
-            failures.push(format!(
-                "Refusing to roll back an extraction target without a recorded identity: {}",
-                record.target.display()
-            ));
-            continue;
-        };
-        let unchanged = if crash_recovery {
-            ensure_retract_path_matches(&record.target, identity)
-        } else {
-            ensure_path_entry_identity(&record.target, identity)
-        };
-        if let Err(error) = unchanged {
-            failures.push(format!(
-                "Extraction target changed after publication and was preserved: {} ({error})",
-                record.target.display()
-            ));
-            continue;
-        }
-        if let Some(parent) = record.source.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                failures.push(error.to_string());
-                continue;
-            }
-        }
-        if let Err(error) = rename_file_no_replace(&record.target, &record.source) {
-            failures.push(format!(
-                "Could not roll back {}: {error}",
-                record.target.display()
-            ));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    rollback_move_records_report(
+        staged,
+        destination,
+        plan,
+        crash_recovery,
+        RollbackMode::Strict,
+    )
+    .into_string_result()
 }
 
+#[cfg(test)]
 pub(crate) fn rollback_persisted_move_plan(
     staged: &std::path::Path,
     destination: &std::path::Path,
@@ -1447,6 +2048,25 @@ pub(crate) fn rollback_persisted_move_plan(
 ) -> Result<(), String> {
     match load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)? {
         Some(plan) => rollback_move_records_impl(staged, destination, &plan, true),
+        None => Ok(()),
+    }
+}
+
+/// Startup-recovery entry point. Records that only hold a proven user change
+/// return an acknowledgeable failure; every other failure stays hard.
+pub(crate) fn rollback_persisted_move_plan_recovery(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    move_plan_identity: Option<&FileIdentity>,
+    move_identity_log_identity: Option<&FileIdentity>,
+) -> Result<(), RecoveryFailure> {
+    match load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)
+        .map_err(RecoveryFailure::from)?
+    {
+        Some(plan) => {
+            rollback_move_records_report(staged, destination, &plan, true, RollbackMode::Recovery)
+                .into_recovery_result()
+        }
         None => Ok(()),
     }
 }
@@ -3308,6 +3928,921 @@ mod batch_merge_tests {
         );
         assert!(std::fs::symlink_metadata(fixture.destination.join("a.txt")).is_err());
         fixture.remove();
+    }
+
+    fn recovery_rollback_plan(
+        staged: &std::path::Path,
+        destination: &std::path::Path,
+        plan: &[MoveRecord],
+    ) -> Result<(), crate::process::journal::RecoveryFailure> {
+        let plan_identity = write_move_plan(staged, plan).expect("move plan");
+        rollback_persisted_move_plan_recovery(staged, destination, Some(&plan_identity), None)
+    }
+
+    fn missing_published_identity(destination: &std::path::Path) -> FileIdentity {
+        let probe = destination.join("probe.txt");
+        std::fs::write(&probe, "probe\n").expect("probe");
+        let identity = path_identity_with_fingerprint(&probe).expect("probe identity");
+        std::fs::remove_file(&probe).expect("remove probe");
+        identity
+    }
+
+    #[test]
+    fn recovery_rolls_back_other_records_after_a_conflict() {
+        let root = temp_root("zinnia-recovery-other-records");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "9".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let rolled_back_target = destination.join("rolled-back.txt");
+        std::fs::write(&rolled_back_target, "staged bytes\n").expect("published file");
+        let published =
+            path_identity_with_fingerprint(&rolled_back_target).expect("published identity");
+        let plan = vec![
+            MoveRecord {
+                source: staged.join("rolled-back.txt"),
+                target: rolled_back_target.clone(),
+                publish_temp: None,
+                publish_identity: Some(published),
+                replaced: None,
+            },
+            MoveRecord {
+                source: staged.join("gone.txt"),
+                target: destination.join("gone.txt"),
+                publish_temp: None,
+                publish_identity: Some(missing_published_identity(&destination)),
+                replaced: None,
+            },
+        ];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("one deleted published file is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            !rolled_back_target.exists(),
+            "a record after the conflict must still roll back"
+        );
+        assert_eq!(
+            std::fs::read(staged.join("rolled-back.txt")).expect("rolled-back source"),
+            b"staged bytes\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_conflict_message_counts_and_caps_examples() {
+        let root = temp_root("zinnia-recovery-example-cap");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "8".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let plan: Vec<MoveRecord> = (1..=60)
+            .map(|index| MoveRecord {
+                source: staged.join(format!("gone-{index}.txt")),
+                target: destination.join(format!("gone-{index}.txt")),
+                publish_temp: None,
+                publish_identity: Some(missing_published_identity(&destination)),
+                replaced: None,
+            })
+            .collect();
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("deleted published files are typed conflicts");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains("60 where the published file and staged copy were both missing"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            failure.message.matches(&root.display().to_string()).count(),
+            5,
+            "the banner shows at most five example paths: {}",
+            failure.message
+        );
+        assert_eq!(
+            failure.details.len(),
+            60,
+            "the status details carry every conflict, not a capped list"
+        );
+        for detail in &failure.details {
+            assert!(detail.contains("Recovery conflict:"), "{detail}");
+            assert_eq!(
+                detail.matches(&destination.display().to_string()).count(),
+                2,
+                "a concise detail names the staged copy and target once each: {detail}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_missing_source_and_target_is_acknowledgeable() {
+        let root = temp_root("zinnia-recovery-missing-published");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "a".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let absent = destination.join("gone.txt");
+        let plan = vec![MoveRecord {
+            source: staged.join("gone.txt"),
+            target: absent.clone(),
+            publish_temp: None,
+            publish_identity: Some(missing_published_identity(&destination)),
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a deleted published file is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.message.contains("gone.txt"), "{}", failure.message);
+        assert!(!absent.exists());
+        assert!(
+            move_plan_path(&staged).exists(),
+            "the plan stays for acknowledgment"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_changed_target_is_acknowledgeable_and_keeps_file() {
+        let root = temp_root("zinnia-recovery-changed-published");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("edited.txt");
+        std::fs::write(&target, "published\n").expect("published target");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let plan = vec![MoveRecord {
+            source: staged.join("edited.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("an edited published file is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("changed published file kept"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(std::fs::read(&target).expect("kept edit"), b"user edit\n");
+        assert!(move_plan_path(&staged).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_target_local_changed_target_with_source_is_a_conflict() {
+        let root = temp_root("zinnia-recovery-copy-changed-target");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "2".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let source = staged.join("copy.txt");
+        std::fs::write(&source, "staged new\n").expect("staged copy");
+        let target = destination.join("copy.txt");
+        std::fs::write(&target, "published\n").expect("published copy");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "3".repeat(32)));
+        let plan = vec![MoveRecord {
+            source: source.clone(),
+            target: target.clone(),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: Some(published),
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a changed copy target is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("changed published file kept"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("changed target kept"),
+            b"user edit\n"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("staged source kept"),
+            b"staged new\n"
+        );
+        assert!(!publish_temp.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_target_local_changed_temp_without_source_is_hard() {
+        let root = temp_root("zinnia-recovery-copy-changed-temp");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "4".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "5".repeat(32)));
+        std::fs::write(&publish_temp, "owned copy\n").expect("publish copy");
+        let published = path_identity_with_fingerprint(&publish_temp).expect("publish identity");
+        let target = destination.join("moved.txt");
+        std::fs::rename(&publish_temp, &target).expect("publish rename");
+        std::fs::write(&publish_temp, "changed copy\n").expect("changed publish copy");
+        let plan = vec![MoveRecord {
+            source: staged.join("moved.txt"),
+            target: target.clone(),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: Some(published),
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a changed publish temp must stay a hard error");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert_eq!(
+            std::fs::read(&target).expect("published target kept"),
+            b"owned copy\n"
+        );
+        assert_eq!(
+            std::fs::read(&publish_temp).expect("changed temp kept"),
+            b"changed copy\n"
+        );
+        assert!(!staged.join("moved.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_missing_replaced_backup_keeps_new_file() {
+        let root = temp_root("zinnia-recovery-missing-backup");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "e".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("kept.txt");
+        std::fs::write(&target, "new bytes\n").expect("published new file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let old = root.join("old.txt");
+        std::fs::write(&old, OLD_TEXT).expect("old file");
+        let old_identity = path_entry_identity(&old).expect("old identity");
+        std::fs::remove_file(&old).expect("old file left");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "c".repeat(32)));
+        let plan = vec![MoveRecord {
+            source: staged.join("kept.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing replaced original is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.message.contains("kept.txt"), "{}", failure.message);
+        assert!(
+            failure.message.contains(&backup.display().to_string()),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("new file kept"),
+            b"new bytes\n",
+            "a missing backup must never cause the new file to be retracted"
+        );
+        assert!(!backup.exists());
+        assert!(!staged.join("kept.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_missing_replaced_backup_keeps_target_local_copy() {
+        let root = temp_root("zinnia-recovery-missing-backup-copy");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "d".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let source = staged.join("copy.txt");
+        std::fs::write(&source, "staged new\n").expect("staged copy");
+        let target = destination.join("copy.txt");
+        std::fs::write(&target, "published new\n").expect("published copy");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "e".repeat(32)));
+        let old = root.join("old.txt");
+        std::fs::write(&old, OLD_TEXT).expect("old file");
+        let old_identity = path_entry_identity(&old).expect("old identity");
+        std::fs::remove_file(&old).expect("old file left");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "f".repeat(32)));
+        let plan = vec![MoveRecord {
+            source: source.clone(),
+            target: target.clone(),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing replaced original is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert_eq!(
+            std::fs::read(&target).expect("target-local copy kept"),
+            b"published new\n",
+            "a target-local new object must survive a missing backup"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("staged source kept"),
+            b"staged new\n"
+        );
+        assert!(!publish_temp.exists());
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_conflict_details_name_both_paths() {
+        let root = temp_root("zinnia-recovery-conflict-details");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "6".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("kept.txt");
+        std::fs::write(&target, "new bytes\n").expect("published new file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let old = root.join("old.txt");
+        std::fs::write(&old, OLD_TEXT).expect("old file");
+        let old_identity = path_entry_identity(&old).expect("old identity");
+        std::fs::remove_file(&old).expect("old file left");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "7".repeat(32)));
+        let plan = vec![MoveRecord {
+            source: staged.join("kept.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing replaced original is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert_eq!(failure.details.len(), 1, "{:?}", failure.details);
+        assert!(
+            failure.details[0].contains(&target.display().to_string()),
+            "{:?}",
+            failure.details
+        );
+        assert!(
+            failure.details[0].contains(&backup.display().to_string()),
+            "{:?}",
+            failure.details
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_restores_backup_and_reports_missing_record() {
+        let root = temp_root("zinnia-recovery-restore-and-report");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "a".repeat(31) + "0"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("restored.txt");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("restored.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(missing_published_identity(&destination)),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing published record is still reported after restore");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains("published file and staged copy were both missing"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("original restored"),
+            OLD_TEXT.as_bytes()
+        );
+        assert!(!backup.exists(), "the verified backup was restored");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_empty_replace_restores_backup_when_target_is_new_empty() {
+        let root = temp_root("zinnia-recovery-empty-replace");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "c".repeat(31) + "2"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("empty.txt");
+        std::fs::write(&target, "").expect("new empty file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "d".repeat(32)));
+        std::fs::write(&backup, "").expect("old empty backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("empty.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: true,
+                old_name: None,
+            }),
+        }];
+
+        recovery_rollback_plan(&staged, &destination, &plan)
+            .expect("the published empty file is not the old backup");
+        assert_eq!(
+            std::fs::read(&target).expect("backup restored over the new empty file"),
+            b""
+        );
+        assert!(!backup.exists(), "the verified backup was consumed");
+        assert_eq!(
+            std::fs::read(staged.join("empty.txt")).expect("new file back in the stage"),
+            b""
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_replace_missing_identity_with_present_target_is_hard() {
+        let root = temp_root("zinnia-recovery-replace-missing-identity");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "e".repeat(31) + "3"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("present.txt");
+        std::fs::write(&target, "new bytes\n").expect("published new file");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "f".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("present.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a present replaced target needs its publish identity");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(std::fs::read(&target).expect("target kept"), b"new bytes\n");
+        assert_eq!(
+            std::fs::read(&backup).expect("backup kept"),
+            OLD_TEXT.as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_target_local_missing_identity_with_present_target_is_hard() {
+        let root = temp_root("zinnia-recovery-copy-missing-identity");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "0".repeat(31) + "4"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let source = staged.join("copy.txt");
+        std::fs::write(&source, "staged new\n").expect("staged copy");
+        let target = destination.join("copy.txt");
+        std::fs::write(&target, "foreign\n").expect("present target");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "1".repeat(32)));
+        let plan = vec![MoveRecord {
+            source,
+            target: target.clone(),
+            publish_temp: Some(publish_temp),
+            publish_identity: None,
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a present copy target needs its publish identity");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(std::fs::read(&target).expect("target kept"), b"foreign\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_direct_missing_pair_without_identity_is_hard() {
+        let root = temp_root("zinnia-recovery-direct-missing-identity");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "2".repeat(31) + "5"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let plan = vec![MoveRecord {
+            source: staged.join("gone.txt"),
+            target: destination.join("gone.txt"),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing pair without an identity is not proven");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        assert!(!destination.join("gone.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_target_local_missing_pair_without_identity_is_hard() {
+        let root = temp_root("zinnia-recovery-copy-missing-identity-pair");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "3".repeat(31) + "6"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let plan = vec![MoveRecord {
+            source: staged.join("gone.txt"),
+            target: destination.join("gone.txt"),
+            publish_temp: Some(destination.join(format!(".zinnia-publish-{}", "4".repeat(32)))),
+            publish_identity: None,
+            replaced: None,
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing pair without an identity is not proven");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_replace_missing_pair_without_identity_is_hard() {
+        let root = temp_root("zinnia-recovery-replace-missing-identity-pair");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "5".repeat(31) + "7"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "6".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("gone.txt"),
+            target: destination.join("gone.txt"),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a missing pair without an identity is not proven");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("verified backup kept"),
+            OLD_TEXT.as_bytes()
+        );
+        assert!(!destination.join("gone.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_replace_conflict_with_foreign_temp_is_hard() {
+        let root = temp_root("zinnia-recovery-replace-foreign-temp");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "7".repeat(31) + "8"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("edited.txt");
+        std::fs::write(&target, "published\n").expect("published target");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "8".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "9".repeat(32)));
+        std::fs::write(&publish_temp, "foreign temp\n").expect("foreign temp");
+        let plan = vec![MoveRecord {
+            source: staged.join("edited.txt"),
+            target: target.clone(),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("a foreign publish temp blocks the acknowledgeable branch");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert_eq!(
+            std::fs::read(&target).expect("edited target kept"),
+            b"user edit\n"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("backup kept"),
+            OLD_TEXT.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(&publish_temp).expect("foreign temp kept"),
+            b"foreign temp\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_replace_missing_pair_with_foreign_temp_is_hard() {
+        let root = temp_root("zinnia-recovery-replace-missing-foreign-temp");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "a".repeat(31) + "9"));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "c".repeat(32)));
+        std::fs::write(&publish_temp, "foreign temp\n").expect("foreign temp");
+        let plan = vec![MoveRecord {
+            source: staged.join("gone.txt"),
+            target: destination.join("gone.txt"),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("an unverified publish temp blocks acknowledgment");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("publish identity"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("backup kept"),
+            OLD_TEXT.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(&publish_temp).expect("foreign temp kept"),
+            b"foreign temp\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_untouched_original_without_backup_is_not_a_conflict() {
+        let root = temp_root("zinnia-recovery-untouched-original");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "f".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("original.txt");
+        std::fs::write(&target, OLD_TEXT).expect("untouched original");
+        let old_identity = path_entry_identity(&target).expect("old identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "a".repeat(32)));
+        let plan = vec![MoveRecord {
+            source: staged.join("original.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(missing_published_identity(&destination)),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        recovery_rollback_plan(&staged, &destination, &plan)
+            .expect("the untouched original is already in place");
+        assert_eq!(
+            std::fs::read(&target).expect("original kept"),
+            OLD_TEXT.as_bytes()
+        );
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_changed_replaced_target_keeps_backup_and_names_both() {
+        let root = temp_root("zinnia-recovery-changed-replaced");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "0".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("replaced.txt");
+        std::fs::write(&target, "published new\n").expect("published new file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old backup");
+        let old_identity = path_entry_identity(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("replaced.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("an edited published file with a backup is a typed conflict");
+        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains(&target.display().to_string()),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains(&backup.display().to_string()),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("edited target kept"),
+            b"user edit\n"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("original kept at backup"),
+            OLD_TEXT.as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_hard_error_wins_over_a_conflict() {
+        let root = temp_root("zinnia-recovery-hard-precedence");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "c".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("edited (os error 45).txt");
+        std::fs::write(&target, "published\n").expect("published target");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let plan = vec![
+            MoveRecord {
+                source: staged.join("edited (os error 45).txt"),
+                target: target.clone(),
+                publish_temp: None,
+                publish_identity: Some(published.clone()),
+                replaced: None,
+            },
+            MoveRecord {
+                source: staged.join("escape.txt"),
+                target: root.join("outside.txt"),
+                publish_temp: None,
+                publish_identity: Some(published),
+                replaced: None,
+            },
+        ];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("an unsafe record keeps the failure hard");
+        assert!(
+            !failure.acknowledgeable,
+            "a mix with a hard error must not be acceptable: {}",
+            failure.message
+        );
+        assert!(
+            failure
+                .message
+                .contains("unsafe extraction recovery move plan"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("(os error 45)"),
+            "conflict paths must stay out of the hard message: {}",
+            failure.message
+        );
+        assert!(
+            failure
+                .details
+                .iter()
+                .any(|detail| detail.contains("(os error 45)")),
+            "the mixed conflict is still logged through status details: {:?}",
+            failure.details
+        );
+        assert_eq!(std::fs::read(&target).expect("kept edit"), b"user edit\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_altered_backup_stays_a_hard_error() {
+        let root = temp_root("zinnia-recovery-altered-backup");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "1".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let target = destination.join("altered.txt");
+        std::fs::write(&target, "published new\n").expect("published new file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "d".repeat(32)));
+        std::fs::write(&backup, "not the old file\n").expect("foreign backup");
+        let other = root.join("other.txt");
+        std::fs::write(&other, OLD_TEXT).expect("other");
+        let old_identity = path_entry_identity(&other).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: staged.join("altered.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+
+        let failure = recovery_rollback_plan(&staged, &destination, &plan)
+            .expect_err("an altered backup must stay a hard error");
+        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(
+            failure.message.contains("no longer the old file"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("altered backup kept"),
+            b"not the old file\n"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("target untouched"),
+            b"published new\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

@@ -684,9 +684,12 @@ fn cli_argv_lossy() -> Vec<String> {
     // `std::env::args()` panics on non-UTF-8 argv. Unix filenames may contain
     // arbitrary bytes; lossy conversion keeps startup alive and still opens
     // the vast majority of real paths.
-    std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
+    // A restarted process replays the old arguments; those are not a request.
+    crate::platform::launch_args_for_this_process(
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    )
 }
 
 fn resolve_cli_argv_against_current_dir(argv: Vec<String>) -> Vec<String> {

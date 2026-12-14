@@ -471,6 +471,107 @@ describeUnlessWindows("stable lenient links", () => {
     });
   });
 
+  // 7-Zip prints each member as `- NAME` behind percent progress. A name that
+  // reads like a message must not turn the skipped-link acceptance into a
+  // refusal (failure inventory F2).
+  for (const format of [
+    {
+      id: "tar",
+      file: "names.tar",
+      bytes: (entries) => buildUstarTar(tarEntries(entries)),
+    },
+    {
+      id: "zip",
+      file: "names.zip",
+      bytes: (entries) => buildStoredZip(zipEntries(entries)),
+    },
+  ]) {
+    it(`skips a link and extracts members named like messages from a ${format.id}`, async () => {
+      const tag = `names-${format.id}`;
+      const entries = [
+        { name: "d/ok.txt", data: "ok\n" },
+        { name: "d/warnings.py", data: "print(1)\n" },
+        { name: "d/Errors: x", data: "e\n" },
+        { name: `d/esc-${tag}`, link: "../../../../etc/passwd" },
+      ];
+      const archive = writeBytes(
+        path.join(ROOT, tag, format.file),
+        format.bytes(entries),
+      );
+      const dest = path.join(ROOT, tag, "out");
+      const notice = `Skipped 1 link that points outside the archive: esc-${tag}.`;
+      const before = new Set(await uiLines());
+
+      const ui = await runPowerAndSettle(archive, dest, { before });
+      const lines = await waitForNoticeLine(before, notice);
+
+      assert.ok(
+        fs.existsSync(dest),
+        `${tag} did not publish a destination: ${JSON.stringify(ui.slice(-8))}`,
+      );
+      assert.deepEqual(linkState(path.join(dest, "d/ok.txt")), {
+        kind: "file",
+        size: 3,
+      });
+      assert.deepEqual(linkState(path.join(dest, "d/warnings.py")), {
+        kind: "file",
+        size: 9,
+      });
+      assert.deepEqual(linkState(path.join(dest, "d/Errors: x")), {
+        kind: "file",
+        size: 2,
+      });
+      assert.deepEqual(linkState(path.join(dest, `d/esc-${tag}`)), {
+        kind: "absent",
+      });
+      assert.ok(
+        lines.some((line) => line.includes(notice)),
+        `${tag}: notice missing: ${JSON.stringify(lines.slice(-6))}`,
+      );
+      assert.deepEqual(findLeftovers(path.join(ROOT, tag)), []);
+      writeEvidence(EVIDENCE_DIR, `lenient-links-${tag}`, {
+        scenario: `lenient-links-${tag}`,
+        noticeLine: notice,
+        destinationTree: treeManifest(dest),
+      });
+    });
+  }
+
+  it("publishes no AppleDouble member from a ZIP", async () => {
+    const archive = writeBytes(
+      path.join(ROOT, "appledouble", "finder.zip"),
+      buildStoredZip([
+        { name: "a.txt", data: "a" },
+        { name: "._a.txt", data: "meta-a" },
+        { name: "sub/._b", data: "meta-b" },
+      ]),
+    );
+    const dest = path.join(ROOT, "appledouble", "out");
+    const before = new Set(await uiLines());
+
+    const ui = await runPowerAndSettle(archive, dest, { before });
+
+    assert.ok(
+      fs.existsSync(dest),
+      `no destination was published: ${JSON.stringify(ui.slice(-8))}`,
+    );
+    const tree = treeManifest(dest);
+    const appleDouble = tree.filter((entry) =>
+      entry.path.split("/").some((part) => part.startsWith("._")),
+    );
+    assert.deepEqual(
+      appleDouble,
+      [],
+      `AppleDouble published: ${JSON.stringify(tree)}`,
+    );
+    assert.equal(fs.readFileSync(path.join(dest, "a.txt"), "utf8"), "a");
+    assert.deepEqual(findLeftovers(path.join(ROOT, "appledouble")), []);
+    writeEvidence(EVIDENCE_DIR, "lenient-links-appledouble", {
+      scenario: "lenient-links-appledouble",
+      destinationTree: tree,
+    });
+  });
+
   it("does not write through an absolute link into the outside folder", async () => {
     const archive = writeBytes(
       path.join(ROOT, "write-through", "write-through.tar"),

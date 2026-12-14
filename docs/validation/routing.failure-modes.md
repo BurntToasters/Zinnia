@@ -3,13 +3,17 @@
 This inventory was written before changing production code. It covers how a
 path is classified as an archive (R1), how an OS handoff in extract mode starts
 work (R2), the Basic mixed-drop dialogs (R3), and the copy that users read when
-a Basic action fails (R4). Files: `src/utils.ts`, `src/extract-path.ts`,
+a Basic action fails (R4), an auto-start hand-off that arrives while another
+window is extracting (R5), and a manual Basic extraction that stops auto-start
+(R6). Files: `src/utils.ts`, `src/extract-path.ts`,
 `src/incoming-paths.ts`, `src/app-init.ts`, `src/basic/actions.ts`,
-`src/archive/args.ts`, `src/e2e-hook.ts`.
+`src/archive/args.ts`, `src/e2e-hook.ts`, `src/archive/runtime.ts`,
+`src/basic/sync.ts`.
 
 E-numbers refer to the `it` blocks in `e2e/specs/stable-routing.spec.js`.
 V-items refer to Vitest cases in `src/tests/utils.test.ts`,
-`src/tests/basic-ui.test.ts`, `src/tests/main-bootstrap.test.ts` and
+`src/tests/basic-ui.test.ts`, `src/tests/main-bootstrap.test.ts`,
+`src/tests/incoming-autostart.test.ts` and
 `src/tests/archive-build-args.test.ts`. "Existing" means a test already in the
 repository that this change must keep passing.
 
@@ -137,14 +141,88 @@ try again", but Basic has no visible log.
    not part of this change (the file is limited to the "Add at least one"
    text) and is still "accepts exactly one input".
 
+## R5: an auto-start hand-off while another window is extracting
+
+Context: a second archive opened while a quick-extract window is still
+extracting is queued to the main window as an "extract" batch. The main window
+only waited for its own state, so the run started at once, `probe_7z` was
+refused with "Another archive operation is already running.", and the user saw
+"Bundled 7-Zip runtime check failed." The archive was never extracted. Tests are
+in `src/tests/incoming-autostart.test.ts` (T-items) and E9.
+
+1. The backend is busy, then an auto-start batch arrives: the batch is listed,
+   the status reads `Waiting for the current extraction to finish…`, and the run
+   starts only after `is_7z_running` (no mode) reports idle. Covered by T1 "waits
+   for the backend to be idle before it starts" and E9.
+2. The backend is idle at the first poll: no waiting status is shown and the
+   run starts as before. Covered by T2 "starts at once when the backend is idle".
+3. While waiting, `applyIncomingPaths` stays pending, so the OS queue handles
+   the next batch only after this one has started or was abandoned. Covered by
+   T3 "keeps the OS queue waiting until the run started".
+4. Each archive opened during a long quick extraction is extracted in turn.
+   Covered by T4 "starts each queued batch in turn" and E9.
+5. The inputs changed during the wait: no start, no stale status. Covered by
+   T5 "does not start when the inputs changed while waiting".
+6. The mode is no longer extract, or a run or Basic preparation began in this
+   window: no start. Covered by T6 "does not start when the mode left extract"
+   and T7 "does not start when a run began in this window".
+7. A blocking modal is open when the wait ends: no start, the archives stay
+   listed. Covered by T8 "does not start when a modal opened while waiting".
+8. A rejected `is_7z_running` poll counts as idle, so the wait cannot block
+   forever; the run reports the real problem. Covered by T9 "treats a rejected
+   poll as idle".
+9. `lastAutoStart` is recorded when the run starts, not when it is planned. An
+   abandoned batch is not treated as extracted: the next batch with the same
+   inputs still starts. Covered by T10 "does not mark an abandoned batch as
+   started".
+10. The destination logic that reads `lastAutoStart?.destination` still accepts
+    the derived destination after a started batch. Covered by E6 and T4.
+11. A busy backend is never reported as a broken runtime: when `probe_7z` is
+    refused with "Another archive operation is already running.", the toast says
+    `Another archive operation is already running. Try again when it finishes.`,
+    the status is not "Missing runtime dependency", and the text "Bundled 7-Zip
+    runtime check failed" is absent. Covered by T11 "reports a busy backend
+    as busy".
+12. Any other probe failure keeps the existing message and status. Covered by
+    T12 "keeps the runtime failure message for other probe errors".
+
+## R6: a manual Basic extraction stops auto-start for the session
+
+Context: `handleBasicExtractActionOnce` always called
+`chooseBasicExtractDestination(output)`, which clears
+`state.lastAutoExtractDestination`, although a derived destination in
+`#basic-extract-path` was not chosen by the user. `extractDestinationIsAutomatic`
+then saw a non-empty field that matched nothing, and archives opened from the OS
+stopped starting by themselves.
+
+1. A derived destination left in `#basic-extract-path` or `#extract-path` after
+   a run does not block the next auto-start. Covered by F5-1 "keeps a derived
+   destination automatic after a Basic extraction" (basic-ui), F5-2 "starts the
+   next hand-off when the derived destination is still recorded"
+   (incoming-autostart) and E10.
+2. A destination the user typed in `#basic-extract-path` is never overwritten
+   and still blocks the automatic replacement. Covered by F5-3 "treats a typed
+   destination as chosen by the user" (basic-ui) and "does not overwrite a
+   destination the user typed" (main-bootstrap).
+3. After "Extract another" the Basic destination is derived again (empty). The
+   derived value that the run copied into `#extract-path` goes with it, so it
+   does not read as a typed destination. Covered by F5-5 "leaves no derived
+   destination in Power after Extract another" (basic-ui) and E10.
+4. A destination from the folder picker still counts as chosen. Covered by
+   existing "uses the picker result" cases in basic-ui and F5-4 "marks a picked
+   destination as chosen" (basic-ui).
+
 ## Not covered by a new test
 
 - Native Finder and Explorer hand-off: the E2E hook stands in for the OS
   queue. The drain path itself is covered by `main-bootstrap` tests.
 - Basic auto-start through a real run: the Basic extract action is covered by
-  Vitest with mocks. No E2E drives a Basic auto-start.
+  Vitest with mocks. Only E10 drives a Basic auto-start in the app, after one
+  manual extraction.
 - Windows path separators for same-parent checks: covered by review only.
 - Split volume through a real run: the name rule is covered by "accepts split volume names the backend accepts" (utils) and "keeps split volumes as archives in Basic" (basic-ui);
   no E2E archive uses a split volume name.
 - A typed destination followed by an OS handoff in the running app: covered by
   "does not overwrite a destination the user typed" (main-bootstrap) only.
+- A real second window: E9 keeps the backend busy with a `run_7z` call from the
+  main page, which is the same backend slot the quick-extract window uses.

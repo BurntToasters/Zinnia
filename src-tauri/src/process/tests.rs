@@ -445,6 +445,85 @@ fn existing_destination_extract_stage_relocation_rolls_back_on_journal_failure()
     let _ = std::fs::remove_dir_all(root);
 }
 
+// The destination root has no usable sibling parent, as with a Windows drive
+// root or a mount point under a root-owned /Volumes. Sibling creation is
+// refused here, so preparation must reuse the already validated destination
+// and place the empty stage inside it. The link-free manifest gate runs in
+// `run_7z_inner`; this test covers placement, ownership, and journal shape.
+#[cfg(unix)]
+#[test]
+fn volume_root_extract_staging_falls_back_inside_when_sibling_parent_denies() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Root can create a child of mode 0500, so this case cannot be forced.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let root = temp_root("zinnia-volume-root-staging");
+    let volume = root.join("volume");
+    std::fs::create_dir_all(&volume).expect("volume root");
+    let archive_root = temp_root("zinnia-volume-root-archive");
+    std::fs::create_dir_all(&archive_root).expect("archive root");
+    let archive = archive_root.join("payload.7z");
+    std::fs::write(&archive, b"archive").expect("archive file");
+    let identity = extract_identity(&archive);
+    let args = vec![
+        "x".to_string(),
+        format!("-o{}", volume.display()),
+        "-aou".to_string(),
+        "--".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+
+    let parent_permissions = std::fs::metadata(&root)
+        .expect("root metadata")
+        .permissions();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))
+        .expect("deny a sibling stage");
+    let prepared = prepare_cleanup_plan(&args, None, Some(&identity));
+    std::fs::set_permissions(&root, parent_permissions).expect("restore parent mode");
+
+    let plan = prepared.expect("a refused sibling parent must fall back inside");
+    let (stage, destination) = plan.staged_extract.clone().expect("extraction stage");
+    assert_eq!(
+        stage.parent(),
+        Some(destination.as_path()),
+        "the stage must live inside the volume root"
+    );
+    assert_eq!(
+        ExtractStagePlacement::from_paths(&stage, &destination).expect("supported placement"),
+        ExtractStagePlacement::InsideDestination,
+        "the journal must record inside placement"
+    );
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("volume parent entries")
+            .all(|entry| !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-")),
+        "no sibling stage may remain beside the volume root"
+    );
+
+    if let Some(input_stage) = plan
+        .staged_input_archive
+        .as_ref()
+        .and_then(|path| path.parent())
+    {
+        crate::process::release_snapshot_handles(input_stage);
+    }
+    rollback_cleanup(&plan).expect("rollback the inside stage");
+    assert!(
+        !stage.exists(),
+        "rollback must remove the inside stage without residue"
+    );
+    let _ = std::fs::remove_dir_all(&archive_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn finalization_releases_only_after_cleanup_completes() {
     fn finalizing_state() -> RunningProcess {
@@ -5068,7 +5147,7 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
         archive_phase: None,
     };
 
-    let error = recover_missing_extract_stage(&journal)
+    let error = recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
         .expect_err("an in-progress missing sibling stage must remain ambiguous");
     assert!(error.contains("preserved"), "unexpected error: {error}");
     assert!(!stage.exists());
@@ -5076,6 +5155,64 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
         std::fs::read(destination.join("new.txt")).expect("preserved destination"),
         b"new"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
+    let root = temp_root("zinnia-recovery-deleted-published");
+    let destination = root.join("destination");
+    let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let gone = destination.join("gone.txt");
+    let probe = destination.join("probe.txt");
+    std::fs::write(&probe, b"published").expect("published probe");
+    let published =
+        super::journal::path_identity_with_fingerprint(&probe).expect("publish identity");
+    std::fs::remove_file(&probe).expect("simulate the published file");
+    let plan = vec![MoveRecord {
+        source: stage.join("gone.txt"),
+        target: gone.clone(),
+        publish_temp: None,
+        publish_identity: Some(published),
+        replaced: None,
+    }];
+    let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    std::fs::remove_dir(&stage).expect("the user removed the stage");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(plan_identity),
+        move_identity_log_identity: None,
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::InProgress),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("write the real journal");
+
+    let failure = super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
+        .expect_err("a deleted published file is a typed conflict");
+    assert!(failure.acknowledgeable, "{}", failure.message);
+    assert!(failure.message.contains("gone.txt"), "{}", failure.message);
+    assert!(!gone.exists(), "the deleted user file must not reappear");
+    assert!(move_plan_path(&stage).exists(), "the plan stays for Accept");
+    assert!(journal_path.exists(), "the marker must stay until Accept");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5190,7 +5327,7 @@ fn missing_new_destination_stage_preserves_an_identity_mismatch() {
     };
 
     assert!(
-        recover_missing_extract_stage(&journal).is_err(),
+        recover_missing_extract_stage(&journal, &root.join("active-transaction.json")).is_err(),
         "replacement destination must not be recognized as the published stage"
     );
     assert_eq!(
@@ -5230,11 +5367,196 @@ fn missing_committed_extract_stage_preserves_the_destination() {
         archive_phase: None,
     };
 
-    recover_missing_extract_stage(&journal).expect("committed cleanup-only recovery");
+    recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
+        .expect("committed cleanup-only recovery");
     assert_eq!(
         std::fs::read(destination.join("published.txt")).expect("preserved output"),
         b"published"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn committed_missing_stage_move_plan_recovery_keeps_published_bytes() {
+    let root = temp_root("zinnia-committed-missing-stage-plan");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).expect("destination");
+    let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&stage).expect("stage");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let target = destination.join("hello.txt");
+    let backup = destination.join(format!(".zinnia-replaced-{}", "a".repeat(32)));
+    std::fs::write(&target, b"new bytes").expect("published file");
+    std::fs::write(&backup, b"old bytes").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let plan = vec![MoveRecord {
+        source: stage.join("hello.txt"),
+        target: target.clone(),
+        publish_temp: None,
+        publish_identity: Some(
+            super::journal::path_identity_with_fingerprint(&target).expect("target identity"),
+        ),
+        replaced: Some(super::journal::ReplacedFile {
+            backup: backup.clone(),
+            identity: backup_identity,
+            empty: false,
+            old_name: None,
+        }),
+    }];
+    let move_plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let move_identity_log_identity = create_test_identity_log(&stage, b"");
+    std::fs::remove_dir(&stage).expect("the committed stage is empty");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(move_plan_identity),
+        move_identity_log_identity: Some(move_identity_log_identity),
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::Committed),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("journal");
+
+    recover_missing_extract_stage(&journal, &journal_path)
+        .expect("committed recovery keeps the published bytes");
+
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "a committed publish must not be rolled back by a surviving plan"
+    );
+    assert!(
+        !backup.exists(),
+        "the old backup is removed after the commit"
+    );
+    assert!(!move_plan_path(&stage).exists(), "the move plan is removed");
+    assert!(
+        !move_identity_log_path(&stage).exists(),
+        "the identity log is removed"
+    );
+    assert!(!journal_path.exists(), "the recovery journal is cleared");
+    assert!(!stage.exists(), "the missing stage stays absent");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Root ignores directory permissions, so this case needs a normal user.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let root = temp_root("zinnia-committed-missing-stage-plan-retry");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).expect("destination");
+    let stage = destination.join(".zinnia-extract-fedcba9876543210fedcba9876543210");
+    std::fs::create_dir(&stage).expect("stage");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let target = destination.join("hello.txt");
+    let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+    std::fs::write(&target, b"new bytes").expect("published file");
+    std::fs::write(&backup, b"old bytes").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let plan = vec![MoveRecord {
+        source: stage.join("hello.txt"),
+        target: target.clone(),
+        publish_temp: None,
+        publish_identity: Some(
+            super::journal::path_identity_with_fingerprint(&target).expect("target identity"),
+        ),
+        replaced: Some(super::journal::ReplacedFile {
+            backup: backup.clone(),
+            identity: backup_identity,
+            empty: false,
+            old_name: None,
+        }),
+    }];
+    let move_plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let move_identity_log_identity = create_test_identity_log(&stage, b"");
+    std::fs::remove_dir(&stage).expect("the committed stage is empty");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(move_plan_identity),
+        move_identity_log_identity: Some(move_identity_log_identity),
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::Committed),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("journal");
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+        .expect("lock the destination");
+    recover_missing_extract_stage(&journal, &journal_path)
+        .expect("the first backup deletion failure is kept for the next attempt");
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "the first failed cleanup must not roll back committed bytes"
+    );
+    assert!(backup.exists(), "the backup is kept for the next attempt");
+    assert!(
+        move_plan_path(&stage).exists(),
+        "the plan is kept for the next attempt"
+    );
+    let kept = super::journal::read_cleanup_journal_at(&journal_path)
+        .expect("retained journal reads")
+        .expect("the journal is retained once");
+    assert!(
+        kept.backups_kept_once,
+        "the first backup deletion failure is recorded"
+    );
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
+        .expect("unlock the destination");
+    recover_missing_extract_stage(&kept, &journal_path).expect("the second attempt finishes");
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "the retry must keep the committed bytes"
+    );
+    assert!(!backup.exists(), "the retry removes the old backup");
+    assert!(
+        !move_plan_path(&stage).exists(),
+        "the retry removes the plan"
+    );
+    assert!(!journal_path.exists(), "the retry clears the journal");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -7773,6 +8095,497 @@ fn dangerous_link_skip_ignores_member_listing_lines() {
     let stderr = dangerous_stderr(&["d/esc : ../../../../etc/passwd"]);
     let stdout = format!("- d/warning-notes.txt\n- d/cannot open me.txt\n{LINK_SUMMARY_STDOUT}");
     assert!(crate::output::dangerous_link_skip_candidates(2, true, &stdout, &stderr).is_some());
+}
+
+// Finder metadata (F1) and member names that look like messages (F2). Failure
+// inventory: docs/validation/lenient-links.failure-modes.md (F1, F2).
+
+/// Minimal ustar writer: `(name, link target, data)`. A link target makes the
+/// entry a symbolic link.
+fn ustar_with_symlinks(entries: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+    fn octal(field: &mut [u8], value: u64) {
+        let text = format!("{:0width$o}", value, width = field.len() - 1);
+        field[..text.len()].copy_from_slice(text.as_bytes());
+        field[field.len() - 1] = 0;
+    }
+    let mut out = Vec::new();
+    for (name, link, data) in entries {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        octal(&mut header[100..108], 0o644);
+        octal(&mut header[108..116], 0);
+        octal(&mut header[116..124], 0);
+        octal(
+            &mut header[124..136],
+            if link.is_some() { 0 } else { data.len() as u64 },
+        );
+        octal(&mut header[136..148], 0);
+        header[148..156].fill(b' ');
+        header[156] = if link.is_some() { b'2' } else { b'0' };
+        if let Some(target) = link {
+            header[157..157 + target.len()].copy_from_slice(target.as_bytes());
+        }
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        if link.is_none() {
+            out.extend_from_slice(data);
+            out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+/// The argument list production gives 7-Zip for an extract: validated, hardened,
+/// link switches applied, and the stage and exclusions rewritten in.
+fn production_extract_args(
+    archive: &std::path::Path,
+    destination: &std::path::Path,
+    stage: &std::path::Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "x".to_string(),
+        "-aou".to_string(),
+        "-bb1".to_string(),
+        "-bsp1".to_string(),
+        format!("-o{}", destination.display()),
+        "--".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+    crate::validation::validate_run_7z_args(&args).expect("valid extract arguments");
+    super::commands::harden_7z_args(&mut args);
+    super::commands::apply_backend_link_switches(&mut args);
+    super::staging::rewrite_extract_output(&mut args, stage).expect("rewrite output");
+    args
+}
+
+/// Every entry under `root` (files and folders) as `/`-joined relative paths.
+fn entries_below(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("below root")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(relative);
+            if std::fs::symlink_metadata(&path).expect("metadata").is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn run_bundled_7z(binary: &std::path::Path, args: &[String]) -> std::process::Output {
+    std::process::Command::new(binary)
+        .args(args)
+        .output()
+        .expect("run 7z")
+}
+
+fn zip_of(
+    binary: &std::path::Path,
+    source: &std::path::Path,
+    archive: &std::path::Path,
+    inputs: &[&str],
+) {
+    let mut args = vec!["a".to_string(), "-tzip".to_string()];
+    args.push(archive.to_string_lossy().into_owned());
+    args.extend(inputs.iter().map(|input| (*input).to_string()));
+    let created = std::process::Command::new(binary)
+        .current_dir(source)
+        .args(&args)
+        .output()
+        .expect("create zip");
+    assert!(
+        created.status.success(),
+        "7z create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+}
+
+fn put_file(root: &std::path::Path, relative: &str, data: &[u8]) {
+    let path = root.join(relative);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dirs");
+    std::fs::write(path, data).expect("write member");
+}
+
+/// A ZIP with Finder metadata in every shape the exclusions must handle.
+fn finder_metadata_zip(binary: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
+    let source = root.join("source");
+    for (name, data) in [
+        ("a.txt", "a"),
+        ("._a.txt", "meta-a"),
+        ("sub/c.txt", "c"),
+        ("sub/._b", "meta-b"),
+        ("sub/k._z", "not a sidecar"),
+        ("._dir/x.txt", "below an AppleDouble folder"),
+        ("sub/._dir/y.txt", "below an AppleDouble folder"),
+        ("__MACOSX/d/x", "macosx"),
+        (".DS_Store", "store"),
+        ("sub/.DS_Store/y", "below a store folder"),
+    ] {
+        put_file(&source, name, data.as_bytes());
+    }
+    let archive = root.join("finder.zip");
+    zip_of(
+        binary,
+        &source,
+        &archive,
+        &["a.txt", "._a.txt", "sub", "._dir", "__MACOSX", ".DS_Store"],
+    );
+    archive
+}
+
+#[test]
+fn finder_metadata_exclusions_force_wildcards_for_appledouble_only() {
+    // `-spd` is always on, so the `._*` pattern needs `w`; the two literal names
+    // must stay literal.
+    assert_eq!(
+        super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS,
+        ["-xr!__MACOSX", "-xrw!._*", "-xr!.DS_Store"]
+    );
+}
+
+#[test]
+fn finder_metadata_rewrite_inserts_each_exclusion_once_before_separator() {
+    let mut args = ["x", "-o/tmp/out", "-aou", "--", "archive.7z"]
+        .map(str::to_string)
+        .to_vec();
+    super::staging::rewrite_extract_output(
+        &mut args,
+        std::path::Path::new("/tmp/ancestor/.zinnia-extract-abc"),
+    )
+    .expect("rewrite");
+    let separator = args.iter().position(|arg| arg == "--").expect("separator");
+    for switch in super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS {
+        assert_eq!(
+            args.iter().filter(|arg| *arg == switch).count(),
+            1,
+            "{switch}"
+        );
+        assert!(args.iter().position(|arg| arg == switch).unwrap() < separator);
+    }
+    assert_eq!(args[1], "-o/tmp/ancestor/.zinnia-extract-abc");
+    assert_eq!(args.len(), 5 + 3);
+    assert_eq!(args[separator + 1], "archive.7z");
+}
+
+#[test]
+fn finder_metadata_switches_pass_argument_validation() {
+    let mut args = vec![
+        "x".to_string(),
+        "-aou".to_string(),
+        "-o/tmp/out".to_string(),
+    ];
+    args.extend(super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS.map(str::to_string));
+    args.extend(["--".to_string(), "archive.zip".to_string()]);
+    crate::validation::validate_run_7z_args(&args).expect("exclusions pass validation");
+}
+
+#[test]
+fn finder_metadata_member_rules_agree_with_extraction() {
+    use super::staging::extract_member_is_finder_metadata as skipped;
+    for excluded in [
+        "._a.txt",
+        "sub/._b",
+        "p/q/._",
+        "__MACOSX/d/x",
+        "a/__MACOSX",
+        ".DS_Store",
+        "e/.DS_Store",
+        // 7-Zip drops everything below a folder that matches.
+        "._dir/x.txt",
+        "p/._dir/y.txt",
+        ".DS_Store/y",
+    ] {
+        assert!(skipped(excluded), "{excluded} is skipped by extract");
+    }
+    for kept in [
+        "a.txt",
+        "sub/k._z",
+        "a._b/x",
+        "_./x",
+        "dir/.DS_Store.txt",
+        "__MACOSX2/x",
+        // 7-Zip matches these two names case-sensitively off Windows, so a
+        // different case is extracted there and has to be counted. On Windows
+        // counting it is an over-count, the safe direction.
+        "__macosx/x",
+        "e/.ds_store",
+    ] {
+        assert!(!skipped(kept), "{kept} is extracted");
+    }
+    // A backslash is a separator only on Windows; elsewhere it is one name.
+    assert_eq!(skipped(r"x\._y"), cfg!(windows));
+    assert_eq!(skipped(r"p\__MACOSX"), cfg!(windows));
+}
+
+#[test]
+fn finder_metadata_excluded_members_use_no_budget() {
+    let listing = "Path = a.txt\nSize = 3\n\n\
+        Path = ._a.txt\nSize = 4000\n\n\
+        Path = sub/._b\nSize = 5000\n\n\
+        Path = ._dir/x.txt\nSize = 7000\n\n\
+        Path = __MACOSX/d/x\nSize = 9000\n\n";
+    let mut parser = super::staging::SltManifestParser::new("finder.zip", None);
+    parser.push(listing.as_bytes());
+    let summary = parser.finish().expect("listing is accepted");
+    assert_eq!(summary.entry_count, 1);
+    assert_eq!(summary.declared_bytes, 3);
+    assert_eq!(summary.path_bytes, "a.txt".len() as u64);
+}
+
+#[test]
+fn finder_metadata_real_7z_skips_appledouble_with_spd() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-metadata");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = finder_metadata_zip(&binary, &root);
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    assert!(
+        args.iter().any(|arg| arg == "-spd"),
+        "production forces -spd: {args:?}"
+    );
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(
+        extract.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    let expected: std::collections::BTreeSet<String> = ["a.txt", "sub", "sub/c.txt", "sub/k._z"]
+        .map(str::to_string)
+        .into();
+    assert_eq!(entries_below(&stage), expected);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finder_metadata_real_7z_listing_matches_extracted_entries() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-accounting");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = finder_metadata_zip(&binary, &root);
+    let list_args: Vec<String> = ["l", "-slt", "-ba", "-spd", "--"]
+        .map(str::to_string)
+        .into_iter()
+        .chain([archive.to_string_lossy().into_owned()])
+        .collect();
+    let listing = run_bundled_7z(&binary, &list_args);
+    assert!(listing.status.success(), "listing failed");
+    let mut parser = super::staging::SltManifestParser::new(&archive.to_string_lossy(), None);
+    parser.push(&listing.stdout);
+    let counted = parser.finish().expect("listing parses");
+
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(extract.status.success(), "extract failed");
+    let extracted = entries_below(&stage);
+    let extracted_bytes: u64 = extracted
+        .iter()
+        .filter_map(|relative| std::fs::metadata(stage.join(relative)).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum();
+    // Neither counter may be below what was written.
+    assert_eq!(counted.entry_count, extracted.len() as u64, "{extracted:?}");
+    assert_eq!(counted.declared_bytes, extracted_bytes);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn finder_metadata_real_7z_matches_names_case_sensitively() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-case");
+    let source = root.join("source");
+    put_file(&source, "__macosx/x", b"lower");
+    put_file(&source, "e/.ds_store", b"lower");
+    put_file(&source, "ok", b"ok");
+    let archive = root.join("case.zip");
+    zip_of(&binary, &source, &archive, &["__macosx", "e", "ok"]);
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(extract.status.success(), "extract failed");
+    let extracted = entries_below(&stage);
+    for name in ["__macosx/x", "e/.ds_store", "ok"] {
+        assert!(extracted.contains(name), "{name} extracted: {extracted:?}");
+    }
+    let mut parser = super::staging::SltManifestParser::new("case.zip", None);
+    let listing = run_bundled_7z(
+        &binary,
+        &["l", "-slt", "-ba", "-spd", "--"]
+            .map(str::to_string)
+            .into_iter()
+            .chain([archive.to_string_lossy().into_owned()])
+            .collect::<Vec<_>>(),
+    );
+    parser.push(&listing.stdout);
+    assert_eq!(
+        parser.finish().expect("listing").entry_count,
+        extracted.len() as u64
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finder_metadata_compound_tar_inner_extract_skips_appledouble() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-tgz");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).expect("source");
+    let tar = ustar_archive(&[
+        ("a.txt", b"a"),
+        ("._a.txt", b"meta"),
+        ("sub/c.txt", b"c"),
+        ("sub/._b", b"meta"),
+        ("__MACOSX/._a.txt", b"meta"),
+        (".DS_Store", b"store"),
+    ]);
+    std::fs::write(source.join("bundle.tar"), tar).expect("write inner tar");
+    let bundle = root.join("bundle.tgz");
+    let gzip = std::process::Command::new(&binary)
+        .current_dir(&source)
+        .args(["a", "-tgzip"])
+        .arg(&bundle)
+        .arg("bundle.tar")
+        .output()
+        .expect("gzip the tar");
+    assert!(gzip.status.success(), "gzip failed");
+
+    // Outer step: unpack the single TAR. It takes no exclusions.
+    let outer_stage = root.join("outer");
+    std::fs::create_dir_all(&outer_stage).expect("outer stage");
+    let outer_args = compound_tar_outer_extract_args(&bundle, &outer_stage, &[]);
+    assert!(
+        !outer_args.iter().any(|arg| arg.starts_with("-xr")),
+        "the outer step must not exclude: {outer_args:?}"
+    );
+    let outer = run_bundled_7z(&binary, &outer_args);
+    assert!(outer.status.success(), "outer step failed");
+    let inner_tar = find_named_file(&outer_stage, "bundle.tar").expect("inner tar");
+
+    // Inner step: the run that writes the files uses the production arguments.
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&inner_tar, &root.join("out"), &stage);
+    let inner = run_bundled_7z(&binary, &args);
+    assert!(
+        inner.status.success(),
+        "inner step failed: {}",
+        String::from_utf8_lossy(&inner.stderr)
+    );
+    let expected: std::collections::BTreeSet<String> =
+        ["a.txt", "sub", "sub/c.txt"].map(str::to_string).into();
+    assert_eq!(entries_below(&stage), expected);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_7z_skipped_link_accepts_member_names_that_look_like_messages() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-skip-message-names");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = root.join("names.tar");
+    std::fs::write(
+        &archive,
+        ustar_with_symlinks(&[
+            ("d/ok.txt", None, b"ok\n"),
+            ("d/warnings.py", None, b"print(1)\n"),
+            ("d/Errors: x", None, b"e\n"),
+            ("d/esc", Some("../../../../etc/passwd"), b""),
+        ]),
+    )
+    .expect("write tar");
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    let stdout = String::from_utf8_lossy(&extract.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&extract.stderr).into_owned();
+    assert_eq!(extract.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("\u{8}- d/warnings.py"),
+        "the member line is glued behind progress: {stdout:?}"
+    );
+    assert!(stage.join("d/warnings.py").is_file());
+    assert!(stage.join("d/Errors: x").is_file());
+    let refusals = crate::output::dangerous_link_skip_candidates(2, true, &stdout, &stderr)
+        .expect("a member name is not a message");
+    assert_eq!(refusals, vec!["d/esc : ../../../../etc/passwd".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_7z_metadata_warning_accepts_member_names_that_look_like_messages() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-tail-member-names");
+    let source = root.join("source");
+    put_file(&source, "d/warnings.py", b"print(1)\n");
+    put_file(&source, "d/Errors: x", b"e\n");
+    let archive = root.join("tail.zip");
+    zip_of(&binary, &source, &archive, &["d"]);
+    // Bytes after the end record are a known metadata-only warning.
+    let mut bytes = std::fs::read(&archive).expect("read zip");
+    bytes.extend_from_slice(b"TRAILING-BYTES");
+    std::fs::write(&archive, bytes).expect("append tail");
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    let stdout = String::from_utf8_lossy(&extract.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&extract.stderr).into_owned();
+    assert!(
+        stdout.contains("There are data after the end of archive"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("\u{8}- d/warnings.py"),
+        "the member line is glued behind progress: {stdout:?}"
+    );
+    assert!(
+        super::commands::extract_warning_is_metadata_only(&stdout, &stderr),
+        "member names must not make the metadata warning a refusal: {stdout:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { invoke } from "@tauri-apps/api/core";
@@ -32,7 +32,8 @@ import { state } from "../state";
 import type { ArchiveInfo } from "../browse-model";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { MAX_ARCHIVE_TREE_DEPTH } from "../selective-extract";
-import { renderInputs, setMode } from "../ui";
+import { registerBasicHooks, renderInputs, setMode } from "../ui";
+import { updateBasicStatus } from "../basic/progress";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 import { invalidateRuntimeProbe } from "../archive/runtime";
 
@@ -3138,5 +3139,273 @@ describe("P05 batch extract: one destination question and named password prompts
     expect(sticky?.textContent).toBe(
       "Skipped 2 files that already exist. See the log for each archive.",
     );
+  });
+});
+
+describe("F10 Basic batch extract that ends with some archives failed", () => {
+  const NOT_ARCHIVE_STDERR =
+    "ERROR: Cannot open the file as [7z] archive\nIs not archive\n";
+  const NOT_ARCHIVE_HINT =
+    "The file is not a supported archive or is corrupted. Try testing the archive first.";
+  const NO_REASON_HINT =
+    "Something went wrong. The archive tool did not give a clear reason. Try again.";
+  const OK_RESULT = { stdout: "", stderr: "", code: 0 };
+
+  function buildCompletionDom(): void {
+    const old = document.getElementById("f10-basic-dom");
+    old?.remove();
+    const holder = document.createElement("div");
+    holder.id = "f10-basic-dom";
+    for (const id of [
+      "basic-extract-completion",
+      "basic-extract-completion-icon",
+      "basic-extract-completion-title",
+      "basic-extract-completion-msg",
+      "basic-extract-completion-path",
+    ]) {
+      const el = document.createElement("div");
+      el.id = id;
+      holder.appendChild(el);
+    }
+    for (const id of [
+      "basic-extract-open-dest",
+      "basic-extract-another",
+      "basic-run-extract",
+    ]) {
+      const el = document.createElement("button");
+      el.id = id;
+      holder.appendChild(el);
+    }
+    document.body.appendChild(holder);
+  }
+
+  function primeBasic(archives: string[]): void {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    app.dataset.workspaceMode = "basic";
+    state.inputs = archives;
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/out";
+  }
+
+  function routeByArchive(
+    handler: (archive: string) => unknown,
+    onCommand?: (command: string) => void,
+  ): void {
+    setInvokeRouter((command, payload) => {
+      onCommand?.(command);
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command !== "run_7z") return undefined;
+      const args = decodeRun7zInvokePayload(payload).args;
+      return handler(args[args.length - 1]);
+    });
+  }
+
+  function title(): string {
+    return (
+      document.getElementById("basic-extract-completion-title")?.textContent ??
+      ""
+    );
+  }
+
+  function detail(): string {
+    return (
+      document.getElementById("basic-extract-completion-msg")?.textContent ?? ""
+    );
+  }
+
+  beforeEach(() => {
+    buildCompletionDom();
+    registerBasicHooks({
+      onRenderInputs: () => {},
+      onSetRunning: () => {},
+      onSetStatus: (text, errorDetail) => updateBasicStatus(text, errorDetail),
+    });
+  });
+
+  afterAll(() => {
+    document.getElementById("f10-basic-dom")?.remove();
+    registerBasicHooks({
+      onRenderInputs: () => {},
+      onSetRunning: () => {},
+      onSetStatus: () => {},
+    });
+  });
+
+  it("titles a batch with one extracted and one damaged archive Finished with errors", async () => {
+    const good = "/tmp/f10-good.7z";
+    const bad = "/tmp/f10-damaged.7z";
+    primeBasic([good, bad]);
+    routeByArchive((archive) =>
+      archive === good
+        ? OK_RESULT
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain("1 archive extracted, 1 failed.");
+    expect(detail()).toContain(
+      `f10-damaged.7z (${NOT_ARCHIVE_HINT.slice(0, -1)})`,
+    );
+    expect(detail()).not.toContain("f10-good.7z");
+    expect(detail()).not.toMatch(/warning exit|log/i);
+    expect(detail()).not.toContain("ERROR:");
+    expect(detail()).not.toContain("/tmp/");
+  });
+
+  it("uses the plain fallback for a warning exit with no hint and never shows raw stderr", async () => {
+    const good = "/tmp/f10-good.7z";
+    const bad = "/tmp/f10-warned.7z";
+    primeBasic([good, bad]);
+    routeByArchive((archive) =>
+      archive === good
+        ? OK_RESULT
+        : { stdout: "", stderr: "raw stderr nobody should read", code: 1 },
+    );
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain(
+      `f10-warned.7z (${NO_REASON_HINT.slice(0, -1)})`,
+    );
+    expect(detail()).not.toMatch(/warning exit|log/i);
+    expect(detail()).not.toContain("raw stderr");
+  });
+
+  it("uses the backend error helper for a rejected call and hides raw output", async () => {
+    const good = "/tmp/f10-good.7z";
+    const bad = "/tmp/f10-rejected.7z";
+    primeBasic([good, bad]);
+    routeByArchive((archive) => {
+      if (archive === good) return OK_RESULT;
+      throw new Error("7-Zip (a) 26.00\nERROR: raw backend text");
+    });
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain(
+      `f10-rejected.7z (${NO_REASON_HINT.slice(0, -1)})`,
+    );
+    expect(detail()).not.toContain("raw backend text");
+    expect(detail()).not.toMatch(/log/i);
+  });
+
+  it("keeps Operation failed when every archive failed and still names them", async () => {
+    primeBasic(["/tmp/f10-one.7z", "/tmp/f10-two.7z"]);
+    routeByArchive(() => ({ stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 }));
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Operation failed");
+    expect(detail()).toContain("0 archives extracted, 2 failed.");
+    expect(detail()).toContain("f10-one.7z");
+    expect(detail()).toContain("f10-two.7z");
+    expect(detail()).not.toMatch(/warning exit|log/i);
+  });
+
+  it("lists five failed names and then says and N more", async () => {
+    const bad = Array.from({ length: 7 }, (_, i) => `/tmp/f10-bad-${i}.7z`);
+    primeBasic(["/tmp/f10-good.7z", ...bad]);
+    routeByArchive((archive) =>
+      archive === "/tmp/f10-good.7z"
+        ? OK_RESULT
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain("1 archive extracted, 7 failed.");
+    for (let i = 0; i < 5; i++) expect(detail()).toContain(`f10-bad-${i}.7z`);
+    expect(detail()).not.toContain("f10-bad-5.7z");
+    expect(detail()).not.toContain("f10-bad-6.7z");
+    expect(detail()).toContain("and 2 more");
+  });
+
+  it("renders archive names as text only", async () => {
+    const bad = "/tmp/<img src=x onerror=alert(1)>.7z";
+    primeBasic(["/tmp/f10-good.7z", bad]);
+    routeByArchive((archive) =>
+      archive === bad
+        ? { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 }
+        : OK_RESULT,
+    );
+
+    await runBatchExtract();
+
+    const msg = document.getElementById("basic-extract-completion-msg");
+    expect(msg?.children.length).toBe(0);
+    expect(msg?.textContent).toContain("<img src=x onerror=alert(1)>.7z");
+  });
+
+  it("does not count a skipped archive as failed", async () => {
+    const good = "/tmp/f10-good.7z";
+    const locked = "/tmp/f10-locked.7z";
+    primeBasic([good, locked]);
+    routeByArchive((archive) =>
+      archive === good
+        ? OK_RESULT
+        : {
+            stdout: "",
+            stderr: "Cannot open encrypted archive. Wrong password?",
+            code: 2,
+          },
+    );
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => {
+      expect(document.getElementById("input-modal-skip")).not.toBeNull();
+    });
+    (document.getElementById("input-modal-skip") as HTMLButtonElement).click();
+    await pending;
+
+    expect(title()).toBe("Extraction incomplete");
+    expect(detail()).toContain("f10-locked.7z");
+    expect(detail()).not.toContain("failed");
+  });
+
+  it("keeps the Cancelled completion when the batch is cancelled after a failure", async () => {
+    primeBasic(["/tmp/f10-bad.7z", "/tmp/f10-next.7z"]);
+    let runs = 0;
+    routeByArchive(() => {
+      runs += 1;
+      if (runs === 1)
+        return { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 };
+      state.batchCancelled = true;
+      return OK_RESULT;
+    });
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Cancelled");
+  });
+
+  it("does not leak the title from Power mode into a later Basic failure", async () => {
+    const good = "/tmp/f10-good.7z";
+    primeBasic([good, "/tmp/f10-bad.7z"]);
+    (document.getElementById("app") as HTMLElement).dataset.workspaceMode =
+      "power";
+    routeByArchive((archive) =>
+      archive === good
+        ? OK_RESULT
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+    await runBatchExtract();
+
+    primeBasic(["/tmp/f10-only-a.7z", "/tmp/f10-only-b.7z"]);
+    routeByArchive(() => ({ stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 }));
+    await runBatchExtract();
+
+    expect(title()).toBe("Operation failed");
   });
 });

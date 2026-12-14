@@ -21,6 +21,28 @@
 
 Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 
+## Changes in `v0.7.0-beta.6:`
+
+- **Replace:** In a batch, Replace now asks once about the shared destination even when `.gz`, `.bz2`, `.xz` or `.zst` archives come from other folders.
+- **Basic:** A batch with some failures ends with "Finished with errors" and lists the failed archives with plain reasons.
+- **UI:** Opening another archive during a quick extraction now waits, then extracts, instead of reporting a broken 7-Zip runtime.
+- **UI:** Reset and restart, and the Linux update restart, no longer reopen the archive that started the previous run.
+- **Windows:** Update and uninstall now remove only Zinnia's own association defaults and backups, so a removed Zinnia class is not left as the handler.
+- **Windows:** Uninstall can finish when a script policy blocks the package cleanup and no context-menu package remains. It still stops when one remains or the check fails.
+- **macOS:** Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is now actually left out of extracted output.
+- **macOS:** Archives marked immutable or append-only now extract. Zinnia changes only its private copy, not the archive.
+- **UI:** Link-free archives extract at the top of a drive. An archive with links is refused there and asks for a subfolder.
+- **Codebase:** A completed extraction is not rolled back if its empty staging folder is gone. An interrupted extraction keeps files you changed and any replaced original it cannot restore, and Accept only clears the recovery marker.
+- **CI:** A failed E2E suite no longer hides the suites that run after it.
+
+### Known issues
+
+- **Windows:** Opening several archives in Browse shows only the first. A queue or tabs are planned.
+- **Windows:** Replace on FAT and exFAT volumes is still unverified.
+- **Drive root:** Archives with links must go to a subfolder.
+- **Windows:** If Windows or another installer already changed the handler, Zinnia cannot recover it. Association cleanup does not change UserChoice.
+- **Recovery:** If a published file changed or a replaced original could not be restored, it stays where it is. If the destination drive was disconnected, reconnect it before accepting; hidden `.zinnia-replaced-` originals may need to be restored.
+
 ## Changes in `v0.7.0-beta.5:`
 
 - **Misc:** Updated packages; this release is mainly to test some UI updates from previous beta 4.

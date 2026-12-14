@@ -9,6 +9,7 @@ import {
   existingSkippedCount,
   NOTHING_EXTRACTED_MESSAGE,
   nothingExtractedMessage,
+  setCompletionTitle,
   splitArgs,
 } from "../utils";
 import { state } from "../state";
@@ -296,8 +297,44 @@ type BatchOutcome = {
   skipped: number;
   warningFailures: number;
   failedNames: string[];
+  failedReasons: string[];
   skippedNames: string[];
 };
+
+const FINISHED_WITH_ERRORS_TITLE = "Finished with errors";
+
+function plainReason(reason: string): string {
+  return reason.replace(/\s+/g, " ").trim().replace(/\.$/, "");
+}
+
+/**
+ * Basic completion text for a batch with failures. Reasons are already plain
+ * language; the log is not mentioned because Basic does not show it.
+ */
+function basicBatchFailureDetail(outcome: BatchOutcome): string {
+  const { succeeded, failed, skipped, failedNames, failedReasons } = outcome;
+  const extracted =
+    succeeded > 0
+      ? `${pluralArchives(succeeded)} extracted`
+      : "0 archives extracted";
+  const skippedDetail = skipped ? `, ${skipped} skipped` : "";
+  const shown = failedNames
+    .slice(0, BATCH_NAME_LIST_LIMIT)
+    .map((name, i) => `${name} (${plainReason(failedReasons[i] ?? "")})`);
+  const hidden = failedNames.length - BATCH_NAME_LIST_LIMIT;
+  const list =
+    hidden > 0 ? `${shown.join(", ")}, and ${hidden} more` : shown.join(", ");
+  const parts = [
+    `${extracted}, ${failed} failed${skippedDetail}.`,
+    `Failed: ${list}.`,
+  ];
+  if (outcome.skippedNames.length > 0) {
+    parts.push(
+      `Skipped ${pluralArchives(outcome.skippedNames.length)}: ${formatBatchNameList(outcome.skippedNames)}.`,
+    );
+  }
+  return parts.join(" ");
+}
 
 function batchOutcomeSummary(outcome: BatchOutcome): string {
   const { succeeded, failed, skipped, warningFailures } = outcome;
@@ -392,6 +429,7 @@ export async function runBatchExtract() {
     // False only when every succeeded archive published nothing because its items existed.
     let publishedAny = false;
     const failedNames: string[] = [];
+    const failedReasons: string[] = [];
     const skippedNames: string[] = [];
     let current = 0;
     let archiveStartedAt = Date.now();
@@ -487,6 +525,9 @@ export async function runBatchExtract() {
         } else {
           failed++;
           failedNames.push(basename(archive));
+          failedReasons.push(
+            userFacing7zErrorDetail(result.stdout, result.stderr),
+          );
           if (result.code === 1) {
             warningFailures++;
             log(
@@ -507,6 +548,7 @@ export async function runBatchExtract() {
         failed++;
         failedNames.push(basename(archive));
         const msg = err instanceof Error ? err.message : String(err);
+        failedReasons.push(truncateForDialog(userFacingBackendError(msg), 300));
         log(`Error extracting ${archive}: ${msg}`, "error");
         if (isDebugEnabled()) {
           debugLog(`Batch extract threw for ${archive}: ${msg}`);
@@ -552,6 +594,7 @@ export async function runBatchExtract() {
         skipped,
         warningFailures,
         failedNames,
+        failedReasons,
         skippedNames,
       });
       log(summary);
@@ -566,10 +609,28 @@ export async function runBatchExtract() {
         skipped,
         warningFailures,
         failedNames,
+        failedReasons,
         skippedNames,
       });
       log(summary, "error");
-      setStatus("Error", 4000, summary);
+      if (basic) {
+        if (succeeded > 0) setCompletionTitle(FINISHED_WITH_ERRORS_TITLE);
+        setStatus(
+          "Error",
+          4000,
+          basicBatchFailureDetail({
+            succeeded,
+            failed,
+            skipped,
+            warningFailures,
+            failedNames,
+            failedReasons,
+            skippedNames,
+          }),
+        );
+      } else {
+        setStatus("Error", 4000, summary);
+      }
       if (!basic) {
         showToast(summary, "error", 7000);
       }

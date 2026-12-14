@@ -35,6 +35,45 @@ const LIMIT_COPY = "not added.";
 const MAX_PATHS = 4096;
 const LONG_JOB_BYTES = 240 * 1024 * 1024;
 
+/** Diagnostics for a timeout message; a failing app call never hides the timeout. */
+async function diagnosticsOnTimeout() {
+  try {
+    return await uiDiagnostics();
+  } catch (error) {
+    return `diagnostics unavailable: ${error?.message ?? error}`;
+  }
+}
+
+/** Runs a wait and, only when it fails, appends diagnostics to its message. */
+async function withDiagnosticsOnTimeout(wait) {
+  try {
+    return await wait();
+  } catch (error) {
+    const wrapped = new Error(
+      `${error?.message ?? error}; ${await diagnosticsOnTimeout()}`,
+    );
+    wrapped.cause = error;
+    throw wrapped;
+  }
+}
+
+const SESSION_GONE_PATTERN =
+  /UND_ERR_SOCKET|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|other side closed|fetch failed|invalid session id|no such window|no such session|target window already closed|web view not found|session (?:is )?(?:not found|deleted|terminated)/i;
+
+/** True for errors that mean the app or its WebDriver session is already gone. */
+function isSessionGoneError(error) {
+  const text = [
+    error?.code,
+    error?.cause?.code,
+    error?.name,
+    error?.message,
+    error?.cause?.message,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return SESSION_GONE_PATTERN.test(text);
+}
+
 function writeIncompressibleFile(file, bytes) {
   const handle = fs.openSync(file, "w");
   try {
@@ -60,17 +99,19 @@ function outputDirListing(dir) {
 }
 
 async function waitForCompressRunning(timeout = 180_000) {
-  await browser.waitUntil(
-    async () =>
-      browser.execute(() => {
-        const power = document.getElementById("workspace-mode-power");
-        return Boolean(power?.disabled);
-      }),
-    {
-      timeout,
-      interval: 50,
-      timeoutMsg: `compress never entered a running state; ${await uiDiagnostics()}`,
-    },
+  await withDiagnosticsOnTimeout(() =>
+    browser.waitUntil(
+      async () =>
+        browser.execute(() => {
+          const power = document.getElementById("workspace-mode-power");
+          return Boolean(power?.disabled);
+        }),
+      {
+        timeout,
+        interval: 50,
+        timeoutMsg: "compress never entered a running state",
+      },
+    ),
   );
 }
 
@@ -107,17 +148,44 @@ async function clickTitlebarClose() {
   });
 }
 
-/** Resolves when the prompt titled CONFIRM_TITLE has been shown once more. */
-async function waitForNewConfirmPrompt(countBefore) {
-  await browser.waitUntil(
-    async () => (await confirmDialogTitles()).length > countBefore,
-    {
-      timeout: 15_000,
-      interval: 100,
-      timeoutMsg: `no confirm prompt appeared; ${await uiDiagnostics()}`,
-    },
+/**
+ * Resolves when the prompt titled CONFIRM_TITLE has been shown once more.
+ * With `sessionMayEnd`, a session that ends while polling counts as the prompt
+ * having been answered (an accepted close tears the app down); only
+ * connection or session-gone errors count, any other error still fails.
+ */
+async function waitForNewConfirmPrompt(
+  countBefore,
+  { sessionMayEnd = false } = {},
+) {
+  let sessionEnded = false;
+  const readTitles = async () => {
+    try {
+      return await confirmDialogTitles();
+    } catch (error) {
+      if (sessionMayEnd && isSessionGoneError(error)) {
+        sessionEnded = true;
+        return null;
+      }
+      throw error;
+    }
+  };
+  await withDiagnosticsOnTimeout(() =>
+    browser.waitUntil(
+      async () => {
+        const titles = await readTitles();
+        return titles === null || titles.length > countBefore;
+      },
+      {
+        timeout: 15_000,
+        interval: 100,
+        timeoutMsg: "no confirm prompt appeared",
+      },
+    ),
   );
-  const titles = await confirmDialogTitles();
+  if (sessionEnded) return;
+  const titles = await readTitles();
+  if (titles === null) return;
   assert.equal(
     titles.at(-1),
     CONFIRM_TITLE,
@@ -215,9 +283,11 @@ describe("Zinnia window lifecycle and incoming paths", function () {
       // Not awaited: the hand-off waits for the job, so an await would block.
       void window.__ZINNIA_E2E__.applyIncomingPaths([file], "compress");
     }, handoffFile);
-    const queuedLines = await waitForToastContaining(
-      HANDOFF_QUEUED_COPY,
-      `hand-off during a job showed no queued toast; ${await uiDiagnostics()}`,
+    const queuedLines = await withDiagnosticsOnTimeout(() =>
+      waitForToastContaining(
+        HANDOFF_QUEUED_COPY,
+        "hand-off during a job showed no queued toast",
+      ),
     );
     const queuedToast = queuedLines.find((line) =>
       line.includes(HANDOFF_QUEUED_COPY),
@@ -252,9 +322,11 @@ describe("Zinnia window lifecycle and incoming paths", function () {
       path.join(ROOT, "limit", `f-${index}.txt`),
     );
     await applyIncomingPaths(paths, "compress");
-    const limitLines = await waitForToastContaining(
-      LIMIT_COPY,
-      `hand-off over ${MAX_PATHS} paths showed no limit toast; ${await uiDiagnostics()}`,
+    const limitLines = await withDiagnosticsOnTimeout(() =>
+      waitForToastContaining(
+        LIMIT_COPY,
+        `hand-off over ${MAX_PATHS} paths showed no limit toast`,
+      ),
     );
     const limitToast = limitLines.find((line) => line.includes(LIMIT_COPY));
     assert.ok(limitToast, "limit toast text was not captured");
@@ -362,7 +434,8 @@ describe("Zinnia window lifecycle and incoming paths", function () {
     const titlesBeforeClose = (await confirmDialogTitles()).length;
     await queueConfirmResult(true);
     await clickTitlebarClose();
-    await waitForNewConfirmPrompt(titlesBeforeClose);
+    // The accepted close can end the session before the poll sees the prompt.
+    await waitForNewConfirmPrompt(titlesBeforeClose, { sessionMayEnd: true });
 
     // The accepted close tears the main window down, so the harness must not
     // ask the app to shut down through the session afterwards.

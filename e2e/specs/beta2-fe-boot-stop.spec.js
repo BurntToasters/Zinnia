@@ -21,10 +21,51 @@ const WORK = process.env.ZINNIA_E2E_WORK;
 const ROOT = path.join(WORK, "beta2-fe-boot-stop");
 const sidecar = requireHostSidecar();
 const CONFIRM_TITLE = "Operation in progress";
+// Keep in sync with SAFE_COPY_PROGRESS_LABEL in src/progress-update.ts.
+const SAFE_COPY_PROGRESS_LABEL = "Preparing a safe copy of the archive...";
 const BIG_BYTES = 768 * 1024 * 1024;
 const BIG_NAME = "big.bin";
 const MAXIMIZE_TOOLTIP_BASIC = "Maximize is unavailable in Basic mode";
 const LATER_ARCHIVE_FOLDERS = ["second", "third"];
+
+/** Diagnostics for a timeout message; a failing app call never hides the timeout. */
+async function diagnosticsOnTimeout() {
+  try {
+    return await uiDiagnostics();
+  } catch (error) {
+    return `diagnostics unavailable: ${error?.message ?? error}`;
+  }
+}
+
+/** Runs a wait and, only when it fails, appends diagnostics to its message. */
+async function withDiagnosticsOnTimeout(wait) {
+  try {
+    return await wait();
+  } catch (error) {
+    const wrapped = new Error(
+      `${error?.message ?? error}; ${await diagnosticsOnTimeout()}`,
+    );
+    wrapped.cause = error;
+    throw wrapped;
+  }
+}
+
+const SESSION_GONE_PATTERN =
+  /UND_ERR_SOCKET|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|other side closed|fetch failed|invalid session id|no such window|no such session|target window already closed|web view not found|session (?:is )?(?:not found|deleted|terminated)/i;
+
+/** True for errors that mean the app or its WebDriver session is already gone. */
+function isSessionGoneError(error) {
+  const text = [
+    error?.code,
+    error?.cause?.code,
+    error?.name,
+    error?.message,
+    error?.cause?.message,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return SESSION_GONE_PATTERN.test(text);
+}
 
 function writeRandomFile(file, bytes) {
   const handle = fs.openSync(file, "w");
@@ -47,7 +88,13 @@ async function batchProgressText() {
   );
 }
 
+/**
+ * Percent of archive 1 while it is extracting. On ext4 the archive is
+ * byte-copied first and that copy reports its own 0-100% under the safe-copy
+ * label, so a percent shown with that label is not extraction progress.
+ */
 function firstArchivePercent(text) {
+  if (text.includes(SAFE_COPY_PROGRESS_LABEL)) return null;
   const match = /^(\d{1,3})% \(1\/3\)/.exec(text);
   return match ? Number(match[1]) : null;
 }
@@ -91,16 +138,44 @@ async function clickTitlebarClose() {
   });
 }
 
-async function waitForNewConfirmPrompt(countBefore) {
-  await browser.waitUntil(
-    async () => (await confirmDialogTitles()).length > countBefore,
-    {
-      timeout: 15_000,
-      interval: 100,
-      timeoutMsg: `no confirm prompt appeared; ${await uiDiagnostics()}`,
-    },
+/**
+ * Resolves when the prompt titled CONFIRM_TITLE has been shown once more.
+ * With `sessionMayEnd`, a session that ends while polling counts as the prompt
+ * having been answered (an accepted close tears the app down); only
+ * connection or session-gone errors count, any other error still fails.
+ */
+async function waitForNewConfirmPrompt(
+  countBefore,
+  { sessionMayEnd = false } = {},
+) {
+  let sessionEnded = false;
+  const readTitles = async () => {
+    try {
+      return await confirmDialogTitles();
+    } catch (error) {
+      if (sessionMayEnd && isSessionGoneError(error)) {
+        sessionEnded = true;
+        return null;
+      }
+      throw error;
+    }
+  };
+  await withDiagnosticsOnTimeout(() =>
+    browser.waitUntil(
+      async () => {
+        const titles = await readTitles();
+        return titles === null || titles.length > countBefore;
+      },
+      {
+        timeout: 15_000,
+        interval: 100,
+        timeoutMsg: "no confirm prompt appeared",
+      },
+    ),
   );
-  const titles = await confirmDialogTitles();
+  if (sessionEnded) return;
+  const titles = await readTitles();
+  if (titles === null) return;
   assert.equal(
     titles.at(-1),
     CONFIRM_TITLE,
@@ -152,7 +227,15 @@ describe("Zinnia main window boot, stop and maximize", function () {
     fs.mkdirSync(ROOT, { recursive: true });
   });
 
-  it("relabels the Maximize button to Restore while the window is maximized", async () => {
+  it("relabels the Maximize button to Restore while the window is maximized", async function () {
+    // Bare Xvfb has no window manager, so maximize cannot run there.
+    if (process.platform === "linux" && process.env.ZINNIA_E2E_XVFB === "1") {
+      writeEvidence(EVIDENCE_DIR, "beta2-fe-boot-stop-maximize-label", {
+        scenario: "skipped-xvfb-no-window-manager",
+        platform: process.platform,
+      });
+      this.skip();
+    }
     await switchToPowerWorkspace();
     const normal = await maximizeButtonState();
     assert.equal(normal.ariaLabel, "Maximize", "Power starts with Maximize");
@@ -262,16 +345,18 @@ describe("Zinnia main window boot, stop and maximize", function () {
     });
 
     await startPowerBatchExtract([first, second, third], dest);
-    await browser.waitUntil(
-      async () => {
-        const percent = firstArchivePercent(await batchProgressText());
-        return percent !== null && percent >= 1 && percent <= 60;
-      },
-      {
-        timeout: 120_000,
-        interval: 50,
-        timeoutMsg: `batch never showed a live percent for archive 1; ${await uiDiagnostics()}`,
-      },
+    await withDiagnosticsOnTimeout(() =>
+      browser.waitUntil(
+        async () => {
+          const percent = firstArchivePercent(await batchProgressText());
+          return percent !== null && percent >= 1 && percent <= 60;
+        },
+        {
+          timeout: 120_000,
+          interval: 50,
+          timeoutMsg: "batch never showed a live percent for archive 1",
+        },
+      ),
     );
     const percentAtPrompt = firstArchivePercent(await batchProgressText());
     const statusAtPrompt = await statusText();
@@ -313,7 +398,8 @@ describe("Zinnia main window boot, stop and maximize", function () {
     const titlesBeforeAccept = (await confirmDialogTitles()).length;
     await queueConfirmResult(true);
     await clickTitlebarClose();
-    await waitForNewConfirmPrompt(titlesBeforeAccept);
+    // The accepted close can end the session before the poll sees the prompt.
+    await waitForNewConfirmPrompt(titlesBeforeAccept, { sessionMayEnd: true });
 
     globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;
     await browser.waitUntil(

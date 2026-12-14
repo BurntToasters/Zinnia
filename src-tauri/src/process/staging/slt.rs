@@ -70,19 +70,24 @@ pub(crate) fn preflight_timeout_error(label: &str, timeout: std::time::Duration)
 /// 7-Zip exclusions for extract only. Finder-made ZIPs carry `__MACOSX/._x`
 /// AppleDouble members, which on FAT/exFAT would rewrite the metadata of a
 /// co-extracted `x`; `.DS_Store` is never wanted in the output.
+///
+/// Extract always runs with `-spd`, which turns wildcards off for every switch,
+/// so `._*` needs `-xrw` to be a pattern. The two other names are literal.
 pub(crate) const EXTRACT_FINDER_METADATA_EXCLUSIONS: [&str; 3] =
-    ["-xr!__MACOSX", "-xr!._*", "-xr!.DS_Store"];
+    ["-xr!__MACOSX", "-xrw!._*", "-xr!.DS_Store"];
 
-/// True for a member that extract skips: a `__MACOSX` path component, a
-/// basename starting with `._`, or a `.DS_Store` basename.
+/// True for a member that extract skips: any path component that is `__MACOSX`
+/// or `.DS_Store` or starts with `._`. 7-Zip drops everything below a matching
+/// folder, and matches the two literal names case-sensitively off Windows, so
+/// this must not claim a member that 7-Zip would write. A `\` separates
+/// components only on Windows; elsewhere it is part of a file name.
 pub(crate) fn extract_member_is_finder_metadata(path: &str) -> bool {
-    let mut has_macosx = false;
-    let mut basename = "";
-    for component in path.split(['/', '\\']).filter(|part| !part.is_empty()) {
-        has_macosx |= component.eq_ignore_ascii_case("__MACOSX");
-        basename = component;
-    }
-    has_macosx || basename.starts_with("._") || basename.eq_ignore_ascii_case(".DS_Store")
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    path.split(separators)
+        .filter(|part| !part.is_empty())
+        .any(|component| {
+            component == "__MACOSX" || component == ".DS_Store" || component.starts_with("._")
+        })
 }
 
 /// Build `7z l -slt -ba` args from an extract command, copying switches that
@@ -516,10 +521,14 @@ impl SltManifestParser {
         }
         // ZIP keeps a symlink's target in the member data, so the listing has no
         // `Symbolic Link =` line, only a Unix `l` mode as the last `Attributes`
-        // token. Flag it so extraction keeps link-bearing staging and scans;
-        // `-snld10` and staged-tree validation still judge the target.
-        if let Some(attributes) = line.strip_prefix("Attributes = ") {
-            if attributes
+        // token. TAR listings print the same mode on `Mode =`. Flag both so
+        // extraction keeps link-bearing staging and scans; `-snld10` and
+        // staged-tree validation still judge the target.
+        if let Some(mode) = line
+            .strip_prefix("Attributes = ")
+            .or_else(|| line.strip_prefix("Mode = "))
+        {
+            if mode
                 .split_whitespace()
                 .next_back()
                 .is_some_and(unix_mode_is_symlink)
@@ -531,19 +540,21 @@ impl SltManifestParser {
         }
         // An absolute or escaping symbolic-link target is not refused here. 7-Zip
         // skips the escaping ones and the staged-link scrub removes both kinds
-        // after extraction, so the link must still be scanned.
+        // after extraction, so the link must still be scanned. An empty field is
+        // ordinary TAR noise, not a link; the Mode line above still flags actual
+        // symlink members.
         if let Some(target) = line.strip_prefix("Symbolic Link = ") {
-            self.summary.has_symbolic_links = true;
             if !target.is_empty() {
+                self.summary.has_symbolic_links = true;
                 self.record_member_link();
             }
             return Ok(());
         }
         if let Some(target) = line.strip_prefix("Hard Link = ") {
-            self.summary.has_hard_links = true;
             if target.is_empty() {
                 return Ok(());
             }
+            self.summary.has_hard_links = true;
             if self.current_member.is_none() {
                 return Err(
                     "Could not associate an archive hard-link target with a member path."
@@ -1842,6 +1853,85 @@ mod streaming_listing_tests {
             .expect("a sibling with a shared name prefix parses");
         assert!(summary.has_symbolic_links);
         assert!(!summary.member_below_link);
+    }
+
+    #[test]
+    fn empty_tar_link_fields_do_not_mark_links() {
+        let listing = "Path = payload.txt\nSize = 3\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\nPath = docs/readme.txt\nSize = 19\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/bundle.tar", None)
+            .expect("ordinary TAR members parse");
+        assert_eq!(summary.entry_count, 2);
+        assert!(
+            !summary.has_symbolic_links,
+            "empty Symbolic Link fields are not links"
+        );
+        assert!(
+            !summary.has_hard_links,
+            "empty Hard Link fields are not links"
+        );
+        assert!(!summary.has_links());
+    }
+
+    #[test]
+    fn nonempty_link_targets_still_flag_links_including_whitespace() {
+        let listing = "Path = sym\nSize = 0\nMode = -rw-r--r--\nSymbolic Link = payload.txt\nHard Link = \n\nPath = hard\nSize = 0\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = payload.txt\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.tar", None)
+            .expect("real link targets parse");
+        assert!(summary.has_symbolic_links);
+        assert!(summary.has_hard_links);
+
+        // The prefix consumes one space, so the target here is one space.
+        let symbolic = "Path = ws\nSize = 0\nMode = -rw-r--r--\nSymbolic Link =  \n";
+        let summary = parse_slt_archive_manifest(symbolic, "/tmp/ws.tar", None)
+            .expect("a whitespace symbolic target parses");
+        assert!(
+            summary.has_symbolic_links,
+            "a whitespace symbolic target is nonempty"
+        );
+
+        let hard = "Path = wh\nSize = 0\nMode = -rw-r--r--\nHard Link =  \n";
+        #[cfg(not(windows))]
+        {
+            let summary = parse_slt_archive_manifest(hard, "/tmp/wh.tar", None)
+                .expect("a whitespace hard-link target parses");
+            assert!(
+                summary.has_hard_links,
+                "a whitespace hard-link target is nonempty"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let error = parse_slt_archive_manifest(hard, "/tmp/wh.tar", None)
+                .expect_err("Win32 rejects an all-space hard-link target");
+            assert!(error.contains("unsafe link target"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unix_symlink_mode_markers_still_flag_links() {
+        let attributes = "Path = a\nSize = 0\nAttributes = A_ lrwxrwxrwx\nSymbolic Link = \n\n";
+        assert!(
+            parse_slt_archive_manifest(attributes, "/tmp/attributes.zip", None)
+                .expect("ZIP-style mode parses")
+                .has_symbolic_links
+        );
+        let tar_mode = "Path = m\nSize = 0\nMode = lrwxrwxrwx\nSymbolic Link = \n\n";
+        assert!(
+            parse_slt_archive_manifest(tar_mode, "/tmp/mode.tar", None)
+                .expect("TAR Mode parses")
+                .has_symbolic_links,
+            "a TAR Mode symlink marker must flag the member"
+        );
+        assert!(
+            !parse_slt_archive_manifest(
+                "Path = f\nSize = 1\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\n",
+                "/tmp/plain.tar",
+                None
+            )
+            .expect("plain TAR Mode parses")
+            .has_links(),
+            "a regular TAR Mode is not a link"
+        );
     }
 
     #[test]

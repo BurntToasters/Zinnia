@@ -1,9 +1,11 @@
+import { invoke } from "@tauri-apps/api/core";
 import { state } from "./state";
 import {
   devLog,
   log,
   renderInputs,
   setMode,
+  setStatus,
   getMode,
   getWorkspaceMode,
   setBrowsePasswordFieldVisible,
@@ -36,12 +38,19 @@ export interface IncomingPathOptions {
   autoStart?: boolean;
 }
 
+type AutoStartPlan = { inputs: string[]; destination: string };
+
 /**
  * Inputs and destination of the last batch this module started by itself. A
  * following batch that carries the same inputs replaces them instead of
- * extracting the same archives again.
+ * extracting the same archives again. Set when the run starts, so a batch that
+ * was listed but abandoned while waiting does not count.
  */
-let lastAutoStart: { inputs: string[]; destination: string } | null = null;
+let lastAutoStart: AutoStartPlan | null = null;
+
+const BACKEND_IDLE_POLL_MS = 250;
+const WAITING_FOR_BACKEND_STATUS =
+  "Waiting for the current extraction to finish…";
 
 async function allPathsMatch(
   paths: string[],
@@ -205,9 +214,9 @@ export async function applyIncomingPaths(
   // Basic preparation. Keeping this promise pending also preserves file-open FIFO.
   notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
-  let startRun = false;
+  let plan: AutoStartPlan | null = null;
   try {
-    startRun = await applyIncomingPathsUnlocked(
+    plan = await applyIncomingPathsUnlocked(
       paths,
       mode,
       source,
@@ -216,15 +225,72 @@ export async function applyIncomingPaths(
   } finally {
     releaseIncomingPathLock();
   }
-  // Start in the same synchronous step as the release, so no other handoff can
-  // change the inputs between the two. The run sets `running` before its first
-  // await. This promise does not wait for the run, so the OS queue is not held
-  // behind a password or destination prompt.
-  if (startRun) {
+  if (plan) await startWhenBackendIdle(plan, source);
+}
+
+/** A rejected poll counts as idle: the run itself reports the real problem. */
+async function backendIsIdle(): Promise<boolean> {
+  try {
+    return !(await invoke<boolean>("is_7z_running"));
+  } catch {
+    return true;
+  }
+}
+
+function autoStartPlanStillHolds(plan: AutoStartPlan): boolean {
+  return (
+    !state.running &&
+    !state.operationPreparing &&
+    getMode() === "extract" &&
+    sameInputs(state.inputs, plan.inputs)
+  );
+}
+
+/**
+ * Another window's job holds the backend, and this window cannot see it in its
+ * own state, so the run would be refused. Wait until the backend is idle, then
+ * check and start in one synchronous step: no await between the last check and
+ * the start, so no other handoff can change the inputs in between. The promise
+ * stays pending during the wait, which keeps the OS queue from handing over the
+ * next batch before this one has started. It does not wait for the run, so the
+ * queue is not held behind a password or destination prompt. The run sets
+ * `running` before its first await.
+ */
+async function startWhenBackendIdle(
+  plan: AutoStartPlan,
+  source: string,
+): Promise<void> {
+  let waiting = false;
+  try {
+    for (;;) {
+      const idle = await backendIsIdle();
+      if (!autoStartPlanStillHolds(plan)) return;
+      if (idle) break;
+      if (!waiting) {
+        waiting = true;
+        setStatus(WAITING_FOR_BACKEND_STATUS);
+      }
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, BACKEND_IDLE_POLL_MS),
+      );
+    }
+    if (isBlockingModalOpen()) return;
+    clearWaitingStatus(waiting);
+    waiting = false;
+    lastAutoStart = plan;
     void startAutoExtract().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Could not start the extraction from ${source}: ${msg}`, "error");
     });
+  } finally {
+    clearWaitingStatus(waiting);
+  }
+}
+
+/** A running job or Basic preparation owns the status line; leave it alone. */
+function clearWaitingStatus(waiting: boolean): void {
+  if (waiting && !state.running && !state.operationPreparing) {
+    setStatus("Idle");
   }
 }
 
@@ -311,15 +377,15 @@ function canAutoStartBatch(
 }
 
 /**
- * Applies the handoff to the inputs and the UI. Returns true when the caller
- * must start the extraction, after the lock is released.
+ * Applies the handoff to the inputs and the UI. Returns the batch the caller
+ * must start, after the lock is released and the backend is idle.
  */
 async function applyIncomingPathsUnlocked(
   paths: string[],
   mode: string,
   source: string,
   autoStart: boolean,
-): Promise<boolean> {
+): Promise<AutoStartPlan | null> {
   if (mode === "compress") {
     // Append only within an existing compress session; otherwise drop leftovers
     // from extract/browse before merging the new handoff.
@@ -334,7 +400,7 @@ async function applyIncomingPathsUnlocked(
     if (getWorkspaceMode() === "basic") {
       setBasicView("compress");
     }
-    return false;
+    return null;
   }
 
   let allArchives: boolean | null;
@@ -362,7 +428,7 @@ async function applyIncomingPathsUnlocked(
       "error",
       5000,
     );
-    return false;
+    return null;
   }
   const shouldAutoBrowse =
     mode !== "extract" && paths.length === 1 && allArchives;
@@ -409,13 +475,12 @@ async function applyIncomingPathsUnlocked(
     setBrowsePasswordFieldVisible(false);
   }
   // The limit is an aggregate rule: a capped batch is filled, never started.
-  let startAfterRelease = false;
+  let plan: AutoStartPlan | null = null;
   if (startRun && rejected === 0) {
     const destination = derivedExtractDestination(state.inputs);
     if (destination) {
       setExtractDestinationFields(destination);
-      lastAutoStart = { inputs: [...state.inputs], destination };
-      startAfterRelease = true;
+      plan = { inputs: [...state.inputs], destination };
     }
   }
   renderInputs();
@@ -433,5 +498,5 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     void browseArchive();
   }
-  return startAfterRelease;
+  return plan;
 }

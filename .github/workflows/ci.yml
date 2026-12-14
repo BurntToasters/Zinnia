@@ -94,6 +94,7 @@ jobs:
         id: quality-gate
         env:
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
         run: npm run test:all
       - name: Archive I/O structural performance gate
         run: node bench/archive-io/structural-check.mjs
@@ -480,6 +481,7 @@ jobs:
         env:
           # Matches quality-gate; ignored by the Windows and macOS WebViews.
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
         run: npm run test:e2e
       - name: Require exact-commit E2E proof
         shell: bash

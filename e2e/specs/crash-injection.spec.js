@@ -116,10 +116,33 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
 
     const destinationRoot =
       CASE.operation === "extract" ? CASE.destination : CASE.output;
+    const leftoverEntries = findLeftovers(CASE.root);
+    if (CASE.deleteEmptyStageAfterCrash) {
+      assert.equal(
+        leftoverEntries.filter((name) => name.endsWith(".move-plan.json"))
+          .length,
+        1,
+        "the committed Replace case must leave its move plan for the fixture change",
+      );
+    }
     const atCrash = {
       destination: treeManifest(destinationRoot),
-      leftovers: findLeftovers(CASE.root),
+      leftovers: leftoverEntries,
     };
+    if (CASE.deletePublishedItemBetweenLaunches) {
+      const published = (atCrash.destination ?? []).filter(
+        (entry) =>
+          entry.kind === "file" &&
+          !entry.path.includes("/") &&
+          !entry.path.startsWith(".zinnia-") &&
+          entry.path !== "keep.txt",
+      );
+      assert.ok(
+        published.length > 0,
+        "the crash left no published item for the between-launch deletion",
+      );
+      atCrash.publishedItemsForDeletion = published.map((entry) => entry.path);
+    }
     writeEvidence(EVIDENCE_DIR, `${CASE.id}.crash`, {
       scenario: CASE.id,
       phase: "crash",
@@ -127,6 +150,9 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
       crashPoint: CASE.point,
       marker: markerPoint,
       appExited: true,
+      deleteEmptyStageAfterCrash: CASE.deleteEmptyStageAfterCrash === true,
+      deletePublishedItemBetweenLaunches:
+        CASE.deletePublishedItemBetweenLaunches === true,
       journalAtCrash,
       atCrash,
       preManifest: readJsonIfPresent(CASE.preManifestFile),

@@ -561,6 +561,22 @@ export function completionWithNotices(lead: string, notices: string[]): string {
     .join(" ");
 }
 
+let completionTitle = "";
+
+/**
+ * Title for the Basic failure completion of the status call that follows.
+ * The next Basic status update takes it, so it cannot reach a later run.
+ */
+export function setCompletionTitle(title: string): void {
+  completionTitle = title;
+}
+
+export function takeCompletionTitle(): string {
+  const title = completionTitle;
+  completionTitle = "";
+  return title;
+}
+
 /**
  * Plain-text lines for the notices of a run that still succeeded. Kinds this
  * build does not know, and malformed entries, are skipped without error.

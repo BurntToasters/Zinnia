@@ -624,6 +624,11 @@ pub struct RecoveryFailure {
     /// it without recovering it.
     #[serde(skip)]
     pub(crate) acknowledgeable: bool,
+    /// Per-conflict detail lines sent with every startup failure, including a
+    /// hard mixed failure, so the frontend can write them through the normal
+    /// redacted, opt-in log. Never persisted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) details: Vec<String>,
 }
 
 impl RecoveryFailure {
@@ -632,6 +637,7 @@ impl RecoveryFailure {
             kind,
             message: message.into(),
             acknowledgeable: false,
+            details: Vec::new(),
         }
     }
 
@@ -646,7 +652,13 @@ impl RecoveryFailure {
             kind: RecoveryKind::Ambiguous,
             message: message.into(),
             acknowledgeable: true,
+            details: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
+        self
     }
 }
 

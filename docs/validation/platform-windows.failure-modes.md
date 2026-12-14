@@ -4,7 +4,9 @@ This inventory was written before changing production code. It covers the
 Windows file association and Default Apps registration (W1 to W9), the
 "make default" and OS status probes (W10 to W14), the default-value parser
 (W15 to W20), the updater relaunch arguments (W21 to W23), and the plain-text
-status strings (W24 to W26). Files: `src-tauri/windows/nsis-hooks.nsh`,
+status strings (W24 to W26), the file association ownership across update and
+uninstall (W27 to W34), and the uninstall when PowerShell cannot run (W35 to
+W39). Files: `src-tauri/windows/nsis-hooks.nsh`,
 `src-tauri/src/platform/windows_defaults.rs`,
 `src-tauri/src/platform/integration_status.rs`,
 `src-tauri/src/platform/defaults_cmds.rs`, `src-tauri/src/platform/mod.rs`,
@@ -66,14 +68,15 @@ W8. A real uninstall leaves a RegisteredApplications value or a Capabilities
 key behind, so Default Apps keeps a ghost entry. Covered by policy test
 "removes the Default Apps registration on real uninstall".
 
-W9. An in-place update (`/UPDATE`) runs the old uninstaller, and the Default
-Apps registration it removes must come back. POSTUNINSTALL removes the
-registration unconditionally, and POSTINSTALL writes it again straight after,
-so the app is never left unregistered after a successful update. Covered by
-policy test "removes the Default Apps registration unconditionally on uninstall
-and re-adds it on install". `DeleteRegKey /ifempty` on `Software\Zinnia` is
-covered by policy test "removes the Default Apps registration on real uninstall",
-so app data under that key is not removed.
+W9. An in-place update (`/UPDATE`) does not run the old uninstaller. The new
+installer overwrites the old install, so only the install hooks run, and the
+Default Apps registration is written again by POSTINSTALL. A real uninstall
+runs POSTUNINSTALL, which removes the registration unconditionally. Nothing
+in POSTUNINSTALL may depend on an update having run the old uninstaller.
+Covered by policy test "removes the Default Apps registration unconditionally
+on uninstall and re-adds it on install". `DeleteRegKey /ifempty` on
+`Software\Zinnia` is covered by policy test "removes the Default Apps
+registration on real uninstall", so app data under that key is not removed.
 
 W9a. Explorer keeps stale handlers and icons until sign-out because the shell
 is not told about the association writes. `SHChangeNotify(SHCNE_ASSOCCHANGED)`
@@ -171,6 +174,101 @@ W26. The pluginkit failure shows raw tool output to the user. The user sees
 "Could not turn on the Finder right-click menu. Turn it on in System Settings
 under Login Items & Extensions.", and the technical detail goes to `eprintln!`.
 Covered by review (macOS code path, compiled by `cargo clippy` on the host).
+
+## File association ownership across update and uninstall
+
+Tauri's `APP_ASSOCIATE` macro reads the default value of `HKCU\Software\Classes\.<ext>`,
+saves it in a value named `<class>_backup` on the same key, and then writes its
+own class as the default. `APP_UNASSOCIATE` writes the backup back as the
+default and deletes the class. The class is the association `name` when the
+config sets one, and the bare extension otherwise. No association in
+`tauri.conf.json` or `tauri.windows.conf.json` sets a name, so the class is the
+bare extension (`zip`, `7z`, ...) for all twelve types. The installer is per
+user (`installMode` is `currentUser`), so every value lives in HKCU and the
+hooks use the same registry view as the template; they never call
+`SetRegView` and never touch HKLM.
+
+W27. After an in-app update the "previous" default is Zinnia's own class, so
+the template saves `zip` as the backup of `.zip`. Uninstall then writes `zip`
+back as the default of `.zip`, a class that no longer exists, and the system
+handler is hidden. PREINSTALL must repair this before the template runs.
+Covered by policy test "releases Zinnia's own default before the template
+saves a backup".
+
+W28. The default equals Zinnia's class and a backup that names another class
+exists. PREINSTALL must restore the default from that backup, so the template
+saves the true earlier owner. Covered by policy test "restores the default
+from the backup when it names another class".
+
+W29. The default equals Zinnia's class and the backup is missing, empty, or
+equal to Zinnia's own class (a backup poisoned by W27). PREINSTALL must delete
+the default value so the template then saves the empty, true state. Covered
+by policy test "deletes the default when no usable backup exists".
+
+W30. The default is absent or names another application's class. PREINSTALL
+and POSTUNINSTALL must not change it, and class names are compared exactly
+(case-sensitive, whole string), so `ZIP`, `zip2` and `zipx` are other
+applications' classes. Covered by policy test "never changes a default that
+names another application's class".
+
+W31. Uninstall leaves `.zip` pointing at Zinnia's removed class, an empty
+default, or a stale `<class>_backup` value. POSTUNINSTALL deletes the default
+when it is empty or equals the bare class, always deletes the backup value,
+and removes the `.ext` key only when nothing is left in it. NSIS
+`DeleteRegKey /ifempty` checks subkeys only and would delete a key that still
+holds another application's default or a `Content Type` value, so the macro
+first runs `EnumRegValue` and skips the key removal when any value remains.
+Covered by policy test "cleans a stale default and backup on real uninstall".
+
+W32. The cleanup in W31 runs while an update passes `/UPDATE`, and removes an
+association that the update has just kept. POSTUNINSTALL must skip it under
+`/UPDATE`. Covered by policy test "skips the association cleanup under
+/UPDATE".
+
+W33. A hook writes the default of an extension key. The only writes allowed
+are the restore in PREINSTALL, from the backup value. Covered by policy tests
+"never writes UserChoice or a new extension default" and "never deletes the
+bare extension classes".
+
+W34. Twelve expansions of one macro clobber a register used by the hook, or
+define a label twice, so the installer does not compile. The macro takes the
+extension and a unique label prefix, preserves every register it uses with
+Push and Pop, and is expanded once per registered extension. Covered by policy
+test "expands the ownership macros once per registered extension".
+
+## Uninstall when PowerShell cannot run the unregister script
+
+PREUNINSTALL aborts the uninstall when either sparse package may remain, so
+Explorer never keeps a registration against a deleted ExternalLocation.
+
+W35. Under an AllSigned machine policy, `-ExecutionPolicy Bypass` on the
+command line does not override a machine policy, so
+`register-windows-context-menu.ps1` is refused with a non-zero exit even when
+no package is registered. Uninstall stopped for good. The macro now falls
+through to the inline `Get-AppxPackage` probe, which is a `-Command` and is
+not a script file, and aborts only when a package is present. Covered by
+policy test "probes for packages when the unregister script fails".
+
+W36. The script fails and a package is still registered. The probe exits 1,
+`$R5` becomes 1 and PREUNINSTALL aborts as before. Covered by policy test
+"aborts when the probe finds a package".
+
+W37. The probe cannot run (PowerShell missing, blocked, or the cmdlet throws),
+or exits with a code other than 0 or 1. The decision is to keep today's
+abort. The unregister script already failed, so a package may be registered,
+and continuing would delete the shell directory and leave it behind without
+any message. The probe runs with `-ErrorAction Stop` inside `try` and `catch`,
+and exits 2 on a thrown error, so a failure of the probe is never read as "no
+package". Covered by policy test "aborts when the probe cannot run".
+
+W38. The `/UPDATE` rule changes by accident. An update must never abort, so
+the `$R1` check in PREUNINSTALL stays in front of the `$R5` check. Covered by
+the existing assertions in "installs shell payloads side by side so updates
+cannot overwrite loaded DLLs".
+
+W39. The missing-script path no longer probes. It shares the probe label with
+the failure path. Covered by policy test "probes for packages when the
+unregister script fails".
 
 ## Not covered here
 

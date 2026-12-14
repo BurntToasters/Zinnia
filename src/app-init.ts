@@ -66,7 +66,11 @@ const PERSISTENT_BANNER_MAX_MESSAGES = 3;
 let persistentBannerMessages: string[] = [];
 let preservedRecoveryAcknowledgementAvailable = false;
 type StartupRecoveryKind = "newer" | "older" | "ambiguous" | "error";
-type StartupRecoveryStatus = { kind: StartupRecoveryKind; message: string };
+type StartupRecoveryStatus = {
+  kind: StartupRecoveryKind;
+  message: string;
+  details?: string[];
+};
 type PreservedRecoveryKind = Exclude<StartupRecoveryKind, "error">;
 
 let preservedRecoveryKind: PreservedRecoveryKind = "ambiguous";
@@ -108,7 +112,7 @@ function showPersistentAlertBanner(
             ? "Accept job from newer Zinnia"
             : preservedRecoveryKind === "older"
               ? "Accept job from older Zinnia"
-              : "Accept kept extraction result";
+              : "Accept interrupted job";
         const proceed = await confirmWithE2eQueue(
           () =>
             ask(
@@ -123,9 +127,10 @@ function showPersistentAlertBanner(
                     "format. Opening Zinnia 0.6.2 or earlier is the safest way to " +
                     "recover it. Accepting here leaves the files exactly as they are " +
                     "and only clears the recovery marker so archive jobs can run again."
-                  : "Zinnia cannot prove whether it wrote the kept extraction result " +
-                    "itself. Accepting leaves the files exactly as they are and only " +
-                    "clears the recovery marker so archive jobs can run again.",
+                  : "Zinnia could not finish rolling back this interrupted job. " +
+                    "The banner lists what was kept. Accepting leaves those files " +
+                    "as they are and only clears the recovery marker so archive " +
+                    "jobs can run again.",
               {
                 title: dialogTitle,
                 kind: "warning",
@@ -473,6 +478,9 @@ export async function init() {
   void startupRecoveryStatus
     .then((status) => {
       if (!status) return;
+      for (const detail of status.details ?? []) {
+        log(detail, "error");
+      }
       showPersistentAlertBanner(
         `Could not finish recovering an interrupted archive job: ${status.message}`,
         status.kind,

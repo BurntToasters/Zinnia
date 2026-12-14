@@ -5,7 +5,7 @@ mod slt;
 
 use super::commit::archive_destination_family_snapshot;
 use super::journal::{
-    file_identity, register_pending_stage, unregister_pending_stage, FileIdentity,
+    file_identity, path_identity, register_pending_stage, unregister_pending_stage, FileIdentity,
 };
 use super::ArchiveDestinationSnapshot;
 
@@ -307,8 +307,9 @@ pub(crate) fn create_publish_stage_dir(
 }
 
 /// Create an extraction stage as a hidden child of an already existing,
-/// validated destination. Caller may use this only after member preflight
-/// proves archive has no symbolic or hard links.
+/// validated destination. The stage starts empty and may be created before
+/// member preflight; no payload may be extracted into it until preflight
+/// proves the archive has no symbolic or hard links.
 pub(crate) fn create_publish_stage_dir_inside(
     destination: &std::path::Path,
     purpose: &str,
@@ -326,7 +327,8 @@ pub(crate) fn next_extract_stage_path(
     target: &std::path::Path,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<CreatedStageDir, String> {
-    if path_entry_exists(target)? {
+    let destination_preexisting = path_entry_exists(target)?;
+    if destination_preexisting {
         let meta = std::fs::symlink_metadata(target).map_err(|e| e.to_string())?;
         crate::path_safety::reject_link_or_reparse(target, &meta).map_err(|_| {
             "Extraction destination cannot be a symbolic link or reparse point.".to_string()
@@ -336,11 +338,79 @@ pub(crate) fn next_extract_stage_path(
         }
     }
 
-    // Start sibling staging. After member preflight proves no symbolic/hard
-    // links, production may replace this empty stage with an inside-destination
-    // stage so link-free output inherits destination ACL/mode directly. Link-
-    // bearing archives always retain this sibling placement.
-    create_publish_stage_dir(target, "extract", cache_dir)
+    // A drive root has no parent, and a mount point such as /Volumes/USB has a
+    // parent on another filesystem. Either way, a sibling stage would write
+    // extraction payload to the wrong volume (or fail to be created at all).
+    // Stage inside the validated destination instead; run preparation requires
+    // a link-free member manifest before any payload enters that stage.
+    if destination_preexisting && !can_stage_beside(target) {
+        return create_publish_stage_dir_inside(target, "extract", cache_dir);
+    }
+
+    // Normal destinations keep sibling staging. After member preflight proves
+    // no symbolic/hard links, production may replace this empty stage with an
+    // inside-destination stage so link-free output inherits destination
+    // ACL/mode directly. Link-bearing archives retain that sibling placement.
+    match create_publish_stage_dir(target, "extract", cache_dir) {
+        Ok(created) => Ok(created),
+        Err(error) if destination_preexisting => {
+            // Inside placement is a fallback for a refused sibling parent. It
+            // must never replace a failed owned-stage cleanup with a new stage.
+            if preparation_error_requires_recovery(&error) {
+                return Err(error);
+            }
+            match create_publish_stage_dir_inside(target, "extract", cache_dir) {
+                Ok(created) => Ok(created),
+                Err(inside_error) => Err(format!(
+                    "{error}; could not create a staging directory inside the extraction destination: {inside_error}"
+                )),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a sibling stage beside `destination` can stay on the same volume.
+/// A missing parent fails the check, so a drive root always stages inside.
+fn can_stage_beside(destination: &std::path::Path) -> bool {
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    let (Ok(parent_identity), Ok(destination_identity)) =
+        (path_identity(parent), path_identity(destination))
+    else {
+        return false;
+    };
+    match (parent_identity, destination_identity) {
+        (
+            FileIdentity::Unix {
+                device: parent_device,
+                ..
+            },
+            FileIdentity::Unix {
+                device: destination_device,
+                ..
+            },
+        ) => parent_device == destination_device,
+        (
+            FileIdentity::Windows {
+                volume_serial_number: parent_volume,
+                volume_serial_number_64: parent_volume_64,
+                ..
+            },
+            FileIdentity::Windows {
+                volume_serial_number: destination_volume,
+                volume_serial_number_64: destination_volume_64,
+                ..
+            },
+        ) => match (parent_volume_64, destination_volume_64) {
+            (Some(parent_volume_64), Some(destination_volume_64)) => {
+                parent_volume_64 == destination_volume_64
+            }
+            _ => parent_volume == destination_volume,
+        },
+        _ => false,
+    }
 }
 
 pub(crate) fn rewrite_extract_output(
@@ -470,5 +540,22 @@ mod tests {
         )
         .expect("plain stage path");
         assert_eq!(args[1], "-o/tmp/ancestor/.zinnia-extract-abc");
+    }
+
+    #[test]
+    fn extract_staging_stays_beside_a_normal_writable_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-extract-staging-{}",
+            super::random_token().expect("test token")
+        ));
+        let destination = root.join("folder");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let created = super::next_extract_stage_path(&destination, None).expect("sibling stage");
+        assert_eq!(
+            created.path.parent(),
+            Some(root.as_path()),
+            "a normal destination keeps sibling staging"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -208,9 +208,12 @@ describe("Main-window chrome beta 2", function () {
       selection?.addRange(range);
       return selection ? selection.toString() : "";
     });
+    // WebKit on macOS 26 returns spaces where the toast has a blank line
+    // (white-space: pre-line), so compare with whitespace runs collapsed.
+    const collapseWhitespace = (text) => text.replace(/\s+/g, " ").trim();
     assert.equal(
-      selected.trim(),
-      before.text.trim(),
+      collapseWhitespace(selected),
+      collapseWhitespace(before.text),
       "the toast text could not be selected",
     );
     assert.notEqual(before.userSelect, "none", "toast text is not selectable");

@@ -51,6 +51,52 @@ fn try_clone_snapshot_file(
     }
 }
 
+/// Open the freshly cloned private snapshot without following a link, so the
+/// remaining metadata changes are bound to the clone itself.
+#[cfg(target_os = "macos")]
+fn open_cloned_snapshot(destination: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let snapshot = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(destination)
+        .map_err(|error| format!("Could not open the private archive snapshot: {error}"))?;
+    if !snapshot
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("Private archive snapshot is not a regular file.".to_string());
+    }
+    Ok(snapshot)
+}
+
+/// `fclonefileat` copies `st_flags`. A user archive marked `uchg` (immutable)
+/// or `uappnd` (append-only) yields a private clone that refuses `chmod` and
+/// `unlink`. Clear only those two user flags on the clone's own descriptor.
+/// System flags and every other user flag are left alone, and the user archive
+/// is never modified.
+#[cfg(target_os = "macos")]
+fn clear_cloned_snapshot_lock_flags(snapshot: &std::fs::File) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+
+    let stat = rustix::fs::fstat(snapshot).map_err(|error| error.to_string())?;
+    let flags = stat.st_flags & !(libc::UF_IMMUTABLE | libc::UF_APPEND);
+    if flags == stat.st_flags {
+        return Ok(());
+    }
+    // SAFETY: `snapshot` is an open File, so its descriptor is valid for the
+    // call, and fchflags does not retain it.
+    if unsafe { libc::fchflags(snapshot.as_raw_fd(), flags) } == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "Could not clear the private archive snapshot lock flags: {}",
+        std::io::Error::last_os_error()
+    ))
+}
+
 #[cfg(target_os = "linux")]
 fn try_clone_snapshot_file(
     source: &std::fs::File,
@@ -398,21 +444,22 @@ where
         match cloned {
             Ok(true) => {
                 // `clonefile`/`fclonefileat` preserves the *source* archive's
-                // mode bits, which can be more permissive than the private
-                // snapshot's 0o600. Force it back down so the clone fast path
-                // never weakens the private-snapshot guarantee the byte-copy
-                // path provides via `create_new` + `mode(0o600)`.
+                // mode bits and BSD user flags. A source marked `uchg` or
+                // `uappnd` would otherwise make the private 0600 chmod and
+                // every later unlink fail. Finish the clone through its own
+                // no-follow descriptor: clear only those two user flags, set
+                // 0600 with fchmod, and sync. The user archive is never
+                // touched.
                 use std::os::unix::fs::PermissionsExt as _;
                 let finalize = (|| {
-                    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))
+                    let snapshot = open_cloned_snapshot(destination)?;
+                    clear_cloned_snapshot_lock_flags(&snapshot)?;
+                    snapshot
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
                         .map_err(|error| error.to_string())?;
                     // APFS clone creation is atomic, but fsync the snapshot inode
                     // before 7-Zip reads it so this path matches Linux CoW + copy.
-                    let synced = std::fs::OpenOptions::new()
-                        .read(true)
-                        .open(destination)
-                        .map_err(|error| error.to_string())?;
-                    crate::process::commit::sync_file_best_effort(&synced)?;
+                    crate::process::commit::sync_file_best_effort(&snapshot)?;
                     Ok(())
                 })();
                 if let Err(error) = finalize {

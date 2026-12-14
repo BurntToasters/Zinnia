@@ -6,6 +6,7 @@ import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   awaitStartupRecoveryStatus,
   bannerState,
+  queueConfirmResult,
   startPowerCompress,
   startPowerExtract,
   waitForArchiveIdle,
@@ -39,6 +40,14 @@ function subtree(manifest, name) {
 
 function fileEntry(manifest, relative) {
   return manifest?.find((entry) => entry.path === relative) ?? null;
+}
+
+/** Destination entries that are not Zinnia recovery leftovers. */
+function visibleDestination(manifest) {
+  return (subtree(manifest, "out") ?? []).filter(
+    (entry) =>
+      !entry.path.split("/").some((part) => part.startsWith(".zinnia-")),
+  );
 }
 
 function assertInputsUnchanged(preManifest, currentManifest) {
@@ -142,6 +151,123 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       undefined,
       `status call failed: ${status.error}`,
     );
+    if (CASE.expect === "acknowledgeable") {
+      assert.notEqual(
+        status.value,
+        null,
+        "typed recovery conflict was not reported",
+      );
+      assert.equal(status.value.kind, "ambiguous");
+      assert.match(
+        status.value.message,
+        /Recovery could not fully roll back the interrupted extraction/,
+      );
+      assert.match(status.value.message, /Examples:/);
+      const banner = await bannerState();
+      assert.equal(banner.visible, true, "conflict banner is missing");
+      assert.equal(
+        banner.acknowledgeVisible,
+        true,
+        "conflict banner has no Accept button",
+      );
+      assert.match(
+        banner.text,
+        /Recovery could not fully roll back the interrupted extraction/,
+      );
+      assert.match(banner.text, /Other interrupted items were rolled back/);
+      assert.ok(
+        CASE.fixtureChange,
+        "the case needs its verified fixture change",
+      );
+      const payloadName = String(CASE.payloadFile ?? "");
+      assert.ok(payloadName, "the payload file name is missing");
+      const hasConflictLine = (text) =>
+        text
+          .split("\n")
+          .some(
+            (line) =>
+              line.includes("Recovery conflict:") && line.includes(payloadName),
+          );
+      assert.ok(
+        Array.isArray(status.value.details) &&
+          status.value.details.some((detail) => detail.includes(payloadName)),
+        `status details do not name ${payloadName}: ${JSON.stringify(status.value.details)}`,
+      );
+      let logText = "";
+      await browser.waitUntil(
+        async () => {
+          logText = await browser.execute(
+            () => document.getElementById("log")?.textContent ?? "",
+          );
+          return hasConflictLine(logText);
+        },
+        {
+          timeout: 15_000,
+          timeoutMsg: `the conflict detail line naming ${payloadName} was not written to the app log`,
+        },
+      );
+      assert.ok(
+        hasConflictLine(logText),
+        `the app log does not name ${payloadName}`,
+      );
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        true,
+        "a conflict must keep the recovery journal until Accept",
+      );
+      assert.equal(CASE.fixtureChange.stagedSourceMissing, true);
+      assert.equal(CASE.fixtureChange.movePlanWasRegularFile, true);
+      assert.equal(CASE.fixtureChange.destinationInsideWork, true);
+      assert.equal(CASE.fixtureChange.deletedItemInsideDestination, true);
+      assert.equal(CASE.fixtureChange.publishedCandidates, 1);
+      assert.equal(CASE.fixtureChange.deletedExpectedName, CASE.payloadFile);
+      assert.equal(CASE.fixtureChange.deletedPayloadMatched, true);
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.deletedPublishedItem),
+        false,
+        "the fixture deletion did not stick",
+      );
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.movePlan),
+        true,
+        "the move plan was removed before Accept",
+      );
+
+      const currentManifest = treeManifest(CASE.root);
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      assertInputsUnchanged(preManifest, currentManifest);
+      assert.deepEqual(
+        visibleDestination(currentManifest),
+        subtree(preManifest, "out") ?? [],
+        "recovery changed a visible destination file around the deleted item",
+      );
+      const leftovers = findLeftovers(CASE.root);
+      assert.ok(
+        leftovers.some((name) => name.endsWith(".move-plan.json")),
+        `recovery must keep the plan before Accept: ${JSON.stringify(leftovers)}`,
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
+        scenario: CASE.id,
+        phase: "conflict",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        banner: banner.text,
+        logEntryFound: true,
+        logExcerpt: logText.slice(-1_000),
+        journalPresent: true,
+        journalPath: CASE.journal,
+        deletedPublishedItem: CASE.fixtureChange.deletedPublishedItem,
+        deletedSha256: CASE.fixtureChange.deletedSha256,
+        fixtureChange: CASE.fixtureChange,
+        leftovers,
+        destination: subtree(currentManifest, "out"),
+        preDestination: subtree(preManifest, "out"),
+        inputsUnchanged: true,
+      });
+      return;
+    }
     assert.equal(
       status.value,
       null,
@@ -164,6 +290,39 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     const preManifest = readJsonIfPresent(CASE.preManifestFile);
     const leftovers = findLeftovers(CASE.root);
     assert.deepEqual(leftovers, [], "recovery left stage or sidecar files");
+    if (CASE.deleteEmptyStageAfterCrash) {
+      assert.ok(CASE.fixtureChange, "the case needs its fixture change");
+      assert.equal(
+        CASE.fixtureChange.stageWasEmpty,
+        true,
+        "the fixture change must remove only an empty stage",
+      );
+      assert.equal(
+        CASE.fixtureChange.movePlanKept,
+        true,
+        "the fixture change must keep the move plan for recovery",
+      );
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.removedStage),
+        false,
+        "the fixture stage must stay removed after recovery",
+      );
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.movePlan),
+        false,
+        "recovery must remove the surviving move plan",
+      );
+      assert.equal(
+        CASE.fixtureChange.identityLogKept,
+        true,
+        "the fixture change must keep the identity log for recovery",
+      );
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.identityLog),
+        false,
+        "recovery must remove the surviving identity log",
+      );
+    }
     assertInputsUnchanged(preManifest, currentManifest);
     assertDestinationState(preManifest, currentManifest);
 
@@ -177,6 +336,10 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       banner: banner.visible ? banner.text : null,
       journalPresent: false,
       leftovers,
+      fixtureChange: CASE.fixtureChange ?? null,
+      movePlanPresentAfterRecovery: leftovers.some((name) =>
+        name.endsWith(".move-plan.json"),
+      ),
       destination: subtree(currentManifest, "out"),
       preDestination: subtree(preManifest, "out"),
       inputsUnchanged: true,
@@ -185,6 +348,76 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
 
   it("completes a new operation on the recovered state", async () => {
     await waitForArchiveIdle();
+    if (CASE.expect === "acknowledgeable") {
+      const beforeAccept = treeManifest(CASE.root);
+      assert.ok(
+        CASE.fixtureChange,
+        "the case needs its verified fixture change",
+      );
+      await queueConfirmResult(true);
+      await browser.execute(() => {
+        document.getElementById("startup-recovery-banner-acknowledge")?.click();
+      });
+      await browser.waitUntil(() => !fs.existsSync(CASE.journal), {
+        timeout: 30_000,
+        timeoutMsg: "Accept did not clear the recovery journal",
+      });
+      await browser.waitUntil(
+        async () =>
+          /recovery journal was cleared/.test((await bannerState()).text),
+        {
+          timeout: 15_000,
+          timeoutMsg: "Accept did not report the cleared recovery journal",
+        },
+      );
+      const banner = await bannerState();
+      assert.equal(
+        banner.acknowledgeVisible,
+        false,
+        "Accept left the acknowledge button visible",
+      );
+      assert.equal(
+        fs.existsSync(CASE.fixtureChange.deletedPublishedItem),
+        false,
+        "Accept restored a file the user deleted",
+      );
+      const afterAccept = treeManifest(CASE.root);
+      assert.deepEqual(
+        visibleDestination(afterAccept),
+        visibleDestination(beforeAccept),
+        "Accept changed the user's files",
+      );
+
+      await startPowerExtract(CASE.archive, CASE.afterOperation);
+      const extracted = `${CASE.afterOperation}/hello.txt`;
+      await browser.waitUntil(() => fs.existsSync(extracted), {
+        timeout: 60_000,
+        timeoutMsg: `post-accept extraction did not write ${extracted}`,
+      });
+      assert.equal(fs.readFileSync(extracted, "utf8"), CASE.payloadText);
+      await waitForArchiveIdle();
+      assert.deepEqual(
+        findLeftovers(CASE.afterOperation),
+        [],
+        "the next job left stage files",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
+        scenario: CASE.id,
+        phase: "accepted-after-conflict",
+        operation: CASE.operation,
+        journalPresent: false,
+        banner: banner.text,
+        acceptKeptUserFiles: true,
+        deletedPublishedItemStillAbsent: true,
+        nextJobOutput: extracted,
+        nextJobSha256: crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(extracted))
+          .digest("hex"),
+        nextJobLeftovers: findLeftovers(CASE.afterOperation),
+      });
+      return;
+    }
     if (CASE.operation === "extract") {
       await startPowerExtract(CASE.archive, CASE.afterOperation);
       const extracted = `${CASE.afterOperation}/hello.txt`;

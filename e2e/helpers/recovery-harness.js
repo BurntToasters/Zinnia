@@ -236,6 +236,8 @@ export function prepareCrashCase(profile, testCase) {
       );
     }
     info.policy = testCase.policy ?? "keep-both";
+    info.deleteEmptyStageAfterCrash =
+      testCase.deleteEmptyStageAfterCrash === true;
     info.afterOperation = path.join(root, "after");
   } else {
     const inputDir = path.join(root, "in");
@@ -267,6 +269,312 @@ export function prepareCrashCase(profile, testCase) {
   );
   writeJson(info.preManifestFile, info.preManifest);
   return info;
+}
+
+const EXTRACT_STAGE_NAME = /^\.zinnia-extract-[0-9a-f]{32}$/;
+
+function pathBasename(value) {
+  return process.platform === "win32"
+    ? path.win32.basename(String(value))
+    : path.posix.basename(String(value));
+}
+
+function samePath(left, right) {
+  const normalize = (value) =>
+    process.platform === "win32"
+      ? path.win32.resolve(String(value)).toLowerCase()
+      : path.posix.resolve(String(value));
+  return normalize(left) === normalize(right);
+}
+
+function isInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+/**
+ * Inter-launch fixture change for a committed Replace crash case: remove the
+ * transaction's empty extraction stage while leaving its sibling move plan and
+ * identity log in place. The journal's stage path is never trusted on its own.
+ * It must match the stage name Zinnia creates, sit directly inside the case's
+ * own destination, stay inside the isolated profile work dir, and be an empty
+ * real directory. The plan and log must be regular files and must survive the
+ * change. Returns JSON-ready evidence.
+ */
+export function removeVerifiedEmptyExtractStage(profile, info) {
+  const journal = readJsonIfPresent(info.journal);
+  const recordedStage = journal?.stage;
+  if (typeof recordedStage !== "string") {
+    throw new Error(`crash case ${info.id}: journal does not name a stage`);
+  }
+  if (typeof info.destination !== "string") {
+    throw new Error(`crash case ${info.id}: extraction destination is missing`);
+  }
+  // Reject a link at the stage name before resolving any parent symlinks.
+  const recordedPath = path.resolve(recordedStage);
+  const stageStat = fs.lstatSync(recordedPath);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedPath}`,
+    );
+  }
+  // macOS temp paths are reached through /private symlinks, so compare the
+  // real directories rather than the lexical spellings.
+  const work = fs.realpathSync(profile.work);
+  const destination = fs.realpathSync(info.destination);
+  const stage = fs.realpathSync(recordedPath);
+  if (!isInside(work, stage)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
+    );
+  }
+  if (path.dirname(stage) !== destination) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not inside its own destination: ${stage}`,
+    );
+  }
+  if (!EXTRACT_STAGE_NAME.test(path.basename(stage))) {
+    throw new Error(
+      `crash case ${info.id}: journal stage does not have Zinnia's stage name: ${stage}`,
+    );
+  }
+  if (
+    typeof journal.destination !== "string" ||
+    fs.realpathSync(journal.destination) !== destination
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal destination does not match the case`,
+    );
+  }
+  if (fs.readdirSync(stage).length !== 0) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not empty: ${stage}`,
+    );
+  }
+  const plan = `${stage}.move-plan.json`;
+  const planStat = fs.lstatSync(plan);
+  if (planStat.isSymbolicLink() || !planStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: move plan is not a regular file: ${plan}`,
+    );
+  }
+  const identityLog = `${stage}.move-identities.jsonl`;
+  const identityLogStat = fs.lstatSync(identityLog);
+  if (identityLogStat.isSymbolicLink() || !identityLogStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: identity log is not a regular file: ${identityLog}`,
+    );
+  }
+  const planSha256 = sha256File(plan);
+  fs.rmdirSync(stage);
+  if (fs.existsSync(stage) || !fs.existsSync(plan)) {
+    throw new Error(
+      `crash case ${info.id}: fixture change did not keep the move plan`,
+    );
+  }
+  return {
+    removedStage: stage,
+    stageWasEmpty: true,
+    movePlan: plan,
+    movePlanSha256: planSha256,
+    movePlanKept: true,
+    identityLog,
+    identityLogKept: fs.existsSync(identityLog),
+  };
+}
+
+/**
+ * Inter-launch fixture change for an uncommitted extraction crash case: delete
+ * one published item that the interrupted merge already renamed out of its
+ * stage. The journal, destination, stage name, move plan and record shapes are
+ * verified first, and every path must stay inside the isolated profile work
+ * dir. Returns JSON-ready evidence. This is the only place an E2E run removes
+ * an item the interrupted app published.
+ */
+export function deleteVerifiedPublishedItem(profile, info) {
+  if (info.operation !== "extract") {
+    throw new Error(`crash case ${info.id}: only extraction publishes items`);
+  }
+  if (typeof info.destination !== "string") {
+    throw new Error(`crash case ${info.id}: extraction destination is missing`);
+  }
+  const journal = readJsonIfPresent(info.journal);
+  if (!journal || journal.archive !== false) {
+    throw new Error(`crash case ${info.id}: extraction journal is missing`);
+  }
+  if (typeof journal.stage !== "string") {
+    throw new Error(`crash case ${info.id}: journal does not name a stage`);
+  }
+  if (journal.extract_phase !== "in_progress") {
+    throw new Error(
+      `crash case ${info.id}: journal is not an uncommitted extraction`,
+    );
+  }
+  const recordedPath = path.resolve(journal.stage);
+  const stageStat = fs.lstatSync(recordedPath);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedPath}`,
+    );
+  }
+  const work = fs.realpathSync(profile.work);
+  const destination = fs.realpathSync(info.destination);
+  const stage = fs.realpathSync(recordedPath);
+  if (!isInside(work, stage)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
+    );
+  }
+  if (!samePath(path.dirname(stage), destination)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not inside its own destination: ${stage}`,
+    );
+  }
+  if (!EXTRACT_STAGE_NAME.test(pathBasename(stage))) {
+    throw new Error(
+      `crash case ${info.id}: journal stage does not have Zinnia's stage name: ${stage}`,
+    );
+  }
+  if (
+    typeof journal.destination !== "string" ||
+    !samePath(fs.realpathSync(journal.destination), destination)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal destination does not match the case`,
+    );
+  }
+  const expectedName = info.payloadFile;
+  if (typeof expectedName !== "string" || expectedName === "") {
+    throw new Error(`crash case ${info.id}: payload file name is missing`);
+  }
+  const expectedTarget = path.join(destination, expectedName);
+  if (
+    !isInside(destination, expectedTarget) ||
+    !samePath(path.dirname(expectedTarget), destination)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: payload item is not directly inside the destination: ${expectedTarget}`,
+    );
+  }
+  const expectedStat = fs.lstatSync(expectedTarget);
+  if (expectedStat.isSymbolicLink() || !expectedStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: payload item is not a regular non-link file: ${expectedTarget}`,
+    );
+  }
+  const planPath = `${stage}.move-plan.json`;
+  const planStat = fs.lstatSync(planPath);
+  if (planStat.isSymbolicLink() || !planStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: move plan is not a regular file: ${planPath}`,
+    );
+  }
+  const plan = JSON.parse(fs.readFileSync(planPath, "utf8"));
+  if (!Array.isArray(plan) || plan.length === 0) {
+    throw new Error(`crash case ${info.id}: move plan is empty`);
+  }
+  // The move plan is written before publication, so the published identity of a
+  // record lives only in the append-only identity log. Require one for the item
+  // this fixture deletes.
+  const identityLogPath = `${stage}.move-identities.jsonl`;
+  const identityLogStat = fs.lstatSync(identityLogPath);
+  if (identityLogStat.isSymbolicLink() || !identityLogStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: identity log is not a regular file: ${identityLogPath}`,
+    );
+  }
+  const loggedIndexes = new Set();
+  for (const line of fs.readFileSync(identityLogPath, "utf8").split("\n")) {
+    if (line.trim() === "") continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      throw new Error(
+        `crash case ${info.id}: identity log holds a malformed record`,
+      );
+    }
+    if (!Number.isInteger(record.index) || record.identity == null) {
+      throw new Error(
+        `crash case ${info.id}: identity log record is incomplete`,
+      );
+    }
+    loggedIndexes.add(record.index);
+  }
+  if (loggedIndexes.size === 0) {
+    throw new Error(`crash case ${info.id}: identity log is empty`);
+  }
+  const published = plan
+    .map((record, index) => ({ record, index }))
+    .filter(({ record, index }) => {
+      if (
+        record === null ||
+        typeof record !== "object" ||
+        record.replaced != null ||
+        record.publish_temp != null ||
+        typeof record.source !== "string" ||
+        typeof record.target !== "string" ||
+        !loggedIndexes.has(index)
+      ) {
+        return false;
+      }
+      return (
+        samePath(record.target, expectedTarget) && !fs.existsSync(record.source)
+      );
+    });
+  if (published.length !== 1) {
+    throw new Error(
+      `crash case ${info.id}: expected exactly one published ${expectedName} at ${expectedTarget}, found ${published.length}`,
+    );
+  }
+  const chosen = published[0].record;
+  const chosenIndex = published[0].index;
+  const visibleRootFiles = fs
+    .readdirSync(destination, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith("."))
+    .map((entry) => entry.name);
+  const deletedBytes = fs.readFileSync(expectedTarget);
+  if (!deletedBytes.equals(Buffer.from(info.payloadText, "utf8"))) {
+    throw new Error(
+      `crash case ${info.id}: payload bytes do not match ${expectedTarget}`,
+    );
+  }
+  const deletedSha256 = crypto
+    .createHash("sha256")
+    .update(deletedBytes)
+    .digest("hex");
+  fs.unlinkSync(expectedTarget);
+  if (fs.existsSync(expectedTarget)) {
+    throw new Error(
+      `crash case ${info.id}: published item was not deleted: ${expectedTarget}`,
+    );
+  }
+  return {
+    deletedPublishedItem: expectedTarget,
+    deletedSha256,
+    deletedExpectedName: expectedName,
+    deletedPayloadMatched: true,
+    stagedSource: chosen.source,
+    stagedSourceMissing: !fs.existsSync(chosen.source),
+    publishedCandidates: published.length,
+    visibleRootFiles,
+    chosenPlanIndex: chosenIndex,
+    movePlan: planPath,
+    movePlanSha256: sha256File(planPath),
+    movePlanWasRegularFile: true,
+    identityLog: identityLogPath,
+    identityLogSha256: sha256File(identityLogPath),
+    identityLoggedIndexes: [...loggedIndexes].sort(
+      (left, right) => left - right,
+    ),
+    destinationInsideWork: true,
+    deletedItemInsideDestination: true,
+  };
 }
 
 /**

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -10,6 +11,7 @@ import {
   queueConfirmResult,
   queueDialogResult,
   switchToBasicWorkspace,
+  toastTexts,
   uiDiagnostics,
   waitForArchiveIdle,
   waitForE2eHook,
@@ -29,6 +31,13 @@ const QUIET_WINDOW_MS = 2_000;
 const TITLE_EXTRACT_OR_COMPRESS = "Extract or compress?";
 const TITLE_COMPRESS_EVERYTHING = "Compress everything?";
 const TITLE_EXISTS = "Destination already exists";
+const WAITING_STATUS = "Waiting for the current extraction to finish…";
+const BUSY_TOAST_FRAGMENTS = [
+  "Another archive operation is already running",
+  "runtime check failed",
+];
+/** Big enough that testing it with BZip2 keeps the backend busy for seconds. */
+const BUSY_BYTES = 256 * 1024 * 1024;
 
 function writeTextFile(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -64,6 +73,116 @@ function buildNamedArchive(scenario, name) {
   const src = path.join(scenario, "src", name);
   writeTextFile(path.join(src, `${name}.txt`), `${name} payload\n`);
   return buildArchive(path.join(scenario, `${name}.7z`), src, [`${name}.txt`]);
+}
+
+function writeRandomFile(file, bytes) {
+  const handle = fs.openSync(file, "w");
+  try {
+    const chunk = 4 * 1024 * 1024;
+    for (let written = 0; written < bytes; written += chunk) {
+      fs.writeSync(
+        handle,
+        crypto.randomBytes(Math.min(chunk, bytes - written)),
+      );
+    }
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+/** A BZip2 7z of random data: `7z t` on it holds the backend for seconds. */
+function buildBusyArchive(scenario) {
+  const src = path.join(scenario, "busy-src");
+  fs.mkdirSync(src, { recursive: true });
+  writeRandomFile(path.join(src, "busy.bin"), BUSY_BYTES);
+  const archive = buildArchive(path.join(scenario, "busy.7z"), src, [
+    "busy.bin",
+  ]);
+  fs.rmSync(src, { recursive: true, force: true });
+  return archive;
+}
+
+/**
+ * Keeps the backend busy through the IPC command alone, as another window's
+ * job would: no app state of the main window changes. The page keeps the
+ * promise; `busyRunState` reads it.
+ */
+async function startBackendBusyRun(archive) {
+  await browser.execute((target) => {
+    window.__routingBusy = { done: false, result: null };
+    window.__TAURI_INTERNALS__
+      .invoke("run_7z", {
+        requestJson: JSON.stringify({ args: ["t", "-spd", "--", target] }),
+      })
+      .then(
+        (result) => {
+          window.__routingBusy = { done: true, result: { code: result.code } };
+        },
+        (error) => {
+          window.__routingBusy = {
+            done: true,
+            result: { error: String(error) },
+          };
+        },
+      );
+  }, archive);
+  await browser.waitUntil(
+    () =>
+      browser.executeAsync((done) => {
+        window.__TAURI_INTERNALS__
+          .invoke("is_7z_running")
+          .then((running) => done(running === true))
+          .catch(() => done(false));
+      }),
+    {
+      timeout: STEP_TIMEOUT_MS,
+      interval: 50,
+      timeoutMsg: "the backend never reported the busy run",
+    },
+  );
+}
+
+async function busyRunState() {
+  return browser.execute(() => window.__routingBusy);
+}
+
+/** Records every status text and toast text the page shows from now on. */
+async function startUiRecorder() {
+  await browser.execute(() => {
+    window.__routingSeen?.stop();
+    const seen = { status: [], toasts: [], stop: () => {} };
+    const note = (list, text) => {
+      const line = (text ?? "").trim();
+      if (line && !list.includes(line)) list.push(line);
+    };
+    const status = document.getElementById("status");
+    const read = () => {
+      note(seen.status, status?.textContent);
+      for (const toast of document.querySelectorAll(".toast-message")) {
+        note(seen.toasts, toast.textContent);
+      }
+    };
+    const observer = new MutationObserver(read);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    seen.stop = () => observer.disconnect();
+    window.__routingSeen = seen;
+    read();
+  });
+}
+
+async function readUiRecorder() {
+  return browser.execute(() => ({
+    status: [...(window.__routingSeen?.status ?? [])],
+    toasts: [...(window.__routingSeen?.toasts ?? [])],
+  }));
+}
+
+async function stopUiRecorder() {
+  await browser.execute(() => window.__routingSeen?.stop());
 }
 
 function listNames(dir) {
@@ -543,6 +662,197 @@ describe("stable routing", function () {
     writeEvidence(EVIDENCE_DIR, "stable-routing-e8-non-archive-no-autostart", {
       scenario: "zip-and-docx-with-autostart",
       inputs: ui.inputs.length,
+      tree: treeManifest(scenario),
+      durationMs: Date.now() - started,
+    });
+  });
+
+  it("E9 waits for another operation, then extracts the archive with no error", async function () {
+    const started = Date.now();
+    const scenario = path.join(ROOT, "e9");
+    const busyArchive = buildBusyArchive(scenario);
+    const alpha = buildNamedArchive(scenario, "alpha");
+    const bravo = buildNamedArchive(scenario, "bravo");
+    const alphaFile = path.join(scenario, "alpha", "alpha.txt");
+    const bravoFile = path.join(scenario, "bravo", "bravo.txt");
+
+    await resetForScenario();
+    await startUiRecorder();
+    await startBackendBusyRun(busyArchive);
+    // Both batches go in one after the other, as the OS queue hands them over.
+    await waitForE2eHook();
+    await browser.execute(
+      (batches) => {
+        window.__routingQueue = { done: false, error: null };
+        batches
+          .reduce(
+            (queue, batch) =>
+              queue.then(() =>
+                window.__ZINNIA_E2E__.applyIncomingPaths(batch, "extract", {
+                  autoStart: true,
+                }),
+              ),
+            Promise.resolve(),
+          )
+          .then(
+            () => {
+              window.__routingQueue = { done: true, error: null };
+            },
+            (err) => {
+              window.__routingQueue = { done: true, error: String(err) };
+            },
+          );
+      },
+      [[alpha], [bravo]],
+    );
+    await browser.waitUntil(
+      async () => (await readUiRecorder()).status.includes(WAITING_STATUS),
+      {
+        timeout: STEP_TIMEOUT_MS,
+        timeoutMsg: `the waiting status never showed; ${await uiDiagnostics()}`,
+      },
+    );
+    const busyWhileWaiting = await busyRunState();
+    const alphaWhileWaiting = fs.existsSync(alphaFile);
+    await browser.waitUntil(
+      () => browser.execute(() => window.__routingQueue?.done === true),
+      {
+        timeout: RUN_TIMEOUT_MS,
+        timeoutMsg: `the hand-offs did not finish; ${await uiDiagnostics()}`,
+      },
+    );
+    const queue = await browser.execute(() => window.__routingQueue);
+    await waitForFilesAndIdle(
+      [alphaFile, bravoFile],
+      "an archive opened during the other extraction was not extracted",
+    );
+    const busyAfter = await busyRunState();
+    const seen = await readUiRecorder();
+    const toasts = [...seen.toasts, ...(await toastTexts())];
+    await stopUiRecorder();
+    const errorToasts = toasts.filter((line) =>
+      BUSY_TOAST_FRAGMENTS.some((fragment) => line.includes(fragment)),
+    );
+
+    assert.equal(queue.error, null, `a hand-off failed: ${queue.error}`);
+    assert.equal(
+      busyWhileWaiting?.done,
+      false,
+      "the other operation had already ended when the waiting status showed",
+    );
+    assert.equal(
+      alphaWhileWaiting,
+      false,
+      "the archive was extracted while the backend was busy",
+    );
+    assert.equal(busyAfter?.done, true, "the busy run never finished");
+    assert.equal(busyAfter?.result?.code, 0, "the busy run did not succeed");
+    assert.equal(
+      fs.readFileSync(alphaFile, "utf8"),
+      "alpha payload\n",
+      "alpha was extracted with the wrong contents",
+    );
+    assert.equal(
+      fs.readFileSync(bravoFile, "utf8"),
+      "bravo payload\n",
+      "bravo was extracted with the wrong contents",
+    );
+    assert.deepEqual(
+      errorToasts,
+      [],
+      "a busy backend was reported as an error",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "stable-routing-e9-wait-for-backend", {
+      scenario: "auto-start-while-another-operation-runs",
+      archives: [alpha, bravo],
+      busyArchive,
+      busyBytes: BUSY_BYTES,
+      statusSeen: seen.status,
+      toastsSeen: toasts,
+      busyRun: busyAfter,
+      tree: treeManifest(scenario),
+      durationMs: Date.now() - started,
+    });
+  });
+
+  it("E10 auto-starts in Basic after one manual extraction and Extract another", async function () {
+    const started = Date.now();
+    const scenario = path.join(ROOT, "e10");
+    const alpha = buildNamedArchive(scenario, "alpha");
+    const bravo = buildNamedArchive(scenario, "bravo");
+    const alphaFile = path.join(scenario, "alpha", "alpha.txt");
+    const bravoFile = path.join(scenario, "bravo", "bravo.txt");
+
+    await resetForScenario();
+    await switchToBasicWorkspace();
+    // Fill Basic without the OS option, then extract by hand into the
+    // derived folder: nothing in the destination field is typed or picked.
+    await handOff([alpha], "extract");
+    await waitForBasicRouting(
+      "basic-extract",
+      1,
+      "the archive did not fill the Basic extract view",
+    );
+    const derived = await browser.execute(
+      () => document.getElementById("basic-extract-path")?.value ?? "",
+    );
+    assert.equal(
+      derived,
+      path.join(scenario, "alpha"),
+      "Basic did not derive the destination folder",
+    );
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await browser.execute(() => {
+      document.getElementById("basic-run-extract")?.click();
+    });
+    await waitForFilesAndIdle(
+      [alphaFile],
+      "the manual Basic extraction did not finish",
+    );
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () =>
+            document.getElementById("basic-extract-another")?.dataset
+              .completionAction === "reset",
+        ),
+      {
+        timeout: STEP_TIMEOUT_MS,
+        timeoutMsg: `the Basic completion did not offer Extract another; ${await uiDiagnostics()}`,
+      },
+    );
+    await browser.execute(() => {
+      document.getElementById("basic-extract-another")?.click();
+    });
+    await browser.waitUntil(
+      async () => (await routingUiState()).inputs.length === 0,
+      {
+        timeout: STEP_TIMEOUT_MS,
+        timeoutMsg: `Extract another did not clear the inputs; ${await uiDiagnostics()}`,
+      },
+    );
+
+    await handOff([bravo], "extract", { autoStart: true });
+    await waitForFilesAndIdle(
+      [bravoFile],
+      "the hand-off after a manual Basic extraction did not start by itself",
+    );
+    const ui = await routingUiState();
+    const titles = (await confirmDialogTitles()).slice(titlesBefore);
+
+    assert.equal(
+      fs.readFileSync(bravoFile, "utf8"),
+      "bravo payload\n",
+      "bravo was extracted with the wrong contents",
+    );
+    assert.equal(ui.workspaceMode, "basic", "the workspace left Basic");
+    assert.deepEqual(titles, [], "the hand-off asked a question");
+
+    writeEvidence(EVIDENCE_DIR, "stable-routing-e10-basic-autostart", {
+      scenario: "basic-manual-extract-then-os-handoff",
+      derivedDestination: derived,
+      archives: [alpha, bravo],
       tree: treeManifest(scenario),
       durationMs: Date.now() - started,
     });

@@ -196,6 +196,16 @@ const ALLOWED_WARNING_MARKERS: [&str; 6] = [
     "archive is open with offset",
 ];
 
+/// One stdout line as it is on screen. 7-Zip erases percent progress with
+/// backspaces, so only the text after the last one is visible, and `-bb1` member
+/// lines come glued behind it. Control characters are dropped, as in
+/// `parse_create_stdout`. Split a whole output on `\n` and `\r` first.
+fn visible_stdout_line(raw: &str) -> String {
+    let visible = raw.rsplit('\u{8}').next().unwrap_or(raw);
+    let clean: String = visible.chars().filter(|ch| !ch.is_control()).collect();
+    clean.trim().to_string()
+}
+
 #[derive(Default)]
 pub(crate) struct WarningScan {
     unsafe_marker: bool,
@@ -206,15 +216,18 @@ pub(crate) struct WarningScan {
 impl WarningScan {
     pub(crate) fn from_text(stdout: &str) -> Self {
         let mut scan = Self::default();
-        for line in stdout.lines() {
+        // CR separates screen updates like a newline, as in `parse_create_stdout`.
+        for line in stdout.split(['\n', '\r']) {
             scan.push_line(line);
         }
         scan
     }
 
     pub(crate) fn push_line(&mut self, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let visible = visible_stdout_line(line);
+        let trimmed = visible.as_str();
+        // A `- NAME` member line (`-bb1`) is a file name, never a report.
+        if trimmed.is_empty() || trimmed.starts_with("- ") {
             return;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -333,13 +346,14 @@ pub(crate) fn dangerous_link_skip_candidates(
     }
     let expected = refusals.len().to_string();
     let mut counted = false;
-    for line in stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        // `-bb1` prints one "- MEMBER" line per file. A member name is not an
-        // error report, so it is not scanned.
+    for raw in stdout.split(['\n', '\r']) {
+        let line = visible_stdout_line(raw);
+        let line = line.as_str();
+        if line.is_empty() {
+            continue;
+        }
+        // `-bb1` prints one "- MEMBER" line per file, glued behind percent
+        // progress. A member name is not an error report, so it is not scanned.
         if line.starts_with("- ") {
             continue;
         }
@@ -1002,6 +1016,140 @@ mod tests {
         assert_eq!(
             redact_sensitive_text("a \"-psecret\"\nb c\n"),
             "a \"-p***\nb c\n"
+        );
+    }
+
+    // Real 7-Zip 26.06 output with `-bb1 -bsp1` (arm64 macOS): each member line
+    // is glued behind percent progress and the backspaces that erase it.
+    fn glued_member(progress: &str, erased: usize, name: &str) -> String {
+        format!(
+            "{progress}{}{}{}- {name}\n",
+            "\u{8}".repeat(erased),
+            " ".repeat(erased),
+            "\u{8}".repeat(erased)
+        )
+    }
+
+    fn captured_skip_stdout(names: &[&str]) -> String {
+        let mut out = String::from("Extracting archive: w.tar\n--\nPath = w.tar\nType = tar\n\n");
+        for (index, name) in names.iter().enumerate() {
+            out.push_str(&glued_member(&format!("  {}%", index * 8), 4, name));
+        }
+        out.push_str(" 33% 3\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}      \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}\n");
+        out.push_str("Sub items Errors: 1\n\nArchives with Errors: 1\n\nSub items Errors: 1\n");
+        out
+    }
+
+    const LINK_REFUSAL_STDERR: &str =
+        "ERROR: Dangerous link path was ignored : d/esc : ../../../../etc/passwd\n";
+
+    #[test]
+    fn member_line_rule_reads_the_visible_text() {
+        let mut scan = WarningScan::default();
+        scan.push_line("  0% 1\u{8}\u{8}\u{8}      \u{8}\u{8}\u{8}- d/warnings.py");
+        // Control characters other than the cut are dropped, as in create.
+        scan.push_line("\u{1}- d/Errors: a\u{7}");
+        assert!(!scan.has_blocking_line());
+        // A CR separates screen updates the same way a newline does.
+        let scan = WarningScan::from_text("  5%\r- d/warnings.py\r\n- d/Errors: x\n");
+        assert!(!scan.has_blocking_line());
+        let scan = WarningScan::from_text("  5%\r- d/a\rERROR: x\n");
+        assert!(scan.has_blocking_line());
+    }
+
+    #[test]
+    fn dangerous_link_skip_accepts_glued_member_lines() {
+        let stdout = captured_skip_stdout(&[
+            "d/",
+            "d/warnings.py",
+            "d/Errors: x",
+            "d/Archives with Errors: 1",
+            "d/cannot open me.txt",
+        ]);
+        let accepted = dangerous_link_skip_candidates(2, true, &stdout, LINK_REFUSAL_STDERR);
+        assert_eq!(
+            accepted,
+            Some(vec!["d/esc : ../../../../etc/passwd".to_string()])
+        );
+    }
+
+    #[test]
+    fn metadata_only_ignores_glued_member_lines() {
+        let mut stdout = String::from(
+            "Extracting archive: good.zip\n\nWARNINGS:\nThere are data after the end of archive\n\n",
+        );
+        for name in ["src/warnings.py", "src/Errors: x", "src/WARNING: copy.txt"] {
+            stdout.push_str(&glued_member("  8% 2", 6, name));
+        }
+        stdout.push_str("Everything is Ok\n\nArchives with Warnings: 1\n\nWarnings: 1\n");
+        assert!(WarningScan::from_text(&stdout).metadata_only(""));
+    }
+
+    #[test]
+    fn push_line_skips_glued_member_lines_and_keeps_real_ones() {
+        let mut scan = WarningScan::default();
+        scan.push_line("  0% 1\u{8}\u{8}      \u{8}\u{8}- d/warnings.py");
+        scan.push_line("- Errors: x");
+        assert!(!scan.has_blocking_line());
+        scan.push_line("  3%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}WARNING: x");
+        assert!(scan.has_blocking_line());
+    }
+
+    #[test]
+    fn real_messages_are_still_scanned_after_the_rule() {
+        let blocking = |stdout: &str| {
+            let mut scan = WarningScan::default();
+            for line in stdout.split(['\n', '\r']) {
+                scan.push_line(line);
+            }
+            scan.has_blocking_line()
+        };
+        // A real message glued after progress is not a member line.
+        assert!(blocking(
+            "  3%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}WARNING: x\n"
+        ));
+        assert!(blocking(
+            " 10% 2\u{8}\u{8}\u{8}\u{8}\u{8}\u{8}      \u{8}\u{8}\u{8}\u{8}\u{8}\u{8}Errors: 2\n"
+        ));
+        // A name with a newline leaves the part after it as a line of its own.
+        assert!(blocking("- x\nErrors: 1\n"));
+        assert!(blocking("- x\nWARNING: bad\n"));
+        // A name with a backspace shows only the text after the last one.
+        assert!(blocking("- d/a\u{8}ERROR: x\n"));
+        // No space after the dash: not a member line.
+        assert!(blocking("-WARNING: x\n"));
+        assert!(blocking("--WARNING: x\n"));
+        // The link-skip classifier keeps every other refusal.
+        let with_error = captured_skip_stdout(&["d/warnings.py"]).replace(
+            "Sub items Errors: 1\n\nArchives",
+            "Sub items Errors: 1\n\nERROR: x\n\nArchives",
+        );
+        assert_eq!(
+            dangerous_link_skip_candidates(2, true, &with_error, LINK_REFUSAL_STDERR),
+            None
+        );
+        let glued_error = captured_skip_stdout(&["d/ok.txt"]).replace(
+            "Sub items Errors: 1\n\nArchives",
+            "  9%\u{8}\u{8}\u{8}\u{8}    \u{8}\u{8}\u{8}\u{8}CRC Failed : d/x\nSub items Errors: 1\n\nArchives",
+        );
+        assert_eq!(
+            dangerous_link_skip_candidates(2, true, &glued_error, LINK_REFUSAL_STDERR),
+            None
+        );
+        let wrong_count = captured_skip_stdout(&["d/warnings.py"]).replace(
+            "Sub items Errors: 1\n\nArchives",
+            "Sub items Errors: 2\n\nArchives",
+        );
+        assert_eq!(
+            dangerous_link_skip_candidates(2, true, &wrong_count, LINK_REFUSAL_STDERR),
+            None
+        );
+        // Member lines never excuse stderr.
+        let stdout = captured_skip_stdout(&["d/warnings.py"]);
+        let bad_stderr = format!("{LINK_REFUSAL_STDERR}- ERROR: Data Error : d/x\n");
+        assert_eq!(
+            dangerous_link_skip_candidates(2, true, &stdout, &bad_stderr),
+            None
         );
     }
 }

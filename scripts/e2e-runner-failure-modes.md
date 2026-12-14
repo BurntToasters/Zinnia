@@ -103,3 +103,47 @@ Runner selection (`scripts/test-e2e.js`):
 - A second normal extract after the cancel fails or writes a different payload. The spec must fail on the payload check.
 - The compound fixture is missing from `zips/`. The helper must throw before launch rather than run without the fixture.
 - The compound case is treated as plain gzip and never reaches `compound-tar-spawned`. The marker wait must fail.
+
+## Keep-going mode (`ZINNIA_E2E_KEEP_GOING=1`)
+
+Hosted CI stopped at the first failed suite, so about a third of the suites never ran. Failure cases considered before the opt-in keep-going mode:
+
+Mode switch:
+
+- A value other than exactly `1` (`true`, `yes`, `0`, empty, ` 1`) turns the mode on, or the mode changes output, `result.json`, or the first-failure stop when it is off.
+- A keep-going run where everything passes writes extra fields or different output than a normal run.
+
+What counts as a suite failure:
+
+- A harness error (build error, preflight, missing tool such as a missing `npx`, WebDriver port reservation, handoff or configuration error, fixture or manifest change) is recorded as a failed suite and the run goes on against a broken harness.
+- A launch whose process tree cleanup could not be verified is recorded as a suite failure, so the next suite starts while the old app or driver may still be alive.
+- A suite that exits non-zero, times out, or finds its WebDriver port claimed by another driver is treated as a harness error and stops the whole run.
+- An interrupt or termination (SIGINT, SIGTERM, SIGHUP, exit 130 or 143) is recorded as a suite failure, so the run continues after the operator or the CI runner asked it to stop.
+
+Skipping and bookkeeping:
+
+- A crash launch fails but its recovery launch still runs, finds no transaction state, and passes vacuously.
+- A crash launch fails and its recovery suite is neither run nor reported, so the final list hides it.
+- A failed suite is reported twice (retries, or crash and recovery), or a startup-only crash launch retry is recorded as a failure before its attempts are used up.
+- A failed suite skips the per-suite cleanup, so the next suite sees a leftover profile directory, app or driver process, held port, or stage folder.
+- A failure in the shared main profile suites (`main`, `extract-window`) leaves app state that the next suite reads.
+- Recording a failure aborts the loop or the artifact write, so the remaining suites or `result.json` are lost.
+
+Result:
+
+- The run exits zero, or the summary omits a failed or not-run suite name.
+- The suite count check (`suites.length` against `suiteCount`) throws and hides the failed list, or it is relaxed so that a missing suite passes.
+- A failed run with a failed suite is written as `passed` or `partial`, or an existing `result.json` field is renamed, removed, or changes meaning.
+- A harness error after some failures drops the failed names collected so far.
+- CI sets the variable on a step other than the unpackaged GUI E2E step or the quality-gate step that runs E2E, or a longer keep-going run outlives the step or job timeout.
+
+## E2E output buffer (`scripts/test-all.js`)
+
+The full gate stopped at E2E with `spawnSync npm ENOBUFS` because `runCommand` inherited Node's 1 MiB `spawnSync` `maxBuffer` while the E2E command pipes 92 suites. Failure cases considered before the bounded buffer:
+
+- E2E output passes 1 MiB, `spawnSync` fails with ENOBUFS, and a gate whose suites passed is reported as an E2E failure.
+- The buffer is raised globally, so unrelated commands accept far more output and use more memory per run.
+- The E2E buffer is unbounded, or so large that a chatty run can exhaust runner memory.
+- The 64 MiB bound is replaced with a retry that discards the first failure, a streamed capture that changes the output tail, or a parser change that hides the failing suite.
+- Raising the bound changes the E2E timeout, signal handling, exit status, failure tail, or proof recording.
+- A run still exceeding 64 MiB fails silently or as a harness error instead of reporting ENOBUFS for the E2E command.

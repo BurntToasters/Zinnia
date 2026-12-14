@@ -192,7 +192,11 @@ import {
   updateBasicStatus,
 } from "../basic";
 import { isArchiveEncrypted } from "../basic/actions";
-import { chooseBasicOutputPath, syncBasicOutputAutofill } from "../basic/sync";
+import {
+  chooseBasicOutputPath,
+  rederiveBasicDestinations,
+  syncBasicOutputAutofill,
+} from "../basic/sync";
 import { setBasicBarDeterminate, resetBasicBar } from "../basic/progress";
 import { setSevenZipRunInFlight } from "../archive/runtime";
 
@@ -1762,6 +1766,115 @@ describe("basic-ui drag and init wiring", () => {
     expect(openMock).not.toHaveBeenCalled();
     expect(depMocks.runAction).toHaveBeenCalled();
     expect(state.operationPreparing).toBe(false);
+  });
+
+  describe("destination ownership after a Basic extraction", () => {
+    const archive = "/tmp/pack/archive.7z";
+
+    function prepareExtraction(): void {
+      state.inputs = [archive];
+      state.browseArchiveInfoByPath.set(archive, {
+        type: "7z",
+        physicalSize: 10,
+        method: "LZMA2",
+        solid: false,
+        encrypted: false,
+        entries: [],
+      });
+      state.browseArchiveIdentityByPath.set(archive, "identity:archive");
+      depMocks.validateArchivePaths.mockResolvedValueOnce([
+        { path: archive, valid: true, identity: "identity:archive" },
+      ]);
+      uiMocks.runtime.mode = "extract";
+      setBasicView("extract");
+    }
+
+    it("F5-1 keeps a derived destination automatic after a Basic extraction", async () => {
+      prepareExtraction();
+      const basicField = document.getElementById(
+        "basic-extract-path",
+      ) as HTMLInputElement;
+      basicField.value = "/tmp/pack/archive";
+      state.lastAutoExtractDestination = "/tmp/pack/archive";
+
+      await handleBasicExtractAction();
+
+      expect(openMock).not.toHaveBeenCalled();
+      expect(depMocks.runAction).toHaveBeenCalledTimes(1);
+      expect(basicField.value).toBe("/tmp/pack/archive");
+      expect(state.lastAutoExtractDestination).toBe("/tmp/pack/archive");
+    });
+
+    it("F5-3 treats a typed destination as chosen by the user", async () => {
+      prepareExtraction();
+      state.lastAutoExtractDestination = "/tmp/pack/archive";
+      (
+        document.getElementById("basic-extract-path") as HTMLInputElement
+      ).value = "/tmp/typed-destination";
+
+      await handleBasicExtractAction();
+
+      expect(depMocks.runAction).toHaveBeenCalledTimes(1);
+      expect(state.lastAutoExtractDestination).toBeNull();
+      expect(
+        (document.getElementById("basic-extract-path") as HTMLInputElement)
+          .value,
+      ).toBe("/tmp/typed-destination");
+    });
+
+    it("F5-5 leaves no derived destination in Power after Extract another", async () => {
+      initBasicWorkspace();
+      prepareExtraction();
+      const basicField = document.getElementById(
+        "basic-extract-path",
+      ) as HTMLInputElement;
+      const powerField = document.getElementById(
+        "extract-path",
+      ) as HTMLInputElement;
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(
+        "/tmp/pack/archive",
+      );
+      rederiveBasicDestinations();
+      // The Power list fills its own field with the same derived value.
+      powerField.value = "/tmp/pack/archive";
+      expect(basicField.value).toBe("/tmp/pack/archive");
+
+      await handleBasicExtractAction();
+      expect(depMocks.runAction).toHaveBeenCalledTimes(1);
+
+      const completion = document.getElementById("basic-extract-completion");
+      const another = document.getElementById(
+        "basic-extract-another",
+      ) as HTMLButtonElement;
+      completion?.classList.add("is-active");
+      another.dataset.completionAction = "reset";
+      another.click();
+      // Rendering the emptied list re-derives the Basic destination.
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(null);
+      rederiveBasicDestinations();
+
+      expect(basicField.value).toBe("");
+      expect(powerField.value).toBe("");
+    });
+
+    it("F5-4 marks a picked destination as chosen", async () => {
+      prepareExtraction();
+      state.lastAutoExtractDestination = "/tmp/pack/archive";
+      (
+        document.getElementById("basic-extract-path") as HTMLInputElement
+      ).value = "";
+      invokeMock.mockResolvedValueOnce({ code: 0, stdout: "", stderr: "" });
+      openMock.mockResolvedValueOnce("/tmp/picked");
+
+      await handleBasicExtractAction();
+
+      expect(depMocks.runAction).toHaveBeenCalledTimes(1);
+      expect(state.lastAutoExtractDestination).toBeNull();
+      expect(
+        (document.getElementById("basic-extract-path") as HTMLInputElement)
+          .value,
+      ).toBe("/tmp/picked");
+    });
   });
 
   it("uses typed compression destination without opening save dialog", async () => {

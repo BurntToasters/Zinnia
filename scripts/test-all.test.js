@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { createInitialResults, main } from "./test-all.js";
+import { createInitialResults, main, runCommand } from "./test-all.js";
 import {
   QUALITY_GATE_RELATIVE_PATH,
   currentReleaseIdentity,
@@ -478,4 +478,49 @@ test("a failed gate clears an older quality-gate proof", () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("runCommand captures e2e output above the 1 MiB default within its 64 MiB bound", () => {
+  const otherMaxBuffers = [];
+  let e2eOptions;
+  let e2eResults;
+
+  const exitCode = main({
+    root: repoRoot,
+    clearProof: () => {},
+    recordProof: () => ({ recorded: true }),
+    captureIdentity: () => mockedIdentity,
+    parseCoverage: (results) => {
+      results.coverage.status = "passed";
+    },
+    runner: (name, _command, _args, _parser, results, options) => {
+      if (name !== "e2e") {
+        otherMaxBuffers.push(options?.maxBuffer);
+        results[name].status = "passed";
+        if (name === "test") results.coverage.status = "passed";
+        return true;
+      }
+      e2eOptions = options;
+      e2eResults = results;
+      return runCommand(
+        "e2e",
+        process.execPath,
+        [
+          "-e",
+          'for (let i = 0; i < 1400; i += 1) console.log("x".repeat(1024));',
+        ],
+        null,
+        results,
+        options,
+      );
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(e2eResults.e2e.status, "passed");
+  assert.equal(e2eOptions.maxBuffer, 64 * 1024 * 1024);
+  assert.ok(
+    otherMaxBuffers.every((maxBuffer) => maxBuffer === undefined),
+    "only the e2e command may raise maxBuffer",
+  );
 });

@@ -330,6 +330,54 @@ describe("stable replace existing", function () {
     recordCase("single", work, {});
   });
 
+  it("a single-stream archive outside the destination asks and a declined confirm keeps the old file", async () => {
+    // A batch takes the batch confirm; the .gz writes into the destination
+    // although it sits in another folder.
+    const caseDir = path.join(ROOT, "single-elsewhere");
+    removeTree(caseDir);
+    const gz = path.join(caseDir, "inbox", "notes.txt.gz");
+    writeFileAt(gz, zlib.gzipSync(Buffer.from(INCOMING_TEXT)));
+    const zip = path.join(caseDir, "inbox", "report.zip");
+    fs.copyFileSync(path.join(FIXTURES, "report.zip"), zip);
+    const dest = path.join(caseDir, "out");
+    const notes = path.join(dest, "notes.txt");
+    writeFileAt(notes, OLD_TEXT);
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await waitForArchiveIdle();
+    await setSelectValue("#extract-existing-policy", "replace");
+    await queueConfirmResult(false);
+    await startPowerBatchExtract([gz, zip], dest);
+    await browser
+      .waitUntil(
+        async () => (await confirmDialogTitles()).length > titlesBefore,
+        { timeout: 30_000, interval: 200 },
+      )
+      .catch(() => {});
+    await browser.pause(3000);
+    await waitForArchiveIdle();
+    const titles = (await confirmDialogTitles()).slice(titlesBefore);
+    assert.deepEqual(
+      titles,
+      [REPLACE_QUESTION],
+      "the destination is asked about",
+    );
+    assert.equal(
+      hashAt(notes),
+      sha256Text(OLD_TEXT),
+      "the old file is unchanged",
+    );
+    assert.equal(
+      fs.existsSync(path.join(dest, "report")),
+      false,
+      "a declined confirm starts nothing",
+    );
+    recordCase(
+      "single-elsewhere",
+      { caseDir, dest },
+      { titles, notesSha256: hashAt(notes) },
+    );
+  });
+
   it("a failure in the middle leaves every old byte", async () => {
     if (process.platform === "win32") return;
     const work = prepareCase("middle", "tree.zip", {

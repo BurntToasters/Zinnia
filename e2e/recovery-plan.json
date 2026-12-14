@@ -23,6 +23,14 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-user-deleted-published",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deletePublishedItemBetweenLaunches": true,
+      "expect": "acknowledgeable"
+    },
+    {
       "id": "extract-mid-batch",
       "operation": "extract",
       "point": "mid-batch",
@@ -84,6 +92,15 @@
       "point": "after-commit",
       "destination": "conflict",
       "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-replace-after-commit-deleted-stage",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
       "expect": "committed"
     },
     {
@@ -181,7 +198,9 @@
     "./specs/stable-partial-compress.spec.js",
     "./specs/stable-detected-type.spec.js",
     "./specs/stable-existing-files.spec.js",
-    "./specs/stable-replace-existing.spec.js"
+    "./specs/stable-replace-existing.spec.js",
+    "./specs/stable-locked-archive.spec.js",
+    "./specs/stable-volume-root.spec.js"
   ],
-  "suiteCount": 92
+  "suiteCount": 98
 }

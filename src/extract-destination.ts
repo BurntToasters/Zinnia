@@ -127,8 +127,9 @@ export async function confirmExtractDestination(
  * Batch extraction writes one folder per archive under `parent`. The parent is
  * only checked for validity; the question is asked about the per-archive
  * folders, once for the whole batch. A single-stream archive's destination is
- * `parent` itself, so it is left out. `archives` are the batch's inputs; the
- * first one that sits in `parent` lets a linked parent pass the backend check.
+ * `parent` itself, so it is left out unless the policy is Replace. `archives`
+ * are the batch's inputs; the first one that sits in `parent` lets a linked
+ * parent pass the backend check.
  */
 export async function confirmBatchExtractDestinations(
   parent: string,
@@ -142,23 +143,21 @@ export async function confirmBatchExtractDestinations(
   const parentArchive = archives.find(
     (archive) => splitPathParts(archive).parent === parent,
   );
-  if ((await inspectDestination(parent, parentArchive)) === "invalid") {
+  const parentStatus = await inspectDestination(parent, parentArchive);
+  if (parentStatus === "invalid") {
     throw new Error(INVALID_DESTINATION_MESSAGE);
   }
 
-  // Under Replace, a single-stream output in `parent` replaces a file there, so
-  // the parent is asked about too.
-  const parentReceivesOutput =
-    policy === "replace" &&
-    archives.some((archive) => {
-      const { parent: archiveParent, name } = splitPathParts(archive);
-      return archiveParent === parent && isSingleStreamArchive(name);
-    });
-
+  // Under Replace, a single-stream output goes into `parent` and replaces a file
+  // there, wherever the archive sits, so the parent is asked about too. It is
+  // listed once however many archives write into it.
   const existing: string[] = [];
-  for (const destination of destinations) {
-    if (destination === parent && !parentReceivesOutput) continue;
-    const status = await inspectDestination(destination);
+  for (const destination of new Set(destinations)) {
+    if (destination === parent && policy !== "replace") continue;
+    const status =
+      destination === parent
+        ? parentStatus
+        : await inspectDestination(destination);
     const name = basename(destination);
     if (status === "invalid") {
       throw new Error(`${INVALID_DESTINATION_MESSAGE} Folder: "${name}".`);

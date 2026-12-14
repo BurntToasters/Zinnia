@@ -205,3 +205,50 @@ Ways the fix could fail or regress:
     Guarded by the `record_split_keeps_collected_stdout_bytes_identical` test
     in `spawn.rs`. That test was written after the framing change, so it guards
     the identity property rather than failing on the old code.
+
+## Basic batch extract that ends with some archives failed (F10)
+
+Context: in Basic, a batch where some archives extracted and some failed ends
+with the title "Operation failed", no reason, the words "(1 warning exit)" and
+a pointer to the log, which Basic does not show. The wanted result is the title
+"Finished with errors" when at least one archive succeeded and one failed, a
+detail that counts the archives in plain words and names each failed archive
+with the first plain hint from `describe7zError`, and no mention of the log.
+
+Ways the fix could fail or regress:
+
+1. A batch where every archive failed gets the new title. It must keep
+   "Operation failed", because nothing was extracted.
+2. A batch with one failure and no success gets the new title. The title needs
+   both a success and a failure.
+3. A skipped archive ("Skip this archive" in the password prompt) is counted
+   as failed. Skips keep their current wording and "Extraction incomplete"
+   title, and a batch with only skips and successes must not change.
+4. A cancelled batch gets the new title. Cancel keeps the "Cancelled"
+   completion even when an earlier archive failed.
+5. A failed archive with no recognised hint shows raw 7-Zip stderr. The
+   fallback must be the same plain sentence the single-archive path uses.
+6. A failed archive whose backend call was rejected (the promise threw) shows
+   the raw error text. It must go through `userFacingBackendError`.
+7. The detail still says "warning exit" for an exit code 1 failure, or says
+   "See the log". Neither may appear in Basic. Power mode keeps both.
+8. A batch with many failures builds a very long message. The list is limited
+   to five names and then says "and N more", with N counting the rest.
+9. An archive name or a hint contains markup such as `<b>x</b>`. It must reach
+   the page as text only, never as elements.
+10. The title is left over after the batch. A later single-archive failure
+    must show "Operation failed", so the title is consumed by the next status
+    call and never kept.
+11. The title is set in Power mode or in a Basic view that does not show the
+    completion card, and then leaks into a later Basic failure. It is set
+    only in Basic and only right before the Error status.
+12. Several failures with the same name in different folders look identical.
+    Only the file name is shown, so the detail lists the name twice; this is
+    accepted because the paths are private and the log has them.
+13. The single-archive extract path changes. It does not use this code and
+    must keep "Operation failed" with its own hint.
+14. A hint contains line breaks or repeated spaces and breaks the sentence.
+    Whitespace in a reason is collapsed to single spaces.
+15. The good archive's files are missing after the failure of a later archive.
+    A failure must not remove the output of an archive that succeeded; the
+    E2E case checks the payload on disk.

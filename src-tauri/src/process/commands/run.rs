@@ -42,6 +42,12 @@ use crate::output::{
 };
 use crate::progress::parse_progress_line;
 
+/// A drive-root destination can only stage inside the destination itself. No
+/// payload may enter that stage until the member manifest, including the
+/// compound inner TAR pass, proves the archive link-free.
+const VOLUME_ROOT_LINKS_REFUSAL: &str =
+    "This archive contains links and cannot be extracted into the top folder of a drive. Choose a folder on the drive.";
+
 pub(super) fn release_snapshot_handles_for_plan(plan: &CleanupPlan) {
     if let Some(stage) = plan
         .staged_input_archive
@@ -469,7 +475,9 @@ fn find_single_compound_tar(root: &std::path::Path) -> Result<std::path::PathBuf
             if metadata.is_dir() {
                 pending.push(path);
             } else if metadata.is_file() {
-                files.push(path);
+                if !is_paired_apple_double_metadata(&entry) {
+                    files.push(path);
+                }
             } else {
                 return Err("The outer compressed stream produced a special file.".to_string());
             }
@@ -486,6 +494,37 @@ fn find_single_compound_tar(root: &std::path::Path) -> Result<std::path::PathBuf
         return Err("The outer compressed stream did not contain a valid TAR archive.".to_string());
     }
     Ok(file)
+}
+
+/// macOS stores extended attributes for a file on FAT/exFAT as a sibling
+/// `._name` file. It is metadata only when the named sibling exists as a
+/// regular file. An orphan `._name` is a real file and must stay a candidate.
+fn is_paired_apple_double_metadata(entry: &std::fs::DirEntry) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let Some(real_name) = name.strip_prefix("._") else {
+            return false;
+        };
+        if real_name.is_empty() {
+            return false;
+        }
+        let Some(parent) = entry.path().parent().map(std::path::Path::to_path_buf) else {
+            return false;
+        };
+        let real = parent.join(real_name);
+        std::fs::symlink_metadata(real).is_ok_and(|metadata| {
+            metadata.is_file() && !crate::path_safety::is_link_or_reparse(&metadata)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = entry;
+        false
+    }
 }
 
 /// The caller's password switches, as `spawn` and the member listing read them.
@@ -1097,6 +1136,32 @@ pub(super) async fn run_7z_inner(
     } else {
         None
     };
+    // A drive root has no usable sibling parent, so preparation placed the
+    // empty stage inside the destination. No payload may enter that stage
+    // until the full member manifest, including the compound inner TAR pass,
+    // proves the archive link-free. A missing manifest is not proof.
+    let extract_stage_inside_destination = cleanup_plan
+        .staged_extract
+        .as_ref()
+        .is_some_and(|(stage, destination)| stage.parent() == Some(destination.as_path()));
+    if extract_stage_inside_destination {
+        let Some(manifest) = extract_manifest.as_ref() else {
+            return Err(finalize_preparation_error(
+                &state,
+                &cleanup_plan,
+                Some(&mut journal_guard),
+                "Could not prove that the archive is link-free before extracting into the top folder of a drive.",
+            ));
+        };
+        if manifest.has_links() {
+            return Err(finalize_preparation_error(
+                &state,
+                &cleanup_plan,
+                Some(&mut journal_guard),
+                VOLUME_ROOT_LINKS_REFUSAL,
+            ));
+        }
+    }
     // `7z u` copies existing members without decrypting them, so it would
     // happily add plaintext (no password) or differently keyed (wrong
     // password) members to an encrypted archive. Check the archive 7-Zip
@@ -1117,13 +1182,16 @@ pub(super) async fn run_7z_inner(
     }
     if let Some(diagnostics) = io_diagnostics.as_mut() {
         diagnostics.phase_times.member_preflight = elapsed_ms(member_preflight_started);
-        if let Some(manifest) = extract_manifest.as_ref() {
+        if extract_stage_inside_destination {
+            diagnostics.strategies.stage = Some("inside-destination-no-links".to_string());
+        } else if let Some(manifest) = extract_manifest.as_ref() {
             if manifest.has_links() {
                 diagnostics.strategies.stage = Some("link-bearing-sibling-safety".to_string());
             }
         }
     }
-    if cleanup_plan.extract_destination_preexisting
+    if !extract_stage_inside_destination
+        && cleanup_plan.extract_destination_preexisting
         && extract_manifest
             .as_ref()
             .is_some_and(|manifest| !manifest.has_links())
@@ -2213,6 +2281,8 @@ WARNING: Cannot open 1 file
 
 #[cfg(test)]
 mod detected_type_command_tests {
+    #[cfg(target_os = "macos")]
+    use super::find_single_compound_tar;
     use super::{is_compound_tar_operation, mismatch_mutation_refusal};
 
     struct Scratch(std::path::PathBuf);
@@ -2293,6 +2363,38 @@ mod detected_type_command_tests {
         assert_eq!(is_compound_tar_operation(&args), Ok(false));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compound_inner_scan_ignores_paired_apple_double_metadata() {
+        let scratch = Scratch::new("compound-sidecar");
+        let outer = scratch.0.join("outer");
+        std::fs::create_dir_all(&outer).expect("outer stage");
+        std::fs::write(outer.join("bundle.tar"), plain_tar()).expect("inner TAR");
+        // exFAT stores copied metadata as an AppleDouble sibling of a real file.
+        std::fs::write(outer.join("._bundle.tar"), b"metadata").expect("metadata sidecar");
+
+        let found = find_single_compound_tar(&outer).expect("real inner TAR");
+        assert_eq!(
+            found.file_name().and_then(|name| name.to_str()),
+            Some("bundle.tar")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compound_inner_scan_does_not_ignore_orphan_apple_double_tar() {
+        let scratch = Scratch::new("compound-orphan-sidecar");
+        let outer = scratch.0.join("outer");
+        std::fs::create_dir_all(&outer).expect("outer stage");
+        std::fs::write(outer.join("._bundle.tar"), plain_tar()).expect("orphan TAR");
+
+        let found = find_single_compound_tar(&outer).expect("orphan TAR is still a file");
+        assert_eq!(
+            found.file_name().and_then(|name| name.to_str()),
+            Some("._bundle.tar")
+        );
+    }
+
     fn plain_tar() -> Vec<u8> {
         let mut block = [0u8; 512];
         block[..9].copy_from_slice(b"hello.txt");
@@ -2307,5 +2409,56 @@ mod detected_type_command_tests {
         let mut bytes = block.to_vec();
         bytes.extend_from_slice(&[0u8; 1024]);
         bytes
+    }
+}
+
+#[cfg(test)]
+mod volume_root_staging_tests {
+    use super::relocate_extract_stage_inside_destination_with_journal;
+    use crate::process::staging::{create_publish_stage_dir_inside, random_token};
+    use crate::process::CleanupPlan;
+
+    #[test]
+    fn inside_destination_extract_staging_is_not_relocated_twice() {
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-volume-root-dup-{}",
+            random_token().expect("test token")
+        ));
+        let destination = root.join("volume");
+        std::fs::create_dir_all(&destination).expect("volume root");
+        let created = create_publish_stage_dir_inside(&destination, "extract", None)
+            .expect("inside extraction stage");
+        let stage = created.path.clone();
+        let identity = created.identity.clone();
+        let mut plan = CleanupPlan {
+            staged_extract: Some((stage.clone(), destination.clone())),
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: vec![(stage.clone(), identity.clone())],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: true,
+        };
+
+        relocate_extract_stage_inside_destination_with_journal(&mut plan, |_| {
+            panic!("an inside stage must not be relocated or re-journaled")
+        })
+        .expect("inside placement is already final");
+
+        assert_eq!(
+            plan.staged_extract,
+            Some((stage.clone(), destination.clone())),
+            "the inside stage and destination stay unchanged"
+        );
+        assert_eq!(
+            plan.stage_identity(&stage),
+            Some(&identity),
+            "the creation-bound identity stays unchanged"
+        );
+        assert!(stage.is_dir(), "the owned inside stage stays in place");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

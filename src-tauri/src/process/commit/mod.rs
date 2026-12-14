@@ -14,11 +14,12 @@ pub(crate) use archive_promote::promote_archive_family;
 pub(crate) use extract_merge::merge_staged_extract_with_policy;
 pub(crate) use extract_merge::{
     clear_staged_directory_shell_attributes, commit_cleanup, delete_persisted_replaced_backups,
-    ensure_extract_stage_has_output, rollback_persisted_move_plan,
+    ensure_extract_stage_has_output, rollback_persisted_move_plan_recovery,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{
     merge_staged_extract, merge_staged_extract_with_commit, rollback_move_records,
+    rollback_persisted_move_plan,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{validate_move_record, write_move_plan};
@@ -52,7 +53,7 @@ use crate::archive_detect::COMPOUND_TAR_SUFFIXES;
 
 /// FAT/exFAT store xattrs in `._<name>` AppleDouble sidecars that the OS
 /// regenerates. This is safe to treat as metadata because extraction passes
-/// `-xr!._*`, so no real archive member can carry the prefix.
+/// `-xrw!._*`, so no real archive member can carry the prefix.
 pub(super) fn is_apple_double_sidecar_name(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._")
 }

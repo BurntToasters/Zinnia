@@ -483,6 +483,105 @@ describe("replace question", () => {
     );
   });
 
+  describe("batch with single-stream archives", () => {
+    const REPLACE_ONE =
+      'Files in "out" that have the same names as extracted files will be replaced. This cannot be undone.';
+
+    it("asks for the destination when a .gz sits in another folder", async () => {
+      statusByPath({ "/out": "directory" });
+      confirmChoice.mockResolvedValue(false);
+      await expect(
+        confirmBatchExtractDestinations(
+          "/out",
+          ["/out"],
+          ["/dl/notes.txt.gz"],
+          "replace",
+        ),
+      ).resolves.toBe(false);
+      expect(confirmChoice).toHaveBeenCalledTimes(1);
+      expect(confirmChoice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: REPLACE_TITLE,
+          message: REPLACE_ONE,
+        }),
+      );
+    });
+
+    it("asks once and names one folder for two archives from different folders", async () => {
+      statusByPath({ "/out": "directory" });
+      await confirmBatchExtractDestinations(
+        "/out",
+        ["/out", "/out"],
+        ["/a/x.txt.gz", "/b/y.txt.zst"],
+        "replace",
+      );
+      expect(confirmChoice).toHaveBeenCalledTimes(1);
+      expect(confirmChoice).toHaveBeenCalledWith(
+        expect.objectContaining({ message: REPLACE_ONE }),
+      );
+    });
+
+    it("inspects the destination once even when archives write into it", async () => {
+      statusByPath({ "/out": "directory" });
+      await confirmBatchExtractDestinations(
+        "/out",
+        ["/out", "/out"],
+        ["/out/x.txt.gz", "/b/y.txt.xz"],
+        "replace",
+      );
+      const inspected = invokeMock.mock.calls.map(
+        ([, payload]) => (payload as { path: string }).path,
+      );
+      expect(inspected).toEqual(["/out"]);
+      expect(confirmChoice).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts the destination and an existing archive folder in a mixed batch", async () => {
+      statusByPath({ "/out": "directory", "/out/bundle": "directory" });
+      await confirmBatchExtractDestinations(
+        "/out",
+        ["/out/bundle", "/out"],
+        ["/a/bundle.zip", "/b/notes.txt.gz"],
+        "replace",
+      );
+      expect(confirmChoice).toHaveBeenCalledTimes(1);
+      expect(confirmChoice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message:
+            "Files in 2 folders that have the same names as extracted files will be replaced. This cannot be undone.",
+        }),
+      );
+    });
+
+    it("does not ask when the destination does not exist yet", async () => {
+      statusByPath({});
+      await expect(
+        confirmBatchExtractDestinations(
+          "/out",
+          ["/out"],
+          ["/dl/notes.txt.gz"],
+          "replace",
+        ),
+      ).resolves.toBe(true);
+      expect(confirmChoice).not.toHaveBeenCalled();
+    });
+
+    it("adds no question for the destination under Keep both and Skip", async () => {
+      statusByPath({ "/out": "directory" });
+      for (const policy of ["keep-both", "skip"] as const) {
+        await expect(
+          confirmBatchExtractDestinations(
+            "/out",
+            ["/out"],
+            ["/dl/notes.txt.gz"],
+            policy,
+          ),
+        ).resolves.toBe(true);
+      }
+      expect(confirmChoice).not.toHaveBeenCalled();
+    });
+  });
+
   it("asks once for a batch and names the number of existing folders", async () => {
     invokeMock.mockImplementation((_command, payload) => {
       const path = (payload as { path: string }).path;

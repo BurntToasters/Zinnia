@@ -819,4 +819,99 @@ describe("beta2 frontend password retry and batch extract", function () {
       durationMs: Date.now() - started,
     });
   });
+
+  it("E9 titles a Basic batch with one good and one damaged archive Finished with errors (F10)", async function () {
+    const started = Date.now();
+    const scenario = path.join(ROOT, "e9");
+    writeTextFile(path.join(scenario, "src", "good.txt"), "good payload\n");
+    const good = buildArchive(
+      path.join(scenario, "good.7z"),
+      path.join(scenario, "src"),
+      ["good.txt"],
+    );
+    writeTextFile(
+      path.join(scenario, "src-damaged", "damaged.txt"),
+      "damaged payload bytes for the Basic batch test\n",
+    );
+    const damaged = buildCorruptPackedArchive(
+      path.join(scenario, "damaged.7z"),
+      path.join(scenario, "src-damaged"),
+      ["damaged.txt"],
+    );
+    const dest = path.join(scenario, "out");
+    mkdirFresh(dest);
+
+    await resetForScenario();
+    await setBasicInputsTo([good, damaged], dest);
+    await clickBasicRunExtract();
+
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () =>
+            document
+              .getElementById("basic-extract-completion")
+              ?.classList.contains("is-active") &&
+            (document.getElementById("basic-extract-completion-title")
+              ?.textContent ?? "") !== "",
+        ),
+      {
+        timeout: EXTRACT_TIMEOUT_MS,
+        timeoutMsg: `Basic batch did not show a completion; ${await uiDiagnostics()}`,
+      },
+    );
+    const panel = await browser.execute(() => ({
+      title:
+        document.getElementById("basic-extract-completion-title")
+          ?.textContent ?? "",
+      message:
+        document.getElementById("basic-extract-completion-msg")?.textContent ??
+        "",
+      successVariant:
+        document
+          .getElementById("basic-extract-completion")
+          ?.classList.contains("basic-completion--success") ?? false,
+    }));
+    await waitForArchiveIdle();
+
+    assert.equal(panel.title, "Finished with errors");
+    assert.equal(panel.successVariant, false, "mixed batch shown as success");
+    assert.match(
+      panel.message,
+      /damaged\.7z \([^)]+\)/,
+      `completion did not name the damaged archive with a reason: ${panel.message}`,
+    );
+    assert.match(panel.message, /1 archive extracted, 1 failed/);
+    assert.ok(
+      !/warning exit/i.test(panel.message),
+      `completion mentions a warning exit: ${panel.message}`,
+    );
+    assert.ok(
+      !/\blog\b/i.test(panel.message),
+      `completion points to the log: ${panel.message}`,
+    );
+    assertNoRaw7zMarkers([panel.title, panel.message], "E9 completion");
+    const payload = path.join(dest, "good", "good.txt");
+    assert.equal(
+      fs.readFileSync(payload, "utf8"),
+      "good payload\n",
+      "the good archive's payload must stay on disk",
+    );
+
+    writeEvidence(
+      EVIDENCE_DIR,
+      "beta2-fe-password-batch-e9-basic-mixed-failure",
+      {
+        scenario: "basic-batch-with-one-good-and-one-damaged-archive",
+        inputs: [good, damaged],
+        completionTitle: panel.title,
+        completionMessage: panel.message,
+        goodPayloadPath: payload,
+        goodPayloadOnDisk: fs.existsSync(payload),
+        destination: dest,
+        tree: treeManifest(dest),
+        durationMs: Date.now() - started,
+      },
+    );
+  });
 });

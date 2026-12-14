@@ -206,6 +206,9 @@ export function logTruncationNotice(result: Run7zResult): void {
   );
 }
 
+/** Exact backend text when a second archive operation is refused. */
+const BACKEND_BUSY_MESSAGE = "Another archive operation is already running.";
+
 export async function ensureRuntimeReady(): Promise<boolean> {
   try {
     runtimeProbePromise ??= withTimeout(
@@ -218,6 +221,18 @@ export async function ensureRuntimeReady(): Promise<boolean> {
   } catch (err) {
     runtimeProbePromise = null;
     const msg = err instanceof Error ? err.message : String(err);
+    // The backend refuses the probe while another window's job holds it. The
+    // runtime is fine then, so it must not be reported as broken.
+    if (msg.includes(BACKEND_BUSY_MESSAGE)) {
+      log(`7-Zip runtime check skipped: ${msg}`);
+      hideProgress();
+      showToast(
+        "Another archive operation is already running. Try again when it finishes.",
+        "info",
+        5000,
+      );
+      return false;
+    }
     log(`7-Zip runtime check failed: ${msg}`, "error");
     setStatus("Missing runtime dependency", 3000);
     hideProgress();

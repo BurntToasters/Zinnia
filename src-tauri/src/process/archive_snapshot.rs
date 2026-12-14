@@ -956,3 +956,234 @@ mod detected_snapshot_tests {
         assert_eq!(copied, bytes);
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod locked_archive_tests {
+    use super::copy::SnapshotStrategy;
+    use super::{stage_extract_input, stage_extract_input_with_cancel, SNAPSHOT_CANCELLED};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = loop {
+                let suffix = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "zinnia-locked-archive-{tag}-{}-{suffix}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => break candidate,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create locked archive test directory: {error}"),
+                }
+            };
+            Self { root }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            clear_flags_tree(&self.root);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn c_path(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path without NUL")
+    }
+
+    fn set_flags(path: &Path, flags: libc::c_uint) {
+        // SAFETY: c_path is a live NUL-terminated string and chflags retains nothing.
+        let result = unsafe { libc::chflags(c_path(path).as_ptr(), flags) };
+        assert_eq!(
+            result,
+            0,
+            "chflags {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn flags_of(path: &Path) -> libc::c_uint {
+        rustix::fs::stat(path).expect("stat file flags").st_flags
+    }
+
+    fn clear_flags_tree(path: &Path) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                clear_flags_tree(&entry.path());
+            }
+        }
+        // SAFETY: c_path is live. Best effort, test cleanup only.
+        let _ = unsafe { libc::chflags(c_path(path).as_ptr(), 0) };
+    }
+
+    fn zinnia_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".zinnia-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// An APFS clone of a private snapshot inherits the user's `uchg`/`uappnd`
+    /// flags. Only those two flags are cleared, on the clone's descriptor, so
+    /// the private mode lands and the stage stays removable. The user archive
+    /// keeps its bytes, mode and flags.
+    #[test]
+    fn locked_archive_snapshot_clears_only_the_two_lock_flags() {
+        for (tag, lock_flag) in [
+            ("immutable", libc::UF_IMMUTABLE),
+            ("append", libc::UF_APPEND),
+        ] {
+            let scratch = Scratch::new(tag);
+            let archive = scratch.path("archive.7z");
+            let bytes = b"locked archive payload";
+            std::fs::write(&archive, bytes).expect("archive");
+            let source_flags = lock_flag | libc::UF_HIDDEN;
+            set_flags(&archive, source_flags);
+            let source_mode = mode_of(&archive);
+
+            let staged = stage_extract_input(&archive, None, None)
+                .unwrap_or_else(|error| panic!("{tag} archive must snapshot: {error}"));
+            let stage = staged.path.parent().expect("stage").to_path_buf();
+            if staged.snapshot_strategy != SnapshotStrategy::CowClone {
+                eprintln!(
+                    "skipping {tag} lock test: clone unavailable ({:?})",
+                    staged.snapshot_strategy
+                );
+                let _ = std::fs::remove_dir_all(&stage);
+                continue;
+            }
+
+            let clone_flags = flags_of(&staged.path);
+            assert_eq!(
+                clone_flags & (libc::UF_IMMUTABLE | libc::UF_APPEND),
+                0,
+                "{tag}: the clone must drop the two user lock flags"
+            );
+            assert_eq!(
+                clone_flags,
+                libc::UF_HIDDEN,
+                "{tag}: only the two user lock flags may be cleared"
+            );
+            assert_eq!(mode_of(&staged.path), 0o600, "{tag}: private clone mode");
+            assert_eq!(
+                std::fs::read(&staged.path).expect("clone bytes"),
+                bytes,
+                "{tag}: clone contents"
+            );
+            assert_eq!(
+                flags_of(&archive),
+                source_flags,
+                "{tag}: the user archive flags must not change"
+            );
+            assert_eq!(
+                mode_of(&archive),
+                source_mode,
+                "{tag}: the user archive mode must not change"
+            );
+            assert_eq!(
+                std::fs::read(&archive).expect("source bytes"),
+                bytes,
+                "{tag}: the user archive contents must not change"
+            );
+            std::fs::remove_dir_all(&stage).expect("remove private snapshot stage");
+        }
+    }
+
+    /// A cancel after the first volume of a split family rolls back a stage
+    /// that already holds a user-locked clone. The rollback must remove it and
+    /// leave both user volumes untouched.
+    #[test]
+    fn locked_archive_snapshot_failure_cleanup_leaves_no_stage() {
+        let scratch = Scratch::new("cleanup");
+        let first = scratch.path("archive.7z.001");
+        let second = scratch.path("archive.7z.002");
+        let first_bytes = b"first volume payload";
+        let second_bytes = b"second volume payload";
+        std::fs::write(&first, first_bytes).expect("first volume");
+        std::fs::write(&second, second_bytes).expect("second volume");
+        let source_flags = libc::UF_IMMUTABLE | libc::UF_HIDDEN;
+        set_flags(&first, source_flags);
+        let source_mode = mode_of(&first);
+
+        let root = scratch.root.clone();
+        let cancel = move || {
+            std::fs::read_dir(&root)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().starts_with(".zinnia-")
+                            && entry.path().join("archive.7z.001").exists()
+                    })
+                })
+                .unwrap_or(false)
+        };
+
+        let error = stage_extract_input_with_cancel(&first, None, None, cancel)
+            .expect_err("cancelling after the first clone must fail the snapshot");
+        assert_eq!(error, SNAPSHOT_CANCELLED);
+        assert!(
+            zinnia_entries(&scratch.root).is_empty(),
+            "rollback must remove the private clone stage"
+        );
+        assert_eq!(std::fs::read(&first).expect("first bytes"), first_bytes);
+        assert_eq!(std::fs::read(&second).expect("second bytes"), second_bytes);
+        assert_eq!(
+            flags_of(&first),
+            source_flags,
+            "the user volume flags must not change"
+        );
+        assert_eq!(
+            mode_of(&first),
+            source_mode,
+            "the user volume mode must not change"
+        );
+    }
+
+    /// Generic cleanup must keep refusing a file the user locked. Only the
+    /// private snapshot clone clears `UF_IMMUTABLE`/`UF_APPEND`.
+    #[test]
+    fn generic_cleanup_still_refuses_a_locked_regular_file() {
+        let scratch = Scratch::new("generic-cleanup");
+        let file = scratch.path("locked.bin");
+        std::fs::write(&file, b"locked").expect("file");
+        set_flags(&file, libc::UF_IMMUTABLE);
+
+        let error = crate::fs_secure::remove_file_for_cleanup(&file)
+            .expect_err("generic cleanup must not clear user flags");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        set_flags(&file, 0);
+        crate::fs_secure::remove_file_for_cleanup(&file).expect("unlocked cleanup");
+        assert!(!file.exists());
+    }
+}

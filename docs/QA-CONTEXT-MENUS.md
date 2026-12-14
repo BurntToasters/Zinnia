@@ -159,7 +159,32 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
     Settings show green **Zinnia** / Default (not perpetual yellow “Choose in
     Windows Settings”).
 
-> **Release gate:** Steps 5-13 are required before publishing a signed Windows
+14. Association ownership across an update. On a machine where ZIP files open
+    with the Windows default handler, run
+    `reg export HKCU\Software\Classes\.zip before.reg` (the key may not exist
+    yet; note that). Install 0.6.6, then update to the current build with the
+    in-app updater, not by running the installer by hand. Uninstall from Apps.
+    Run `reg export HKCU\Software\Classes\.zip after.reg` and compare the two
+    files. Expect them to match, or the key to be gone when it did not exist
+    before. The default value must not be `zip`, and no `zip_backup` value may
+    remain. Then double-click a ZIP file: it must open with the Windows default
+    handler, with no "Open with" prompt and no error. Repeat the comparison for
+    `.7z` and `.tzst`. A default that another application owned before the
+    install must be unchanged after the uninstall.
+15. Uninstall under an AllSigned machine policy. Set the Group Policy "Turn on
+    Script Execution" to "Allow only signed scripts" (a machine policy, so
+    `-ExecutionPolicy Bypass` cannot override it), then confirm with
+    `Get-ExecutionPolicy -List` that `MachinePolicy` is `AllSigned`. Use an
+    install where `Get-AppxPackage -Name run.rosie.zinnia.contextmenu` and
+    `run.rosie.zinnia.extractmenu` find nothing (a classic-fallback install, or
+    after `Remove-AppxPackage`). Uninstall from Apps. Expect the uninstall to
+    finish with no "could not unregister the Win11 context-menu packages"
+    prompt, and the installer details list shows a warning about the failed
+    script. Then install again with the packages
+    registered, keep the same policy and uninstall: expect the uninstall to stop
+    with that prompt, because a package remains.
+
+> **Release gate:** Steps 5-15 are required before publishing a signed Windows
 > build. CI unsigned shell compile smoke does **not** satisfy this gate.
 >
 > Optional (not a release): run

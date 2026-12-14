@@ -569,6 +569,19 @@ function syncBasicExtractDestination(): void {
           state.inputs[0],
           state.inputs,
         ) ?? "";
+      // A run copies the Basic destination into Power, which keeps it. Once
+      // the derived value goes away here it must go there too, or it reads as
+      // a destination the user typed and stops the next OS auto-start.
+      const powerExtractPath = document.getElementById(
+        "extract-path",
+      ) as HTMLInputElement | null;
+      if (
+        powerExtractPath &&
+        autoExtractDestination &&
+        powerExtractPath.value === autoExtractDestination
+      ) {
+        powerExtractPath.value = next;
+      }
       basicExtractPath.value = next;
       setAutoExtractDestination(next === "" ? null : next);
     }

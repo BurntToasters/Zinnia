@@ -248,9 +248,20 @@ or a rename with no backup.
    `replace_success_publishes_new_bytes_and_leaves_no_backup_or_plan`.
 2. The stage removal is unchanged and uses the existing `remove_directory_if_matches`.
    The backups are not in the stage, so the stage cleanup never deletes them.
-3. A stage removed while the plan still names a backup: recovery treats the
-   missing stage with a present plan through the existing rollback path. The
-   committed case cannot occur, because the stage is removed after the plan.
+3. A stage removed while its sibling plan still names a backup: recovery first
+   checks the journal phase. An uncommitted journal uses the existing rollback
+   path. A committed journal must never roll back: it finishes the transaction
+   with `finish_committed_extract`, which removes only identity-matched backups
+   and sidecars, keeps the published bytes, and clears the journal (or retains
+   it once when a backup cannot be deleted). The committed case can occur
+   because the stage and the plan are siblings, so removing the stage on its
+   own leaves the plan behind.
+- Rust tests: `committed_missing_stage_move_plan_recovery_keeps_published_bytes`
+  (new), `committed_missing_stage_move_plan_recovery_retains_journal_once`
+  (new, Unix).
+- E2E: crash case `extract-replace-after-commit-deleted-stage` (new) removes the
+  verified empty stage between launches, keeps the plan, and checks the
+  recovered bytes and the absence of residues in the JSON evidence.
 
 ## F9: Notices and frontend
 
@@ -411,6 +422,23 @@ or a rename with no backup.
    before, and an unreadable sidecar is reported. Test:
    `committed_format_one_extraction_reports_an_unreadable_sidecar`.
 
+## F21: Single-stream archive in another folder (Q04)
+
+1. Under Replace, a batch with a `.gz`, `.bz2`, `.xz` or `.zst` that sits in
+   another folder than the destination wrote into the destination and replaced a
+   file of the same name there without the question. The batch confirm asked
+   about the destination only when the archive's own folder was the destination.
+   Rule: under Replace the destination is inspected and asked about whenever any
+   derived destination equals it, wherever the archive sits.
+2. Several single-stream archives write into the one folder. The prompt counts
+   that folder once: it is named, never counted as "2 folders".
+3. A destination that does not exist yet asks nothing. Keep both and Skip gain
+   no question for the destination.
+- Vitest: describe "batch with single-stream archives" in
+  `extract-destination.test.ts`. E2E: case "a single-stream archive outside the
+  destination asks and a declined confirm keeps the old file" in
+  `stable-replace-existing.spec.js`.
+
 ## Test list (written before the code)
 
 Rust (`commit/extract_merge.rs` batch_merge_tests, `commit/staged_tree.rs`,
@@ -430,7 +458,8 @@ archive; a failure in the middle (read-only subfolder, truncated archive)
 leaves all old bytes; Basic ignores the choice. New crash cases:
 `extract-replace-before-promote`, `extract-replace-after-backup`,
 `extract-replace-mid-promotion`, `extract-replace-mid-batch`,
-`extract-replace-after-commit`, `extract-replace-during-delete`.
+`extract-replace-after-commit`, `extract-replace-after-commit-deleted-stage`,
+`extract-replace-during-delete`.
 
 ## Uncertain (not proven by a test)
 

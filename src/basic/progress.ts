@@ -4,7 +4,7 @@ import {
   takeCompletionIncomplete,
   takeCompletionNotices,
 } from "../archive/runtime";
-import { completionWithNotices } from "../utils";
+import { completionWithNotices, takeCompletionTitle } from "../utils";
 import { readSplitSize } from "../archive";
 import { state } from "../state";
 import { log, getWorkspaceMode, getMode, triggerIconRefresh } from "../ui";
@@ -556,6 +556,7 @@ function splitVolumesApply(): boolean {
 export function updateBasicStatus(text: string, errorDetail?: string): void {
   if (getWorkspaceMode() !== "basic") return;
 
+  const failureTitle = takeCompletionTitle();
   const section = resolveBasicProgressSection();
   if (section === "browse") {
     const runningLike =
@@ -675,7 +676,12 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       detail =
         "Something went wrong. The archive tool did not give a clear reason. Try again.";
     }
-    showBasicCompletion(section, false, "Operation failed", detail);
+    if (failureTitle) {
+      // Some archives of a batch were extracted, so Open folder stays useful.
+      renderBasicCompletion(section, "partial", failureTitle, detail);
+    } else {
+      showBasicCompletion(section, false, "Operation failed", detail);
+    }
   } else if (text === "Cancelled") {
     hideBasicProgress(section);
     showBasicCancelled(section);
