@@ -70,6 +70,7 @@ type StartupRecoveryStatus = {
   kind: StartupRecoveryKind;
   message: string;
   details?: string[];
+  canAcknowledge?: boolean;
 };
 type PreservedRecoveryKind = Exclude<StartupRecoveryKind, "error">;
 
@@ -78,6 +79,7 @@ let preservedRecoveryKind: PreservedRecoveryKind = "ambiguous";
 function showPersistentAlertBanner(
   message: string,
   kind: StartupRecoveryKind = "error",
+  canAcknowledge?: boolean,
 ): void {
   const banner = document.getElementById("startup-recovery-banner");
   const text = document.getElementById("startup-recovery-banner-text");
@@ -95,9 +97,12 @@ function showPersistentAlertBanner(
   }
   // Reveal the live region before changing its text so screen readers
   // announce the message, not just the presence of the banner.
-  if (kind !== "error") {
-    preservedRecoveryAcknowledgementAvailable = true;
-    preservedRecoveryKind = kind;
+  if (canAcknowledge !== undefined) {
+    preservedRecoveryAcknowledgementAvailable =
+      canAcknowledge && kind !== "error";
+    if (preservedRecoveryAcknowledgementAvailable) {
+      if (kind !== "error") preservedRecoveryKind = kind;
+    }
   }
   banner.hidden =
     persistentBannerMessages.length === 0 &&
@@ -484,6 +489,7 @@ export async function init() {
       showPersistentAlertBanner(
         `Could not finish recovering an interrupted archive job: ${status.message}`,
         status.kind,
+        status.canAcknowledge === true,
       );
     })
     .catch((err) => {

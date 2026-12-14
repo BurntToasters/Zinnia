@@ -16,10 +16,34 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-before-promote-stage-renamed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "renameStageToMissingDestination": true,
+      "expect": "acknowledgeable-preserved"
+    },
+    {
+      "id": "extract-before-promote-stage-changed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "moveStageAsideAndInstallChangedDestination": true,
+      "expect": "ambiguous-blocked"
+    },
+    {
       "id": "extract-mid-promotion",
       "operation": "extract",
       "point": "mid-promotion",
       "destination": "preexisting",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deleteEmptyStageAfterCrash": true,
       "expect": "rolled-back"
     },
     {
@@ -75,6 +99,15 @@
       "point": "mid-promotion",
       "destination": "conflict",
       "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
       "expect": "rolled-back"
     },
     {
@@ -202,5 +235,5 @@
     "./specs/stable-locked-archive.spec.js",
     "./specs/stable-volume-root.spec.js"
   ],
-  "suiteCount": 98
+  "suiteCount": 106
 }

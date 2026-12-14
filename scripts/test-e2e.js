@@ -33,12 +33,14 @@ import {
   expectedRecoverySuiteCount,
   journalPathForProfile,
   loadRecoveryPlan,
+  moveVerifiedStageAsideAndInstallChangedDestination,
   prepareCancelRace,
   prepareCrashCase,
   preparePendingRegistry,
   prepareNewerJournal,
   prepareOlderJournal,
   removeVerifiedEmptyExtractStage,
+  renameVerifiedStageToMissingDestination,
 } from "../e2e/helpers/recovery-harness.js";
 export { reserveE2eWebdriverPort };
 
@@ -1195,6 +1197,11 @@ export async function runRecoveryScenarios({
     hooks.applyFixtureChange ?? removeVerifiedEmptyExtractStage;
   const deletePublishedItem =
     hooks.deletePublishedItem ?? deleteVerifiedPublishedItem;
+  const renameStageToDestination =
+    hooks.renameStageToDestination ?? renameVerifiedStageToMissingDestination;
+  const moveStageAsideAndInstallDestination =
+    hooks.moveStageAsideAndInstallDestination ??
+    moveVerifiedStageAsideAndInstallChangedDestination;
   if (expectedRecoverySuiteCount(plan) !== plan.suiteCount) {
     throw new Error(
       "e2e/recovery-plan.json suiteCount does not match its crash cases and scenario specs.",
@@ -1311,6 +1318,50 @@ export async function runRecoveryScenarios({
           }
           if (runRecovery && testCase.deletePublishedItemBetweenLaunches) {
             const fixtureChange = deletePublishedItem(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.renameStageToMissingDestination) {
+            const fixtureChange = renameStageToDestination(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (
+            runRecovery &&
+            testCase.moveStageAsideAndInstallChangedDestination
+          ) {
+            const fixtureChange = moveStageAsideAndInstallDestination(
+              profile,
+              info,
+            );
             fs.writeFileSync(
               path.join(evidenceDir, `${testCase.id}.fixture.json`),
               `${JSON.stringify(

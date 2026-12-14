@@ -34,6 +34,12 @@ import { promptPassword } from "../prompt-modal";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import { validateArchiveOutputExtension } from "./args";
+import {
+  ARCHIVE_VOLUME_CONFIRM_TITLE,
+  convertVolumeConfirmationText,
+  inspectArchiveOutputSelection,
+  type ArchiveOutputSelection,
+} from "./output-selection";
 import { browseArchive, browsedArchivePasswordFor } from "./inspection";
 import { getCachedArchiveInfo } from "./browse-selective-helpers";
 import { sanitizeCommandArgsForPreview } from "./preview";
@@ -52,6 +58,7 @@ import {
   userFacing7zErrorDetail,
   userFacingBackendError,
 } from "../error-hints";
+import { finderMetadataOmittedCount } from "../utils";
 import { basename } from "../path-display";
 import { looksLikeWindowsPath } from "../extract-path";
 import type { ArchiveInfo } from "../browse-model";
@@ -194,10 +201,8 @@ export async function addFilesToArchive(): Promise<void> {
     if (!validation?.identity) {
       throw new Error("Could not capture a stable archive identity.");
     }
-    const outputSelectionToken = await invoke<string>(
-      "archive_output_selection_token",
-      { path: archive },
-    );
+    const outputSelectionToken = (await inspectArchiveOutputSelection(archive))
+      .token;
     if (!outputSelectionToken || outputSelectionToken === "absent") {
       throw new Error(
         "Archive output disappeared after it was selected; choose the current file again.",
@@ -317,6 +322,7 @@ type ConvertChoice = {
   splitSize: string;
   storeTimestamps: boolean;
   dest: string;
+  outputSelection: ArchiveOutputSelection;
 };
 
 const CONVERT_EXTENSIONS: Record<string, string> = {
@@ -572,6 +578,26 @@ function askConvertOptions(
           );
           return;
         }
+        // One snapshot supplies both the consent preview and the token the
+        // recompression carries. Extra volumes need their own confirmation
+        // because the save dialog approved only the base name.
+        const outputSelection = await inspectArchiveOutputSelection(dest);
+        if (outputSelection.extraCount > 0) {
+          const proceed = await confirmWithE2eQueue(
+            () =>
+              confirm(convertVolumeConfirmationText(dest, outputSelection), {
+                title: ARCHIVE_VOLUME_CONFIRM_TITLE,
+                kind: "warning",
+                okLabel: "Replace",
+                cancelLabel: "Cancel",
+              }),
+            ARCHIVE_VOLUME_CONFIRM_TITLE,
+          );
+          if (settled || !proceed) {
+            if (!settled) finish(null);
+            return;
+          }
+        }
         finish({
           format,
           password: normalized.password,
@@ -579,6 +605,7 @@ function askConvertOptions(
           splitSize,
           storeTimestamps: timestampsCheckbox.checked,
           dest,
+          outputSelection,
         });
       } catch (err) {
         showError(`Could not convert: ${errorMessage(err)}`);
@@ -727,30 +754,7 @@ export async function convertArchive(): Promise<void> {
     picked.release();
     return;
   }
-  const { format, dest } = choice;
-
-  // Snapshot before the long extract so a file created in that window cannot
-  // be mistaken for an intentional overwrite target at recompress time.
-  let outputSelectionToken: string;
-  try {
-    outputSelectionToken = await invoke<string>(
-      "archive_output_selection_token",
-      {
-        path: dest,
-      },
-    );
-  } catch (err) {
-    picked.release();
-    const raw = errorMessage(err);
-    log(`Conversion setup failed: ${raw}`, "error");
-    const msg = userFacingBackendError(raw);
-    showToast(
-      `Conversion setup failed: ${truncateForDialog(msg, 1000)}`,
-      "error",
-      0,
-    );
-    return;
-  }
+  const { format, dest, outputSelection } = choice;
 
   state.cancelRequested = false;
   state.batchCancelled = false;
@@ -826,6 +830,12 @@ export async function convertArchive(): Promise<void> {
       showOperationError(extract.code, extract.stdout, extract.stderr);
       return;
     }
+    const finderOmitted = finderMetadataOmittedCount(extract);
+    if (finderOmitted > 0) {
+      throw new Error(
+        `Convert stopped before recompressing because the extracted tree is incomplete. ${extractNotices.join(" ")} The source and destination were left unchanged.`,
+      );
+    }
 
     setStatus("Recompressing");
     const compress = [
@@ -867,7 +877,7 @@ export async function convertArchive(): Promise<void> {
     debugLogCommand(compress);
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
-      return invokeGuardedRun7z(compress, outputSelectionToken, archive);
+      return invokeGuardedRun7z(compress, outputSelection.token, archive);
     });
     if (state.cancelRequested && result.code !== 0) {
       setStatus("Cancelled", 2000);

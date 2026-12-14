@@ -452,6 +452,19 @@ The second command must prove the live updater feed and signatures for `X.Y.Z`.
 Verify GitHub shows `vX.Y.Z` as the latest non-prerelease release and that the
 tag resolves to the exact stable `main` commit.
 
+For a beta version, `release:publish` promotes the beta feed only after the
+release is public. It reruns draft verification, flips the release, anonymously
+downloads the published tag's updater manifests and every artifact they
+advertise (checking the updater signatures), and only then swaps the complete
+`latest-*-beta-*.json` set onto the latest stable release under the existing
+lock. Signing uploads the beta manifests to the draft and never promotes the
+live feed. If promotion fails after the release is public, do not republish.
+The feed transaction restores the previous feed when it can, but a failed
+rollback, lock release, or cleanup can leave the live feed partially changed or
+blocked. Fix the cause, inspect the latest stable release, then retry only the
+feed with `npm run release:sync-beta-manifests`. Remove a stale
+`zinnia-beta-manifest-sync-lock` asset only when no signer is active.
+
 ## 9. Post-release checks
 
 Install or update to `X.Y.Z` through each supported distribution path and perform

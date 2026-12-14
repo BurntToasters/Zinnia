@@ -1,6 +1,7 @@
 //! Tauri commands: run/probe/cancel 7z and shared command-output drain.
 
 mod argv;
+pub(crate) mod replace;
 mod run;
 mod spawn;
 
@@ -50,6 +51,11 @@ pub(super) struct Run7zRequest {
     include_io_diagnostics: bool,
     #[serde(default, deserialize_with = "deserialize_present_optional_string")]
     mark_of_the_web_source: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_optional_replace_consent"
+    )]
+    replace_consent: Option<replace::ReplaceConsent>,
 }
 
 /// Missing is allowed for non-mutating calls, but mutating commands (`x`, `a`,
@@ -61,6 +67,17 @@ where
     D: serde::Deserializer<'de>,
 {
     <String as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// The Replace consent is optional, but an explicitly present value must be an
+/// object. JSON `null` must not silently drop a required Replace consent.
+fn deserialize_present_optional_replace_consent<'de, D>(
+    deserializer: D,
+) -> Result<Option<replace::ReplaceConsent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <replace::ReplaceConsent as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 pub(super) fn parse_run_7z_request(request_json: &str) -> Result<Run7zRequest, String> {
@@ -89,6 +106,33 @@ pub(super) fn parse_run_7z_request(request_json: &str) -> Result<Run7zRequest, S
     {
         return Err("Mutating archive operations require an archive identity token.".to_string());
     }
+    // Replace is the only overwrite policy that may destroy an existing file.
+    // It is accepted only for an extraction that carries a consent bound to the
+    // inspected folder and every selected archive; Basic, Skip and Keep-both
+    // requests never need one. The tokens are rechecked against the live
+    // filesystem immediately before publication.
+    let replace_extract = request.args.first().map(String::as_str) == Some("x")
+        && super::commit::ExistingPolicy::from_args(&request.args).replaces_files();
+    match (&request.replace_consent, replace_extract) {
+        (Some(consent), true) => {
+            let archive = run::archive_path_from_args(&request.args).ok_or_else(|| {
+                "Extraction command is missing an archive path.".to_string()
+            })?;
+            replace::validate_consent(consent, &archive)?;
+        }
+        (Some(_), false) => {
+            return Err(
+                "A Replace confirmation is only accepted for an extraction with -aoa.".to_string(),
+            )
+        }
+        (None, true) => {
+            return Err(
+                "Replacing existing files requires a confirmation bound to the inspected folder and every selected archive."
+                    .to_string(),
+            )
+        }
+        (None, false) => {}
+    }
     if let Some(source) = request.mark_of_the_web_source.as_deref() {
         if request.args.first().map(String::as_str) != Some("a") {
             return Err(
@@ -106,11 +150,23 @@ pub(crate) const BUNDLED_7Z_VERSION: &str = env!("ZINNIA_BUNDLED_7Z_VERSION");
 
 /// Snapshot an archive create destination at selection time so a long extract
 /// cannot treat a new file as intentional overwrite. Hashes the family, so
-/// runs off the main thread.
+/// runs off the main thread. `include_preview` returns the same snapshot's
+/// bounded extra-volume list and count; the token-only shape stays unchanged for
+/// callers that do not ask for it.
 #[tauri::command]
-pub async fn archive_output_selection_token(path: String) -> Result<String, String> {
+pub async fn archive_output_selection_token(
+    path: String,
+    include_preview: Option<bool>,
+) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
-        super::staging::archive_output_family_token(&std::path::PathBuf::from(path))
+        let path = std::path::PathBuf::from(path);
+        if include_preview.unwrap_or(false) {
+            let selection = super::staging::archive_output_selection_details(&path)?;
+            serde_json::to_value(selection)
+                .map_err(|error| format!("Could not encode the archive output preview: {error}"))
+        } else {
+            super::staging::archive_output_family_token(&path).map(serde_json::Value::String)
+        }
     })
     .await
     .map_err(|error| format!("Selection-token worker failed: {error}"))?
@@ -397,6 +453,83 @@ mod ipc_envelope_tests {
         ];
         args.extend((0..count).map(|index| format!("m{index}")));
         serde_json::json!({ "args": args, "expectedArchiveIdentity": "absent" }).to_string()
+    }
+
+    #[test]
+    fn run_7z_request_requires_and_validates_a_replace_consent() {
+        let consent = serde_json::json!({
+            "destinationToken": "0".repeat(64),
+            "inputToken": "1".repeat(64),
+            "inputs": ["/tmp/a.7z", "/tmp/b.7z"],
+        });
+        let replace = serde_json::json!({
+            "args": ["x", "-o/tmp/out", "-aoa", "--", "/tmp/a.7z"],
+            "expectedArchiveIdentity": "absent",
+            "replaceConsent": consent.clone(),
+        });
+        assert!(
+            parse_run_7z_request(&replace.to_string()).is_ok(),
+            "a Replace extraction with a complete consent is accepted"
+        );
+
+        let mut missing = replace.clone();
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("replaceConsent");
+        assert!(
+            parse_run_7z_request(&missing.to_string()).is_err(),
+            "-aoa must not reach 7-Zip without a consent"
+        );
+
+        let mut wrong_policy = replace.clone();
+        wrong_policy["args"] = serde_json::json!(["x", "-o/tmp/out", "-aou", "--", "/tmp/a.7z"]);
+        assert!(
+            parse_run_7z_request(&wrong_policy.to_string()).is_err(),
+            "a consent is refused for a non-Replace policy"
+        );
+
+        let mut wrong_command = replace.clone();
+        wrong_command["args"] =
+            serde_json::json!(["a", "-t7z", "/tmp/out.7z", "--", "/tmp/in.txt"]);
+        assert!(
+            parse_run_7z_request(&wrong_command.to_string()).is_err(),
+            "a consent is refused for a non-extract command"
+        );
+
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("consent"),
+            serde_json::json!({}),
+            serde_json::json!({
+                "destinationToken": "0".repeat(64),
+                "inputToken": "1".repeat(64),
+                "inputs": ["/tmp/a.7z"],
+                "extra": true,
+            }),
+            serde_json::json!({
+                "destinationToken": "A".repeat(64),
+                "inputToken": "1".repeat(64),
+                "inputs": ["/tmp/a.7z"],
+            }),
+            serde_json::json!({
+                "destinationToken": "0".repeat(64),
+                "inputToken": "1".repeat(64),
+                "inputs": ["/tmp/b.7z"],
+            }),
+            serde_json::json!({
+                "destinationToken": "0".repeat(64),
+                "inputToken": "1".repeat(64),
+                "inputs": vec!["/tmp/a.7z"; super::replace::MAX_REPLACE_INPUTS + 1],
+            }),
+        ] {
+            let mut request = replace.clone();
+            request["replaceConsent"] = value.clone();
+            assert!(
+                parse_run_7z_request(&request.to_string()).is_err(),
+                "accepted a malformed Replace consent {value}"
+            );
+        }
     }
 
     #[test]

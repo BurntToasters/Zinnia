@@ -21,7 +21,7 @@ use super::super::staging::{
     assert_extract_archive_members_safe_with_summary, assert_update_encryption_policy,
     create_publish_stage_dir_inside, operation_output_path, prepare_cleanup_plan_with_cancel,
     rewrite_archive_output, rewrite_archive_update_output, rewrite_extract_archive,
-    rewrite_extract_output,
+    rewrite_extract_output, PreparationPlanError,
 };
 use super::super::{
     ensure_idle_mut, lock_process, release_preparation_failure_best_effort,
@@ -73,11 +73,67 @@ pub(super) fn archive_path_from_args(args: &[String]) -> Option<std::path::PathB
     }
 }
 
+/// Why relocating an extraction stage into its destination did not finish.
+/// Journal uncertainty and preparation ownership are separate: the first may
+/// be reconciled from the visible journal, while the second means an object the
+/// operation created may still exist without proven cleanup.
+#[derive(Debug)]
+pub(crate) enum RelocationFailure {
+    Journal(super::super::journal::JournalWriteFailure),
+    Preparation(PreparationPlanError),
+}
+
+impl RelocationFailure {
+    fn journal(failure: super::super::journal::JournalWriteFailure) -> Self {
+        Self::Journal(failure)
+    }
+
+    fn preparation(error: PreparationPlanError) -> Self {
+        Self::Preparation(error)
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Journal(failure) => failure.message(),
+            Self::Preparation(error) => error.message(),
+        }
+    }
+
+    pub(crate) fn is_visible_but_unconfirmed(&self) -> bool {
+        match self {
+            Self::Journal(failure) => failure.is_visible_but_unconfirmed(),
+            Self::Preparation(_) => false,
+        }
+    }
+
+    pub(crate) fn requires_recovery(&self) -> bool {
+        match self {
+            Self::Journal(_) => false,
+            Self::Preparation(error) => error.requires_recovery(),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Journal(failure) => failure.into_message(),
+            Self::Preparation(error) => error.into_message(),
+        }
+    }
+}
+
+impl From<String> for RelocationFailure {
+    fn from(message: String) -> Self {
+        Self::Journal(super::super::journal::JournalWriteFailure::not_published(
+            message,
+        ))
+    }
+}
+
 pub(super) fn relocate_extract_stage_inside_destination(
     app: &tauri::AppHandle,
     plan: &mut CleanupPlan,
     replaces_files: bool,
-) -> Result<(), String> {
+) -> Result<(), RelocationFailure> {
     relocate_extract_stage_inside_destination_with_journal(plan, |plan| {
         write_cleanup_journal_with_policy(app, plan, replaces_files).map(|_| ())
     })
@@ -90,9 +146,9 @@ pub(super) fn relocate_extract_stage_inside_destination(
 pub(crate) fn relocate_extract_stage_inside_destination_with_journal<F>(
     plan: &mut CleanupPlan,
     write_journal: F,
-) -> Result<(), String>
+) -> Result<(), RelocationFailure>
 where
-    F: FnOnce(&CleanupPlan) -> Result<(), String>,
+    F: FnOnce(&CleanupPlan) -> Result<(), super::super::journal::JournalWriteFailure>,
 {
     let (old_stage, destination) = plan
         .staged_extract
@@ -104,66 +160,88 @@ where
     }
     crate::path_safety::assert_real_directory(&destination)
         .map_err(|error| format!("Extraction destination changed before staging: {error}"))?;
-    let old_identity = plan
-        .stage_identity(&old_stage)
-        .cloned()
-        .ok_or_else(|| "Extraction stage has no creation-bound identity.".to_string())?;
+    let old_identity_index = plan
+        .stage_identities
+        .iter()
+        .position(|(path, _)| path.as_path() == old_stage.as_path())
+        .ok_or_else(|| {
+            "Extraction plan lost its original stage identity before relocation.".to_string()
+        })?;
+    let old_identity = plan.stage_identities[old_identity_index].1.clone();
     let created =
         match create_publish_stage_dir_inside(&destination, "extract", plan.cache_dir.as_deref()) {
             Ok(created) => created,
-            Err(error) => {
+            Err(error) if !error.requires_recovery() => {
                 // Inside-destination staging is an optimization. ACLs, remote
                 // filesystems, or custom policies may reject a hidden child even
                 // though the already-created sibling stage can still publish via
-                // its authenticated target-local fallback.
-                eprintln!("Could not use inside-destination extraction stage: {error}");
+                // its authenticated target-local fallback. Only a clean refusal
+                // may fall back; an ownership or cleanup failure cannot.
+                eprintln!(
+                    "Could not use inside-destination extraction stage: {}",
+                    error.message()
+                );
                 return Ok(());
             }
+            Err(error) => return Err(RelocationFailure::preparation(error)),
         };
     let new_stage = created.path.clone();
     let new_identity = created.identity.clone();
 
     plan.staged_extract = Some((new_stage.clone(), destination.clone()));
-    let Some((_, identity)) = plan
-        .stage_identities
-        .iter_mut()
-        .find(|(path, _)| path.as_path() == old_stage.as_path())
-    else {
-        let _ = super::super::journal::remove_directory_if_matches(&new_stage, &new_identity);
-        return Err("Extraction plan lost its original stage identity.".to_string());
-    };
-    *identity = new_identity.clone();
-    if let Some((path, _)) = plan
-        .stage_identities
-        .iter_mut()
-        .find(|(path, _)| path.as_path() == old_stage.as_path())
-    {
-        *path = new_stage.clone();
-    }
+    plan.stage_identities[old_identity_index] = (new_stage.clone(), new_identity.clone());
 
-    // Write new journal before removing old stage. If old cleanup fails, its
-    // pending-stage record remains an inert orphan for startup scrub.
-    if let Err(error) = write_journal(plan) {
+    // Write new journal before removing old stage. A failed old-stage cleanup
+    // keeps both ownership records and is reported as recovery-required; the
+    // old empty stage stays registered for startup scrub.
+    if let Err(failure) = write_journal(plan) {
+        if failure.is_visible_but_unconfirmed() {
+            // The journal may already name the new stage. Keeping the stage and
+            // the updated plan is the only reconciliation that does not strand
+            // the visible journal on a missing path. The caller retains the
+            // transaction; recovery on the next operation/start finishes it.
+            return Err(RelocationFailure::journal(failure));
+        }
         plan.staged_extract = Some((old_stage.clone(), destination));
-        if let Some((path, identity)) = plan
-            .stage_identities
-            .iter_mut()
-            .find(|(path, _)| path.as_path() == new_stage.as_path())
-        {
-            *path = old_stage.clone();
-            *identity = old_identity.clone();
-        }
-        let _ = super::super::journal::remove_directory_if_matches(&new_stage, &new_identity);
-        if let Some(cache_dir) = &plan.cache_dir {
-            let _ = super::super::journal::unregister_pending_stage(cache_dir, &new_stage);
-        }
-        return Err(error);
+        plan.stage_identities[old_identity_index] = (old_stage.clone(), old_identity.clone());
+        let removed = super::super::journal::remove_directory_if_matches(&new_stage, &new_identity);
+        return match removed {
+            Ok(()) => {
+                if let Some(cache_dir) = &plan.cache_dir {
+                    let _ = super::super::journal::unregister_pending_stage(cache_dir, &new_stage);
+                }
+                Err(RelocationFailure::journal(failure))
+            }
+            Err(cleanup_error) => {
+                // The old plan is restored but the new inside stage could not
+                // be removed. Its pending record stays; the caller must retain
+                // the operation slot rather than report a clean rollback.
+                Err(RelocationFailure::preparation(
+                    PreparationPlanError::recovery(format!(
+                        "{}; the new inside staging directory {} could not be removed: {cleanup_error}. The path is preserved for inspection; restart Zinnia before the next archive operation.",
+                        failure.into_message(),
+                        new_stage.display()
+                    )),
+                ))
+            }
+        };
     }
-    if let Err(error) =
+    if let Err(cleanup_error) =
         super::super::journal::remove_directory_if_matches(&old_stage, &old_identity)
     {
-        eprintln!("Could not remove empty sibling extraction stage after relocation: {error}");
-    } else if let Some(cache_dir) = &plan.cache_dir {
+        // The journal already names the relocated stage. The old empty sibling
+        // remains registered in the pending-stage registry, so both ownership
+        // records are kept: the new stage in the plan/journal and the old stage
+        // for startup scrub. Do not report a clean relocation.
+        return Err(RelocationFailure::preparation(
+            PreparationPlanError::recovery(format!(
+                "The recovery journal now names the relocated staging directory {}, but the previous empty sibling stage {} could not be removed: {cleanup_error}. Both staging paths are preserved for inspection; restart Zinnia before running another archive operation.",
+                new_stage.display(),
+                old_stage.display()
+            )),
+        ));
+    }
+    if let Some(cache_dir) = &plan.cache_dir {
         let _ = super::super::journal::unregister_pending_stage(cache_dir, &old_stage);
     }
     Ok(())
@@ -395,7 +473,8 @@ pub(crate) fn finalize_preparation_error(
 /// Settle post-child finalization without conflating the archive operation's
 /// result with recovery ownership. An outer error means cleanup is incomplete
 /// and deliberately retains the slot. An inner error is returned only after
-/// the durable journal has been cleared and the slot released.
+/// the caller's journal-clear callback has run and the slot released; that
+/// callback may deliberately retain the journal for recovery.
 pub(crate) fn settle_archive_finalization<F>(
     state: &RunningProcess,
     finalize_result: Result<Result<(), String>, String>,
@@ -735,6 +814,7 @@ pub(super) async fn run_7z_inner(
         expected_archive_identity,
         include_io_diagnostics,
         mark_of_the_web_source,
+        replace_consent,
     } = parse_run_7z_request(&request_json)?;
     drop(request_json);
     // Read from the caller's switches before any rewrite. The merge applies it
@@ -895,6 +975,12 @@ pub(super) async fn run_7z_inner(
             release_prepare_slot_best_effort(&state);
             return Err("Quick-extract windows may only start extraction commands.".to_string());
         }
+        // A restricted extract window cannot obtain a destination token, so a
+        // Replace request from it is refused even with fabricated tokens.
+        if existing_policy.replaces_files() {
+            release_prepare_slot_best_effort(&state);
+            return Err("Quick-extract windows cannot replace existing files.".to_string());
+        }
         let requested = match operation_output_path(&args) {
             Some(requested) => requested,
             None => {
@@ -967,6 +1053,9 @@ pub(super) async fn run_7z_inner(
 
     let mut blocking_plan_args = args.clone();
     let plan_expected_identity = expected_archive_identity.clone();
+    let plan_convert_source = mark_of_the_web_source
+        .as_ref()
+        .map(|source| source.path().to_path_buf());
     let plan_app = app.clone();
     let cache_dir = match app.path().app_cache_dir() {
         Ok(dir) => Some(dir),
@@ -983,6 +1072,7 @@ pub(super) async fn run_7z_inner(
             &blocking_plan_args,
             cache_dir,
             plan_expected_identity.as_deref(),
+            plan_convert_source.as_deref(),
             || {
                 let state = plan_app.state::<RunningProcess>();
                 state
@@ -1078,25 +1168,47 @@ pub(super) async fn run_7z_inner(
     }
 
     // Persist the journal as soon as staging exists so a crash during rewrite
-    // or member preflight can still recover the stage path.
-    // A write error can occur after the atomic rename but during parent sync,
-    // so treat the journal as possibly active until an explicit clear succeeds.
-    let mut journal_guard = CleanupJournalGuard::new(app.clone(), true);
-    match write_cleanup_journal_with_policy(&app, &cleanup_plan, existing_policy.replaces_files()) {
+    // or member preflight can still recover the stage path. The guard exists
+    // only after this operation's own successful write proves it owns a journal
+    // it may clear. A not-published failure, including a refusal to overwrite a
+    // journal that still owns recovery, leaves any previous journal in place, so
+    // rolling back the stages created here must not clear it.
+    let mut journal_guard = match write_cleanup_journal_with_policy(
+        &app,
+        &cleanup_plan,
+        existing_policy.replaces_files(),
+    ) {
         Ok(active) => {
-            journal_guard = CleanupJournalGuard::new(app.clone(), active);
+            let guard = CleanupJournalGuard::new(app.clone(), active);
             #[cfg(feature = "e2e")]
             crate::process::e2e_crash::crash_point("after-journal");
+            guard
         }
-        Err(error) => {
+        Err(failure) if failure.is_visible_but_unconfirmed() => {
+            // The journal rename is visible but its directory entry is not
+            // proven durable. Rolling the stage back or clearing the journal
+            // could contradict the state the next launch reads from disk.
+            // Release the slot so the next operation's recovery gate can
+            // reconcile it; keep the stage and its pending record.
+            release_preparation_failure_best_effort(&state);
+            return Err(format!(
+                "The recovery journal was written but its folder entry could not be flushed: {failure} \
+                 The staging directory and its pending recovery record were retained; Zinnia will \
+                 finish recovery before the next archive operation."
+            ));
+        }
+        Err(failure) => {
+            // Nothing of this operation's journal is published. A previous
+            // journal may still own recovery, so roll back only the stages
+            // created here and leave it untouched.
             return Err(finalize_preparation_error(
                 &state,
                 &cleanup_plan,
-                Some(&mut journal_guard),
-                format!("Could not create recovery journal: {error}"),
+                None,
+                format!("Could not create recovery journal: {failure}"),
             ));
         }
-    }
+    };
 
     let mut snapshot_args = args.clone();
     if let Some(staged_archive) = &cleanup_plan.staged_input_archive {
@@ -1196,16 +1308,36 @@ pub(super) async fn run_7z_inner(
             .as_ref()
             .is_some_and(|manifest| !manifest.has_links())
     {
-        if let Err(error) = relocate_extract_stage_inside_destination(
+        if let Err(failure) = relocate_extract_stage_inside_destination(
             &app,
             &mut cleanup_plan,
             existing_policy.replaces_files(),
         ) {
+            if failure.requires_recovery() {
+                // Preparation ownership was retained, so keep the plan, journal,
+                // and slot. Relocation can stop after the journal has already
+                // switched to the new inside stage (old-stage cleanup failure),
+                // not only before it, so startup recovery must verify whichever
+                // stage ownership record the journal names.
+                return Err(format!(
+                    "{}; preparation ownership was retained and the operation slot was not released.",
+                    failure.into_message()
+                ));
+            }
+            if failure.is_visible_but_unconfirmed() {
+                release_preparation_failure_best_effort(&state);
+                return Err(format!(
+                    "The recovery journal was updated but its folder entry could not be flushed: {} \
+                     The relocated staging directory and its pending recovery record were retained; \
+                     Zinnia will finish recovery before the next archive operation.",
+                    failure.message()
+                ));
+            }
             return Err(finalize_preparation_error(
                 &state,
                 &cleanup_plan,
                 Some(&mut journal_guard),
-                error,
+                failure.into_message(),
             ));
         }
         if let Some(diagnostics) = io_diagnostics.as_mut() {
@@ -1355,14 +1487,33 @@ pub(super) async fn run_7z_inner(
         let transactional =
             cleanup_plan.staged_extract.is_some() || cleanup_plan.staged_archive.is_some();
         if transactional {
-            if let Err(error) = super::super::journal::record_child_process(&app, child.id()) {
-                terminate_registered_child_async(&app, &child).await?;
-                return Err(finalize_preparation_error(
-                    &state,
-                    &cleanup_plan,
-                    Some(&mut journal_guard),
-                    error,
-                ));
+            match super::super::journal::record_child_process(&app, child.id()) {
+                Ok(()) => {}
+                Err(failure) if failure.is_visible_but_unconfirmed() => {
+                    // The child record may already be visible in the journal.
+                    // Rolling back the stage, clearing the journal, or letting a
+                    // new registration replace it could contradict what recovery
+                    // reads from disk. The child is stopped, but the owned stage,
+                    // its pending record, and the journal are retained.
+                    terminate_registered_child_async(&app, &child).await?;
+                    release_preparation_failure_best_effort(&state);
+                    return Err(format!(
+                        "The recovery journal was updated with the running 7-Zip child but its \
+                         folder entry could not be flushed: {failure} The 7-Zip child was stopped; \
+                         the staging directory, its pending recovery record, and the journal were \
+                         retained. Restart Zinnia to finish recovery before running another archive \
+                         operation."
+                    ));
+                }
+                Err(failure) => {
+                    terminate_registered_child_async(&app, &child).await?;
+                    return Err(finalize_preparation_error(
+                        &state,
+                        &cleanup_plan,
+                        Some(&mut journal_guard),
+                        failure.into_message(),
+                    ));
+                }
             }
         }
 
@@ -1834,7 +1985,37 @@ pub(super) async fn run_7z_inner(
         );
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("before-promote");
-        let protected = if existing_policy.replaces_files() {
+        // R01/R03: the consent captured at inspection is rechecked against the
+        // live filesystem immediately before publication. A destination whose
+        // folder identity changed, or a selected peer whose family, name or
+        // identity changed, refuses instead of replacing, so a missing or
+        // replaced destination never acquires destructive merge rights.
+        let mut consent_protected = Vec::new();
+        if let Some(consent) = replace_consent.as_ref() {
+            let Some((_, destination)) = finalize_plan.staged_extract.as_ref() else {
+                return match rollback_cleanup(&finalize_plan) {
+                    Ok(()) => Ok(Err(
+                        "A Replace confirmation was supplied for an operation that publishes no extraction. Nothing was replaced."
+                            .to_string(),
+                    )),
+                    Err(rollback_error) => Err(format!(
+                        "A Replace confirmation was supplied for an operation that publishes no extraction; rollback also failed: {rollback_error}"
+                    )),
+                };
+            };
+            match super::replace::verify_at_publication(consent, destination) {
+                Ok(identities) => consent_protected = identities,
+                Err(error) => {
+                    return match rollback_cleanup(&finalize_plan) {
+                        Ok(()) => Ok(Err(error)),
+                        Err(rollback_error) => {
+                            Err(format!("{error}; rollback also failed: {rollback_error}"))
+                        }
+                    };
+                }
+            }
+        }
+        let mut protected = if existing_policy.replaces_files() {
             match super::super::commit::protected_archive_identities(
                 finalize_original_archive.as_deref(),
             ) {
@@ -1853,6 +2034,10 @@ pub(super) async fn run_7z_inner(
         } else {
             Vec::new()
         };
+        // Every live identity from the approved batch selection is protected,
+        // so a collision with a selected peer (or its hard-link alias) takes
+        // the existing Keep both path instead of Replace.
+        protected.extend(consent_protected);
         match commit_cleanup(&finalize_app, &finalize_plan, existing_policy, &protected) {
             Ok(outcome) => {
                 if let Some(notice) = outcome.existing_replaced {
@@ -1882,6 +2067,18 @@ pub(super) async fn run_7z_inner(
                 Ok(Ok(()))
             }
             Err(error) => {
+                if error.is_visible_but_unconfirmed() {
+                    // A commit marker may already be visible. Live rollback,
+                    // scrub, backup disposal or journal clearing would
+                    // contradict it. Retain the transaction and keep the slot
+                    // until a restart runs recovery against the visible phase.
+                    return Err(format!(
+                        "{} The transaction was retained for recovery; restart Zinnia before running \
+                         another archive operation.",
+                        error.message()
+                    ));
+                }
+                let error = error.into_message();
                 if commit_failure_should_scrub_staging(&finalize_plan, &error) {
                     // Safe orphan scrub (add-mode / no recovery backups).
                     // Retract any partial publishes from the journal BEFORE
@@ -1916,6 +2113,13 @@ pub(super) async fn run_7z_inner(
                     if finalize_plan.staged_extract.is_some()
                         && recover_interrupted_transaction(&finalize_app).is_ok()
                     {
+                        // Recovery owns its own clear or retention decision. It
+                        // can return success while deliberately retaining a
+                        // committed marker for the backups_kept_once retry, so
+                        // suppress the outer clear. When recovery did clear,
+                        // there is nothing left for that clear to remove.
+                        journal_retained_slot
+                            .store(true, std::sync::atomic::Ordering::Release);
                         return Ok(Err(error));
                     }
                     // Keep stage for journal recovery (update backups / extract merge).
@@ -1940,7 +2144,9 @@ pub(super) async fn run_7z_inner(
     // journal removal both succeed. A cleanup-complete operation error is
     // returned only after the slot is released.
     // A retained journal is the record of backups that still need deleting, so
-    // it stays for the next start, which finishes the job.
+    // it stays for the next start, which finishes the job. Commit finalization
+    // and the successful recovery pass above both record their own retention
+    // decision in this atomic; do not clear over either of them.
     let keep_journal = journal_retained.load(std::sync::atomic::Ordering::Acquire);
     settle_archive_finalization(&state, finalize_result, || {
         if keep_journal {
@@ -2024,6 +2230,14 @@ pub(super) async fn run_7z_inner(
         .and_then(|mut slot| slot.take())
     {
         notices.push(notice);
+    }
+    if let Some(manifest) = extract_manifest.as_ref() {
+        if manifest.finder_metadata_count > 0 {
+            notices.push(RunNotice::finder_metadata_skipped(
+                manifest.finder_metadata_count,
+                &manifest.finder_metadata_examples,
+            ));
+        }
     }
     let linked_folder_notice = (linked_folders.count > 0)
         .then(|| RunNotice::linked_folders_skipped(linked_folders.count, &linked_folders.examples));

@@ -1,6 +1,8 @@
 //! No-replace publish paths (rename, copy, tree).
 
-use super::super::journal::{file_identity, remove_regular_file_if_matches, FileIdentity};
+use super::super::journal::{
+    file_identity, remove_regular_file_if_matches, FileIdentity, RecoveryOperationError,
+};
 use super::refresh_identity_after_first_write;
 use super::sync_file_best_effort;
 use super::PublishStrategy;
@@ -416,10 +418,10 @@ pub(super) fn copy_tree_with_inherited_acl(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn rename_file_no_replace(
+pub(crate) fn rename_file_no_replace_typed(
     source: &std::path::Path,
     target: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), RecoveryOperationError> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
@@ -441,8 +443,22 @@ pub(crate) fn rename_file_no_replace(
     if unsafe { MoveFileW(source_wide.as_ptr(), target_wide.as_ptr()) } != 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error().to_string())
+        Err(rename_io_failure(std::io::Error::last_os_error()))
     }
+}
+
+/// Classify a no-replace rename I/O failure at its origin. Only the Unix errno
+/// is authoritative; a message or path that contains the same text is not.
+fn rename_io_failure(error: std::io::Error) -> RecoveryOperationError {
+    #[cfg(unix)]
+    {
+        if error.raw_os_error().is_some_and(|code| {
+            [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY].contains(&code)
+        }) {
+            return RecoveryOperationError::unsupported(error.to_string());
+        }
+    }
+    RecoveryOperationError::hard(error.to_string())
 }
 
 /// Exclusive-rename failure handling for macOS and Linux. Filesystems such as
@@ -459,22 +475,21 @@ fn rename_after_exclusive_failure(
     source: &std::path::Path,
     target: &std::path::Path,
     error: std::io::Error,
-) -> Result<(), String> {
+) -> Result<(), RecoveryOperationError> {
     let unsupported = error.raw_os_error().is_some_and(|code| {
         [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY].contains(&code)
     });
     if !unsupported {
-        return Err(error.to_string());
+        return Err(RecoveryOperationError::hard(error.to_string()));
     }
-    crate::fs_secure::rename_no_replace_with_fallback(source, target)
-        .map_err(|fallback_error| fallback_error.to_string())
+    crate::fs_secure::rename_no_replace_with_fallback(source, target).map_err(rename_io_failure)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) fn rename_file_no_replace(
+pub(crate) fn rename_file_no_replace_typed(
     source: &std::path::Path,
     target: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), RecoveryOperationError> {
     use std::os::unix::ffi::OsStrExt as _;
 
     // SAFETY: matches macOS `int renamex_np(const char *, const char *, unsigned int)`. Callers
@@ -488,10 +503,12 @@ pub(crate) fn rename_file_no_replace(
     }
 
     const RENAME_EXCL: u32 = 0x0000_0004;
-    let source_c = std::ffi::CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| "Archive staging path contains a NUL byte.".to_string())?;
-    let target_c = std::ffi::CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| "Archive output path contains a NUL byte.".to_string())?;
+    let source_c = std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|_| {
+        RecoveryOperationError::hard("Archive staging path contains a NUL byte.".to_string())
+    })?;
+    let target_c = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        RecoveryOperationError::hard("Archive output path contains a NUL byte.".to_string())
+    })?;
     // SAFETY: `source_c` and `target_c` are NUL-terminated CStrings alive for the call. The
     // declaration matches macOS `renamex_np(const char *, const char *, unsigned int)`. RENAME_EXCL
     // makes the call fail, not replace, when the target exists.
@@ -504,10 +521,10 @@ pub(crate) fn rename_file_no_replace(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn rename_file_no_replace(
+pub(crate) fn rename_file_no_replace_typed(
     source: &std::path::Path,
     target: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), RecoveryOperationError> {
     use std::os::unix::ffi::OsStrExt as _;
 
     // SAFETY: matches the renameat2(2) prototype that glibc exports (2.28+). Callers pass
@@ -525,10 +542,12 @@ pub(crate) fn rename_file_no_replace(
 
     const AT_FDCWD: std::ffi::c_int = -100;
     const RENAME_NOREPLACE: u32 = 1;
-    let source_c = std::ffi::CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| "Archive staging path contains a NUL byte.".to_string())?;
-    let target_c = std::ffi::CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| "Archive output path contains a NUL byte.".to_string())?;
+    let source_c = std::ffi::CString::new(source.as_os_str().as_bytes()).map_err(|_| {
+        RecoveryOperationError::hard("Archive staging path contains a NUL byte.".to_string())
+    })?;
+    let target_c = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        RecoveryOperationError::hard("Archive output path contains a NUL byte.".to_string())
+    })?;
     // SAFETY: `source_c` and `target_c` are NUL-terminated CStrings alive for the call. AT_FDCWD
     // resolves both paths relative to the working directory, as the path-based API does. The
     // declaration matches renameat2(2), and RENAME_NOREPLACE makes the call fail, not replace, when
@@ -556,9 +575,43 @@ pub(crate) fn rename_file_no_replace(
     target_os = "linux",
     target_os = "android"
 )))]
-pub(crate) fn rename_file_no_replace(
+pub(crate) fn rename_file_no_replace_typed(
     _source: &std::path::Path,
     _target: &std::path::Path,
+) -> Result<(), crate::process::journal::RecoveryOperationError> {
+    Err(crate::process::journal::RecoveryOperationError::hard(
+        "Atomic no-replace rename is unavailable on this platform.",
+    ))
+}
+
+pub(crate) fn rename_file_no_replace(
+    source: &std::path::Path,
+    target: &std::path::Path,
 ) -> Result<(), String> {
-    Err("Atomic no-replace rename is unavailable on this platform.".to_string())
+    rename_file_no_replace_typed(source, target)
+        .map_err(crate::process::journal::RecoveryOperationError::into_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_rename_errno_is_typed_at_its_origin() {
+        #[cfg(unix)]
+        {
+            for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY] {
+                let failure = rename_io_failure(std::io::Error::from_raw_os_error(errno));
+                assert!(
+                    failure.is_unsupported(),
+                    "errno {errno} must preserve the unsupported operation cause"
+                );
+            }
+            let hard = rename_io_failure(std::io::Error::from_raw_os_error(libc::EIO));
+            assert!(!hard.is_unsupported());
+        }
+        // A message that merely contains an errno suffix is not an origin.
+        let text = rename_io_failure(std::io::Error::other("user file (os error 45).txt"));
+        assert!(!text.is_unsupported());
+    }
 }

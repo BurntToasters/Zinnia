@@ -742,6 +742,45 @@ describe("extract-window", () => {
     ).toBe("Finished with warnings. Check the extracted files.");
   });
 
+  it("V-metadata-omitted: a success with Finder metadata left out says so and stays open", async () => {
+    vi.useFakeTimers();
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          notices: [
+            {
+              kind: "finder-metadata-skipped",
+              count: 2,
+              examples: ["project/._config", "project/._preferences/theme"],
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe(
+      "Extraction finished with items left out. Left out 2 items that match the Finder metadata exclusion: project/._config and project/._preferences/theme.",
+    );
+    expect(document.querySelector("h1")?.textContent).toBe(
+      "Extraction finished with items left out",
+    );
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+    expect(
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+    ).toBe(false);
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toContain("Left out 2 items");
+  });
+
   it("V-failure-primary-retry: after a failure Retry is the filled button and Close is plain", async () => {
     await setupAndRun(async (cmd) => {
       if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];

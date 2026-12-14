@@ -17,8 +17,45 @@ pub(crate) fn assert_archive_identity_unchanged(
     }
     Ok(())
 }
+/// How the selected path is being used. Compression can treat a later volume
+/// part or a non-set `.NNN` file as an ordinary input. Extraction still requires
+/// the first/final part so a whole set is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputFamilyMode {
+    Extract,
+    CompressionInput,
+}
+
+fn selected_part_or_error(
+    path: &std::path::Path,
+    mode: InputFamilyMode,
+    message: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    if mode == InputFamilyMode::CompressionInput {
+        Ok(vec![path.to_path_buf()])
+    } else {
+        Err(message.to_string())
+    }
+}
+
 pub(crate) fn archive_input_family(
     path: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    resolve_archive_input_family(path, InputFamilyMode::Extract)
+}
+
+/// Family resolver for a selected compression input. Only the four
+/// "select first/final volume" refusals become an ordinary single-file input;
+/// I/O, ambiguity, numbering-gap and limit errors still fail closed.
+pub(crate) fn archive_compression_input_family(
+    path: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    resolve_archive_input_family(path, InputFamilyMode::CompressionInput)
+}
+
+fn resolve_archive_input_family(
+    path: &std::path::Path,
+    mode: InputFamilyMode,
 ) -> Result<Vec<std::path::PathBuf>, String> {
     const MAX_ARCHIVE_VOLUMES: u32 = 10_000;
     type FoldedSiblingIndex = std::collections::HashMap<String, Vec<std::path::PathBuf>>;
@@ -174,7 +211,11 @@ pub(crate) fn archive_input_family(
         });
     if let Some(base) = split_base {
         if !lower.ends_with(".001") {
-            return Err("Select the first (.001) archive volume for extraction.".to_string());
+            return selected_part_or_error(
+                path,
+                mode,
+                "Select the first (.001) archive volume for extraction.",
+            );
         }
         let family_prefix = format!("{}.", base.to_ascii_lowercase());
         let mut folded_siblings = None;
@@ -190,8 +231,10 @@ pub(crate) fn archive_input_family(
             let digits = &lower[digits_start..rar_start];
             if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
                 if digits.parse::<u32>().ok() != Some(1) {
-                    return Err(
-                        "Select the first (.part1.rar) RAR volume for extraction.".to_string()
+                    return selected_part_or_error(
+                        path,
+                        mode,
+                        "Select the first (.part1.rar) RAR volume for extraction.",
                     );
                 }
                 let prefix = &name[..digits_start];
@@ -251,7 +294,11 @@ pub(crate) fn archive_input_family(
                 .is_some_and(|letter| (b'r'..=b'z').contains(letter))
             && extension[1..].bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Err("Select the first (.rar) legacy RAR volume for extraction.".to_string());
+            return selected_part_or_error(
+                path,
+                mode,
+                "Select the first (.rar) legacy RAR volume for extraction.",
+            );
         }
     }
 
@@ -276,7 +323,11 @@ pub(crate) fn archive_input_family(
             && extension.starts_with('z')
             && extension[1..].bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Err("Select the final (.zip) split ZIP volume for extraction.".to_string());
+            return selected_part_or_error(
+                path,
+                mode,
+                "Select the final (.zip) split ZIP volume for extraction.",
+            );
         }
     }
 

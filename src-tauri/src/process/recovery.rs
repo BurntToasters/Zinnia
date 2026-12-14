@@ -2,22 +2,36 @@
 
 use tauri::Manager;
 
-use super::commit::{archive_backup_path, archive_family, rollback_persisted_move_plan_recovery};
+use super::commit::{
+    archive_backup_path, archive_family, rollback_persisted_move_plan_recovery,
+    rollback_persisted_move_plan_recovery_missing_stage,
+};
 use super::journal::{
-    cleanup_journal_path, clear_acknowledged_cleanup_journal_at, clear_cleanup_journal,
+    check_journal_format_supported, cleanup_journal_path, clear_acknowledged_cleanup_journal_at,
     clear_cleanup_journal_at, ensure_path_identity, ensure_recovery_path_unchanged,
-    file_identities_match, is_safe_stage_dir_name, move_plan_path,
-    read_cleanup_journal_any_version_at, read_cleanup_journal_at,
-    read_recoverable_cleanup_journal_at, remove_recovery_regular_file_if_matches,
-    ArchiveJournalPhase, CleanupJournal, ExtractJournalPhase, FileIdentity, RecoveryFailure,
-    RecoveryKind,
+    file_identities_match, is_safe_stage_dir_name, move_plan_path, read_bounded_nofollow_bytes,
+    read_cleanup_journal_at, remove_recovery_regular_file_if_matches, ArchiveJournalPhase,
+    CleanupJournal, ExtractJournalPhase, FileIdentity,
+    RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
+    RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
 };
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Whether the most recent recovery attempt failed in a way acknowledgment may
-/// resolve without recovering the journal. Read only under `RECOVERY_LOCK`.
-static RECOVERY_FAILURE_ACKNOWLEDGEABLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Evidence for the last acknowledgment decision. It is recorded under
+/// `RECOVERY_LOCK`, binds the decision to the exact journal bytes, and is
+/// cleared by the next recovery attempt or a successful acknowledgment.
+#[cfg(not(test))]
+static RECOVERY_ACKNOWLEDGMENT_EVIDENCE: std::sync::Mutex<Option<AcknowledgmentEvidence>> =
+    std::sync::Mutex::new(None);
+
+// Parallel Rust tests use separate threads; process-wide evidence would let one
+// test's decision authorize another. Production recovery is serialized by the
+// single-journal lock and uses the static above.
+#[cfg(test)]
+std::thread_local! {
+    static RECOVERY_ACKNOWLEDGMENT_EVIDENCE: std::cell::RefCell<Option<AcknowledgmentEvidence>> =
+        const { std::cell::RefCell::new(None) };
+}
 /// Set after the startup maintenance thread finishes its one-shot recovery pass.
 /// `run_7z` waits for this so it cannot race startup recovery against a live journal.
 static STARTUP_RECOVERY_DONE: std::sync::atomic::AtomicBool =
@@ -25,6 +39,60 @@ static STARTUP_RECOVERY_DONE: std::sync::atomic::AtomicBool =
 /// Last startup recovery failure (cleared when recovery succeeds or was a no-op).
 static STARTUP_RECOVERY_ERROR: std::sync::Mutex<Option<RecoveryFailure>> =
     std::sync::Mutex::new(None);
+/// Evidence bound when the startup recovery failure is published to the GUI.
+/// A later mutation recovery may replace the most recent evidence; the click
+/// must still match this startup decision.
+static STARTUP_ACKNOWLEDGMENT_EVIDENCE: std::sync::Mutex<Option<AcknowledgmentEvidence>> =
+    std::sync::Mutex::new(None);
+
+/// What the earlier recovery decision was based on, so a click can re-evaluate
+/// the applicable predicate instead of trusting a process-wide flag. The basis
+/// is recorded at the decision origin; finalization never re-reads the journal
+/// to infer it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AcknowledgmentEvidence {
+    journal_digest: [u8; 32],
+    basis: AcknowledgmentBasis,
+}
+
+fn journal_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn acknowledgment_evidence() -> Option<AcknowledgmentEvidence> {
+    #[cfg(test)]
+    {
+        RECOVERY_ACKNOWLEDGMENT_EVIDENCE.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        RECOVERY_ACKNOWLEDGMENT_EVIDENCE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+}
+
+fn set_acknowledgment_evidence(evidence: Option<AcknowledgmentEvidence>) {
+    #[cfg(test)]
+    {
+        RECOVERY_ACKNOWLEDGMENT_EVIDENCE.with(|cell| *cell.borrow_mut() = evidence);
+    }
+    #[cfg(not(test))]
+    {
+        if let Ok(mut guard) = RECOVERY_ACKNOWLEDGMENT_EVIDENCE.lock() {
+            *guard = evidence;
+        }
+    }
+}
+
+fn startup_acknowledgment_evidence() -> Option<AcknowledgmentEvidence> {
+    STARTUP_ACKNOWLEDGMENT_EVIDENCE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 /// Archive publish crossed its durable commit point when phase metadata says so.
 pub(crate) fn archive_journal_is_committed(journal: &CleanupJournal) -> bool {
@@ -33,6 +101,25 @@ pub(crate) fn archive_journal_is_committed(journal: &CleanupJournal) -> bool {
 
 pub(crate) fn extract_journal_is_committed(journal: &CleanupJournal) -> bool {
     matches!(journal.extract_phase, Some(ExtractJournalPhase::Committed))
+}
+
+/// Rollback finished and only owned stage/sidecar cleanup remains.
+pub(crate) fn extract_journal_is_rolled_back(journal: &CleanupJournal) -> bool {
+    matches!(journal.extract_phase, Some(ExtractJournalPhase::RolledBack))
+}
+
+/// Persist the cleanup-only checkpoint before either sidecar is unlinked. A
+/// visible but unconfirmed write stops destructive cleanup and leaves every
+/// artifact for the next launch, which reconciles the visible phase.
+fn record_extract_rollback_checkpoint(
+    journal: &CleanupJournal,
+    journal_path: &std::path::Path,
+) -> Result<(), RecoveryFailure> {
+    super::journal::mark_extract_journal_rolled_back_at(journal_path, journal).map_err(|failure| {
+        RecoveryFailure::error(format!(
+            "Extraction rollback completed, but its cleanup-only checkpoint was not proven durable; the stage, sidecars and recovery journal were retained: {failure}"
+        ))
+    })
 }
 
 pub(crate) fn cleanup_extract_journal_artifacts(journal: &CleanupJournal) -> Result<(), String> {
@@ -110,6 +197,13 @@ fn recover_missing_extract_stage_failure(
             "Refusing extraction recovery because the journal has no explicit phase.".into(),
         );
     }
+    if extract_journal_is_rolled_back(journal) {
+        // Rollback finished before the crash or the prior launch. Only owned
+        // stage and sidecars remain, and a previously interrupted cleanup
+        // resumes by verified identities instead of refusing a log-only state.
+        cleanup_extract_journal_artifacts(journal).map_err(RecoveryFailure::from)?;
+        return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
+    }
 
     if extraction_move_plan_exists(journal)? {
         if extract_journal_is_committed(journal) {
@@ -121,14 +215,34 @@ fn recover_missing_extract_stage_failure(
             // still present.
             return finish_committed_extract(journal, journal_path);
         }
-        rollback_persisted_move_plan_recovery(
+        // The stage is gone but its authenticated plan survives. Never recreate
+        // the stage at its stale creation-bound name: retract only positively
+        // verified output in place, then checkpoint and clean up.
+        rollback_persisted_move_plan_recovery_missing_stage(
             &journal.stage,
             &journal.destination,
             journal.move_plan_identity.as_ref(),
             journal.move_identity_log_identity.as_ref(),
         )?;
+        record_extract_rollback_checkpoint(journal, journal_path)?;
         cleanup_extract_journal_artifacts(journal).map_err(RecoveryFailure::from)?;
         return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
+    }
+
+    // A log without an authenticated plan remains an unexplained publish
+    // remnant. A missing stage does not turn it into a clean never-started
+    // transaction, so an uncommitted log-only state still fails closed.
+    if !extract_journal_is_committed(journal) {
+        match std::fs::symlink_metadata(super::journal::move_identity_log_path(&journal.stage)) {
+            Ok(_) => {
+                return Err(
+                    "Extraction identity log is present without an authenticated move plan; preserving the recovery journal and sidecars."
+                        .into(),
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string().into()),
+        }
     }
 
     let destination_metadata = match std::fs::symlink_metadata(&journal.destination) {
@@ -159,7 +273,10 @@ fn recover_missing_extract_stage_failure(
         Some(super::journal::ExtractStagePlacement::InsideDestination) => {
             if !extract_journal_is_committed(journal) {
                 // No move plan means publication never started. The destination
-                // predated the transaction, so preserve it and clear only sidecars.
+                // predated the transaction, so preserve it and clear only
+                // sidecars. Record the cleanup-only phase first so an
+                // interrupted sidecar unlink can resume.
+                record_extract_rollback_checkpoint(journal, journal_path)?;
             }
         }
         Some(super::journal::ExtractStagePlacement::Sibling) => {
@@ -169,10 +286,19 @@ fn recover_missing_extract_stage_failure(
                 // destination identity or content fingerprint can prove that
                 // Zinnia published the live name rather than another actor
                 // installing a replacement. Preserve both it and the journal.
-                return Err(RecoveryFailure::new(
+                if journal_is_preserved_ambiguous_publish(journal)? {
+                    let mut failure = RecoveryFailure::acknowledgeable(
+                        "Extraction stage is missing before its sibling publish was durably committed; the destination still matches the transaction's recorded stage identity and the recovery journal was preserved. Accept to clear the recovery marker without changing files and continue.",
+                    );
+                    failure.acknowledgment_basis = AcknowledgmentBasis::LiveJournal;
+                    failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
+                    return Err(failure);
+                }
+                let failure = RecoveryFailure::new(
                     RecoveryKind::Ambiguous,
-                    "Extraction stage is missing before its sibling publish was durably committed; the destination and recovery journal were preserved.",
-                ));
+                    "Extraction stage is missing before its sibling publish was durably committed, and the destination no longer matches the transaction's recorded stage identity. The destination and recovery journal were preserved. Restore the original destination or reconnect the drive, then restart Zinnia; this state cannot be accepted.",
+                );
+                return Err(failure);
             }
             // A durable commit marker authorizes cleanup of Zinnia's sidecars,
             // but never removal, movement, or ownership claims for destination.
@@ -250,7 +376,7 @@ pub(crate) fn retract_scrub_archive_journal_at(path: &std::path::Path) -> Result
         return Ok(());
     };
     if journal.archive && !archive_journal_is_committed(&journal) {
-        rollback_archive_journal(&journal)?;
+        rollback_archive_journal(&journal).map_err(RecoveryOperationError::into_message)?;
     }
     Ok(())
 }
@@ -306,12 +432,14 @@ fn assert_archive_family_belongs_to_destination(journal: &CleanupJournal) -> Res
     Ok(())
 }
 
-pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), String> {
+pub(crate) fn rollback_archive_journal(
+    journal: &CleanupJournal,
+) -> Result<(), RecoveryOperationError> {
     let stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
         "Refusing archive rollback because the journal has no stage identity.".to_string()
     })?;
     if journal.previous_archive_identities.len() != journal.previous_archive_family.len() {
-        return Err("Archive recovery journal has invalid backup identity records.".to_string());
+        return Err("Archive recovery journal has invalid backup identity records.".into());
     }
     assert_archive_family_belongs_to_destination(journal)?;
     let validated = super::journal::validate_transaction_artifacts(
@@ -350,12 +478,13 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), S
                 return Err(format!(
                     "Refusing to roll back unjournaled archive output {}.",
                     current.display()
-                ));
+                )
+                .into());
             };
             let current_exists = match std::fs::symlink_metadata(&current) {
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.into()),
             };
             if !current_exists {
                 // Publication may not have started yet, even though its staged
@@ -372,7 +501,8 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), S
                 return Err(format!(
                     "Refusing to roll back archive output {} because its published identity was not recorded.",
                     current.display()
-                ));
+                )
+                .into());
             };
             remove_recovery_regular_file_if_matches(&current, identity)?;
         }
@@ -382,7 +512,7 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), S
         if !validate_archive_backup(journal, index, &backup)? {
             continue;
         }
-        super::commit::rename_file_no_replace(&backup, target)?;
+        super::commit::rename_file_no_replace_typed(&backup, target)?;
         let identity = archive_backup_identity(journal, index)?;
         ensure_recovery_path_unchanged(target, identity)?;
     }
@@ -405,6 +535,14 @@ pub(crate) fn journal_is_preserved_ambiguous_publish(
     }
     if extraction_move_plan_exists(journal)? {
         return Ok(false);
+    }
+    // A move identity log without an authenticated plan is a genuinely
+    // unfinished publish remnant, not a clean sibling rename. A matching
+    // destination identity must not turn it into an acknowledgment escape.
+    match std::fs::symlink_metadata(super::journal::move_identity_log_path(&journal.stage)) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
     }
     match std::fs::symlink_metadata(&journal.stage) {
         Ok(_) => return Ok(false),
@@ -437,50 +575,106 @@ pub(crate) fn journal_is_preserved_ambiguous_publish(
 
 /// Whether acknowledgment may drop this journal without recovering it.
 ///
-/// A journal from a newer format is always acknowledgeable: this build cannot
+/// An unknown newer or older format keeps its escape: this build cannot
 /// interpret it, so the only offered action is to clear the marker and leave
-/// every file as it is. This check does not inspect the filesystem. Any other
-/// journal must be a preserved ambiguous publish.
+/// every file as it is. An ordinary journal must be a preserved ambiguous
+/// publish; inconsistent phase metadata is refused, never promoted.
 pub(crate) fn journal_may_be_acknowledged(journal: &CleanupJournal) -> Result<bool, String> {
-    if super::journal::ensure_journal_format_supported(journal).is_err() {
-        return Ok(true);
+    match check_journal_format_supported(journal) {
+        Ok(()) => journal_is_preserved_ambiguous_publish(journal),
+        // An unknown newer or older format keeps its escape: this build cannot
+        // interpret it, so clearing the marker without changing files is the
+        // only offered action.
+        Err(failure) if matches!(failure.kind, RecoveryKind::Newer | RecoveryKind::Older) => {
+            Ok(true)
+        }
+        // Inconsistent metadata (for example rolled_back in format 1, or a
+        // rollback format with another phase) is a hard refusal, not a legacy
+        // escape.
+        Err(_) => Ok(false),
     }
-    journal_is_preserved_ambiguous_publish(journal)
 }
 
 /// Accept the preserved transaction as-is and drop only the recovery journal.
 ///
-/// Allowed for a newer or preserved-ambiguous journal, and for any journal that
-/// the latest recovery attempt reported as acknowledgeable (missing or
-/// unreachable artifacts, an unsupported filesystem operation, a changed
-/// identity, or an unparseable journal).
+/// The live journal is re-read under the recovery lock. A prior decision is
+/// trusted only when it is bound to these exact bytes and its applicable
+/// predicate still holds. This path never runs recovery or moves user files.
 fn acknowledge_preserved_transaction_at(app: &tauri::AppHandle) -> Result<String, String> {
     let _recovery_guard = RECOVERY_LOCK
         .lock()
         .map_err(|_| "Archive recovery lock is unavailable.".to_string())?;
     let path = cleanup_journal_path(app)?;
-    let recovery_failed_acknowledgeably =
-        RECOVERY_FAILURE_ACKNOWLEDGEABLE.load(std::sync::atomic::Ordering::Acquire);
-    // Use the any-version reader: a newer journal is acknowledged, not recovered.
-    let journal = match read_cleanup_journal_any_version_at(&path) {
-        Ok(Some(journal)) => Some(journal),
-        Ok(None) => return Ok("No interrupted transaction requires acknowledgment.".to_string()),
-        Err(_) if recovery_failed_acknowledgeably => None,
-        Err(error) => return Err(error),
+    acknowledge_preserved_transaction_path(Some(app), &path)
+}
+
+fn acknowledge_preserved_transaction_path(
+    app: Option<&tauri::AppHandle>,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let bytes = match read_bounded_nofollow_bytes(path, MAX_RECOVERY_JOURNAL_BYTES)? {
+        Some(bytes) => bytes,
+        None => {
+            set_acknowledgment_evidence(None);
+            return Ok("No interrupted transaction requires acknowledgment.".to_string());
+        }
     };
-    let acknowledgeable = match &journal {
-        Some(journal) => recovery_failed_acknowledgeably || journal_may_be_acknowledged(journal)?,
-        None => true,
+    let digest = journal_digest(&bytes);
+    // Evidence is kept until success: a transient clear failure, or restoring
+    // the original sibling/journal bytes, may retry the same decision.
+    let latest = acknowledgment_evidence();
+    let startup = startup_acknowledgment_evidence();
+    let startup_published = STARTUP_RECOVERY_ERROR
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+    let decision_matches_startup = if startup_published {
+        matches!((&startup, &latest), (Some(startup), Some(latest)) if startup == latest)
+    } else {
+        // Path-based tests and a direct command have no published startup
+        // decision; the most recent permissive decision is the authority.
+        latest.is_some()
     };
-    if !acknowledgeable {
+    let bound = if decision_matches_startup {
+        latest.filter(|evidence| evidence.journal_digest == digest)
+    } else {
+        None
+    };
+    let (journal, can_acknowledge, recovery_failed) =
+        match serde_json::from_slice::<CleanupJournal>(&bytes) {
+            Ok(journal) => {
+                let live = journal_may_be_acknowledged(&journal)?;
+                let consistent_format = !matches!(
+                    check_journal_format_supported(&journal),
+                    Err(ref failure) if matches!(failure.kind, RecoveryKind::Error)
+                );
+                match bound {
+                    Some(evidence) if evidence.basis == AcknowledgmentBasis::LiveJournal => {
+                        (Some(journal), live, false)
+                    }
+                    Some(evidence) if evidence.basis == AcknowledgmentBasis::RecoveryDecision => {
+                        (Some(journal), consistent_format, true)
+                    }
+                    _ => (Some(journal), false, false),
+                }
+            }
+            Err(_) => (
+                None,
+                bound
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.basis == AcknowledgmentBasis::Unreadable),
+                false,
+            ),
+        };
+    if !can_acknowledge {
         return Err(
-            "The active recovery journal is not a preserved ambiguous publish; \
-             let normal recovery resolve it."
+            "The recovery journal changed or no longer qualifies for acceptance. No files were \
+             changed and the journal was preserved. Restart Zinnia to run recovery again."
                 .to_string(),
         );
     }
-    clear_acknowledged_cleanup_journal_at(&path)?;
-    RECOVERY_FAILURE_ACKNOWLEDGEABLE.store(false, std::sync::atomic::Ordering::Release);
+    clear_acknowledged_cleanup_journal_at(path)?;
+    set_acknowledgment_evidence(None);
     set_startup_recovery_error(None);
     let Some(journal) = journal else {
         return Ok(
@@ -488,17 +682,27 @@ fn acknowledge_preserved_transaction_at(app: &tauri::AppHandle) -> Result<String
                 .to_string(),
         );
     };
-    if let Ok(cache_dir) = app.path().app_cache_dir() {
-        if let Err(error) = super::journal::unregister_pending_stage(&cache_dir, &journal.stage) {
-            eprintln!(
-                "Could not clear the pending record for an acknowledged transaction: {error}"
-            );
+    if let Some(app) = app {
+        if let Ok(cache_dir) = app.path().app_cache_dir() {
+            if let Err(error) = super::journal::unregister_pending_stage(&cache_dir, &journal.stage)
+            {
+                eprintln!(
+                    "Could not clear the pending record for an acknowledged transaction: {error}"
+                );
+            }
         }
     }
-    Ok(acknowledgment_outcome(
-        &journal,
-        recovery_failed_acknowledgeably,
-    ))
+    Ok(acknowledgment_outcome(&journal, recovery_failed))
+}
+
+#[cfg(test)]
+pub(crate) fn acknowledge_preserved_transaction_path_at_for_test(
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let _recovery_guard = RECOVERY_LOCK
+        .lock()
+        .map_err(|_| "Archive recovery lock is unavailable.".to_string())?;
+    acknowledge_preserved_transaction_path(None, path)
 }
 
 fn acknowledgment_outcome(journal: &CleanupJournal, recovery_failed: bool) -> String {
@@ -511,7 +715,7 @@ fn acknowledgment_outcome(journal: &CleanupJournal, recovery_failed: bool) -> St
     } else if !journal.archive && !journal.move_plan_sidecar {
         "Recovery journal without a durable move plan accepted; files were left unchanged and the recovery journal was cleared."
             .to_string()
-    } else if super::journal::ensure_journal_format_supported(journal).is_err() {
+    } else if check_journal_format_supported(journal).is_err() {
         "Recovery journal with incomplete phase metadata accepted; files were left unchanged and the recovery journal was cleared."
             .to_string()
     } else if recovery_failed {
@@ -534,6 +738,15 @@ pub fn mark_startup_recovery_done() {
     STARTUP_RECOVERY_DONE.store(true, std::sync::atomic::Ordering::Release);
 }
 pub fn set_startup_recovery_error(failure: Option<RecoveryFailure>) {
+    // Publish the exact evidence that authorized the startup banner before any
+    // later mutation recovery can replace the most recent decision.
+    let startup_evidence = match &failure {
+        Some(failure) if failure.can_acknowledge => acknowledgment_evidence(),
+        _ => None,
+    };
+    if let Ok(mut guard) = STARTUP_ACKNOWLEDGMENT_EVIDENCE.lock() {
+        *guard = startup_evidence;
+    }
     if let Ok(mut guard) = STARTUP_RECOVERY_ERROR.lock() {
         *guard = failure;
     }
@@ -576,35 +789,22 @@ pub fn recover_interrupted_transaction(app: &tauri::AppHandle) -> Result<(), Rec
     let _recovery_guard = RECOVERY_LOCK
         .lock()
         .map_err(|_| "Archive recovery lock is unavailable.".to_string())?;
-    let result = recover_journal_at(app, &path).map_err(classify_recovery_failure);
-    RECOVERY_FAILURE_ACKNOWLEDGEABLE.store(
-        matches!(&result, Err(failure) if failure.acknowledgeable),
-        std::sync::atomic::Ordering::Release,
-    );
-    result
+    recover_journal_at(app, &path)
 }
 
-fn classify_recovery_failure(failure: RecoveryFailure) -> RecoveryFailure {
-    if matches!(failure.kind, RecoveryKind::Error)
-        && is_unsupported_operation_message(&failure.message)
-    {
-        return RecoveryFailure::acknowledgeable(failure.message);
+/// Finalize one failure from the exact journal bytes that the loader read and
+/// classified. The basis is carried from the origin decision; this never
+/// re-reads or re-evaluates the live journal. A hard `Error` stays blocked.
+fn finalize_loaded_failure(digest: [u8; 32], mut failure: RecoveryFailure) -> RecoveryFailure {
+    if matches!(failure.kind, RecoveryKind::Error) {
+        failure.acknowledgment_basis = AcknowledgmentBasis::Blocked;
     }
+    failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
+    set_acknowledgment_evidence(failure.can_acknowledge.then_some(AcknowledgmentEvidence {
+        journal_digest: digest,
+        basis: failure.acknowledgment_basis,
+    }));
     failure
-}
-
-/// Exclusive rename and similar calls return ENOTSUP/EOPNOTSUPP on exFAT and
-/// FAT volumes. The errno survives only in the message text.
-#[cfg(unix)]
-fn is_unsupported_operation_message(message: &str) -> bool {
-    [libc::ENOTSUP, libc::EOPNOTSUPP]
-        .iter()
-        .any(|errno| message.contains(&format!("(os error {errno})")))
-}
-
-#[cfg(not(unix))]
-fn is_unsupported_operation_message(_message: &str) -> bool {
-    false
 }
 
 fn destination_missing_or_unreachable(journal: &CleanupJournal) -> bool {
@@ -665,7 +865,8 @@ pub(crate) fn finish_committed_extract(
         }
         Err(error) if !journal.backups_kept_once => {
             eprintln!("Replaced files are kept until the next start or extraction: {error}");
-            super::journal::mark_replaced_backups_kept(journal_path).map_err(RecoveryFailure::from)
+            super::journal::mark_replaced_backups_kept(journal_path)
+                .map_err(|failure| RecoveryFailure::from(failure.into_message()))
         }
         Err(error) => {
             eprintln!("Could not delete the old copies of replaced files; they were left in place: {error}");
@@ -678,15 +879,72 @@ pub(crate) fn finish_committed_extract(
 }
 
 fn recover_journal_at(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     path: &std::path::Path,
 ) -> Result<(), RecoveryFailure> {
-    let Some(journal) = read_recoverable_cleanup_journal_at(path)? else {
-        return Ok(());
+    recover_journal_path(path)
+}
+
+/// Path-based recovery used by tests so the production loader, rollback and
+/// committed-finish paths run without a Tauri app handle.
+#[cfg(test)]
+pub(crate) fn recover_journal_path_at(path: &std::path::Path) -> Result<(), RecoveryFailure> {
+    recover_journal_path(path)
+}
+
+fn recover_journal_path(path: &std::path::Path) -> Result<(), RecoveryFailure> {
+    let bytes = match read_bounded_nofollow_bytes(path, MAX_RECOVERY_JOURNAL_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            set_acknowledgment_evidence(None);
+            return Ok(());
+        }
+        Err(error) => {
+            set_acknowledgment_evidence(None);
+            return Err(RecoveryFailure::error(error));
+        }
     };
+    let digest = journal_digest(&bytes);
+    let journal = match serde_json::from_slice::<CleanupJournal>(&bytes) {
+        Ok(journal) => journal,
+        Err(error) => {
+            let mut failure = RecoveryFailure::acknowledgeable(format!(
+                "Could not parse recovery journal: {error}"
+            ));
+            failure.acknowledgment_basis = AcknowledgmentBasis::Unreadable;
+            failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
+            return Err(finalize_loaded_failure(digest, failure));
+        }
+    };
+    if let Err(failure) = check_journal_format_supported(&journal) {
+        return Err(finalize_loaded_failure(digest, failure));
+    }
+    match recover_loaded_journal(path, &journal) {
+        Ok(()) => {
+            set_acknowledgment_evidence(None);
+            Ok(())
+        }
+        Err(failure) => Err(finalize_loaded_failure(digest, failure)),
+    }
+}
+
+fn recover_loaded_journal(
+    path: &std::path::Path,
+    journal: &CleanupJournal,
+) -> Result<(), RecoveryFailure> {
+    // A readable marker is not proof that its directory entry survives a power
+    // loss. Prove it before recovery mutates a destination, deletes a backup, or
+    // clears the journal. The unsupported-flush policy in `fs_secure` stays in
+    // effect; a real sync failure is a hard refusal that leaves all evidence.
+    if let Err(error) = crate::settings_store::sync_parent_directory(path) {
+        return Err(RecoveryFailure::error(format!(
+            "The recovery journal is readable but its folder entry could not be flushed: {error}. \
+             The journal, stage, and backups were preserved; retry after the filesystem error clears."
+        )));
+    }
     // A 7-Zip child from the crashed run may still be writing into the stage.
     // Stop it before any rollback touches that stage.
-    stop_recorded_child(&journal)?;
+    stop_recorded_child(journal)?;
     let stage_name = journal
         .stage
         .file_name()
@@ -715,30 +973,30 @@ fn recover_journal_at(
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && journal.archive
-                && archive_journal_is_committed(&journal) =>
+                && archive_journal_is_committed(journal) =>
         {
-            cleanup_committed_archive_journal(&journal)?;
-            return clear_cleanup_journal(app).map_err(RecoveryFailure::from);
+            cleanup_committed_archive_journal(journal)?;
+            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if !journal.archive {
                 // The extraction helper owns the journal outcome: it clears on
                 // success and keeps it when a committed backup retry is due.
-                recover_missing_extract_stage_failure(&journal, path)?;
+                recover_missing_extract_stage_failure(journal, path)?;
                 return Ok(());
             }
-            if !archive_journal_is_committed(&journal) {
+            if !archive_journal_is_committed(journal) {
                 // Stage may have been scrubbed after a failed add-mode commit
                 // while partial destinations remain. Retract them before drop.
-                rollback_archive_journal(&journal)?;
+                rollback_archive_journal(journal)?;
             }
-            return clear_cleanup_journal(app).map_err(RecoveryFailure::from);
+            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
         }
         Err(error) => {
-            if destination_missing_or_unreachable(&journal) {
+            if destination_missing_or_unreachable(journal) {
                 return Err(RecoveryFailure::acknowledgeable(format!(
                     "Extraction stage is unreachable ({error}) and so is its destination; preserving the recovery journal.{}",
-                    replace_originals_waiting_warning(&journal)
+                    replace_originals_waiting_warning(journal)
                 )));
             }
             return Err(error.to_string().into());
@@ -750,17 +1008,20 @@ fn recover_journal_at(
     ensure_stage_identity(&journal.stage, stage_identity)?;
 
     if journal.archive {
-        if archive_journal_is_committed(&journal) {
+        if archive_journal_is_committed(journal) {
             // Publish already crossed its durable commit point. Only remove
             // recovery leftovers; never delete or roll back destinations.
-            cleanup_committed_archive_journal(&journal)?;
-            return clear_cleanup_journal(app).map_err(RecoveryFailure::from);
+            cleanup_committed_archive_journal(journal)?;
+            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
         }
-        rollback_archive_journal(&journal)?;
-    } else if extract_journal_is_committed(&journal) {
+        rollback_archive_journal(journal)?;
+    } else if extract_journal_is_committed(journal) {
         // All targets crossed the durable extraction commit point. Preserve
         // them and remove only the source stage and recovery sidecars.
-        return finish_committed_extract(&journal, path);
+        return finish_committed_extract(journal, path);
+    } else if extract_journal_is_rolled_back(journal) {
+        // The checkpoint proves rollback finished before the crash. A partial
+        // previous cleanup resumes below by verified identities.
     } else {
         rollback_persisted_move_plan_recovery(
             &journal.stage,
@@ -768,6 +1029,7 @@ fn recover_journal_at(
             journal.move_plan_identity.as_ref(),
             journal.move_identity_log_identity.as_ref(),
         )?;
+        record_extract_rollback_checkpoint(journal, path)?;
     }
     if journal.archive {
         super::journal::cleanup_transaction_artifacts(
@@ -778,9 +1040,9 @@ fn recover_journal_at(
             &journal.previous_archive_identities,
         )?;
     } else {
-        cleanup_extract_journal_artifacts(&journal)?;
+        cleanup_extract_journal_artifacts(journal)?;
     }
-    clear_cleanup_journal(app).map_err(RecoveryFailure::from)
+    clear_cleanup_journal_at(path).map_err(RecoveryFailure::from)
 }
 
 #[cfg(test)]
@@ -836,7 +1098,7 @@ mod tests {
         let failure =
             recover_missing_extract_stage_failure(&journal, &root.join("active-transaction.json"))
                 .expect_err("both missing is preserved for acknowledgment");
-        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure.message.contains(".zinnia-replaced-"),
             "{}",
@@ -859,7 +1121,7 @@ mod tests {
         let failure =
             recover_missing_extract_stage_failure(&journal, &root.join("active-transaction.json"))
                 .expect_err("both missing is preserved for acknowledgment");
-        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             !failure.message.contains(".zinnia-replaced-"),
             "{}",
@@ -924,7 +1186,7 @@ mod tests {
 
         let failure = recover_missing_extract_stage_failure(&journal, &journal_path)
             .expect_err("the user edit is a typed conflict");
-        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure.message.contains("edited.txt"),
             "{}",
@@ -1006,7 +1268,7 @@ mod tests {
 
         let failure = recover_missing_extract_stage_failure(&journal, &journal_path)
             .expect_err("the unsafe record keeps the recovery hard");
-        assert!(!failure.acknowledgeable, "{}", failure.message);
+        assert!(!failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure
                 .message
@@ -1027,18 +1289,7 @@ mod tests {
             "the mixed conflict must still be logged: {:?}",
             failure.details
         );
-        let classified = classify_recovery_failure(failure);
-        assert!(
-            !classified.acknowledgeable,
-            "a conflict path must not unlock Accept: {}",
-            classified.message
-        );
-        assert!(matches!(classified.kind, RecoveryKind::Error));
-        assert!(
-            !classified.message.contains("(os error 45)"),
-            "{}",
-            classified.message
-        );
+        assert!(matches!(failure.kind, RecoveryKind::Error));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1051,8 +1302,8 @@ mod tests {
         let target = destination.join("restored.txt");
         let backup = destination.join(format!(".zinnia-replaced-{}", "c".repeat(32)));
         std::fs::write(&backup, "old contents\n").expect("old backup");
-        let old_identity =
-            super::super::journal::path_entry_identity(&backup).expect("old identity");
+        let old_identity = super::super::journal::regular_file_identity_with_fingerprint(&backup)
+            .expect("old identity");
         let plan = vec![super::super::journal::MoveRecord {
             source: stage.join("restored.txt"),
             target: target.clone(),
@@ -1098,7 +1349,7 @@ mod tests {
 
         let failure = recover_missing_extract_stage_failure(&journal, &journal_path)
             .expect_err("the missing record is reported after the restore");
-        assert!(failure.acknowledgeable, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure
                 .message
@@ -1112,6 +1363,198 @@ mod tests {
         );
         assert!(!backup.exists(), "the verified backup was restored");
         assert!(journal_path.exists(), "the marker stays for acknowledgment");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A real missing-stage Replace conflict journal. Recovery preserves the
+    /// edited target, the plan and the marker, and records an acknowledgeable
+    /// decision that the click path can bind to these exact journal bytes.
+    fn conflict_journal_fixture(
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = temp_root(name);
+        let destination = root.join("out");
+        let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&stage).expect("stage");
+        let target = destination.join("edited.txt");
+        std::fs::write(&target, "published\n").expect("published target");
+        let published = super::super::journal::path_identity_with_fingerprint(&target)
+            .expect("published identity");
+        std::fs::write(&target, "user edit\n").expect("in-place edit");
+        let plan = vec![super::super::journal::MoveRecord {
+            source: stage.join("edited.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: None,
+        }];
+        let plan_identity = super::super::commit::write_move_plan(&stage, &plan).expect("plan");
+        let stage_identity = super::super::journal::path_identity(&stage).expect("stage identity");
+        std::fs::remove_dir(&stage).expect("simulate an independently removed stage");
+        let journal_path = root.join("active-transaction.json");
+        let journal = CleanupJournal {
+            backups_kept_once: false,
+            child_process: None,
+            format_version: super::super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            stage,
+            destination,
+            archive: false,
+            extract_stage_placement: Some(
+                super::super::journal::ExtractStagePlacement::InsideDestination,
+            ),
+            move_plan_sidecar: true,
+            move_plan_identity: Some(plan_identity),
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(stage_identity),
+            extract_phase: Some(ExtractJournalPhase::InProgress),
+            archive_phase: None,
+        };
+        std::fs::write(
+            &journal_path,
+            serde_json::to_vec(&journal).expect("journal json"),
+        )
+        .expect("write the real journal");
+        (root, journal_path, target)
+    }
+
+    #[test]
+    fn acknowledgment_click_refuses_a_changed_journal() {
+        let (root, journal_path, target) = conflict_journal_fixture("zinnia-ack-changed-journal");
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("the edited target is an acknowledgeable conflict");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert_eq!(std::fs::read(&target).expect("kept edit"), b"user edit\n");
+        let original = std::fs::read(&journal_path).expect("journal bytes");
+        let mut changed = serde_json::from_slice::<serde_json::Value>(&original).expect("json");
+        changed
+            .as_object_mut()
+            .expect("journal object")
+            .insert("extract_phase".to_string(), serde_json::json!("committed"));
+        std::fs::write(
+            &journal_path,
+            serde_json::to_vec(&changed).expect("changed json"),
+        )
+        .expect("replace journal");
+
+        let error = acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect_err("a changed journal must not inherit the previous decision");
+        assert!(
+            error.contains("changed or no longer qualifies"),
+            "unexpected error: {error}"
+        );
+        assert!(journal_path.exists(), "the changed journal is preserved");
+        assert_eq!(std::fs::read(&target).expect("kept edit"), b"user edit\n");
+
+        std::fs::write(&journal_path, &original).expect("restore exact journal");
+        recover_journal_path_at(&journal_path).expect_err("the conflict is re-established");
+        acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect("the bound decision accepts the restored journal");
+        assert!(!journal_path.exists(), "acknowledgment clears the marker");
+        assert_eq!(
+            std::fs::read(&target).expect("kept edit"),
+            b"user edit\n",
+            "acknowledgment must not change a destination"
+        );
+        super::super::journal::ensure_journal_path_writable_at(&journal_path)
+            .expect("the next transaction is not blocked");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn acknowledgment_click_rechecks_the_sibling_identity() {
+        let root = temp_root("zinnia-ack-sibling-click");
+        std::fs::create_dir_all(&root).expect("root");
+        let destination = root.join("destination");
+        let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir(&destination).expect("published destination");
+        std::fs::write(destination.join("kept.txt"), b"kept").expect("destination marker");
+        let journal_path = root.join("active-transaction.json");
+        let journal = CleanupJournal {
+            backups_kept_once: false,
+            child_process: None,
+            format_version: super::super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            stage,
+            destination: destination.clone(),
+            archive: false,
+            extract_stage_placement: Some(super::super::journal::ExtractStagePlacement::Sibling),
+            move_plan_sidecar: true,
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(
+                super::super::journal::path_identity(&destination).expect("destination identity"),
+            ),
+            extract_phase: Some(ExtractJournalPhase::InProgress),
+            archive_phase: None,
+        };
+        std::fs::write(
+            &journal_path,
+            serde_json::to_vec(&journal).expect("journal json"),
+        )
+        .expect("write journal");
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("the matching sibling stays for explicit Accept");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+
+        let original = root.join("original-destination");
+        std::fs::rename(&destination, &original).expect("move destination aside");
+        std::fs::create_dir(&destination).expect("replacement destination");
+        std::fs::write(destination.join("replacement.txt"), b"replacement")
+            .expect("replacement marker");
+        let error = acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect_err("the sibling identity is rechecked at click time");
+        assert!(
+            error.contains("changed or no longer qualifies"),
+            "unexpected error: {error}"
+        );
+        assert!(journal_path.exists());
+        assert_eq!(
+            std::fs::read(destination.join("replacement.txt")).expect("replacement bytes"),
+            b"replacement"
+        );
+
+        std::fs::remove_dir_all(&destination).expect("remove replacement");
+        std::fs::rename(&original, &destination).expect("restore original destination");
+        acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect("the restored identity is eligible");
+        assert!(!journal_path.exists());
+        assert_eq!(
+            std::fs::read(destination.join("kept.txt")).expect("kept bytes"),
+            b"kept",
+            "acknowledgment must leave the destination untouched"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn acknowledgment_click_keeps_the_parse_escape_for_identical_bytes() {
+        let root = temp_root("zinnia-ack-parse-click");
+        std::fs::create_dir_all(&root).expect("root");
+        let journal_path = root.join("active-transaction.json");
+        std::fs::write(&journal_path, b"not a journal").expect("unparseable journal");
+        let failure =
+            recover_journal_path_at(&journal_path).expect_err("the parse escape stays available");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect("the exact unreadable bytes are accepted");
+        assert!(!journal_path.exists());
+
+        std::fs::write(&journal_path, b"different unreadable bytes")
+            .expect("second unreadable journal");
+        let error = acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect_err("unrelated unreadable bytes have no bound decision");
+        assert!(
+            error.contains("changed or no longer qualifies"),
+            "unexpected error: {error}"
+        );
+        assert!(journal_path.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

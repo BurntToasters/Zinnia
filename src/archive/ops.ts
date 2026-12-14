@@ -4,13 +4,20 @@ import { confirmWithE2eQueue } from "../e2e-dialog";
 import { listenToOwnWindow } from "../window-events";
 import {
   $,
-  batchSkipToastText,
-  existingReplacedCount,
-  existingSkippedCount,
+  addRunNoticeCounts,
+  batchExistingReplaceNotice,
+  batchExistingSkipNotice,
+  batchNoticeToastText,
+  batchRetainedBackupNotice,
+  basicBatchFinderMetadataNotice,
+  basicBatchLinkNotice,
+  emptyBatchNoticeSummary,
+  finderMetadataOmittedCount,
   NOTHING_EXTRACTED_MESSAGE,
   nothingExtractedMessage,
   setCompletionTitle,
   splitArgs,
+  type BatchNoticeSummary,
 } from "../utils";
 import { state } from "../state";
 import {
@@ -28,8 +35,8 @@ import { ensureArchivePaths, validateExtraArgs } from "../archive-rules";
 import { showToast } from "../toast";
 import { OVERWRITE_SWITCH_FOR_POLICY } from "../extract-policy";
 import {
-  confirmBatchExtractDestinations,
-  confirmExtractDestination,
+  confirmBatchExtractDestinationsConsent,
+  confirmExtractDestinationConsent,
 } from "../extract-destination";
 import { deriveBatchExtractDestinations } from "../extract-path";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
@@ -38,6 +45,11 @@ import {
   buildExtractArgsFor,
   currentExistingFilePolicy,
 } from "./args";
+import {
+  ARCHIVE_VOLUME_CONFIRM_TITLE,
+  archiveVolumeConfirmationText,
+  inspectArchiveOutputSelection,
+} from "./output-selection";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import {
   userFacing7zErrorDetail,
@@ -45,6 +57,7 @@ import {
 } from "../error-hints";
 import { basename } from "../path-display";
 import type { ProgressUpdate } from "../progress-update";
+import type { ReplaceConsent } from "./backend-ipc";
 import {
   ensureRuntimeReady,
   formatBatchEta,
@@ -59,7 +72,6 @@ import {
   describeRunNotices,
   setCompletionNotices,
   skippedInputCount,
-  skippedLinkCount,
 } from "./runtime";
 
 export {
@@ -89,7 +101,8 @@ export async function runAction() {
 
 /**
  * Run after the native save dialog already confirmed the output path, so
- * Zinnia does not ask about overwriting that archive a second time.
+ * Zinnia does not ask about overwriting that one archive a second time. Extra
+ * volumes in the same family still get their own explicit confirmation.
  */
 export async function runActionAfterNativeSave() {
   return runSingleOperation(true);
@@ -104,6 +117,8 @@ async function runSingleOperation(outputConfirmed: boolean) {
     return runBatchExtract();
   }
 
+  setCompletionNotices([]);
+  setCompletionTitle("");
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -120,10 +135,12 @@ async function runSingleOperation(outputConfirmed: boolean) {
 
     let args: string[];
     let expectedArchiveIdentity: string | undefined;
+    let replaceConsent: ReplaceConsent | undefined;
     if (mode === "extract") {
-      if (!state.inputs[0]) throw new Error("Select an archive to extract.");
+      const archive = state.inputs[0];
+      if (!archive) throw new Error("Select an archive to extract.");
       const [validation] = await ensureArchivePaths(
-        [state.inputs[0]],
+        [archive],
         "extract",
         undefined,
         true,
@@ -132,29 +149,61 @@ async function runSingleOperation(outputConfirmed: boolean) {
         throw new Error("Could not capture a stable archive identity.");
       }
       expectedArchiveIdentity = validation.identity;
-      args = buildExtractArgsFor(state.inputs[0]);
       const destination = $<HTMLInputElement>("extract-path").value;
       const policy = currentExistingFilePolicy();
-      if (
-        !(await confirmExtractDestination(destination, state.inputs[0], policy))
-      ) {
+      const decision = await confirmExtractDestinationConsent(
+        destination,
+        archive,
+        policy,
+      );
+      if (!decision.proceed) {
         setStatus("Cancelled", 2000);
         return;
       }
+      // The resolved policy is fixed here. A missing destination became Keep
+      // both, and Replace can only follow an authenticated directory.
+      args = buildExtractArgsFor(
+        archive,
+        [],
+        undefined,
+        destination,
+        decision.policy,
+      );
+      replaceConsent = decision.replaceConsent;
     } else {
       args = buildArgs();
       updateMode = $<HTMLInputElement>("update-mode").checked;
       const outputPath = $<HTMLInputElement>("output-path").value;
-      expectedArchiveIdentity = await invoke<string>(
-        "archive_output_selection_token",
-        { path: outputPath },
-      );
-      if (
-        !outputConfirmed &&
-        typeof expectedArchiveIdentity === "string" &&
-        expectedArchiveIdentity.length > 0 &&
-        expectedArchiveIdentity !== "absent"
-      ) {
+      const outputSelection = await inspectArchiveOutputSelection(outputPath);
+      expectedArchiveIdentity = outputSelection.token;
+      const archiveExists =
+        outputSelection.token !== "absent" || outputSelection.extraCount > 0;
+      // The native Save picker approved one name. Extra volumes in that
+      // family need their own explicit confirmation, even after native Save.
+      // Update keeps its existing prompt and never gains a volume prompt.
+      if (!updateMode && outputSelection.extraCount > 0) {
+        const replace = await confirmWithE2eQueue(
+          () =>
+            confirm(
+              archiveVolumeConfirmationText(
+                outputPath,
+                outputSelection,
+                outputConfirmed,
+              ),
+              {
+                title: ARCHIVE_VOLUME_CONFIRM_TITLE,
+                kind: "warning",
+                okLabel: "Replace",
+                cancelLabel: "Cancel",
+              },
+            ),
+          ARCHIVE_VOLUME_CONFIRM_TITLE,
+        );
+        if (!replace) {
+          setStatus("Cancelled", 2000);
+          return;
+        }
+      } else if (!outputConfirmed && archiveExists) {
         const title = updateMode
           ? "Add to existing archive?"
           : "Replace archive";
@@ -197,6 +246,8 @@ async function runSingleOperation(outputConfirmed: boolean) {
         mode === "extract",
         "Extract",
         expectedArchiveIdentity,
+        undefined,
+        replaceConsent ? { replaceConsent } : undefined,
       );
     });
     if (state.cancelRequested && result.code !== 0) {
@@ -212,7 +263,9 @@ async function runSingleOperation(outputConfirmed: boolean) {
 
     if (result.code === 0) {
       const noticeLines = describeRunNotices(result);
-      const leftOut = skippedInputCount(result) > 0;
+      const finderOmitted = finderMetadataOmittedCount(result);
+      const leftOut =
+        mode === "extract" ? finderOmitted > 0 : skippedInputCount(result) > 0;
       for (const line of noticeLines) log(line);
       if (getWorkspaceMode() === "basic") {
         setCompletionNotices(noticeLines, leftOut);
@@ -224,7 +277,10 @@ async function runSingleOperation(outputConfirmed: boolean) {
       }
       showToast(
         mode === "extract"
-          ? (nothingExtractedMessage(result) ?? "Extraction complete.")
+          ? (nothingExtractedMessage(result) ??
+              (leftOut
+                ? "Extraction finished with items left out."
+                : "Extraction complete."))
           : updateMode
             ? "Archive updated."
             : leftOut
@@ -308,10 +364,39 @@ function plainReason(reason: string): string {
 }
 
 /**
+ * Basic has no visible log, so every batch notice sentence drops the
+ * Power-only "See the log for each archive" hint.
+ */
+function basicBatchNoticeText(notices: BatchNoticeSummary): string {
+  const withoutLog = (sentence: string) =>
+    sentence.replace(/ See the log for each archive\.$/, "");
+  return [
+    notices.skippedLinks > 0 ? basicBatchLinkNotice(notices.skippedLinks) : "",
+    notices.existingSkipped > 0
+      ? withoutLog(batchExistingSkipNotice(notices.existingSkipped))
+      : "",
+    notices.existingReplaced > 0
+      ? withoutLog(batchExistingReplaceNotice(notices.existingReplaced))
+      : "",
+    notices.retainedBackups > 0
+      ? withoutLog(batchRetainedBackupNotice(notices.retainedBackups))
+      : "",
+    notices.finderMetadata > 0
+      ? basicBatchFinderMetadataNotice(notices.finderMetadata)
+      : "",
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+/**
  * Basic completion text for a batch with failures. Reasons are already plain
  * language; the log is not mentioned because Basic does not show it.
  */
-function basicBatchFailureDetail(outcome: BatchOutcome): string {
+function basicBatchFailureDetail(
+  outcome: BatchOutcome,
+  notices: BatchNoticeSummary,
+): string {
   const { succeeded, failed, skipped, failedNames, failedReasons } = outcome;
   const extracted =
     succeeded > 0
@@ -333,6 +418,9 @@ function basicBatchFailureDetail(outcome: BatchOutcome): string {
       `Skipped ${pluralArchives(outcome.skippedNames.length)}: ${formatBatchNameList(outcome.skippedNames)}.`,
     );
   }
+  // Successful archives may still have left items out; Basic has no log.
+  const batchNotices = basicBatchNoticeText(notices);
+  if (batchNotices.length > 0) parts.push(batchNotices);
   return parts.join(" ");
 }
 
@@ -362,6 +450,8 @@ function batchOutcomeSummary(outcome: BatchOutcome): string {
 
 export async function runBatchExtract() {
   if (state.running) return;
+  setCompletionNotices([]);
+  setCompletionTitle("");
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -390,17 +480,19 @@ export async function runBatchExtract() {
     if (!dest) throw new Error("Choose a destination folder.");
     const outputDirs = deriveBatchExtractDestinations(dest, archives);
     const existingPolicy = currentExistingFilePolicy();
-    if (
-      !(await confirmBatchExtractDestinations(
-        dest,
-        outputDirs,
-        archives,
-        existingPolicy,
-      ))
-    ) {
+    const destinationDecision = await confirmBatchExtractDestinationsConsent(
+      dest,
+      outputDirs,
+      archives,
+      existingPolicy,
+    );
+    if (!destinationDecision.proceed) {
       setStatus("Cancelled", 2000);
       return;
     }
+    // One fixed approval per job: a missing folder keeps both and never gains
+    // destructive rights, and an authenticated folder keeps its Replace.
+    const jobs = destinationDecision.jobs;
     const password = $<HTMLInputElement>("extract-password").value;
     const extraArgs = splitArgs(
       $<HTMLInputElement>("extract-extra-args").value.trim(),
@@ -423,9 +515,7 @@ export async function runBatchExtract() {
     let failed = 0;
     let skipped = 0;
     let warningFailures = 0;
-    let skippedLinks = 0;
-    let existingSkipped = 0;
-    let existingReplaced = 0;
+    const notices = emptyBatchNoticeSummary();
     // False only when every succeeded archive published nothing because its items existed.
     let publishedAny = false;
     const failedNames: string[] = [];
@@ -472,10 +562,12 @@ export async function runBatchExtract() {
       setStatus(`Extracting ${i + 1} of ${archives.length}`);
 
       try {
+        const job = jobs[i];
+        if (!job) throw new Error("Could not confirm the destination folder.");
         const args = [
           "x",
-          `-o${outputDirs[i]}`,
-          OVERWRITE_SWITCH_FOR_POLICY[existingPolicy],
+          `-o${job.destination}`,
+          OVERWRITE_SWITCH_FOR_POLICY[job.policy],
           "-bb1",
           "-bsp1",
           "-spd",
@@ -498,7 +590,14 @@ export async function runBatchExtract() {
           passwordCarry,
           // Archive 0 uses the field password the user typed for this run.
           // Later archives only inherit a password from earlier archives.
-          { allowSkip: true, batch: true, passwordIsCarried: i > 0 },
+          {
+            allowSkip: true,
+            batch: true,
+            passwordIsCarried: i > 0,
+            ...(job.replaceConsent
+              ? { replaceConsent: job.replaceConsent }
+              : {}),
+          },
         );
 
         if (result.skipped) {
@@ -510,19 +609,19 @@ export async function runBatchExtract() {
         logCommandResult(result.stdout, result.stderr, result.code);
         logTruncationNotice(result);
 
-        if (state.batchCancelled || state.cancelRequested) break;
-
         if (result.code === 0) {
+          // Published work still contributes its notices before a stop.
           succeeded++;
-          skippedLinks += skippedLinkCount(result);
-          existingSkipped += existingSkippedCount(result);
-          existingReplaced += existingReplacedCount(result);
+          addRunNoticeCounts(notices, result);
           if (nothingExtractedMessage(result) === null) publishedAny = true;
           const noticeLines = describeRunNotices(result);
           if (noticeLines.length > 0) {
             log(`${basename(archive)}: ${noticeLines.join(" ")}`);
           }
+          if (state.batchCancelled || state.cancelRequested) break;
         } else {
+          // A cancelled failed job is not an error and must not be counted.
+          if (state.batchCancelled || state.cancelRequested) break;
           failed++;
           failedNames.push(basename(archive));
           failedReasons.push(
@@ -560,19 +659,22 @@ export async function runBatchExtract() {
     const basic = getWorkspaceMode() === "basic";
     const batchCancelled = state.batchCancelled || state.cancelRequested;
     // One sticky line for the whole batch, whichever summary below applies.
-    const batchSticky = batchSkipToastText(
-      skippedLinks,
-      existingSkipped,
-      existingReplaced,
-    );
+    const batchSticky = batchNoticeToastText(notices);
     if (basic && !batchCancelled && failed === 0) {
       // The Done status below turns this into the Basic completion message. A
       // batch with failures never reaches Done, so nothing is left to leak.
-      setCompletionNotices(batchSticky ? [batchSticky] : []);
+      const basicNotices = basicBatchNoticeText(notices);
+      setCompletionNotices(
+        basicNotices ? [basicNotices] : [],
+        notices.finderMetadata > 0,
+      );
     }
     if (batchCancelled) {
-      setStatus("Cancelled", 3000);
-      if (!basic) {
+      if (basic) {
+        const cancellationNotice = basicBatchNoticeText(notices) || undefined;
+        setStatus("Cancelled", 3000, cancellationNotice);
+      } else {
+        setStatus("Cancelled", 3000);
         // Completion feedback must not block the event loop or automation.
         showToast("Batch extraction was cancelled.", "info", 5000);
       }
@@ -581,7 +683,9 @@ export async function runBatchExtract() {
       if (!basic) {
         showToast(
           publishedAny
-            ? `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`
+            ? notices.finderMetadata > 0
+              ? `Finished extracting ${succeeded} archive${succeeded !== 1 ? "s" : ""} with items left out.`
+              : `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`
             : NOTHING_EXTRACTED_MESSAGE,
           "success",
           5000,
@@ -618,15 +722,18 @@ export async function runBatchExtract() {
         setStatus(
           "Error",
           4000,
-          basicBatchFailureDetail({
-            succeeded,
-            failed,
-            skipped,
-            warningFailures,
-            failedNames,
-            failedReasons,
-            skippedNames,
-          }),
+          basicBatchFailureDetail(
+            {
+              succeeded,
+              failed,
+              skipped,
+              warningFailures,
+              failedNames,
+              failedReasons,
+              skippedNames,
+            },
+            notices,
+          ),
         );
       } else {
         setStatus("Error", 4000, summary);

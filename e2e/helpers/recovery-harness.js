@@ -176,6 +176,15 @@ export function prepareCrashCase(profile, testCase) {
       `crash case ${testCase.id}: policy applies only to extract`,
     );
   }
+  if (
+    (testCase.renameStageToMissingDestination !== undefined ||
+      testCase.moveStageAsideAndInstallChangedDestination !== undefined) &&
+    testCase.operation !== "extract"
+  ) {
+    throw new Error(
+      `crash case ${testCase.id}: stage fixture changes apply only to extract`,
+    );
+  }
   const root = path.join(profile.work, "cases", testCase.id);
   fs.mkdirSync(root, { recursive: true });
   const info = {
@@ -238,6 +247,10 @@ export function prepareCrashCase(profile, testCase) {
     info.policy = testCase.policy ?? "keep-both";
     info.deleteEmptyStageAfterCrash =
       testCase.deleteEmptyStageAfterCrash === true;
+    info.renameStageToMissingDestination =
+      testCase.renameStageToMissingDestination === true;
+    info.moveStageAsideAndInstallChangedDestination =
+      testCase.moveStageAsideAndInstallChangedDestination === true;
     info.afterOperation = path.join(root, "after");
   } else {
     const inputDir = path.join(root, "in");
@@ -298,9 +311,9 @@ function isInside(root, candidate) {
 }
 
 /**
- * Inter-launch fixture change for a committed Replace crash case: remove the
- * transaction's empty extraction stage while leaving its sibling move plan and
- * identity log in place. The journal's stage path is never trusted on its own.
+ * Inter-launch fixture change for a crash case that leaves an empty extraction
+ * stage: remove the transaction's empty stage while leaving its sibling move plan
+ * and identity log in place. The journal's stage path is never trusted on its own.
  * It must match the stage name Zinnia creates, sit directly inside the case's
  * own destination, stay inside the isolated profile work dir, and be an empty
  * real directory. The plan and log must be regular files and must survive the
@@ -385,6 +398,374 @@ export function removeVerifiedEmptyExtractStage(profile, info) {
     movePlanKept: true,
     identityLog,
     identityLogKept: fs.existsSync(identityLog),
+  };
+}
+
+/**
+ * Verify the stage of an absent-destination, before-promote extraction crash:
+ * the journal must name an in-progress sibling stage that is a real directory
+ * directly beside its missing destination, inside the isolated profile work
+ * dir, with the creation-bound identity the journal recorded. The stage must
+ * hold exactly the expected payload file with the expected bytes and no publish
+ * sidecar yet. Returns the verified paths for the two fixture changes below.
+ */
+function verifyPrePromoteSiblingStage(profile, info) {
+  if (info.operation !== "extract") {
+    throw new Error(`crash case ${info.id}: only extraction has a stage`);
+  }
+  if (typeof info.destination !== "string") {
+    throw new Error(`crash case ${info.id}: extraction destination is missing`);
+  }
+  const journal = readJsonIfPresent(info.journal);
+  if (!journal || journal.archive !== false) {
+    throw new Error(`crash case ${info.id}: extraction journal is missing`);
+  }
+  if (journal.extract_phase !== "in_progress") {
+    throw new Error(
+      `crash case ${info.id}: journal is not an uncommitted extraction`,
+    );
+  }
+  if (journal.extract_stage_placement !== "sibling") {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a sibling of its missing destination`,
+    );
+  }
+  if (
+    typeof journal.stage !== "string" ||
+    typeof journal.destination !== "string"
+  ) {
+    throw new Error(`crash case ${info.id}: journal does not name its paths`);
+  }
+  const recordedPath = path.resolve(journal.stage);
+  const stageStat = fs.lstatSync(recordedPath);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedPath}`,
+    );
+  }
+  const work = fs.realpathSync(profile.work);
+  const destinationParent = fs.realpathSync(path.dirname(info.destination));
+  if (!isInside(work, destinationParent)) {
+    throw new Error(
+      `crash case ${info.id}: destination is outside the isolated profile: ${destinationParent}`,
+    );
+  }
+  const destination = path.join(
+    destinationParent,
+    path.basename(info.destination),
+  );
+  const stage = fs.realpathSync(recordedPath);
+  if (!isInside(work, stage)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
+    );
+  }
+  if (!samePath(path.dirname(stage), destinationParent)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a sibling of the destination: ${stage}`,
+    );
+  }
+  if (!EXTRACT_STAGE_NAME.test(pathBasename(stage))) {
+    throw new Error(
+      `crash case ${info.id}: journal stage does not have Zinnia's stage name: ${stage}`,
+    );
+  }
+  const recordedDestination = path.join(
+    fs.realpathSync(path.dirname(journal.destination)),
+    path.basename(journal.destination),
+  );
+  if (!samePath(recordedDestination, destination)) {
+    throw new Error(
+      `crash case ${info.id}: journal destination does not match the case`,
+    );
+  }
+  let destinationStat = null;
+  try {
+    destinationStat = fs.lstatSync(destination);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (destinationStat !== null) {
+    throw new Error(
+      `crash case ${info.id}: destination was expected to be absent: ${destination}`,
+    );
+  }
+  const expectedIdentity = journal.extract_stage_identity;
+  if (!expectedIdentity || typeof expectedIdentity !== "object") {
+    throw new Error(`crash case ${info.id}: journal has no stage identity`);
+  }
+  if (process.platform === "win32") {
+    if (expectedIdentity.platform !== "windows") {
+      throw new Error(
+        `crash case ${info.id}: journal stage identity is not a Windows identity`,
+      );
+    }
+  } else if (
+    expectedIdentity.platform !== "unix" ||
+    expectedIdentity.device !== stageStat.dev ||
+    expectedIdentity.inode !== stageStat.ino
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal stage identity does not match the stage`,
+    );
+  }
+  const expectedName = info.payloadFile;
+  if (typeof expectedName !== "string" || expectedName === "") {
+    throw new Error(`crash case ${info.id}: payload file name is missing`);
+  }
+  const entries = fs.readdirSync(stage).sort();
+  if (entries.length !== 1 || entries[0] !== expectedName) {
+    throw new Error(
+      `crash case ${info.id}: stage must hold only ${expectedName}, found ${JSON.stringify(entries)}`,
+    );
+  }
+  const payloadPath = path.join(stage, expectedName);
+  const payloadStat = fs.lstatSync(payloadPath);
+  if (payloadStat.isSymbolicLink() || !payloadStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: staged payload is not a regular non-link file: ${payloadPath}`,
+    );
+  }
+  const payloadBytes = fs.readFileSync(payloadPath);
+  if (!payloadBytes.equals(Buffer.from(info.payloadText, "utf8"))) {
+    throw new Error(
+      `crash case ${info.id}: staged payload bytes do not match ${payloadPath}`,
+    );
+  }
+  if (fs.existsSync(`${stage}.move-plan.json`)) {
+    throw new Error(
+      `crash case ${info.id}: a publish move plan already exists before promote`,
+    );
+  }
+  if (fs.existsSync(`${stage}.move-identities.jsonl`)) {
+    throw new Error(
+      `crash case ${info.id}: a publish identity log already exists before promote`,
+    );
+  }
+  return {
+    journal,
+    stage,
+    destination,
+    stageStat,
+    payloadPath,
+    payloadSha256: crypto
+      .createHash("sha256")
+      .update(payloadBytes)
+      .digest("hex"),
+  };
+}
+
+/**
+ * Matching sibling fixture: rename the verified stage to the missing destination,
+ * preserving the directory identity the journal recorded. Startup recovery must
+ * report an acknowledgeable ambiguous publish and leave every byte alone.
+ */
+export function renameVerifiedStageToMissingDestination(profile, info) {
+  const verified = verifyPrePromoteSiblingStage(profile, info);
+  fs.renameSync(verified.stage, verified.destination);
+  const destination = fs.realpathSync(verified.destination);
+  const destinationStat = fs.lstatSync(destination);
+  if (destinationStat.isSymbolicLink() || !destinationStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: renamed destination is not a real directory: ${destination}`,
+    );
+  }
+  const entries = fs.readdirSync(destination).sort();
+  if (entries.length !== 1 || entries[0] !== info.payloadFile) {
+    throw new Error(
+      `crash case ${info.id}: renamed destination must hold only ${info.payloadFile}`,
+    );
+  }
+  const payloadPath = path.join(destination, info.payloadFile);
+  const payloadStat = fs.lstatSync(payloadPath);
+  if (payloadStat.isSymbolicLink() || !payloadStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: renamed payload is not a regular non-link file: ${payloadPath}`,
+    );
+  }
+  const payloadSha256 = sha256File(payloadPath);
+  if (payloadSha256 !== verified.payloadSha256) {
+    throw new Error(
+      `crash case ${info.id}: renaming changed the payload bytes at ${payloadPath}`,
+    );
+  }
+  const sameInode =
+    destinationStat.dev === verified.stageStat.dev &&
+    destinationStat.ino === verified.stageStat.ino;
+  if (process.platform !== "win32" && !sameInode) {
+    throw new Error(
+      `crash case ${info.id}: renaming the stage did not preserve its identity`,
+    );
+  }
+  return {
+    kind: "rename-stage-to-missing-destination",
+    stageRenamedToDestination: true,
+    originalStage: verified.stage,
+    originalStageMissing: !fs.existsSync(verified.stage),
+    originalDestination: destination,
+    originalDestinationWasMissing: true,
+    stageWasRealDirectory: true,
+    stageWasNonLink: true,
+    stageWasSibling: true,
+    stageInsideWork: true,
+    destinationInsideWork: true,
+    stageEntries: [info.payloadFile],
+    payloadPath,
+    payloadSha256,
+    payloadMatched: true,
+    journalPath: info.journal,
+    journalSha256AfterChange: sha256File(info.journal),
+    stageIdentity: {
+      device: verified.stageStat.dev,
+      inode: verified.stageStat.ino,
+    },
+    destinationIdentity: {
+      device: destinationStat.dev,
+      inode: destinationStat.ino,
+    },
+    sameInode,
+    destinationManifest: treeManifest(destination),
+    postManifest: treeManifest(info.root),
+  };
+}
+
+/**
+ * Changed sibling fixture: move the verified stage aside to a private name and
+ * keep it (so its inode is never freed for reuse), then install a different real
+ * directory at the missing destination with a control file. Startup recovery
+ * must refuse to accept the changed identity, preserve every byte and keep the
+ * journal.
+ */
+export function moveVerifiedStageAsideAndInstallChangedDestination(
+  profile,
+  info,
+) {
+  const verified = verifyPrePromoteSiblingStage(profile, info);
+  const work = fs.realpathSync(profile.work);
+  const asideRoot = path.join(info.root, "fixture-stage");
+  fs.mkdirSync(asideRoot, { recursive: true });
+  if (!isInside(work, fs.realpathSync(asideRoot))) {
+    throw new Error(
+      `crash case ${info.id}: fixture stage parent is outside the isolated profile`,
+    );
+  }
+  const aside = path.join(asideRoot, "stage-moved-aside");
+  fs.renameSync(verified.stage, aside);
+  if (fs.existsSync(verified.stage)) {
+    throw new Error(
+      `crash case ${info.id}: the original stage path still exists: ${verified.stage}`,
+    );
+  }
+  const asideStat = fs.lstatSync(aside);
+  if (asideStat.isSymbolicLink() || !asideStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: moved-aside stage is not a real directory: ${aside}`,
+    );
+  }
+  const asideEntries = fs.readdirSync(aside).sort();
+  if (asideEntries.length !== 1 || asideEntries[0] !== info.payloadFile) {
+    throw new Error(
+      `crash case ${info.id}: moved-aside stage must hold only ${info.payloadFile}`,
+    );
+  }
+  const asidePayload = path.join(aside, info.payloadFile);
+  const asidePayloadStat = fs.lstatSync(asidePayload);
+  if (asidePayloadStat.isSymbolicLink() || !asidePayloadStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: moved-aside payload is not a regular non-link file: ${asidePayload}`,
+    );
+  }
+  if (sha256File(asidePayload) !== verified.payloadSha256) {
+    throw new Error(
+      `crash case ${info.id}: moving the stage changed the payload bytes`,
+    );
+  }
+  const asideKeptOriginalInode =
+    asideStat.dev === verified.stageStat.dev &&
+    asideStat.ino === verified.stageStat.ino;
+  if (process.platform !== "win32" && !asideKeptOriginalInode) {
+    throw new Error(
+      `crash case ${info.id}: moving the stage did not preserve its identity`,
+    );
+  }
+  fs.mkdirSync(verified.destination);
+  const destination = fs.realpathSync(verified.destination);
+  if (!isInside(work, destination)) {
+    throw new Error(
+      `crash case ${info.id}: installed destination is outside the isolated profile: ${destination}`,
+    );
+  }
+  const destinationStat = fs.lstatSync(destination);
+  if (destinationStat.isSymbolicLink() || !destinationStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: installed destination is not a real directory: ${destination}`,
+    );
+  }
+  const controlName = "control.txt";
+  const controlFile = path.join(destination, controlName);
+  fs.writeFileSync(controlFile, "different destination installed by fixture\n");
+  const controlStat = fs.lstatSync(controlFile);
+  if (controlStat.isSymbolicLink() || !controlStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: control file is not a regular non-link file: ${controlFile}`,
+    );
+  }
+  const destinationEntries = fs.readdirSync(destination).sort();
+  if (
+    destinationEntries.length !== 1 ||
+    destinationEntries[0] !== controlName
+  ) {
+    throw new Error(
+      `crash case ${info.id}: installed destination must hold only ${controlName}`,
+    );
+  }
+  const sameInode =
+    destinationStat.dev === verified.stageStat.dev &&
+    destinationStat.ino === verified.stageStat.ino;
+  if (process.platform !== "win32" && sameInode) {
+    throw new Error(
+      `crash case ${info.id}: installed destination reused the stage identity`,
+    );
+  }
+  return {
+    kind: "move-stage-aside-install-changed-destination",
+    stageMovedAside: true,
+    movedAsideStage: aside,
+    movedAsideStageExists: fs.existsSync(aside),
+    movedAsideStageInsideWork: true,
+    originalStage: verified.stage,
+    originalStageMissing: !fs.existsSync(verified.stage),
+    originalDestination: destination,
+    originalDestinationWasMissing: true,
+    destinationReplaced: true,
+    newDestinationInstalled: true,
+    destinationInsideWork: true,
+    controlFile,
+    controlName,
+    controlSha256: sha256File(controlFile),
+    controlFileRegular: true,
+    controlFileInsideDestination: samePath(
+      path.dirname(controlFile),
+      destination,
+    ),
+    destinationEntries,
+    stageEntries: [info.payloadFile],
+    stagePayloadStillMatches: true,
+    journalPath: info.journal,
+    journalSha256AfterChange: sha256File(info.journal),
+    stageIdentity: {
+      device: verified.stageStat.dev,
+      inode: verified.stageStat.ino,
+    },
+    asideIdentity: { device: asideStat.dev, inode: asideStat.ino },
+    destinationIdentity: {
+      device: destinationStat.dev,
+      inode: destinationStat.ino,
+    },
+    sameInode,
+    asideKeptOriginalInode,
+    destinationManifest: treeManifest(destination),
+    postManifest: treeManifest(info.root),
   };
 }
 

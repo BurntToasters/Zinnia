@@ -9,13 +9,41 @@ import {
 import type { ExistingFilePolicy } from "./extract-policy";
 import { basename } from "./path-display";
 import { confirmChoice } from "./prompt-modal";
+import { isConsentToken, type ReplaceConsent } from "./archive/backend-ipc";
 
 export type ExtractDestinationStatus = "missing" | "directory" | "invalid";
+
+/** What the backend reported, plus the identity it authenticated, if any. */
+type DestinationInspection = {
+  status: ExtractDestinationStatus;
+  destinationToken?: string;
+  inputToken?: string;
+};
+
+/** The policy a run resolved to, with tokens bound only for Replace. */
+export type ExtractDestinationDecision = {
+  proceed: boolean;
+  policy: ExistingFilePolicy;
+  replaceConsent?: ReplaceConsent;
+};
+
+/** One archive's approved destination in a batch. */
+export type BatchExtractJobDecision = {
+  destination: string;
+  policy: ExistingFilePolicy;
+  replaceConsent?: ReplaceConsent;
+};
+
+export type BatchExtractDestinationDecision = {
+  proceed: boolean;
+  jobs: BatchExtractJobDecision[];
+};
 
 const EXISTS_TITLE = "Destination already exists";
 const REPLACE_TITLE = "Replace existing files?";
 const INVALID_DESTINATION_MESSAGE =
   "Choose a normal folder as the destination. Files, links and junctions cannot be used.";
+const INSPECTION_MESSAGE = "Could not check the destination folder.";
 const EXISTS_SUFFIX_FOR_POLICY: Record<
   Exclude<ExistingFilePolicy, "replace">,
   string
@@ -30,28 +58,85 @@ function replaceMessage(subject: string): string {
   return `Files in ${subject} that have the same names as extracted files will be replaced. This cannot be undone.`;
 }
 
+function parseStatus(value: unknown): ExtractDestinationStatus {
+  if (value === "missing" || value === "directory" || value === "invalid") {
+    return value;
+  }
+  throw new Error(INSPECTION_MESSAGE);
+}
+
+/**
+ * Validate the identity reply. The backend must return a directory token only
+ * for an existing directory and an input token only when the request carried
+ * the batch's input set, so a drifted or forged shape is refused.
+ */
+function parseIdentityInspection(
+  raw: unknown,
+  expectInputToken: boolean,
+): DestinationInspection {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  const record = raw as Record<string, unknown>;
+  const allowed = new Set(["status", "destinationToken", "inputToken"]);
+  if (Object.keys(record).some((key) => !allowed.has(key))) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  const status = parseStatus(record.status);
+  const rawDestinationToken = record.destinationToken;
+  const rawInputToken = record.inputToken;
+  if (
+    rawDestinationToken !== undefined &&
+    (!isConsentToken(rawDestinationToken) || status !== "directory")
+  ) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  if (status === "directory" && rawDestinationToken === undefined) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  if (rawInputToken !== undefined && !isConsentToken(rawInputToken)) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  if (expectInputToken !== (rawInputToken !== undefined)) {
+    throw new Error(INSPECTION_MESSAGE);
+  }
+  return {
+    status,
+    ...(isConsentToken(rawDestinationToken)
+      ? { destinationToken: rawDestinationToken }
+      : {}),
+    ...(isConsentToken(rawInputToken) ? { inputToken: rawInputToken } : {}),
+  };
+}
+
 /**
  * Ask the backend what is at `path` and reject lookup failures. `archivePath`
  * lets the backend accept a link only when it is the archive's own folder.
+ * Replace also asks for identities; `replaceInputs` is the batch's original
+ * selected set, sent once with the parent or single inspection.
  */
 async function inspectDestination(
   path: string,
   archivePath?: string,
-): Promise<ExtractDestinationStatus> {
-  let status: ExtractDestinationStatus;
+  identity?: { replaceInputs?: readonly string[] },
+): Promise<DestinationInspection> {
+  const payload: Record<string, unknown> = { path };
+  if (archivePath) payload.archive = archivePath;
+  if (identity) {
+    payload.includeIdentity = true;
+    if (identity.replaceInputs && identity.replaceInputs.length > 0) {
+      payload.replaceInputs = [...identity.replaceInputs];
+    }
+  }
+  let raw: unknown;
   try {
-    status = await invoke<ExtractDestinationStatus>(
-      "inspect_extract_destination",
-      archivePath ? { path, archive: archivePath } : { path },
-    );
+    raw = await invoke<unknown>("inspect_extract_destination", payload);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Could not check the destination folder: ${detail}`);
   }
-  if (status !== "missing" && status !== "directory" && status !== "invalid") {
-    throw new Error("Could not check the destination folder.");
-  }
-  return status;
+  if (!identity) return { status: parseStatus(raw) };
+  return parseIdentityInspection(raw, Boolean(identity.replaceInputs?.length));
 }
 
 /**
@@ -96,31 +181,75 @@ function isSingleStreamFolder(
 
 /**
  * Validate a destination and warn before merging into an existing directory.
- * The backend still re-checks every target during transactional publication.
- * `archivePath` lets a single-stream archive's own folder pass without the question.
+ * Replace, for an existing directory, also returns the inspected tokens that
+ * the backend needs before it may replace anything. A missing destination
+ * always resolves to Keep both and carries no approval. `archivePath` lets a
+ * single-stream archive's own folder pass without the question outside Replace.
+ */
+export async function confirmExtractDestinationConsent(
+  destination: string,
+  archivePath?: string,
+  policy: ExistingFilePolicy = "keep-both",
+): Promise<ExtractDestinationDecision> {
+  if (!destination.trim()) {
+    throw new Error("Choose a destination folder.");
+  }
+
+  const replace = policy === "replace";
+  const inputs = archivePath ? [archivePath] : [];
+  const inspection = await inspectDestination(
+    destination,
+    archivePath,
+    replace ? { replaceInputs: inputs } : undefined,
+  );
+  if (inspection.status === "invalid") {
+    throw new Error(INVALID_DESTINATION_MESSAGE);
+  }
+  // A destination that did not exist at inspection grants no destructive rights.
+  // Replace becomes Keep both; Skip stays Skip because it drops nothing.
+  if (inspection.status === "missing") {
+    return { proceed: true, policy: replace ? "keep-both" : policy };
+  }
+  // Replace has to ask here too: a single-stream output in this folder would
+  // replace a file of the same name.
+  if (!replace && isSingleStreamFolder(destination, archivePath)) {
+    return { proceed: true, policy };
+  }
+  const message = replace
+    ? replaceMessage(destination)
+    : `The destination folder already exists. ${EXISTS_SUFFIX_FOR_POLICY[policy]}`;
+  const proceed = await confirmExistingDestinations(message, policy);
+  const replaceConsent =
+    replace &&
+    proceed &&
+    inputs.length > 0 &&
+    inspection.destinationToken !== undefined &&
+    inspection.inputToken !== undefined
+      ? {
+          destinationToken: inspection.destinationToken,
+          inputToken: inspection.inputToken,
+          inputs,
+        }
+      : undefined;
+  return {
+    proceed,
+    policy: replace && !replaceConsent ? "keep-both" : policy,
+    ...(replaceConsent ? { replaceConsent } : {}),
+  };
+}
+
+/**
+ * Boolean view of `confirmExtractDestinationConsent` for Basic, the extract
+ * window, the benchmark and every non-Replace caller.
  */
 export async function confirmExtractDestination(
   destination: string,
   archivePath?: string,
   policy: ExistingFilePolicy = "keep-both",
 ): Promise<boolean> {
-  if (!destination.trim()) {
-    throw new Error("Choose a destination folder.");
-  }
-
-  const status = await inspectDestination(destination, archivePath);
-  if (status === "invalid") throw new Error(INVALID_DESTINATION_MESSAGE);
-  if (status === "missing") return true;
-  // Replace has to ask here too: a single-stream output in this folder would
-  // replace a file of the same name.
-  if (policy !== "replace" && isSingleStreamFolder(destination, archivePath)) {
-    return true;
-  }
-  const message =
-    policy === "replace"
-      ? replaceMessage(destination)
-      : `The destination folder already exists. ${EXISTS_SUFFIX_FOR_POLICY[policy]}`;
-  return confirmExistingDestinations(message, policy);
+  return (
+    await confirmExtractDestinationConsent(destination, archivePath, policy)
+  ).proceed;
 }
 
 /**
@@ -128,46 +257,65 @@ export async function confirmExtractDestination(
  * only checked for validity; the question is asked about the per-archive
  * folders, once for the whole batch. A single-stream archive's destination is
  * `parent` itself, so it is left out unless the policy is Replace. `archives`
- * are the batch's inputs; the first one that sits in `parent` lets a linked
- * parent pass the backend check.
+ * are the batch's original inputs; the first one that sits in `parent` lets a
+ * linked parent pass the backend check, and the whole list is inspected once
+ * with the parent so every job shares one input approval.
  */
-export async function confirmBatchExtractDestinations(
+export async function confirmBatchExtractDestinationsConsent(
   parent: string,
   destinations: readonly string[],
   archives: readonly string[] = [],
   policy: ExistingFilePolicy = "keep-both",
-): Promise<boolean> {
+): Promise<BatchExtractDestinationDecision> {
   if (!parent.trim()) {
     throw new Error("Choose a destination folder.");
   }
-  const parentArchive = archives.find(
+  const replace = policy === "replace";
+  // One fixed snapshot of the original selection, taken before any await and
+  // reused by the parent check and every job approval. It is never rebuilt or
+  // copied per job, so a large batch does not hold the selection squared.
+  const inputs = [...archives];
+  const parentArchive = inputs.find(
     (archive) => splitPathParts(archive).parent === parent,
   );
-  const parentStatus = await inspectDestination(parent, parentArchive);
-  if (parentStatus === "invalid") {
+  const parentInspection = await inspectDestination(
+    parent,
+    parentArchive,
+    replace ? { replaceInputs: inputs } : undefined,
+  );
+  if (parentInspection.status === "invalid") {
     throw new Error(INVALID_DESTINATION_MESSAGE);
   }
 
   // Under Replace, a single-stream output goes into `parent` and replaces a file
   // there, wherever the archive sits, so the parent is asked about too. It is
   // listed once however many archives write into it.
+  const inspections = new Map<string, DestinationInspection>();
   const existing: string[] = [];
   for (const destination of new Set(destinations)) {
-    if (destination === parent && policy !== "replace") continue;
-    const status =
+    const inspection =
       destination === parent
-        ? parentStatus
-        : await inspectDestination(destination);
-    const name = basename(destination);
-    if (status === "invalid") {
-      throw new Error(`${INVALID_DESTINATION_MESSAGE} Folder: "${name}".`);
+        ? parentInspection
+        : await inspectDestination(
+            destination,
+            undefined,
+            replace ? {} : undefined,
+          );
+    inspections.set(destination, inspection);
+    if (inspection.status === "invalid") {
+      throw new Error(
+        `${INVALID_DESTINATION_MESSAGE} Folder: "${basename(destination)}".`,
+      );
     }
-    if (status === "directory") existing.push(name);
+    if (destination === parent && !replace) continue;
+    if (inspection.status === "directory") {
+      existing.push(basename(destination));
+    }
   }
-  if (existing.length === 0) return true;
 
-  const message =
-    policy === "replace"
+  let proceed = true;
+  if (existing.length > 0) {
+    const message = replace
       ? replaceMessage(
           existing.length === 1
             ? `"${existing[0]}"`
@@ -176,5 +324,53 @@ export async function confirmBatchExtractDestinations(
       : existing.length === 1
         ? `The folder "${existing[0]}" already exists. ${EXISTS_SUFFIX_FOR_POLICY[policy]}`
         : `${existing.length} destination folders already exist. ${EXISTS_SUFFIX_FOR_POLICY[policy]}`;
-  return confirmExistingDestinations(message, policy);
+    proceed = await confirmExistingDestinations(message, policy);
+  }
+  if (!proceed) return { proceed: false, jobs: [] };
+
+  // One inspected input approval covers the whole batch. Each job binds it to
+  // its own destination token; anything unauthenticated keeps both safely.
+  const inputToken = parentInspection.inputToken;
+  const jobs = destinations.map((destination) => {
+    const inspection = inspections.get(destination);
+    if (!inspection) throw new Error(INSPECTION_MESSAGE);
+    if (!replace) return { destination, policy };
+    const replaceConsent =
+      inspection.status === "directory" &&
+      inspection.destinationToken !== undefined &&
+      inputToken !== undefined &&
+      inputs.length > 0
+        ? {
+            destinationToken: inspection.destinationToken,
+            inputToken,
+            inputs,
+          }
+        : undefined;
+    return {
+      destination,
+      policy: replaceConsent ? ("replace" as const) : ("keep-both" as const),
+      ...(replaceConsent ? { replaceConsent } : {}),
+    };
+  });
+  return { proceed: true, jobs };
+}
+
+/**
+ * Boolean view of `confirmBatchExtractDestinationsConsent` for Basic and any
+ * non-Replace batch caller.
+ */
+export async function confirmBatchExtractDestinations(
+  parent: string,
+  destinations: readonly string[],
+  archives: readonly string[] = [],
+  policy: ExistingFilePolicy = "keep-both",
+): Promise<boolean> {
+  return (
+    await confirmBatchExtractDestinationsConsent(
+      parent,
+      destinations,
+      archives,
+      policy,
+    )
+  ).proceed;
 }

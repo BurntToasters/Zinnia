@@ -2,8 +2,9 @@
 
 use super::super::journal::{
     file_identities_match, file_identity, fingerprint_path_bytes, fingerprint_records,
-    fingerprint_symlink, identity_with_object_fingerprint, path_entry_identity, path_identity,
-    FileIdentity, MoveRecord, ObjectFingerprint, ReplacedFile,
+    fingerprint_symlink, held_regular_file_identity_with_fingerprint,
+    identity_with_object_fingerprint, path_entry_identity, path_identity, FileIdentity, MoveRecord,
+    ObjectFingerprint, ReplacedFile,
 };
 use super::super::quota::{MAX_EXTRACT_ENTRIES, MAX_EXTRACT_PATH_BYTES};
 use super::super::staging::symbolic_link_target_is_unsafe;
@@ -1042,6 +1043,32 @@ pub(crate) fn plan_staged_contents(
     plan_level(staged, destination, "", rules, reserved, plan, skips)
 }
 
+/// The old file's identity plus the content fingerprint a later restore or
+/// delete needs. The hash is taken through the same held no-follow handle whose
+/// stable identity is returned, and the final name is rechecked, so a writer
+/// cannot swap the object between the metadata read and the plan.
+fn held_nonempty_regular_file_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
+    let mut file = crate::path_safety::open_regular_file_nofollow(path)?;
+    let held = held_regular_file_identity_with_fingerprint(&mut file)?;
+    if !matches!(
+        held.fingerprint(),
+        Some(ObjectFingerprint::File { len, .. }) if *len > 0
+    ) {
+        return Err(format!(
+            "Extraction replacement target changed while it was fingerprinted: {}",
+            path.display()
+        ));
+    }
+    let actual = path_entry_identity(path)?;
+    if !file_identities_match(&actual, &held) {
+        return Err(format!(
+            "Extraction replacement target changed while it was fingerprinted: {}",
+            path.display()
+        ));
+    }
+    Ok(held)
+}
+
 /// The old object at `requested_target` when Replace may replace it: a regular
 /// file for a regular file, or a link for a link. Anything else, a protected
 /// identity, or a name that another record of the plan already uses, is None.
@@ -1069,7 +1096,21 @@ fn replaceable_existing(
     if !like_for_like {
         return Ok(None);
     }
-    let identity = super::super::journal::path_entry_identity(requested_target)?;
+    let empty = target_meta.is_file() && target_meta.len() == 0;
+    let entry_identity = super::super::journal::path_entry_identity(requested_target)?;
+    if rules
+        .protected
+        .iter()
+        .any(|protected| super::super::journal::file_identities_match(&entry_identity, protected))
+    {
+        return Ok(None);
+    }
+    let identity = if target_is_link || empty {
+        // The empty exFAT rule and the link rule stay identity-kind based.
+        entry_identity
+    } else {
+        held_nonempty_regular_file_identity(requested_target)?
+    };
     if rules
         .protected
         .iter()
@@ -1085,7 +1126,6 @@ fn replaceable_existing(
             requested_target.display()
         ));
     }
-    let empty = target_meta.is_file() && target_meta.len() == 0;
     Ok(Some((identity, empty)))
 }
 
@@ -1614,9 +1654,17 @@ mod replace_plan_tests {
             .into_owned();
         assert!(name.starts_with(".zinnia-replaced-"), "{name}");
         assert_eq!(name.len(), ".zinnia-replaced-".len() + 32, "{name}");
-        assert_eq!(
-            replaced.identity,
-            path_entry_identity(&dirs.dest.join("a.txt")).expect("old identity")
+        let recorded = path_entry_identity(&dirs.dest.join("a.txt")).expect("old identity");
+        assert!(
+            file_identities_match(&replaced.identity, &recorded),
+            "the replaced identity must describe the old file"
+        );
+        assert!(
+            matches!(
+                replaced.identity.fingerprint(),
+                Some(ObjectFingerprint::File { .. })
+            ),
+            "a nonempty old file must carry its content fingerprint"
         );
     }
 

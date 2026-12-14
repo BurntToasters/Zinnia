@@ -5,8 +5,134 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, "../..");
 
+// Each assertion below reads the split module that owns the production
+// behavior. Keep this list in sync with the guards rather than flattening the
+// modules into one scratch source.
+export const STRUCTURAL_SOURCE_PATHS = [
+  "src-tauri/src/process/staging.rs",
+  "src-tauri/src/process/staging/plan.rs",
+  "src-tauri/src/process/staging/slt.rs",
+  "src-tauri/src/process/commit/mod.rs",
+  "src-tauri/src/process/commit/publish.rs",
+  "src-tauri/src/process/commit/extract_merge.rs",
+  "src-tauri/src/process/commit/staged_tree.rs",
+  "src-tauri/src/process/quota.rs",
+  "src-tauri/src/process/commands/run.rs",
+  "src-tauri/src/process/compress_preflight.rs",
+];
+
 function source(root, relativePath) {
   return readFileSync(join(root, relativePath), "utf8");
+}
+
+// Remove comments without touching string literals so a passing guard cannot be
+// satisfied by a comment describing behavior the code no longer has.
+function stripRustComments(sourceText) {
+  let output = "";
+  let index = 0;
+  while (index < sourceText.length) {
+    const char = sourceText[index];
+    const next = sourceText[index + 1];
+    if (char === "/" && next === "/") {
+      index += 2;
+      while (index < sourceText.length && sourceText[index] !== "\n") {
+        index += 1;
+      }
+      output += "\n";
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      index += 2;
+      let depth = 1;
+      while (index < sourceText.length && depth > 0) {
+        if (sourceText[index] === "/" && sourceText[index + 1] === "*") {
+          depth += 1;
+          index += 2;
+        } else if (sourceText[index] === "*" && sourceText[index + 1] === "/") {
+          depth -= 1;
+          index += 2;
+        } else {
+          if (sourceText[index] === "\n") output += "\n";
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (char === '"') {
+      output += char;
+      index += 1;
+      while (index < sourceText.length) {
+        const current = sourceText[index];
+        output += current;
+        index += 1;
+        if (current === "\\") {
+          if (index < sourceText.length) {
+            output += sourceText[index];
+            index += 1;
+          }
+          continue;
+        }
+        if (current === '"') break;
+      }
+      continue;
+    }
+    output += char;
+    index += 1;
+  }
+  return output;
+}
+
+// Drop `#[cfg(test)]` items. Checks must bind to production code, so a test
+// helper with the same name or pattern cannot satisfy them.
+function stripTestOnlyItems(sourceText) {
+  let output = "";
+  let cursor = 0;
+  const marker = "#[cfg(test)]";
+  while (cursor < sourceText.length) {
+    const start = sourceText.indexOf(marker, cursor);
+    if (start < 0) {
+      output += sourceText.slice(cursor);
+      break;
+    }
+    output += sourceText.slice(cursor, start);
+    let index = start + marker.length;
+    let brace = -1;
+    let semicolon = -1;
+    for (; index < sourceText.length; index += 1) {
+      if (sourceText[index] === "{") {
+        brace = index;
+        break;
+      }
+      if (sourceText[index] === ";") {
+        semicolon = index;
+        break;
+      }
+    }
+    if (semicolon >= 0 && (brace < 0 || semicolon < brace)) {
+      cursor = semicolon + 1;
+      continue;
+    }
+    if (brace < 0) break;
+    let depth = 0;
+    let end = brace;
+    for (; end < sourceText.length; end += 1) {
+      if (sourceText[end] === "{") depth += 1;
+      else if (sourceText[end] === "}") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    cursor = end + 1;
+    while (cursor < sourceText.length && /\s/.test(sourceText[cursor])) {
+      cursor += 1;
+    }
+    if (sourceText[cursor] === ";") cursor += 1;
+  }
+  return output;
+}
+
+function productionSource(root, relativePath) {
+  return stripTestOnlyItems(stripRustComments(source(root, relativePath)));
 }
 
 function sectionAfter(sourceText, start) {
@@ -25,88 +151,75 @@ function sectionAfter(sourceText, start) {
   return null;
 }
 
-function stripTestOnlyBlocks(sourceText) {
-  let output = "";
-  let cursor = 0;
-  while (cursor < sourceText.length) {
-    const marker = sourceText.indexOf("#[cfg(test)]", cursor);
-    if (marker < 0) {
-      output += sourceText.slice(cursor);
-      break;
-    }
-    output += sourceText.slice(cursor, marker);
-    const bodyStart = sourceText.indexOf("{", marker);
-    if (bodyStart < 0) break;
-    let depth = 0;
-    let bodyEnd = bodyStart;
-    for (; bodyEnd < sourceText.length; bodyEnd += 1) {
-      if (sourceText[bodyEnd] === "{") depth += 1;
-      else if (sourceText[bodyEnd] === "}") {
-        depth -= 1;
-        if (depth === 0) break;
-      }
-    }
-    cursor = bodyEnd + 1;
-  }
-  return output;
-}
-
 function check(name, ok, detail) {
   return { name, ok, detail: ok ? "ok" : detail };
 }
 
 export function checkArchiveIoStructure(root = REPO_ROOT) {
-  const staging = source(root, "src-tauri/src/process/staging.rs");
-  const commit = source(root, "src-tauri/src/process/commit.rs");
-  const commands = source(root, "src-tauri/src/process/commands.rs");
-  const compressionPreflight = source(
+  const staging = productionSource(root, "src-tauri/src/process/staging.rs");
+  const stagingPlan = productionSource(
+    root,
+    "src-tauri/src/process/staging/plan.rs",
+  );
+  const slt = productionSource(root, "src-tauri/src/process/staging/slt.rs");
+  const commit = productionSource(root, "src-tauri/src/process/commit/mod.rs");
+  const publish = productionSource(
+    root,
+    "src-tauri/src/process/commit/publish.rs",
+  );
+  const extractMerge = productionSource(
+    root,
+    "src-tauri/src/process/commit/extract_merge.rs",
+  );
+  const stagedTree = productionSource(
+    root,
+    "src-tauri/src/process/commit/staged_tree.rs",
+  );
+  const quota = productionSource(root, "src-tauri/src/process/quota.rs");
+  const commands = productionSource(
+    root,
+    "src-tauri/src/process/commands/run.rs",
+  );
+  const compressionPreflight = productionSource(
     root,
     "src-tauri/src/process/compress_preflight.rs",
   );
-  const quota = source(root, "src-tauri/src/process/quota.rs");
-  const updateBranch = sectionAfter(staging, /Some\("u"\)\s*=>/);
-  const productionUpdateBranch = updateBranch
-    ? stripTestOnlyBlocks(updateBranch)
-    : null;
-  const publishFunction = sectionAfter(
-    commit,
-    /fn\s+merge_staged_extract_recorded\s*</,
-  );
-  const manifestFunction = sectionAfter(
-    staging,
-    /fn\s+parse_slt_archive_manifest\s*\(/,
-  );
-  const compressionFunction = sectionAfter(
-    commands,
-    /fn\s+assert_compress_inputs_are_real_paths\s*</,
-  );
-  const compressionWalkFunction = sectionAfter(
-    compressionPreflight,
-    /fn\s+walk_path\s*</,
-  );
-  const compressionRegularFileBypass = compressionFunction
-    ? sectionAfter(compressionFunction, /if\s*!needs_recursive_probe\s*\{/)
-    : null;
-  const targetLocalPlanning = sectionAfter(
-    commit,
-    /fn\s+prepare_target_local_publish_paths\s*\(/,
-  );
   const checks = [];
 
+  const updateBranch = sectionAfter(stagingPlan, /Some\("u"\)\s*=>/);
+  const updateRewrite = sectionAfter(
+    staging,
+    /fn\s+rewrite_archive_update_output\s*[<(]/,
+  );
+  const updateDispatch = sectionAfter(
+    commands,
+    /else if let Some\(\(staged, _\)\) = &cleanup_plan\.staged_archive/,
+  );
   checks.push(
     check(
       "update uses separate-output mode",
-      productionUpdateBranch != null &&
-        !/std::fs::copy\s*\(\s*&target\s*,\s*&staged\s*\)/.test(
-          productionUpdateBranch,
-        ) &&
-        /(?:-u-|separate.{0,24}output|staged.{0,24}update|update.{0,24}staged)/is.test(
-          `${productionUpdateBranch}\n${commands}`,
+      updateBranch != null &&
+        !/std::fs::copy\s*\(/.test(updateBranch) &&
+        /path_entry_exists\(&target\)\?/.test(updateBranch) &&
+        /archive_destination_family_snapshot\(&target\)\?/.test(updateBranch) &&
+        /archive_family_content_matches\(/.test(updateBranch) &&
+        /expected_archive_family\.len\(\)\s*!=\s*1/.test(updateBranch) &&
+        updateRewrite != null &&
+        /args\.splice\(1\.\.separator, retained\)/.test(updateRewrite) &&
+        /-u-/.test(updateRewrite) &&
+        /-up1q1r2x1y2z1w2!/.test(updateRewrite) &&
+        updateDispatch != null &&
+        /rewrite_archive_update_output\(&mut execution_args, staged\)/.test(
+          updateDispatch,
         ),
-      "update branch still pre-copies archive or has no separate-output update marker",
+      "update branch no longer snapshots the destination family and rewrites the staged output with the separate-output 7-Zip switches",
     ),
   );
 
+  const publishFunction = sectionAfter(
+    extractMerge,
+    /fn\s+merge_staged_extract_recorded\s*[<(]/,
+  );
   const missingDestinationPublish = publishFunction
     ? sectionAfter(publishFunction, /if\s*!path_entry_exists\(destination\)/)
     : null;
@@ -120,90 +233,243 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
   checks.push(
     check(
       "publish phase has no duplicate whole-tree fingerprint",
-      fingerprintCount >= 0 && fingerprintCount <= 2,
-      `missing-destination publish has ${fingerprintCount} whole-tree fingerprint calls; expected at most 2`,
+      publishFunction != null &&
+        /validate_and_sync_staged_tree\(staged, max_bytes\)/.test(
+          publishFunction,
+        ) &&
+        missingDestinationPublish != null &&
+        /rename_file_no_replace\(staged, destination\)/.test(
+          missingDestinationPublish,
+        ) &&
+        /file_identities_match\(&publish_identity, expected_stage_identity\)/.test(
+          missingDestinationPublish,
+        ) &&
+        fingerprintCount >= 1 &&
+        fingerprintCount <= 2,
+      `missing-destination publish has ${fingerprintCount} whole-tree fingerprint calls; expected one or two bound to the final rename`,
     ),
   );
 
-  const strategyBehavior =
-    /enum\s+PublishStrategy\s*\{[\s\S]*WholeStageRename[\s\S]*DirectRename[\s\S]*TargetLocalCopy[\s\S]*HardLinkFallback[\s\S]*CopyFallback/.test(
-      commit,
-    ) &&
-    /PublishStrategy::DirectRename/.test(commit) &&
-    /PublishStrategy::WholeStageRename/.test(commit) &&
-    /PublishStrategy::TargetLocalCopy/.test(commit) &&
-    /publish_target_local_copy\s*\(/.test(commit) &&
-    /rename_file_no_replace\s*\(/.test(commit) &&
-    /copy_file_no_replace_with_created\s*\(/.test(commit);
+  const strategyEnum = sectionAfter(commit, /enum\s+PublishStrategy\s*\{/);
+  const publishFile = sectionAfter(
+    publish,
+    /fn\s+publish_file_no_replace_with_created\s*[<(]/,
+  );
+  const targetLocalPublish = sectionAfter(
+    extractMerge,
+    /fn\s+publish_target_local_copy\s*[<(]/,
+  );
+  const mergeBranch = sectionAfter(
+    extractMerge,
+    /if\s*!path_entry_exists\(destination\)\?*\s*\{/,
+  );
   checks.push(
     check(
       "publish strategy classifies fast and fallback paths",
-      strategyBehavior,
+      strategyEnum != null &&
+        /WholeStageRename/.test(strategyEnum) &&
+        /DirectRename/.test(strategyEnum) &&
+        /TargetLocalCopy/.test(strategyEnum) &&
+        /HardLinkFallback/.test(strategyEnum) &&
+        /CopyFallback/.test(strategyEnum) &&
+        publishFile != null &&
+        /rename_file_no_replace\(source, target\)/.test(publishFile) &&
+        /std::fs::hard_link\(source, target\)/.test(publishFile) &&
+        /publish_copy_fallback_with_created\(/.test(publishFile) &&
+        /PublishStrategy::DirectRename/.test(publishFile) &&
+        /PublishStrategy::HardLinkFallback/.test(publishFile) &&
+        /PublishStrategy::CopyFallback/.test(publishFile) &&
+        mergeBranch != null &&
+        /rename_file_no_replace\(staged, destination\)/.test(mergeBranch) &&
+        /PublishStrategy::WholeStageRename/.test(mergeBranch) &&
+        extractMerge.includes("publish_target_local_copy(") &&
+        targetLocalPublish != null &&
+        /copy_file_no_replace_with_created\(/.test(targetLocalPublish) &&
+        /rename_file_no_replace\(&publish_temp, &target\)/.test(
+          targetLocalPublish,
+        ),
       "publish strategy does not bind explicit fast/fallback variants to real rename/copy calls",
     ),
   );
 
-  const manifestBehavior =
-    manifestFunction != null &&
-    /summary\.entry_count/.test(manifestFunction) &&
-    /summary\.path_bytes/.test(manifestFunction) &&
-    /summary\.declared_bytes/.test(manifestFunction) &&
-    /summary\.has_symbolic_links/.test(manifestFunction) &&
-    /summary\.has_hard_links/.test(manifestFunction) &&
-    /MAX_EXTRACT_ENTRIES/.test(manifestFunction) &&
-    /MAX_EXTRACT_PATH_BYTES/.test(manifestFunction) &&
-    /parse::<u64>\(\)\.map_err/.test(manifestFunction) &&
-    /checked_add/.test(manifestFunction);
+  const applyManifestLine = sectionAfter(
+    slt,
+    /fn\s+apply_manifest_line\s*[<(]/,
+  );
+  const finishPathless = sectionAfter(slt, /fn\s+finish_pathless\s*[<(]/);
+  const pushChunk = sectionAfter(slt, /pub\(crate\)\s+fn\s+push\s*[<(]/);
+  const checkTotalBytes = sectionAfter(slt, /fn\s+check_total_bytes\s*[<(]/);
+  const listingLimits = sectionAfter(
+    slt,
+    /impl Default for ListingLimits\s*\{/,
+  );
   checks.push(
     check(
       "manifest preflight returns bounded bytes/count/path/link summary",
-      manifestBehavior,
-      "manifest parser lacks one or more checked aggregate counters or link classifications",
+      pushChunk != null &&
+        /position\(\|&byte\|/.test(pushChunk) &&
+        /append_line_part/.test(pushChunk) &&
+        /end_line\(true\)/.test(pushChunk) &&
+        checkTotalBytes != null &&
+        /self\.total_bytes\s*>\s*self\.limits\.max_total_bytes/.test(
+          checkTotalBytes,
+        ) &&
+        /MEMBER_LIST_LIMIT_MESSAGE/.test(checkTotalBytes) &&
+        applyManifestLine != null &&
+        /self\.summary\.entry_count\s*=\s*self\.summary\.entry_count\.saturating_add\(1\)/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.entry_count\s*>\s*self\.limits\.max_entries/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.path_bytes[\s\S]{0,200}\.checked_add\(path\.len\(\) as u64\)/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.path_bytes\s*>\s*self\.limits\.max_path_bytes/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.declared_bytes[\s\S]{0,200}\.checked_add\(size\)/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.declared_bytes\s*>\s*limit\.max_bytes/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.has_symbolic_links\s*=\s*true/.test(
+          applyManifestLine,
+        ) &&
+        /self\.summary\.has_hard_links\s*=\s*true/.test(applyManifestLine) &&
+        finishPathless != null &&
+        /entry_count:\s*1/.test(finishPathless) &&
+        /declared_size_untrusted:\s*true/.test(finishPathless) &&
+        /\.file_name\(\)/.test(finishPathless) &&
+        /\.parse::<u64>\(\)\.map_err/.test(finishPathless) &&
+        listingLimits != null &&
+        /max_entries:\s*crate::process::quota::MAX_EXTRACT_ENTRIES/.test(
+          listingLimits,
+        ) &&
+        /max_path_bytes:\s*crate::process::quota::MAX_EXTRACT_PATH_BYTES/.test(
+          listingLimits,
+        ) &&
+        /max_total_bytes:[\s\S]{0,220}MAX_EXTRACT_ENTRIES[\s\S]{0,160}MAX_EXTRACT_PATH_BYTES/.test(
+          listingLimits,
+        ),
+      "streaming manifest parser lacks one or more checked aggregate counters, listing limits, or link classifications",
     ),
   );
 
   const quotaCalls = [
-    ...commands.matchAll(/monitor_extract_quota(?:_with_manifest)?\s*\(/g),
+    ...commands.matchAll(/monitor_extract_quota_with_manifest\s*\(/g),
   ].map((match) => {
     return commands.slice(match.index, match.index + 900);
   });
   checks.push(
     check(
       "quota monitor receives manifest headroom",
-      quotaCalls.length > 0 &&
+      quotaCalls.length >= 2 &&
+        quotaCalls.some((call) => /extract_manifest\.clone\(\)/.test(call)) &&
         quotaCalls.some((call) =>
-          /manifest|headroom|declared|summary/i.test(call),
+          /Some\(\s*outer_manifest\.clone\(\)\s*\)/.test(call),
         ) &&
-        /skip_recursive_scans|summary\.declared_bytes/i.test(quota),
-      "quota monitor invocation has no manifest/headroom input; recursive scans remain unconditional",
+        /manifest:\s*Option<ArchiveManifestSummary>/.test(quota) &&
+        /skip_recursive_scans\s*=\s*manifest\.as_ref\(\)\.is_some_and/.test(
+          quota,
+        ),
+      "quota monitor invocation has no production manifest/headroom input",
     ),
   );
 
+  const skipBlock = sectionAfter(quota, /let\s+skip_recursive_scans\s*=/);
+  const monitorFunction = sectionAfter(
+    quota,
+    /pub\(crate\)\s+async\s+fn\s+monitor_extract_quota_with_manifest\s*\(/,
+  );
+  const stagedTreeUsage = sectionAfter(
+    quota,
+    /pub\(crate\)\s+fn\s+staged_tree_usage\s*\(/,
+  );
+  const validateStagedTree = sectionAfter(
+    stagedTree,
+    /fn\s+validate_staged_tree_impl\s*\(/,
+  );
   checks.push(
     check(
       "quota headroom bypass retains final authoritative validation",
-      /monitor_extract_quota_with_manifest/.test(commands) &&
-        /skip_recursive_scans/.test(quota) &&
-        /!summary\.has_links\(\)/.test(quota) &&
-        /summary\.declared_bytes\s*<=\s*max_bytes\s*\/\s*2/.test(quota) &&
-        /summary\.entry_count/.test(quota) &&
-        /summary\.path_bytes/.test(quota) &&
-        /validate_and_sync_staged_tree\s*\(/.test(commit),
-      "manifest headroom bypass or final pre-publish validation is missing",
+      skipBlock != null &&
+        /!summary\.has_links\(\)/.test(skipBlock) &&
+        /!summary\.declared_size_untrusted/.test(skipBlock) &&
+        /summary\.declared_bytes\s*<=\s*max_bytes\s*\/\s*2/.test(skipBlock) &&
+        /summary\.entry_count\s*<=\s*MAX_EXTRACT_ENTRIES\s*\/\s*2/.test(
+          skipBlock,
+        ) &&
+        /summary\.path_bytes\s*<=\s*MAX_EXTRACT_PATH_BYTES\s*\/\s*2/.test(
+          skipBlock,
+        ) &&
+        monitorFunction != null &&
+        /staged_tree_usage\(&scan_path, MAX_EXTRACT_ENTRIES, max_bytes\)/.test(
+          monitorFunction,
+        ) &&
+        /if skip_recursive_scans \|\| std::time::Instant::now\(\) < next_tree_scan\s*\{/.test(
+          monitorFunction,
+        ) &&
+        stagedTreeUsage != null &&
+        /files\s*>\s*max_files/.test(stagedTreeUsage) &&
+        /bytes\s*>\s*max_bytes/.test(stagedTreeUsage) &&
+        /validate_and_sync_staged_tree\(staged, max_bytes\)/.test(extractMerge),
+      "manifest headroom bypass, recursive quota scan, or final pre-publish validation is missing",
     ),
   );
 
   checks.push(
     check(
-      "link-free existing destinations can use inside staging safely",
-      /create_publish_stage_dir_inside/.test(commands) &&
-        /extract_manifest[\s\S]*!manifest\.has_links\(\)/.test(commands) &&
-        /relocate_extract_stage_inside_destination/.test(commands) &&
-        /link-bearing-sibling-safety/.test(commands),
-      "inside-destination staging is not visibly gated by the preflight link summary",
+      "staged-tree validation enforces entry, path, and byte limits",
+      validateStagedTree != null &&
+        /entries\s*>\s*MAX_EXTRACT_ENTRIES/.test(validateStagedTree) &&
+        /path_bytes\s*>\s*MAX_EXTRACT_PATH_BYTES/.test(validateStagedTree) &&
+        /bytes\s*>\s*max_bytes/.test(validateStagedTree) &&
+        /symlink_metadata\(&path\)/.test(validateStagedTree) &&
+        /is_link_or_reparse\(&meta\)/.test(validateStagedTree) &&
+        /fn\s+validate_and_sync_staged_tree\s*[<(]/.test(stagedTree) &&
+        /path_entry_identity\(root\)\?/.test(stagedTree) &&
+        /identity_with_object_fingerprint\(identity, fingerprint\)/.test(
+          stagedTree,
+        ),
+      "staged-tree validation lost an entry, path, byte, or link bound before publication",
     ),
   );
 
+  const insideRefusal = sectionAfter(
+    commands,
+    /if\s+extract_stage_inside_destination\s*\{/,
+  );
+  const insideRelocation = sectionAfter(
+    commands,
+    /if\s+!extract_stage_inside_destination\s*&&\s*cleanup_plan\.extract_destination_preexisting\s*&&\s*extract_manifest\s*\.as_ref\(\)\s*\.is_some_and\(\|manifest\| !manifest\.has_links\(\)\)/,
+  );
+  const createInsideStage = sectionAfter(
+    staging,
+    /fn\s+create_publish_stage_dir_inside\s*\(/,
+  );
+  checks.push(
+    check(
+      "link-free existing destinations can use inside staging safely",
+      createInsideStage != null &&
+        /relocate_extract_stage_inside_destination/.test(commands) &&
+        insideRefusal != null &&
+        /extract_manifest/.test(insideRefusal) &&
+        /manifest\.has_links\(\)/.test(insideRefusal) &&
+        /VOLUME_ROOT_LINKS_REFUSAL/.test(insideRefusal) &&
+        insideRelocation != null &&
+        /relocate_extract_stage_inside_destination\(/.test(insideRelocation) &&
+        /link-bearing-sibling-safety/.test(commands) &&
+        /inside-destination-no-links/.test(commands),
+      "inside-destination staging is not gated by the production link manifest before relocation",
+    ),
+  );
+
+  const targetLocalPlanning = sectionAfter(
+    extractMerge,
+    /fn\s+prepare_target_local_publish_paths\s*\(/,
+  );
   checks.push(
     check(
       "common inside-stage roots avoid target-local copies",
@@ -213,7 +479,8 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
           targetLocalPlanning,
         ) &&
         /continue;/.test(targetLocalPlanning) &&
-        /record\.publish_temp\s*=\s*Some/.test(targetLocalPlanning),
+        /record\.publish_temp\s*=\s*Some/.test(targetLocalPlanning) &&
+        /staged\.parent\(\)\s*==\s*Some\(destination\)/.test(extractMerge),
       "target-local planning does not distinguish direct roots from nested/custom-policy fallbacks",
     ),
   );
@@ -221,46 +488,98 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
   checks.push(
     check(
       "inside-stage diagnostics distinguish policy fallback",
-      /sibling-stage-existing-destination-fallback/.test(commands) &&
-        /stage\.parent\(\)\s*==\s*Some\(destination\.as_path\(\)\)/.test(
-          commands,
-        ),
+      /let\s+inside_destination\s*=\s*cleanup_plan[\s\S]{0,300}stage\.parent\(\)\s*==\s*Some\(destination\.as_path\(\)\)[\s\S]{0,500}"inside-destination-no-links"[\s\S]{0,220}"sibling-stage-existing-destination-fallback"/.test(
+        commands,
+      ),
       "inside-stage selection reports the attempted optimization even when stage creation falls back",
     ),
   );
 
-  const compressionBehavior =
-    compressionFunction != null &&
-    /meta\.is_file\(\)/.test(compressionFunction) &&
-    /meta\.is_dir\(\)/.test(compressionFunction) &&
-    /needs_recursive_probe/.test(compressionFunction) &&
-    compressionRegularFileBypass != null &&
-    !/assert_compress_inputs_safe_with_cancel/.test(
-      compressionRegularFileBypass,
-    ) &&
-    /return\s+Ok\s*\(\s*(?:\(\)|CompressInputPreflight\s*\{[\s\S]*?input_scan_ms\s*:\s*elapsed_ms\(input_scan_started\)[\s\S]*?\})\s*\)/.test(
-      compressionRegularFileBypass,
-    );
+  const compressionFunction = sectionAfter(
+    commands,
+    /fn\s+assert_compress_inputs_are_real_paths\s*[<(]/,
+  );
+  const compressionScanStrategy = sectionAfter(
+    commands,
+    /fn\s+compress_input_scan_strategy\s*\(/,
+  );
+  const linkedStart = compressionFunction
+    ? compressionFunction.indexOf("let linked = if needs_recursive_probe")
+    : -1;
+  const linkedEnd = compressionFunction
+    ? compressionFunction.indexOf(
+        "linked_folder_plan(&inputs, &linked)",
+        linkedStart,
+      )
+    : -1;
+  const linkedSection =
+    linkedStart >= 0 && linkedEnd > linkedStart
+      ? compressionFunction.slice(linkedStart, linkedEnd)
+      : null;
   checks.push(
     check(
       "compression preflight can classify regular-file inputs",
-      compressionBehavior && /probe_compress_input_paths/.test(commands),
-      "compression preflight has no behavior-bearing regular-file bypass",
+      compressionFunction != null &&
+        /let mut needs_recursive_probe = false;/.test(compressionFunction) &&
+        /if meta\.is_dir\(\)\s*\{\s*needs_recursive_probe = true;\s*\}/.test(
+          compressionFunction,
+        ) &&
+        /single_stream && !meta\.is_file\(\)/.test(compressionFunction) &&
+        linkedSection != null &&
+        /assert_compress_inputs_safe_with_cancel\(/.test(linkedSection) &&
+        /\}\s*else\s*\{\s*Vec::new\(\)\s*\}/.test(linkedSection) &&
+        compressionScanStrategy != null &&
+        /Some\("regular-files-bypass"\.to_string\(\)\)/.test(
+          compressionScanStrategy,
+        ) &&
+        /Some\("bounded-directory-probe"\.to_string\(\)\)/.test(
+          compressionScanStrategy,
+        ) &&
+        /\.all\(\|path\|[\s\S]{0,260}symlink_metadata\(path\)[\s\S]{0,120}\.is_file\(\)/.test(
+          compressionScanStrategy,
+        ),
+      "compression preflight has no production regular-file bypass: directories or an unconditional flag force recursion",
     ),
   );
 
-  const compressionReplacementSafety =
-    compressionWalkFunction != null &&
-    /accounted\s*:\s*bool/.test(compressionPreflight) &&
-    /symlink_metadata\(\s*&path\s*\)/.test(compressionWalkFunction) &&
-    /symlink_metadata\(\s*&path\s*\)[\s\S]{0,900}classify_link\(\s*&path/.test(
-      compressionWalkFunction,
-    );
+  // `walk_path` is the real Windows production probe. Its `cfg(any(windows,
+  // test))` gate keeps it compilable for cross-platform checks; it is not a
+  // `cfg(test)`-only helper.
+  const scanInputs = sectionAfter(
+    compressionPreflight,
+    /fn\s+scan_compress_inputs_with_cancel\s*[<(]/,
+  );
+  const walkPath = sectionAfter(compressionPreflight, /fn\s+walk_path\s*[<(]/);
+  const accountEntry = sectionAfter(
+    compressionPreflight,
+    /fn\s+account_probe_entry\s*[<(]/,
+  );
+  const compressionSafety = sectionAfter(
+    compressionPreflight,
+    /pub fn assert_compress_inputs_safe_with_cancel\s*[<(]/,
+  );
   checks.push(
     check(
       "compression preflight rechecks queued directories before traversal",
-      compressionReplacementSafety,
-      "parallel compression probing can authorize recursion from stale child metadata",
+      scanInputs != null &&
+        /walk_path\(&path, &mut probe, &mut budget, &should_cancel, &pool\)\?/.test(
+          scanInputs,
+        ) &&
+        walkPath != null &&
+        /accounted:\s*false/.test(walkPath) &&
+        /if\s+!accounted\s*\{\s*account_probe_entry\(/s.test(walkPath) &&
+        /let meta = match std::fs::symlink_metadata\(&path\)/.test(walkPath) &&
+        /classify_link\(&path, is_root, &meta, probe\)\?/.test(walkPath) &&
+        /accounted:\s*true/.test(walkPath) &&
+        accountEntry != null &&
+        /MAX_PROBE_ENTRIES/.test(accountEntry) &&
+        /MAX_PROBE_PATH_BYTES/.test(accountEntry) &&
+        /MAX_PROBE_DEPTH/.test(accountEntry) &&
+        compressionSafety != null &&
+        /scan_compress_inputs_with_cancel\(paths, should_cancel\)\?/.test(
+          compressionSafety,
+        ),
+      "parallel compression probing can authorize recursion from stale child metadata or lose its probe bounds",
     ),
   );
 

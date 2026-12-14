@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -31,6 +33,10 @@ import {
 } from "./archive-io-policy.mjs";
 import { resolveBetaBaseline } from "./resolve-archive-io-baseline.mjs";
 import { syncChangelogForVersion } from "./sync-version-helpers.js";
+import {
+  checkArchiveIoStructure,
+  STRUCTURAL_SOURCE_PATHS,
+} from "../bench/archive-io/structural-check.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file) => readFileSync(join(ROOT, file), "utf8");
@@ -1547,4 +1553,78 @@ test("unsupported compatibility capabilities are explicit non-timing rows", () =
   assert.match(benchmark, /unavailableCompatibilityReport\(\s*"custom-acl"/s);
   assert.match(benchmark, /status: "not-available"/);
   assert.match(benchmark, /target\/trend rollups/);
+});
+
+// Structural gate failure modes recorded before checker repair:
+// - a removed streaming manifest limit leaves oversized archives reportable;
+// - forced recursion sends regular-file compression inputs through the tree probe.
+function copyStructuralSources(t) {
+  const directory = mkdtempSync(join(tmpdir(), "zinnia-structural-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const relative of STRUCTURAL_SOURCE_PATHS) {
+    const target = join(directory, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(ROOT, relative), target);
+  }
+  return directory;
+}
+
+function structuralCheck(root, name) {
+  return checkArchiveIoStructure(root).find((item) => item.name === name);
+}
+
+test("structural gate rejects a streaming manifest without its entry bound", (t) => {
+  const root = copyStructuralSources(t);
+  const file = join(root, "src-tauri/src/process/staging/slt.rs");
+  const original = readFileSync(file, "utf8");
+  const mutated = original.replace(
+    "if self.summary.entry_count > self.limits.max_entries {",
+    "if false {",
+  );
+  assert.notEqual(mutated, original, "fixture must remove the entry bound");
+  writeFileSync(file, mutated);
+  assert.equal(
+    structuralCheck(
+      root,
+      "manifest preflight returns bounded bytes/count/path/link summary",
+    )?.ok,
+    false,
+  );
+});
+
+test("structural gate rejects forced recursion for regular-file compression inputs", (t) => {
+  const root = copyStructuralSources(t);
+  const file = join(root, "src-tauri/src/process/commands/run.rs");
+  const original = readFileSync(file, "utf8");
+  const mutated = original.replace(
+    "let mut needs_recursive_probe = false;",
+    "let mut needs_recursive_probe = true;",
+  );
+  assert.notEqual(mutated, original, "fixture must force the recursive probe");
+  writeFileSync(file, mutated);
+  assert.equal(
+    structuralCheck(
+      root,
+      "compression preflight can classify regular-file inputs",
+    )?.ok,
+    false,
+  );
+});
+
+test("Windows check-only job prepares shell stubs before Cargo", () => {
+  const workflow = read(".github/workflows/ci.yml");
+  const start = workflow.indexOf("  e2e-runner-windows:");
+  const end = workflow.indexOf("\n  archive-io-benchmark:", start);
+  assert.ok(start >= 0 && end > start, "Windows runner job must exist");
+  const job = workflow.slice(start, end);
+  const prepare = job.indexOf("npm run prepare:win-shell-stubs");
+  const cargo = job.indexOf(
+    "cargo check --locked --manifest-path src-tauri/Cargo.toml",
+  );
+  assert.ok(prepare >= 0, "check-only job must prepare shell resources");
+  assert.ok(
+    cargo > prepare,
+    "stub resources must exist before the check-only Cargo step",
+  );
+  assert.match(job, /ACL schema drift gate/);
 });

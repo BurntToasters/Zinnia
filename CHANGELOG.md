@@ -29,7 +29,7 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 - **UI:** Reset and restart, and the Linux update restart, no longer reopen the archive that started the previous run.
 - **Windows:** Update and uninstall now remove only Zinnia's own association defaults and backups, so a removed Zinnia class is not left as the handler.
 - **Windows:** Uninstall can finish when a script policy blocks the package cleanup and no context-menu package remains. It still stops when one remains or the check fails.
-- **macOS:** Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is now actually left out of extracted output.
+- **All platforms:** Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is left out of extracted output. Zinnia now says when items were left out, and Convert refuses rather than recompress an incomplete archive.
 - **macOS:** Archives marked immutable or append-only now extract. Zinnia changes only its private copy, not the archive.
 - **UI:** Link-free archives extract at the top of a drive. An archive with links is refused there and asks for a subfolder.
 - **Codebase:** A completed extraction is not rolled back if its empty staging folder is gone. An interrupted extraction keeps files you changed and any replaced original it cannot restore, and Accept only clears the recovery marker.

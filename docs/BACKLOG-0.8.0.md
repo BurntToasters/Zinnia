@@ -26,8 +26,6 @@ not set an order or a release.
   installs need a migration.
 - **Platform order of dialog buttons:** dialogs use one button order on every
   platform, while platform guidelines differ.
-- **Report of skipped Finder metadata:** Finder metadata that Zinnia ignores is
-  not reported, so a user cannot see what was left out.
 - **Override for the ratio limit and a stall-based preflight timeout:** a valid
   large archive can hit the expansion ratio limit, and the preflight timeout is
   set by archive size, not by progress.

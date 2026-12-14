@@ -139,12 +139,19 @@ export function showBasicCompletion(
 }
 
 /** A user-requested stop. Neutral tone: it is not a failure. */
-function showBasicCancelled(section: "compress" | "extract"): void {
+function showBasicCancelled(
+  section: "compress" | "extract",
+  detail?: string,
+): void {
+  const notice = detail?.trim() ?? "";
   renderBasicCompletion(
     section,
     "cancelled",
     "Cancelled",
-    "The operation was stopped before it finished.",
+    completionWithNotices(
+      "The operation was stopped before it finished.",
+      notice ? [notice] : [],
+    ),
   );
 }
 
@@ -635,20 +642,28 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
         completionWithNotices(partialSummary, noticeLines),
         pathLabel,
       );
-    } else if (leftOut && section === "compress") {
-      // The archive exists and stays reachable, but it is not the whole
-      // selection. The completion stays until the user dismisses it.
+    } else if (leftOut) {
+      // Extraction may have published some files, and the archive exists and
+      // stays reachable, but neither is the whole selection. The completion
+      // stays until the user dismisses it.
+      const extracting = section === "extract";
       renderBasicCompletion(
         section,
         "partial",
-        "Archive incomplete",
+        extracting ? "Extraction incomplete" : "Archive incomplete",
         completionWithNotices(
-          "Archive created with items left out.",
+          extracting
+            ? "Extraction finished with items left out."
+            : "Archive created with items left out.",
           noticeLines,
         ),
         pathLabel,
       );
-      if (pathLabel) rememberRecentArchive(pathLabel);
+      if (extracting) {
+        if (state.inputs[0]) rememberRecentArchive(state.inputs[0]);
+      } else if (pathLabel) {
+        rememberRecentArchive(pathLabel);
+      }
     } else {
       showBasicCompletion(
         section,
@@ -684,7 +699,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     }
   } else if (text === "Cancelled") {
     hideBasicProgress(section);
-    showBasicCancelled(section);
+    showBasicCancelled(section, errorDetail);
   } else if (text !== "Running" && text !== "Idle" && text.trim()) {
     // Mid-run notes such as "Cancelling..." go on the detail line.
     setBasicProgressDetail(section, { file: text });

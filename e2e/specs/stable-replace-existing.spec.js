@@ -7,8 +7,10 @@ import { browser } from "@wdio/globals";
 import { execFileSync } from "node:child_process";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  activityLogText,
   clickBasicRunExtract,
   confirmDialogTitles,
+  confirmInputModal,
   prepareBasicExtract,
   queueConfirmResult,
   setSelectValue,
@@ -18,6 +20,7 @@ import {
   uiDiagnostics,
   waitForArchiveIdle,
   waitForE2eHook,
+  waitForInputModalLabel,
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
 import {
@@ -26,8 +29,9 @@ import {
   writeEvidence,
 } from "../helpers/recovery-harness.js";
 
-// Replace for an extracted file that already exists. Failure inventory:
-// docs/validation/replace-existing.failure-modes.md.
+// Replace for an extracted file that already exists. Failure inventories:
+// docs/validation/replace-existing.failure-modes.md and
+// docs/validation/batch-replace.failure-modes.md (R01/R03).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "stable-replace-existing");
@@ -42,6 +46,16 @@ const INCOMING_TEXT = "incoming text\n";
 const INCOMING_TREE = "incoming tree\n";
 const OLD_TREE = "old tree\n";
 const KEEP = "keep\n";
+const INCOMING_REPORT_BYTES = Buffer.byteLength(INCOMING_REPORT);
+const MIB = 1024 * 1024;
+const LARGE_OLD_BYTES = 64 * MIB;
+const GZ_REPORT = "gzip reports payload\n";
+const NOTES_GZ = "notes from gzip\n";
+const NOTES_XZ = "notes from xz\n";
+const LATE_INCOMING = "incoming late writer\n";
+const LATE_OLD = "late writer file\n";
+const LATE_PASSWORD = "e2e-late-writer";
+const BATCH_SUCCESS_TWO = "Successfully extracted 2 archives.";
 
 const FAILURE =
   /crc|checksum|data error|operation failed|nothing was extracted|could not|cannot|failed/i;
@@ -74,6 +88,24 @@ function writeFileAt(file, data) {
 
 function removeTree(root) {
   fs.rmSync(root, { recursive: true, force: true });
+}
+
+/** Deterministic filler, written in 1 MiB chunks so the large case reproduces. */
+function writeLargeOldFile(file, bytes) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const chunk = Buffer.alloc(MIB);
+  for (let index = 0; index < chunk.length; index += 1) {
+    chunk[index] = (index * 31 + 7) & 0xff;
+  }
+  const handle = fs.openSync(file, "w");
+  try {
+    for (let offset = 0; offset < bytes; offset += MIB) {
+      chunk.writeUInt32LE(offset / MIB, 0);
+      fs.writeSync(handle, chunk, 0, Math.min(MIB, bytes - offset));
+    }
+  } finally {
+    fs.closeSync(handle);
+  }
 }
 
 function buildFixtures() {
@@ -142,6 +174,132 @@ function prepareCase(tag, fixture, existing = {}) {
   return { caseDir, archive, dest };
 }
 
+/** A gzip stream that expands to reports.zip beside a real archive of that name. */
+function prepareReportsPair(tag) {
+  const caseDir = path.join(ROOT, tag);
+  removeTree(caseDir);
+  const gz = path.join(caseDir, "reports.zip.gz");
+  writeFileAt(gz, zlib.gzipSync(Buffer.from(GZ_REPORT)));
+  const peer = path.join(caseDir, "reports.zip");
+  fs.copyFileSync(path.join(FIXTURES, "report.zip"), peer);
+  return { caseDir, dest: caseDir, gz, peer };
+}
+
+/** A deterministic stored zip split into reports.zip.001 and .002. */
+function buildSplitPeer(caseDir) {
+  const srcDir = path.join(caseDir, "split-src");
+  const payload = Buffer.alloc(1_100_000, 0x43);
+  writeFileAt(path.join(srcDir, "report.txt"), payload);
+  run7z(
+    sidecar,
+    [
+      "a",
+      "-tzip",
+      "-mx=0",
+      "-v1m",
+      path.join(caseDir, "reports.zip"),
+      "report.txt",
+    ],
+    { cwd: srcDir },
+  );
+  const volumes = fs
+    .readdirSync(caseDir)
+    .filter((name) => /^reports\.zip\.\d{3}$/.test(name))
+    .sort()
+    .map((name) => path.join(caseDir, name));
+  assert.ok(
+    volumes.length >= 2,
+    `split peer produced ${volumes.join(", ") || "no volumes"}`,
+  );
+  assert.equal(
+    fs.existsSync(path.join(caseDir, "reports.zip")),
+    false,
+    "split peer kept a base file",
+  );
+  return {
+    volumes,
+    payloadSha256: crypto.createHash("sha256").update(payload).digest("hex"),
+  };
+}
+
+/** notes.txt.gz and notes.txt.xz with distinct payloads into one missing folder. */
+function prepareStreamPair(tag) {
+  const caseDir = path.join(ROOT, tag);
+  removeTree(caseDir);
+  writeFileAt(
+    path.join(caseDir, "notes.txt.gz"),
+    zlib.gzipSync(Buffer.from(NOTES_GZ)),
+  );
+  const srcDir = path.join(caseDir, "xz-src");
+  writeFileAt(path.join(srcDir, "notes.txt"), NOTES_XZ);
+  run7z(
+    sidecar,
+    ["a", "-txz", path.join(caseDir, "notes.txt.xz"), "notes.txt"],
+    { cwd: srcDir },
+  );
+  return { caseDir, dest: path.join(caseDir, "out") };
+}
+
+function inputHashes(files) {
+  return Object.fromEntries(
+    files.map((file) => [path.basename(file), hashAt(file)]),
+  );
+}
+
+/** File entries in a tree; a file vanishing mid-publication is an incomplete poll. */
+function filesIn(root) {
+  try {
+    return (treeManifest(root) ?? []).filter((entry) => entry.kind === "file");
+  } catch {
+    return [];
+  }
+}
+
+function hashesIn(root) {
+  return new Set(filesIn(root).map((entry) => entry.sha256));
+}
+
+function fileWithHash(root, sha256) {
+  const entry = filesIn(root).find((item) => item.sha256 === sha256);
+  return entry ? path.join(root, entry.path) : null;
+}
+
+/** Start a Power Replace batch and return the confirm titles it added. */
+async function startReplaceBatch(inputs, dest, { queue = true } = {}) {
+  await waitForArchiveIdle();
+  await setSelectValue("#extract-existing-policy", "replace");
+  const titlesBefore = (await confirmDialogTitles()).length;
+  if (queue) await queueConfirmResult(true);
+  await startPowerBatchExtract(inputs, dest);
+  // The run controls stay busy for the whole batch, so idle is its end.
+  await waitForArchiveIdle(120_000);
+  await browser.pause(1000);
+  return (await confirmDialogTitles()).slice(titlesBefore);
+}
+
+async function logTail() {
+  return (await activityLogText())
+    .split("\n")
+    .filter((line) => line.trim())
+    .slice(-20);
+}
+
+async function recordBatch(
+  tag,
+  work,
+  { selected, hashed, before, titles, ...extra },
+) {
+  recordCase(tag, work, {
+    selected: selected.map((file) => path.basename(file)),
+    inputSha256Before: before,
+    inputSha256After: inputHashes(hashed),
+    titles,
+    toasts: await toastTexts(),
+    logTail: await logTail(),
+    ...extra,
+  });
+}
+
 async function uiLines() {
   return browser.execute(() => [
     document.getElementById("status")?.textContent ?? "",
@@ -156,13 +314,27 @@ function freshLines(lines, before) {
   return lines.filter((line) => line.trim() && !before.has(line));
 }
 
+/** True once the small incoming file is visible; a path missing during promotion is allowed. */
+function hasPublishedReport(report) {
+  try {
+    return fs.statSync(report).size === INCOMING_REPORT_BYTES;
+  } catch {
+    return false;
+  }
+}
+
 /** One Power run with the Replace or Keep both choice, answering the confirm. */
-async function runPower(archive, dest, { policy, answer = true, done }) {
+async function runPower(
+  archive,
+  dest,
+  { policy, answer = true, done, timing = null },
+) {
   await waitForArchiveIdle();
   await browser.pause(1000);
   const before = new Set(await uiLines());
   await setSelectValue("#extract-existing-policy", policy);
   await queueConfirmResult(answer);
+  if (timing) timing.startedAt = Date.now();
   await startPowerExtract(archive, dest);
   await browser
     .waitUntil(
@@ -173,6 +345,7 @@ async function runPower(archive, dest, { policy, answer = true, done }) {
     )
     .catch(() => {});
   await waitForArchiveIdle();
+  if (timing) timing.idleAt = Date.now();
   await browser.pause(1000);
   return freshLines(await uiLines(), before);
 }
@@ -438,6 +611,292 @@ describe("stable replace existing", function () {
       "one combined toast",
     );
     recordCase("batch", { caseDir, dest }, { titles });
+  });
+
+  it("a 64 MiB old file is replaced like a tiny one and leaves no backup", async () => {
+    // R08: the fingerprint reads the whole old file at plan time. Time the same
+    // Replace for a tiny and a 64 MiB original; no wall-clock threshold is set.
+    const sizes = [
+      { tag: "large-old-tiny", oldBytes: Buffer.byteLength(OLD_REPORT) },
+      { tag: "large-old-64mib", oldBytes: LARGE_OLD_BYTES },
+    ];
+    const archiveShas = [];
+    for (const size of sizes) {
+      const work = prepareCase(size.tag, "report.zip");
+      const report = path.join(work.dest, "report.txt");
+      if (size.oldBytes === LARGE_OLD_BYTES) {
+        writeLargeOldFile(report, size.oldBytes);
+      } else {
+        writeFileAt(report, OLD_REPORT);
+      }
+      assert.equal(fs.statSync(report).size, size.oldBytes, "old file size");
+      const oldSha256 = hashAt(report);
+      const archiveSha256 = hashAt(work.archive);
+      archiveShas.push(archiveSha256);
+      // Timing covers startPowerExtract through confirmed idle; the setup,
+      // fixed pauses, old-file hashing and content checks are outside it.
+      const timing = {};
+      const lines = await runPower(work.archive, work.dest, {
+        policy: "replace",
+        timing,
+        done: () => hasPublishedReport(report),
+      });
+      const durationMs = timing.idleAt - timing.startedAt;
+      assertNoFailure(lines, size.tag);
+      assert.equal(
+        fs.readFileSync(report, "utf8"),
+        INCOMING_REPORT,
+        "the incoming bytes are published",
+      );
+      assert.equal(hashAt(report), sha256Text(INCOMING_REPORT));
+      assert.notEqual(oldSha256, sha256Text(INCOMING_REPORT));
+      assert.equal(
+        fs.existsSync(path.join(work.dest, keptName("report", 2, ".txt"))),
+        false,
+        "replace keeps no second copy",
+      );
+      assert.equal(
+        hashAt(work.archive),
+        archiveSha256,
+        "the archive is unchanged",
+      );
+      recordCase(size.tag, work, {
+        oldBytes: size.oldBytes,
+        oldSha256,
+        archiveSha256,
+        replacedBytes: fs.statSync(report).size,
+        replacedSha256: hashAt(report),
+        durationMs,
+      });
+    }
+    assert.equal(
+      new Set(archiveShas).size,
+      1,
+      "both sizes use the same incoming file",
+    );
+  });
+
+  it("a batch keeps a selected peer archive in both orders", async () => {
+    for (const order of ["gz-first", "zip-first"]) {
+      const work = prepareReportsPair(`r01-${order}`);
+      const inputs =
+        order === "gz-first" ? [work.gz, work.peer] : [work.peer, work.gz];
+      const before = inputHashes(inputs);
+      const kept = path.join(work.dest, keptName("reports", 2, ".zip"));
+      const titles = await startReplaceBatch(inputs, work.dest);
+      assert.deepEqual(
+        titles,
+        [REPLACE_QUESTION],
+        `${order}: one Replace prompt`,
+      );
+      assert.equal(
+        hashAt(kept),
+        sha256Text(GZ_REPORT),
+        `${order}: the colliding output has a distinct name`,
+      );
+      assert.equal(fs.readFileSync(kept, "utf8"), GZ_REPORT);
+      assert.deepEqual(
+        inputHashes(inputs),
+        before,
+        `${order}: no selected input hash changed`,
+      );
+      assert.equal(
+        hashAt(path.join(work.dest, "reports", "report.txt")),
+        sha256Text(INCOMING_REPORT),
+      );
+      assert.ok(
+        (await toastTexts()).includes(BATCH_SUCCESS_TWO),
+        `${order}: both jobs succeeded`,
+      );
+      await recordBatch(`r01-${order}`, work, {
+        selected: inputs,
+        hashed: inputs,
+        before,
+        titles,
+      });
+    }
+  });
+
+  it("a split peer keeps every volume beside a single stream", async () => {
+    const caseDir = path.join(ROOT, "r01-split");
+    removeTree(caseDir);
+    const { volumes, payloadSha256 } = buildSplitPeer(caseDir);
+    assert.equal(
+      path.basename(volumes[1]),
+      "reports.zip.002",
+      "the split peer has a .002 volume",
+    );
+    const collision = volumes[1];
+    // The stream expands to the selected .002 volume's exact name.
+    const gz = path.join(caseDir, "reports.zip.002.gz");
+    writeFileAt(gz, zlib.gzipSync(Buffer.from(GZ_REPORT)));
+    const hashed = [gz, ...volumes];
+    const before = inputHashes(hashed);
+    const titles = await startReplaceBatch([gz, volumes[0]], caseDir);
+    assert.deepEqual(titles, [REPLACE_QUESTION], "one Replace prompt");
+    assert.deepEqual(
+      inputHashes(hashed),
+      before,
+      "every volume keeps its bytes",
+    );
+    assert.equal(
+      hashAt(collision),
+      before["reports.zip.002"],
+      "the .002 volume is not overwritten",
+    );
+    const incoming = fileWithHash(caseDir, sha256Text(GZ_REPORT));
+    assert.ok(incoming, "the gzip payload is published");
+    assert.notEqual(incoming, collision, "the payload gets a distinct name");
+    assert.equal(fs.readFileSync(incoming, "utf8"), GZ_REPORT);
+    assert.equal(
+      hashAt(path.join(caseDir, "reports", "report.txt")),
+      payloadSha256,
+    );
+    assert.ok((await toastTexts()).includes(BATCH_SUCCESS_TWO));
+    await recordBatch(
+      "r01-split",
+      { caseDir, dest: caseDir },
+      {
+        selected: [gz, volumes[0]],
+        hashed,
+        before,
+        titles,
+        incomingName: path.basename(incoming),
+        collisionVolume: "reports.zip.002",
+      },
+    );
+  });
+
+  it("a selected hardlink alias is not overwritten", async () => {
+    const work = prepareReportsPair("r01-hardlink");
+    const alias = path.join(work.caseDir, "alias.zip");
+    try {
+      fs.linkSync(work.peer, alias);
+    } catch (error) {
+      if (
+        ["EPERM", "EACCES", "ENOTSUP", "EXDEV", "EMLINK"].includes(error.code)
+      ) {
+        return;
+      }
+      throw error;
+    }
+    const inputs = [work.gz, alias];
+    const before = inputHashes([...inputs, work.peer]);
+    const kept = path.join(work.caseDir, keptName("reports", 2, ".zip"));
+    const titles = await startReplaceBatch(inputs, work.caseDir);
+    assert.deepEqual(titles, [REPLACE_QUESTION], "one Replace prompt");
+    assert.equal(
+      hashAt(kept),
+      sha256Text(GZ_REPORT),
+      "the colliding output has a distinct name",
+    );
+    assert.deepEqual(
+      inputHashes([...inputs, work.peer]),
+      before,
+      "the alias and its other name keep their bytes",
+    );
+    assert.equal(
+      hashAt(path.join(work.caseDir, "alias", "report.txt")),
+      sha256Text(INCOMING_REPORT),
+    );
+    assert.ok((await toastTexts()).includes(BATCH_SUCCESS_TWO));
+    await recordBatch("r01-hardlink", work, {
+      selected: inputs,
+      hashed: [...inputs, work.peer],
+      before,
+      titles,
+    });
+  });
+
+  it("two single streams into a missing folder keep both", async () => {
+    const work = prepareStreamPair("r03-shared-missing");
+    const inputs = [
+      path.join(work.caseDir, "notes.txt.gz"),
+      path.join(work.caseDir, "notes.txt.xz"),
+    ];
+    const before = inputHashes(inputs);
+    const expected = [sha256Text(NOTES_GZ), sha256Text(NOTES_XZ)];
+    const titles = await startReplaceBatch(inputs, work.dest, {
+      queue: false,
+    });
+    assert.equal(
+      titles.includes(REPLACE_QUESTION),
+      false,
+      "a missing destination asks no Replace prompt",
+    );
+    const found = hashesIn(work.dest);
+    for (const hash of expected) {
+      assert.ok(found.has(hash), "both payload hashes survive");
+    }
+    assert.equal(filesIn(work.dest).length, 2, "one file per archive");
+    assert.deepEqual(inputHashes(inputs), before, "inputs unchanged");
+    assert.ok((await toastTexts()).includes(BATCH_SUCCESS_TWO));
+    await recordBatch("r03-shared-missing", work, {
+      selected: inputs,
+      hashed: inputs,
+      before,
+      titles,
+    });
+  });
+
+  it("a file found after inspection is preserved", async () => {
+    const caseDir = path.join(ROOT, "r03-late-writer");
+    removeTree(caseDir);
+    const srcDir = path.join(caseDir, "late-src");
+    writeFileAt(path.join(srcDir, "late.txt"), LATE_INCOMING);
+    const archive = path.join(caseDir, "late.7z");
+    run7z(
+      sidecar,
+      ["a", "-t7z", `-p${LATE_PASSWORD}`, "-mhe=off", archive, "late.txt"],
+      { cwd: srcDir },
+    );
+    const dest = path.join(caseDir, "out");
+    const late = path.join(dest, "late.txt");
+    const archiveSha256 = hashAt(archive);
+    await waitForArchiveIdle();
+    await setSelectValue("#extract-existing-policy", "replace");
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await startPowerExtract(archive, dest);
+    const promptLabel = await waitForInputModalLabel(
+      "encrypted",
+      "the encrypted archive did not ask for its password",
+    );
+    // The missing destination was inspected before this prompt opened.
+    writeFileAt(late, LATE_OLD);
+    await confirmInputModal(LATE_PASSWORD);
+    await waitForArchiveIdle(120_000);
+    await browser.pause(1000);
+    const titles = (await confirmDialogTitles()).slice(titlesBefore);
+    assert.equal(
+      titles.includes(REPLACE_QUESTION),
+      false,
+      "no Replace prompt for a missing destination",
+    );
+    const incoming = fileWithHash(dest, sha256Text(LATE_INCOMING));
+    assert.equal(
+      hashAt(late),
+      sha256Text(LATE_OLD),
+      "the late file keeps its bytes",
+    );
+    assert.ok(incoming && incoming !== late, "the incoming file is kept apart");
+    assert.equal(filesIn(dest).length, 2, "one late and one incoming file");
+    assert.equal(hashAt(archive), archiveSha256);
+    assert.ok((await toastTexts()).includes("Extraction complete."));
+    recordCase(
+      "r03-late-writer",
+      { caseDir, dest },
+      {
+        selected: [path.basename(archive)],
+        inputSha256Before: { [path.basename(archive)]: archiveSha256 },
+        inputSha256After: inputHashes([archive]),
+        titles,
+        promptLabel,
+        toasts: await toastTexts(),
+        logTail: await logTail(),
+        lateSha256: hashAt(late),
+        incomingPath: incoming ? path.relative(dest, incoming) : null,
+      },
+    );
   });
 
   it("a locked file stops the replace and every old byte comes back", async () => {

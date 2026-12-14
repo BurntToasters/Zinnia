@@ -38,7 +38,12 @@ export interface IncomingPathOptions {
   autoStart?: boolean;
 }
 
-type AutoStartPlan = { inputs: string[]; destination: string };
+type AutoStartPlan = {
+  inputs: string[];
+  destination: string;
+  workspace: ReturnType<typeof getWorkspaceMode>;
+  destinationFields: { id: string; value: string }[];
+};
 
 /**
  * Inputs and destination of the last batch this module started by itself. A
@@ -237,13 +242,90 @@ async function backendIsIdle(): Promise<boolean> {
   }
 }
 
-function autoStartPlanStillHolds(plan: AutoStartPlan): boolean {
+function autoStartPlanStillHolds(
+  plan: AutoStartPlan,
+  watch: AutoStartWatch,
+): boolean {
   return (
+    activeAutoStartPlan === plan &&
+    !watch.invalidated &&
     !state.running &&
     !state.operationPreparing &&
     getMode() === "extract" &&
-    sameInputs(state.inputs, plan.inputs)
+    getWorkspaceMode() === plan.workspace &&
+    sameInputs(state.inputs, plan.inputs) &&
+    plannedDestinationFieldsStillHold(plan)
   );
+}
+
+type AutoStartWatch = {
+  invalidated: boolean;
+  stop: () => void;
+};
+
+/** Only the newest pending plan may dispatch; older waits keep their own watch. */
+let activeAutoStartPlan: AutoStartPlan | null = null;
+
+/**
+ * Invalidate a waiting plan on an explicit user action even when the value is
+ * restored before the next poll. Programmatic autofill assigns field values
+ * without events, so only real input/change events and mode/workspace attribute
+ * changes reach this watch.
+ */
+function startAutoStartWatch(): AutoStartWatch {
+  const watch: AutoStartWatch = {
+    invalidated: false,
+    stop: () => {},
+  };
+  const invalidate = () => {
+    watch.invalidated = true;
+  };
+  const onDestinationEvent = (event: Event) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement &&
+      EXTRACT_DESTINATION_FIELD_IDS.includes(target.id)
+    ) {
+      invalidate();
+    }
+  };
+  document.addEventListener("input", onDestinationEvent, true);
+  document.addEventListener("change", onDestinationEvent, true);
+  let observer: MutationObserver | null = null;
+  const app = document.getElementById("app");
+  if (app) {
+    observer = new MutationObserver(invalidate);
+    observer.observe(app, {
+      attributes: true,
+      attributeFilter: ["data-mode", "data-workspace-mode"],
+    });
+  }
+  watch.stop = () => {
+    document.removeEventListener("input", onDestinationEvent, true);
+    document.removeEventListener("change", onDestinationEvent, true);
+    observer?.disconnect();
+  };
+  return watch;
+}
+
+/**
+ * The fields still hold the values the plan was formed with. A picker assigns
+ * `.value` directly, so a snapshot comparison catches it without an event.
+ */
+function plannedDestinationFieldsStillHold(plan: AutoStartPlan): boolean {
+  for (const snapshot of plan.destinationFields) {
+    const field = document.getElementById(
+      snapshot.id,
+    ) as HTMLInputElement | null;
+    if (field?.value !== snapshot.value) return false;
+  }
+  // A field that appeared after planning must not carry a different value.
+  for (const id of EXTRACT_DESTINATION_FIELD_IDS) {
+    if (plan.destinationFields.some((snapshot) => snapshot.id === id)) continue;
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field && field.value !== plan.destination) return false;
+  }
+  return true;
 }
 
 /**
@@ -261,10 +343,12 @@ async function startWhenBackendIdle(
   source: string,
 ): Promise<void> {
   let waiting = false;
+  const watch = startAutoStartWatch();
+  activeAutoStartPlan = plan;
   try {
     for (;;) {
       const idle = await backendIsIdle();
-      if (!autoStartPlanStillHolds(plan)) return;
+      if (!autoStartPlanStillHolds(plan, watch)) return;
       if (idle) break;
       if (!waiting) {
         waiting = true;
@@ -275,6 +359,9 @@ async function startWhenBackendIdle(
       );
     }
     if (isBlockingModalOpen()) return;
+    // Recheck the exact plan after the last awaited probe, with no await before
+    // the start, so a destination edit cannot slip into this interval.
+    if (!autoStartPlanStillHolds(plan, watch)) return;
     clearWaitingStatus(waiting);
     waiting = false;
     lastAutoStart = plan;
@@ -283,6 +370,8 @@ async function startWhenBackendIdle(
       log(`Could not start the extraction from ${source}: ${msg}`, "error");
     });
   } finally {
+    watch.stop();
+    if (activeAutoStartPlan === plan) activeAutoStartPlan = null;
     clearWaitingStatus(waiting);
   }
 }
@@ -480,7 +569,15 @@ async function applyIncomingPathsUnlocked(
     const destination = derivedExtractDestination(state.inputs);
     if (destination) {
       setExtractDestinationFields(destination);
-      plan = { inputs: [...state.inputs], destination };
+      plan = {
+        inputs: [...state.inputs],
+        destination,
+        workspace: getWorkspaceMode(),
+        destinationFields: EXTRACT_DESTINATION_FIELD_IDS.flatMap((id) => {
+          const field = document.getElementById(id) as HTMLInputElement | null;
+          return field ? [{ id, value: field.value }] : [];
+        }),
+      };
     }
   }
   renderInputs();

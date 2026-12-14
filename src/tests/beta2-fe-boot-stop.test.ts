@@ -535,7 +535,11 @@ describe("main window bootstrap ordering and banner", () => {
   it("replaces the pending text with the backend success message after acknowledging", async () => {
     routeInvoke((command) => {
       if (command === "get_startup_recovery_status") {
-        return { kind: "ambiguous", message: "Pending journal message." };
+        return {
+          kind: "ambiguous",
+          message: "Pending journal message.",
+          canAcknowledge: true,
+        };
       }
       if (command === "acknowledge_preserved_transaction") {
         return "Recovery marker cleared.";
@@ -559,6 +563,7 @@ describe("main window bootstrap ordering and banner", () => {
         return {
           kind: "newer",
           message: "Journal from a newer build is pending.",
+          canAcknowledge: true,
         };
       }
       if (command === "acknowledge_preserved_transaction") {
@@ -587,6 +592,45 @@ describe("main window bootstrap ordering and banner", () => {
     expect(askMock.mock.calls[1]?.[1]).toMatchObject({
       title: "Accept job from newer Zinnia",
     });
+  });
+
+  it("hides Accept when Rust marks the recovery decision unavailable", async () => {
+    routeInvoke((command) => {
+      if (command === "get_startup_recovery_status") {
+        return {
+          kind: "ambiguous",
+          message:
+            "The destination no longer matches the recorded stage; this state cannot be accepted.",
+          canAcknowledge: false,
+        };
+      }
+      return undefined;
+    });
+    askMock.mockResolvedValue(true);
+
+    await bootApp();
+    expect(bannerText()).toContain("cannot be accepted");
+    expect(bannerElement().hidden).toBe(false);
+    expect(acknowledgeButton().hidden).toBe(true);
+    acknowledgeButton().click();
+    await flush();
+    expect(askMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps Accept for the decision Rust marked available", async () => {
+    routeInvoke((command) => {
+      if (command === "get_startup_recovery_status") {
+        return {
+          kind: "ambiguous",
+          message: "The destination still matches the recorded stage.",
+          canAcknowledge: true,
+        };
+      }
+      return undefined;
+    });
+
+    await bootApp();
+    expect(acknowledgeButton().hidden).toBe(false);
   });
 
   it("runs the initial pending-path drain through the open-paths queue, never beside an event drain", async () => {

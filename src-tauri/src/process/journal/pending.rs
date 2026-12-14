@@ -111,7 +111,13 @@ fn write_pending_stage_records(
         if json.len() as u64 > MAX_PENDING_STAGES_BYTES {
             return Err("Pending-stage registry exceeds its byte safety limit.".to_string());
         }
-        crate::settings_store::atomic_write_text(&path, &json)
+        // A visible-but-unconfirmed registry update is still not proof that the
+        // stage registration survives a power loss. Report it: the registration
+        // caller may remove a freshly created empty stage through its checked
+        // identity, and any record that remains is stale ownership that startup
+        // cleanup verifies before deleting anything.
+        crate::settings_store::atomic_write_text_transactional(&path, &json)
+            .map_err(|failure| failure.into_message())
     }
 }
 

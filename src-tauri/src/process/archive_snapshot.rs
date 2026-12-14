@@ -12,6 +12,7 @@ pub(crate) use identity::{
 };
 #[cfg(windows)]
 pub(crate) use motw::{copy_windows_zone_identifier, copy_windows_zone_identifier_with_identity};
+pub(crate) use volumes::archive_compression_input_family;
 pub(crate) use volumes::archive_input_family;
 pub(crate) use volumes::assert_archive_identity_unchanged;
 #[cfg(windows)]
@@ -242,9 +243,9 @@ fn discard_stage(
     stage: &super::staging::CreatedStageDir,
     cache_dir: Option<&std::path::Path>,
     message: String,
-) -> String {
+) -> super::staging::PreparationPlanError {
     match cleanup_stage(stage, cache_dir) {
-        Ok(()) => message,
+        Ok(()) => super::staging::PreparationPlanError::from(message),
         Err(cleanup_error) => super::staging::preparation_cleanup_failed(message, cleanup_error),
     }
 }
@@ -252,23 +253,21 @@ fn discard_stage(
 fn create_cache_stage(
     archive: &std::path::Path,
     cache: &std::path::Path,
-) -> Result<super::staging::CreatedStageDir, String> {
+) -> Result<super::staging::CreatedStageDir, super::staging::PreparationPlanError> {
     #[cfg(test)]
     {
         if space_hook::cache_stage_refused() {
-            return Err("Could not create staging directory: test refusal.".to_string());
+            return Err(super::staging::PreparationPlanError::clean(
+                "Could not create staging directory: test refusal.",
+            ));
         }
     }
     let anchor = cache.join(archive.file_name().unwrap_or_default());
     super::create_private_stage_dir(&anchor, "input", Some(cache))
 }
 
-/// Stage the archive input. `on_progress` receives 0 to 100 only while the
-/// snapshot falls back to a byte copy; clone and hard-link paths report nothing.
-///
-/// The snapshot goes beside the archive when it fits there. When that copy has
-/// no room, it is retried once in the app cache, after the first stage is
-/// removed. Every other failure, and a second refusal, is final.
+/// Stage the archive input for ordinary callers that report text errors.
+#[cfg(test)]
 pub(super) fn stage_extract_input_with_progress<C, P>(
     archive: &std::path::Path,
     cache_dir: Option<&std::path::Path>,
@@ -276,6 +275,34 @@ pub(super) fn stage_extract_input_with_progress<C, P>(
     should_cancel: C,
     on_progress: P,
 ) -> Result<StagedArchiveInput, String>
+where
+    C: Fn() -> bool,
+    P: Fn(u8),
+{
+    stage_extract_input_with_progress_typed(
+        archive,
+        cache_dir,
+        expected_identity,
+        should_cancel,
+        on_progress,
+    )
+    .map_err(|error| error.into_parts().0)
+}
+
+/// Stage the archive input and keep the preparation ownership disposition.
+/// `on_progress` receives 0 to 100 only while the snapshot falls back to a byte
+/// copy; clone and hard-link paths report nothing.
+///
+/// The snapshot goes beside the archive when it fits there. When that copy has
+/// no room, it is retried once in the app cache, after the first stage is
+/// removed. Every other failure, and a second refusal, is final.
+pub(super) fn stage_extract_input_with_progress_typed<C, P>(
+    archive: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+    expected_identity: Option<&str>,
+    should_cancel: C,
+    on_progress: P,
+) -> Result<StagedArchiveInput, super::staging::PreparationPlanError>
 where
     C: Fn() -> bool,
     P: Fn(u8),
@@ -292,7 +319,8 @@ where
     if expected_identity.is_some_and(|expected| expected != initial_token) {
         return Err(
             "Archive changed after it was browsed; review the new contents before extracting."
-                .to_string(),
+                .to_string()
+                .into(),
         );
     }
     let snapshot_name = user_name
@@ -321,17 +349,20 @@ where
     ) {
         Ok(stage) => (stage, false),
         Err(source_error) => {
-            if super::staging::preparation_error_requires_recovery(&source_error) {
+            if source_error.requires_recovery() {
                 return Err(source_error);
             }
             let Some(cache) = cache_dir else {
                 return Err(source_error);
             };
             let stage = create_cache_stage(&archive, cache).map_err(|cache_error| {
+                cache_error.with_context(|cache_message| {
                     format!(
-                        "Could not create archive snapshot beside the input ({source_error}) or in app cache ({cache_error})."
+                        "Could not create archive snapshot beside the input ({}) or in app cache ({cache_message}).",
+                        source_error.message()
                     )
-                })?;
+                })
+            })?;
             (stage, true)
         }
     };
@@ -380,9 +411,9 @@ where
     let cache_stage = match create_cache_stage(&archive, cache) {
         Ok(stage) => stage,
         Err(cache_error) => {
-            return Err(format!(
-                "{source_only} The app cache could not be used: {cache_error}"
-            ));
+            return Err(cache_error.with_context(|cache_message| {
+                format!("{source_only} The app cache could not be used: {cache_message}")
+            }));
         }
     };
     match snapshot_into_stage(&cache_stage, &family, &should_cancel, &on_progress) {

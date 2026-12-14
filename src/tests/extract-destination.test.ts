@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
   confirmBatchExtractDestinations,
+  confirmBatchExtractDestinationsConsent,
   confirmExtractDestination,
+  confirmExtractDestinationConsent,
 } from "../extract-destination";
 import { queueE2eConfirmResult, readE2eConfirmTitles } from "../e2e-dialog";
 
@@ -28,6 +30,32 @@ const SKIP_SUFFIX =
   "Existing items will be kept, and extracted items with matching names will be skipped. Continue?";
 const EXISTS_TWO =
   "2 destination folders already exist. Existing items will be kept, and extracted items with matching names will be renamed. Continue?";
+
+const DEST_TOKEN = "d".repeat(64);
+const SECOND_DEST_TOKEN = "e".repeat(64);
+const INPUT_TOKEN = "a".repeat(64);
+
+interface IdentityStatus {
+  status: string;
+  destinationToken?: string;
+  inputToken?: string;
+}
+
+/**
+ * Identity-mode responses. A parent or single inspection that carries
+ * `replaceInputs` gets the input approval unless the test says otherwise.
+ */
+function identityByPath(statuses: Record<string, IdentityStatus>): void {
+  invokeMock.mockImplementation((_command, payload) => {
+    const request = payload as { path: string; replaceInputs?: string[] };
+    const value = statuses[request.path] ?? { status: "missing" };
+    return Promise.resolve(
+      request.replaceInputs && value.inputToken === undefined
+        ? { ...value, inputToken: INPUT_TOKEN }
+        : value,
+    );
+  });
+}
 
 function statusByPath(statuses: Record<string, string | Error>): void {
   invokeMock.mockImplementation((_command, payload) => {
@@ -444,7 +472,9 @@ describe("replace question", () => {
   });
 
   it("asks before replacing when one destination exists", async () => {
-    invokeMock.mockResolvedValue("directory");
+    identityByPath({
+      "/tmp/out": { status: "directory", destinationToken: DEST_TOKEN },
+    });
     await confirmExtractDestination("/tmp/out", undefined, "replace");
     expect(confirmChoice).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -458,7 +488,9 @@ describe("replace question", () => {
   });
 
   it("returns false when the user cancels, so nothing runs", async () => {
-    invokeMock.mockResolvedValue("directory");
+    identityByPath({
+      "/tmp/out": { status: "directory", destinationToken: DEST_TOKEN },
+    });
     confirmChoice.mockResolvedValue(false);
     await expect(
       confirmExtractDestination("/tmp/out", undefined, "replace"),
@@ -466,17 +498,20 @@ describe("replace question", () => {
   });
 
   it("does not ask when the destination is missing", async () => {
-    invokeMock.mockResolvedValue("missing");
+    identityByPath({});
     await expect(
-      confirmExtractDestination("/tmp/out", undefined, "replace"),
+      confirmExtractDestination("/tmp/out", "/dl/notes.txt.gz", "replace"),
     ).resolves.toBe(true);
     expect(confirmChoice).not.toHaveBeenCalled();
   });
 
   it("asks for a single-stream archive's own folder under Replace only", async () => {
-    invokeMock.mockResolvedValue("directory");
+    statusByPath({ "/dl": "directory" });
     await confirmExtractDestination("/dl", "/dl/notes.txt.gz", "keep-both");
     expect(confirmChoice).not.toHaveBeenCalled();
+    identityByPath({
+      "/dl": { status: "directory", destinationToken: DEST_TOKEN },
+    });
     await confirmExtractDestination("/dl", "/dl/notes.txt.gz", "replace");
     expect(confirmChoice).toHaveBeenCalledWith(
       expect.objectContaining({ title: REPLACE_TITLE }),
@@ -488,7 +523,9 @@ describe("replace question", () => {
       'Files in "out" that have the same names as extracted files will be replaced. This cannot be undone.';
 
     it("asks for the destination when a .gz sits in another folder", async () => {
-      statusByPath({ "/out": "directory" });
+      identityByPath({
+        "/out": { status: "directory", destinationToken: DEST_TOKEN },
+      });
       confirmChoice.mockResolvedValue(false);
       await expect(
         confirmBatchExtractDestinations(
@@ -508,7 +545,9 @@ describe("replace question", () => {
     });
 
     it("asks once and names one folder for two archives from different folders", async () => {
-      statusByPath({ "/out": "directory" });
+      identityByPath({
+        "/out": { status: "directory", destinationToken: DEST_TOKEN },
+      });
       await confirmBatchExtractDestinations(
         "/out",
         ["/out", "/out"],
@@ -522,7 +561,9 @@ describe("replace question", () => {
     });
 
     it("inspects the destination once even when archives write into it", async () => {
-      statusByPath({ "/out": "directory" });
+      identityByPath({
+        "/out": { status: "directory", destinationToken: DEST_TOKEN },
+      });
       await confirmBatchExtractDestinations(
         "/out",
         ["/out", "/out"],
@@ -537,7 +578,13 @@ describe("replace question", () => {
     });
 
     it("counts the destination and an existing archive folder in a mixed batch", async () => {
-      statusByPath({ "/out": "directory", "/out/bundle": "directory" });
+      identityByPath({
+        "/out": { status: "directory", destinationToken: DEST_TOKEN },
+        "/out/bundle": {
+          status: "directory",
+          destinationToken: SECOND_DEST_TOKEN,
+        },
+      });
       await confirmBatchExtractDestinations(
         "/out",
         ["/out/bundle", "/out"],
@@ -554,7 +601,7 @@ describe("replace question", () => {
     });
 
     it("does not ask when the destination does not exist yet", async () => {
-      statusByPath({});
+      identityByPath({});
       await expect(
         confirmBatchExtractDestinations(
           "/out",
@@ -583,13 +630,12 @@ describe("replace question", () => {
   });
 
   it("asks once for a batch and names the number of existing folders", async () => {
-    invokeMock.mockImplementation((_command, payload) => {
-      const path = (payload as { path: string }).path;
-      return Promise.resolve(
-        path.endsWith("/one") || path.endsWith("/two")
-          ? "directory"
-          : "missing",
-      );
+    identityByPath({
+      "/tmp/out/one": { status: "directory", destinationToken: DEST_TOKEN },
+      "/tmp/out/two": {
+        status: "directory",
+        destinationToken: SECOND_DEST_TOKEN,
+      },
     });
     await confirmBatchExtractDestinations(
       "/tmp/out",
@@ -605,5 +651,267 @@ describe("replace question", () => {
           "Files in 2 folders that have the same names as extracted files will be replaced. This cannot be undone.",
       }),
     );
+  });
+});
+
+describe("Replace identity approval (R01/R03)", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    confirmChoice.mockReset();
+    confirmChoice.mockResolvedValue(true);
+    e2eEnv.isE2eFrontend.mockReturnValue(false);
+  });
+
+  it("sends the archive once with the single identity request", async () => {
+    identityByPath({
+      "/dl": { status: "directory", destinationToken: DEST_TOKEN },
+    });
+
+    const decision = await confirmExtractDestinationConsent(
+      "/dl",
+      "/dl/notes.txt.gz",
+      "replace",
+    );
+
+    expect(decision).toEqual({
+      proceed: true,
+      policy: "replace",
+      replaceConsent: {
+        destinationToken: DEST_TOKEN,
+        inputToken: INPUT_TOKEN,
+        inputs: ["/dl/notes.txt.gz"],
+      },
+    });
+    expect(invokeMock).toHaveBeenCalledWith("inspect_extract_destination", {
+      path: "/dl",
+      archive: "/dl/notes.txt.gz",
+      includeIdentity: true,
+      replaceInputs: ["/dl/notes.txt.gz"],
+    });
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps both for an inspected missing single destination and sends no approval", async () => {
+    identityByPath({});
+
+    const decision = await confirmExtractDestinationConsent(
+      "/dl/out",
+      "/dl/notes.txt.gz",
+      "replace",
+    );
+
+    expect(decision).toEqual({ proceed: true, policy: "keep-both" });
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("keeps both when the user cancels, so no approval is returned", async () => {
+    identityByPath({
+      "/dl": { status: "directory", destinationToken: DEST_TOKEN },
+    });
+    confirmChoice.mockResolvedValue(false);
+
+    const decision = await confirmExtractDestinationConsent(
+      "/dl",
+      "/dl/notes.txt.gz",
+      "replace",
+    );
+
+    expect(decision).toEqual({ proceed: false, policy: "keep-both" });
+  });
+
+  it("asks the batch parent with every selected archive and the folders only for identity", async () => {
+    identityByPath({
+      "/out": { status: "directory", destinationToken: DEST_TOKEN },
+      "/out/a": {
+        status: "directory",
+        destinationToken: SECOND_DEST_TOKEN,
+      },
+      "/out/b": { status: "missing" },
+    });
+
+    const decision = await confirmBatchExtractDestinationsConsent(
+      "/out",
+      ["/out/a", "/out/b"],
+      ["/in/a.7z", "/in/b.zip"],
+      "replace",
+    );
+
+    expect(decision).toEqual({
+      proceed: true,
+      jobs: [
+        {
+          destination: "/out/a",
+          policy: "replace",
+          replaceConsent: {
+            destinationToken: SECOND_DEST_TOKEN,
+            inputToken: INPUT_TOKEN,
+            inputs: ["/in/a.7z", "/in/b.zip"],
+          },
+        },
+        { destination: "/out/b", policy: "keep-both" },
+      ],
+    });
+    expect(invokeMock.mock.calls.map(([, payload]) => payload)).toEqual([
+      {
+        path: "/out",
+        includeIdentity: true,
+        replaceInputs: ["/in/a.7z", "/in/b.zip"],
+      },
+      { path: "/out/a", includeIdentity: true },
+      { path: "/out/b", includeIdentity: true },
+    ]);
+    expect(confirmChoice).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries the parent's input approval to an existing folder when the parent is missing", async () => {
+    identityByPath({
+      "/out": { status: "missing" },
+      "/out/a": {
+        status: "directory",
+        destinationToken: SECOND_DEST_TOKEN,
+      },
+    });
+
+    const decision = await confirmBatchExtractDestinationsConsent(
+      "/out",
+      ["/out/a"],
+      ["/in/a.7z"],
+      "replace",
+    );
+
+    expect(decision).toEqual({
+      proceed: true,
+      jobs: [
+        {
+          destination: "/out/a",
+          policy: "replace",
+          replaceConsent: {
+            destinationToken: SECOND_DEST_TOKEN,
+            inputToken: INPUT_TOKEN,
+            inputs: ["/in/a.7z"],
+          },
+        },
+      ],
+    });
+  });
+
+  it("gives a shared single-stream job the parent destination approval", async () => {
+    identityByPath({
+      "/out": { status: "directory", destinationToken: DEST_TOKEN },
+    });
+
+    const decision = await confirmBatchExtractDestinationsConsent(
+      "/out",
+      ["/out", "/out"],
+      ["/dl/a.txt.gz", "/dl/b.txt.xz"],
+      "replace",
+    );
+
+    expect(decision.jobs).toEqual([
+      {
+        destination: "/out",
+        policy: "replace",
+        replaceConsent: {
+          destinationToken: DEST_TOKEN,
+          inputToken: INPUT_TOKEN,
+          inputs: ["/dl/a.txt.gz", "/dl/b.txt.xz"],
+        },
+      },
+      {
+        destination: "/out",
+        policy: "replace",
+        replaceConsent: {
+          destinationToken: DEST_TOKEN,
+          inputToken: INPUT_TOKEN,
+          inputs: ["/dl/a.txt.gz", "/dl/b.txt.xz"],
+        },
+      },
+    ]);
+  });
+
+  it("rejects a malformed destination token without asking", async () => {
+    invokeMock.mockResolvedValue({
+      status: "directory",
+      destinationToken: "D".repeat(64),
+    });
+
+    await expect(
+      confirmExtractDestinationConsent("/dl", "/dl/a.7z", "replace"),
+    ).rejects.toThrow("Could not check the destination folder.");
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("rejects an existing directory without an identity", async () => {
+    invokeMock.mockResolvedValue({ status: "directory" });
+
+    await expect(
+      confirmExtractDestinationConsent("/dl", "/dl/a.7z", "replace"),
+    ).rejects.toThrow("Could not check the destination folder.");
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unexpected input identity on a folder-only check", async () => {
+    invokeMock.mockImplementation((_command, payload) => {
+      const request = payload as { path: string; replaceInputs?: string[] };
+      if (request.replaceInputs) {
+        return Promise.resolve({ status: "missing", inputToken: INPUT_TOKEN });
+      }
+      return Promise.resolve({
+        status: "directory",
+        destinationToken: DEST_TOKEN,
+        inputToken: INPUT_TOKEN,
+      });
+    });
+
+    await expect(
+      confirmBatchExtractDestinationsConsent(
+        "/out",
+        ["/out/a"],
+        ["/in/a.7z"],
+        "replace",
+      ),
+    ).rejects.toThrow("Could not check the destination folder.");
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unknown status or field in the identity response", async () => {
+    invokeMock.mockResolvedValue({
+      status: "directory",
+      destinationToken: DEST_TOKEN,
+      fingerprint: "x",
+    });
+
+    await expect(
+      confirmExtractDestinationConsent("/dl", "/dl/a.7z", "replace"),
+    ).rejects.toThrow("Could not check the destination folder.");
+
+    invokeMock.mockResolvedValue({ status: "sideways" });
+    await expect(
+      confirmExtractDestinationConsent("/dl", "/dl/a.7z", "replace"),
+    ).rejects.toThrow("Could not check the destination folder.");
+  });
+
+  it("keeps the plain string contract for Keep both and Skip", async () => {
+    statusByPath({ "/out": "directory" });
+    for (const policy of ["keep-both", "skip"] as const) {
+      await expect(
+        confirmExtractDestinationConsent("/out", "/dl/a.7z", policy),
+      ).resolves.toEqual({ proceed: true, policy });
+    }
+    for (const [, payload] of invokeMock.mock.calls) {
+      expect(payload).not.toHaveProperty("includeIdentity");
+      expect(payload).not.toHaveProperty("replaceInputs");
+    }
+  });
+
+  it("only downgrades Replace, never Skip, for a missing destination", async () => {
+    identityByPath({});
+    await expect(
+      confirmExtractDestinationConsent("/dl/out", "/dl/a.7z", "replace"),
+    ).resolves.toEqual({ proceed: true, policy: "keep-both" });
+    statusByPath({});
+    await expect(
+      confirmExtractDestinationConsent("/dl/out", "/dl/a.7z", "skip"),
+    ).resolves.toEqual({ proceed: true, policy: "skip" });
   });
 });

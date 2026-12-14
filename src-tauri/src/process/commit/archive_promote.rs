@@ -16,7 +16,7 @@ use super::publish::{publish_file_no_replace_with_created, rename_file_no_replac
 use super::PublishStrategy;
 use super::{
     archive_backup_path, archive_destination_for, archive_destination_snapshot_from_open_file,
-    archive_family,
+    archive_family, CommitError,
 };
 
 fn restore_archive_backups(
@@ -37,7 +37,15 @@ fn restore_archive_backups(
     restore_errors
 }
 
-pub(super) fn promote_archive_family_with_commit<F, B, R>(
+/// Archive ownership-record failures keep the context that
+/// `commit_failure_should_scrub_staging` keys on to retain the stage and
+/// journal. The typed durability state is preserved.
+fn ownership_error(failure: super::super::journal::JournalWriteFailure) -> CommitError {
+    CommitError::from_journal_write(failure)
+        .with_context("Archive recovery ownership update failed")
+}
+
+pub(crate) fn promote_archive_family_with_commit<F, B, R>(
     staged: &std::path::Path,
     destination: &std::path::Path,
     expected_existing: &[ArchiveDestinationSnapshot],
@@ -45,15 +53,23 @@ pub(super) fn promote_archive_family_with_commit<F, B, R>(
     mut record_backup: B,
     mut record_published: R,
     mark_committed: F,
-) -> Result<PublishStrategy, String>
+) -> Result<PublishStrategy, CommitError>
 where
-    F: FnOnce() -> Result<(), String>,
-    B: FnMut(&std::path::Path, &super::super::journal::FileIdentity) -> Result<(), String>,
-    R: FnMut(&std::path::Path, &super::super::journal::FileIdentity) -> Result<(), String>,
+    F: FnOnce() -> Result<(), super::super::journal::JournalWriteFailure>,
+    B: FnMut(
+        &std::path::Path,
+        &super::super::journal::FileIdentity,
+    ) -> Result<(), super::super::journal::JournalWriteFailure>,
+    R: FnMut(
+        &std::path::Path,
+        &super::super::journal::FileIdentity,
+    ) -> Result<(), super::super::journal::JournalWriteFailure>,
 {
     let staged_family = archive_family(staged)?;
     if staged_family.is_empty() {
-        return Err("7z reported success but produced no staged archive output.".to_string());
+        return Err(CommitError::rollback_safe(
+            "7z reported success but produced no staged archive output.".to_string(),
+        ));
     }
 
     let stage_dir = staged
@@ -71,10 +87,10 @@ where
         .map(|snapshot| snapshot.path.clone())
         .collect();
     if current_family != expected_paths {
-        return Err(
+        return Err(CommitError::rollback_safe(
             "Archive destination changed while the operation was running; the new file was preserved."
                 .to_string(),
-        );
+        ));
     }
     let mut backups: Vec<(
         std::path::PathBuf,
@@ -101,17 +117,34 @@ where
                 path.display()
             );
             return if restore_errors.is_empty() {
-                Err(error)
+                Err(error.into())
             } else {
-                Err(format!(
+                Err(CommitError::rollback_safe(format!(
                     "{error}; recovery also failed: {}",
                     restore_errors.join("; ")
-                ))
+                )))
             };
         }
         // Persist an identity before moving the old volume aside. If the process
         // stops immediately after rename, recovery has a fail-closed record.
-        record_backup(&path, &original_identity)?;
+        // A visible-but-unconfirmed record stops here without restoring: the
+        // journal may already own the renamed backup, and recovery reconciles
+        // it from the visible phase.
+        if let Err(failure) = record_backup(&path, &original_identity) {
+            let error = ownership_error(failure);
+            if error.is_visible_but_unconfirmed() {
+                return Err(error);
+            }
+            let restore_errors = restore_archive_backups(backups);
+            return if restore_errors.is_empty() {
+                Err(error)
+            } else {
+                Err(error.with_context(format!(
+                    "recovery also failed: {}",
+                    restore_errors.join("; ")
+                )))
+            };
+        }
         let backup = archive_backup_path(stage_dir, index);
         if let Err(e) = rename_file_no_replace(&path, &backup) {
             let restore_errors = restore_archive_backups(backups);
@@ -120,12 +153,12 @@ where
                 path.display()
             );
             return if restore_errors.is_empty() {
-                Err(error)
+                Err(error.into())
             } else {
-                Err(format!(
+                Err(CommitError::rollback_safe(format!(
                     "{error}; recovery also failed: {}",
                     restore_errors.join("; ")
-                ))
+                )))
             };
         }
         backups.push((backup.clone(), path.clone(), original_identity.clone()));
@@ -139,18 +172,22 @@ where
             // open post-rename handle. Even filesystems whose stable ID did not
             // change need both active-journal and pending-registry ownership of
             // the sibling backup before commit can proceed.
-            record_backup(&path, &backup_identity)?;
-            ensure_recovery_path_unchanged(&backup, &backup_identity)
+            record_backup(&path, &backup_identity).map_err(ownership_error)?;
+            ensure_recovery_path_unchanged(&backup, &backup_identity)?;
+            Ok::<(), CommitError>(())
         })();
         if let Err(error) = post_rename {
+            if error.is_visible_but_unconfirmed() {
+                return Err(error);
+            }
             let restore_errors = restore_archive_backups(backups);
             return if restore_errors.is_empty() {
                 Err(error)
             } else {
-                Err(format!(
-                    "{error}; recovery also failed: {}",
+                Err(error.with_context(format!(
+                    "recovery also failed: {}",
                     restore_errors.join("; ")
-                ))
+                )))
             };
         }
     }
@@ -161,6 +198,7 @@ where
 
     let mut promoted = Vec::new();
     let mut publish_strategy: Option<PublishStrategy> = None;
+    let mut journal_publish_failure: Option<super::super::journal::JournalWriteFailure> = None;
     let result = (|| {
         for source in staged_family {
             let target = archive_destination_for(staged, destination, &source)?;
@@ -169,8 +207,9 @@ where
             // A crash can therefore never leave a published target with a blank
             // identity record that recovery might mistake for safe to delete.
             let expected_identity = regular_file_identity_with_fingerprint(&source)?;
-            record_published(&target, &expected_identity)?;
+            record_published(&target, &expected_identity).map_err(ownership_error)?;
             let mut created_identity = None;
+            journal_publish_failure = None;
             let selected_strategy =
                 publish_file_no_replace_with_created(&source, &target, |_, identity, _| {
                     // The compatibility copy path allocates a new object. Journal
@@ -180,10 +219,27 @@ where
                     // a FAT/exFAT placeholder inode) and before the rename. The
                     // journal accepts only planned family names, so the hidden temp
                     // sibling is not journaled and is not visible at the final name.
-                    record_published(&target, identity)?;
-                    created_identity = Some(identity.clone());
-                    Ok(())
-                })?;
+                    match record_published(&target, identity) {
+                        Ok(()) => {
+                            created_identity = Some(identity.clone());
+                            Ok(())
+                        }
+                        Err(failure) => {
+                            let message = failure.message().to_string();
+                            journal_publish_failure = Some(failure);
+                            Err(message)
+                        }
+                    }
+                });
+            let selected_strategy = match selected_strategy {
+                Ok(strategy) => strategy,
+                Err(error) => {
+                    if let Some(failure) = journal_publish_failure.take() {
+                        return Err(ownership_error(failure).with_context(error));
+                    }
+                    return Err(CommitError::rollback_safe(error));
+                }
+            };
             publish_strategy = Some(match publish_strategy {
                 Some(previous) => previous.combine(selected_strategy),
                 None => selected_strategy,
@@ -205,10 +261,10 @@ where
             if !file_identities_match(&identity, &expected_identity) {
                 let identity = regular_file_identity_with_fingerprint(&target)?;
                 if identity.fingerprint() != expected_identity.fingerprint() {
-                    return Err(format!(
+                    return Err(CommitError::rollback_safe(format!(
                         "Published archive output changed during commit: {}",
                         target.display()
-                    ));
+                    )));
                 }
                 if let Some((_, _, rollback_identity)) = promoted.last_mut() {
                     *rollback_identity = identity.clone();
@@ -217,7 +273,7 @@ where
                 // identity after rename or hard-link publication. Correct the
                 // pre-recorded value before continuing; live rollback already has
                 // the actual identity in `promoted` if this journal update fails.
-                record_published(&target, &identity)?;
+                record_published(&target, &identity).map_err(ownership_error)?;
             }
             #[cfg(feature = "e2e")]
             if promoted.len() == 1 {
@@ -231,13 +287,28 @@ where
         // This durable phase boundary is the transaction commit point. Before
         // it, recovery restores the complete old family. After it, recovery
         // preserves the complete new family and only removes backup leftovers.
-        mark_committed()?;
+        mark_committed().map_err(|failure| {
+            let error = ownership_error(failure);
+            if error.is_visible_but_unconfirmed() {
+                error.with_context(
+                    "The archive commit marker is visible but its folder entry is not proven \
+                     durable; the published family, replaced backups, stage and recovery \
+                     journal were retained",
+                )
+            } else {
+                error
+            }
+        })?;
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("after-commit");
-        Ok::<(), String>(())
+        Ok::<(), CommitError>(())
     })();
 
     if let Err(error) = result {
+        if error.is_visible_but_unconfirmed() {
+            // Never retract a visible commit marker or restore its backups.
+            return Err(error);
+        }
         let mut recovery_errors = Vec::new();
         for (target, source, identity) in promoted.into_iter().rev() {
             let retract = (|| {
@@ -262,10 +333,10 @@ where
         return if recovery_errors.is_empty() {
             Err(error)
         } else {
-            Err(format!(
-                "{error}; recovery also failed: {}",
+            Err(error.with_context(format!(
+                "recovery also failed: {}",
                 recovery_errors.join("; ")
-            ))
+            )))
         };
     }
 
@@ -312,6 +383,7 @@ pub(crate) fn promote_archive_family(
         || Ok(()),
     )
     .map(|_| ())
+    .map_err(CommitError::into_message)
 }
 
 /// True when the archive stage still holds `backup-*` files needed for journal recovery.

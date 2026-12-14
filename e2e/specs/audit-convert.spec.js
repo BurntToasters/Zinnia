@@ -23,7 +23,11 @@ import {
   waitForMainWindow,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
-import { writeEvidence } from "../helpers/recovery-harness.js";
+import {
+  sha256File,
+  treeManifest,
+  writeEvidence,
+} from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const PAYLOAD = process.env.ZINNIA_E2E_PAYLOAD;
@@ -193,6 +197,42 @@ function makePlainSource(name, payload, archiveName) {
   fs.writeFileSync(path.join(dir, "hello.txt"), payload);
   const archive = path.join(dir, archiveName);
   run7z(sidecar, ["a", "-t7z", "-y", archive, "--", "hello.txt"], {
+    cwd: dir,
+  });
+  return archive;
+}
+
+/** A valid minimal AppleDouble sidecar with one 32-byte Finder Info entry. */
+function appleDoubleSidecar() {
+  const bytes = Buffer.alloc(38 + 32);
+  bytes.writeUInt32BE(0x00051607, 0);
+  bytes.writeUInt32BE(0x00020000, 4);
+  bytes.writeUInt16BE(1, 24);
+  bytes.writeUInt32BE(9, 26);
+  bytes.writeUInt32BE(38, 30);
+  bytes.writeUInt32BE(32, 34);
+  return bytes;
+}
+
+/**
+ * A 7z with ordinary data under Finder-shaped names. The extract phase leaves
+ * four members out: `._config`, `._photo.jpg`, the explicit `._preferences`
+ * directory record, and `._preferences/theme`. Recompressing the children
+ * would silently produce an incomplete archive.
+ */
+function makeFinderMixedSource(name) {
+  const dir = path.join(ROOT, name);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(dir, "project/._preferences"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "project/readme.txt"), PAYLOAD);
+  fs.writeFileSync(path.join(dir, "project/._config"), "ordinary config\n");
+  fs.writeFileSync(
+    path.join(dir, "project/._preferences/theme"),
+    "ordinary theme\n",
+  );
+  fs.writeFileSync(path.join(dir, "project/._photo.jpg"), appleDoubleSidecar());
+  const archive = path.join(dir, "mixed.7z");
+  run7z(sidecar, ["a", "-t7z", "-y", archive, "--", "project"], {
     cwd: dir,
   });
   return archive;
@@ -380,6 +420,60 @@ describe("audit convert and add-files flows", function () {
       confirmationTitles: asked,
       zipListsWithoutPassword: listing.code === 0,
       contentMatches: restored === PAYLOAD,
+    });
+  });
+
+  it("refuses to recompress an extraction that left Finder metadata out", async () => {
+    const archive = makeFinderMixedSource("finder-refusal");
+    const dest = path.join(ROOT, "finder-refusal", "converted.7z");
+    const sourceSha256Before = sha256File(archive);
+    await openBrowseArchive(archive, "project/readme.txt");
+
+    await clickBrowseConvert();
+    await waitForConvertDialog();
+    await queueDialogResult(dest);
+    await submitConvertDialog();
+    await waitForConvertDialogClosed();
+    await waitForArchiveIdle();
+    const toasts = await waitForToastContaining(
+      "Convert stopped before recompressing",
+      "convert did not refuse the incomplete extract",
+    );
+
+    const sourceSha256After = sha256File(archive);
+    assert.equal(
+      fs.existsSync(dest),
+      false,
+      "an incomplete convert wrote a destination archive",
+    );
+    assert.equal(
+      sourceSha256After,
+      sourceSha256Before,
+      "the refusal changed the source archive",
+    );
+    assert.ok(
+      toasts.some((line) =>
+        line.includes(
+          "Left out 4 items that match the Finder metadata exclusion",
+        ),
+      ),
+      `omission was not named: ${JSON.stringify(toasts.slice(-8))}`,
+    );
+    assert.ok(
+      toasts.some((line) =>
+        line.includes("The source and destination were left unchanged."),
+      ),
+      `refusal did not promise preservation: ${JSON.stringify(toasts.slice(-8))}`,
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-convert-finder-refusal", {
+      scenario: "audit-convert-finder-refusal",
+      archive,
+      dest,
+      sourceSha256Before,
+      sourceSha256After,
+      destinationExists: fs.existsSync(dest),
+      destinationTree: treeManifest(dest),
+      visibleToasts: toasts.slice(-8),
     });
   });
 

@@ -102,6 +102,11 @@ beforeEach(async () => {
   state.incomingPathsApplying = false;
   state.lastAutoExtractDestination = null;
   extractPathField().value = "";
+  const app = document.getElementById("app");
+  if (app) {
+    app.dataset.mode = "add";
+    app.dataset.workspaceMode = "power";
+  }
   vi.useFakeTimers();
 });
 
@@ -370,6 +375,134 @@ describe("auto-start waits for the backend to be idle", () => {
 
     expect(h.runAction).toHaveBeenCalledTimes(1);
     basicField.remove();
+  });
+
+  it("T13 does not start after the destination was edited while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(extractPathField().value).toBe("/tmp/pack");
+
+    extractPathField().value = "/tmp/edited";
+    extractPathField().dispatchEvent(new Event("input", { bubbles: true }));
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+    expect(extractPathField().value).toBe("/tmp/edited");
+    expect(h.setStatus).toHaveBeenLastCalledWith("Idle");
+  });
+
+  it("T14 does not start after the destination was cleared while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    // A picker or another control can assign the field without an input event.
+    extractPathField().value = "";
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+    expect(extractPathField().value).toBe("");
+  });
+
+  it("T15 does not start after a Basic destination was picked while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+    const basicField = document.createElement("input");
+    basicField.id = "basic-extract-path";
+    document.body.appendChild(basicField);
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(basicField.value).toBe("/tmp/pack");
+
+    basicField.value = "/tmp/picked";
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+    expect(basicField.value).toBe("/tmp/picked");
+    basicField.remove();
+  });
+
+  it("T16 does not start after a transient workspace switch while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+    const app = document.getElementById("app") as HTMLElement;
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    app.dataset.workspaceMode = "basic";
+    app.dataset.workspaceMode = "power";
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+  });
+
+  it("T17 does not start after the destination was changed and restored while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+    const field = extractPathField();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    field.value = "/tmp/edited";
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    field.value = "/tmp/pack";
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+    expect(field.value).toBe("/tmp/pack");
+  });
+
+  it("T18 starts an untouched waited plan exactly once", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+    expect(extractPathField().value).toBe("/tmp/pack");
   });
 });
 

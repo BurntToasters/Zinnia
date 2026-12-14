@@ -66,6 +66,11 @@ describe("older-format recovery journal", () => {
     assert.match(banner.text, OLDER_BANNER);
     const status = await awaitStartupRecoveryStatus();
     assert.equal(status.value?.kind, "older");
+    assert.equal(
+      status.value?.canAcknowledge,
+      true,
+      "the older-version escape must be serialized as available",
+    );
     assert.match(String(status.value?.message), /older Zinnia version/);
     assert.deepEqual(
       treeManifest(CASE.root),

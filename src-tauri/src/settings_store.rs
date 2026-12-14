@@ -165,21 +165,119 @@ pub fn merge_reserved_settings(
     }
 }
 
+/// Where a transaction-critical atomic write stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurableWriteStage {
+    /// The rename never happened, so the destination still holds its previous
+    /// bytes. Callers may use their ordinary rollback path.
+    NotPublished,
+    /// The rename installed the new bytes, but flushing the containing
+    /// directory failed. After a power loss the old bytes may be back, so
+    /// destructive decisions must stop and retain the evidence.
+    VisibleUnconfirmed,
+}
+
+/// A strict transaction write failure. `stage` is the whole point: a
+/// post-rename failure is not an ordinary "nothing was written" error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DurableWriteFailure {
+    stage: DurableWriteStage,
+    message: String,
+}
+
+impl DurableWriteFailure {
+    fn new(stage: DurableWriteStage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+        }
+    }
+
+    fn not_published(message: impl Into<String>) -> Self {
+        Self::new(DurableWriteStage::NotPublished, message)
+    }
+
+    fn visible_unconfirmed(message: impl Into<String>) -> Self {
+        Self::new(DurableWriteStage::VisibleUnconfirmed, message)
+    }
+
+    /// True when the destination already holds the new bytes but their
+    /// directory entry is not proven durable.
+    pub fn visible_but_unconfirmed(&self) -> bool {
+        self.stage == DurableWriteStage::VisibleUnconfirmed
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl std::fmt::Display for DurableWriteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// Write settings with the documented tolerance: the rename has already put the
+/// new settings in place, so a failed directory sync is logged and the save
+/// still reports success.
 pub fn atomic_write_text(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    match write_text_atomically(path, contents) {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.visible_but_unconfirmed() => {
+            eprintln!(
+                "Warning: settings were saved but the folder sync failed: {}",
+                failure.message()
+            );
+            Ok(())
+        }
+        Err(failure) => Err(failure.into_message()),
+    }
+}
+
+/// Strict writer for recovery state. Unlike [`atomic_write_text`], a real
+/// post-rename directory-sync failure is reported as
+/// [`DurableWriteStage::VisibleUnconfirmed`] so the caller can keep the visible
+/// transaction instead of rolling it back or clearing it.
+pub fn atomic_write_text_transactional(
+    path: &std::path::Path,
+    contents: &str,
+) -> Result<(), DurableWriteFailure> {
+    write_text_atomically(path, contents)
+}
+
+/// How many parent-directory flushes are attempted after a rename. A transient
+/// failure can still become durable; a persistent one stays unconfirmed.
+const PARENT_SYNC_ATTEMPTS: usize = 3;
+
+fn write_text_atomically(
+    path: &std::path::Path,
+    contents: &str,
+) -> Result<(), DurableWriteFailure> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| DurableWriteFailure::not_published(error.to_string()))?;
     }
 
     let file_name = path
         .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "Invalid file name in path".to_string())?;
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            DurableWriteFailure::not_published("Invalid file name in path".to_string())
+        })?;
     use std::io::Write;
     let mut reserved = None;
     for _ in 0..32 {
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random)
-            .map_err(|e| format!("Could not generate a secure temp file name: {e}"))?;
+        getrandom::fill(&mut random).map_err(|error| {
+            DurableWriteFailure::not_published(format!(
+                "Could not generate a secure temp file name: {error}"
+            ))
+        })?;
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let candidate = path.with_file_name(format!(".{file_name}.{token}.tmp"));
         let mut options = std::fs::OpenOptions::new();
@@ -196,19 +294,25 @@ pub fn atomic_write_text(path: &std::path::Path, contents: &str) -> Result<(), S
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(format!(
+                return Err(DurableWriteFailure::not_published(format!(
                     "Could not create a secure settings temp file: {error}"
-                ));
+                )));
             }
         }
     }
-    let (tmp, mut file) =
-        reserved.ok_or_else(|| "Could not reserve a unique settings temp file.".to_string())?;
-    if let Err(error) = file
-        .write_all(contents.as_bytes())
-        .map_err(|error| error.to_string())
-        .and_then(|()| crate::fs_secure::sync_file_best_effort(&file))
-    {
+    let (tmp, mut file) = reserved.ok_or_else(|| {
+        DurableWriteFailure::not_published("Could not reserve a unique settings temp file.")
+    })?;
+    let written = file.write_all(contents.as_bytes()).map_err(|error| {
+        DurableWriteFailure::not_published(format!("Could not write {}: {error}", tmp.display()))
+    });
+    let synced = written.and_then(|()| {
+        if let Some(fault) = injected_write_fault(path, contents, WriteFault::FileSync) {
+            return Err(DurableWriteFailure::not_published(fault));
+        }
+        crate::fs_secure::sync_file_best_effort(&file).map_err(DurableWriteFailure::not_published)
+    });
+    if let Err(failure) = synced {
         drop(file);
         if let Err(cleanup_error) = std::fs::remove_file(&tmp) {
             eprintln!(
@@ -216,7 +320,7 @@ pub fn atomic_write_text(path: &std::path::Path, contents: &str) -> Result<(), S
                 tmp.display()
             );
         }
-        return Err(error.to_string());
+        return Err(failure);
     }
     drop(file);
 
@@ -228,16 +332,31 @@ pub fn atomic_write_text(path: &std::path::Path, contents: &str) -> Result<(), S
     // the settings path did not exist, and treated backup-file cleanup
     // failure as an overall failure even though the new settings were already
     // durably in place by that point.
-    std::fs::rename(&tmp, path).map_err(|e| {
-        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        if let Err(cleanup_error) = std::fs::remove_file(&tmp) {
             eprintln!(
-                "Warning: could not clean up temp file {}: {cleanup_err}",
+                "Warning: could not clean up temp file {}: {cleanup_error}",
                 tmp.display()
             );
         }
-        e.to_string()
-    })?;
-    tolerate_post_rename_sync(sync_parent_directory(path))
+        return Err(DurableWriteFailure::not_published(error.to_string()));
+    }
+
+    let mut last_error = String::new();
+    for _ in 0..PARENT_SYNC_ATTEMPTS {
+        if let Some(fault) = injected_write_fault(path, contents, WriteFault::ParentSync) {
+            last_error = fault;
+            continue;
+        }
+        match sync_parent_directory(path) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(DurableWriteFailure::visible_unconfirmed(format!(
+        "The new contents are visible at {}, but its folder could not be flushed: {last_error}",
+        path.display()
+    )))
 }
 
 pub(crate) fn sync_parent_directory(path: &std::path::Path) -> Result<(), String> {
@@ -351,11 +470,99 @@ fn quarantine_unparsable_settings(
 
 /// The rename has already put the new settings in place, so a failed
 /// directory sync is logged and the save still reports success.
+#[cfg(test)]
 fn tolerate_post_rename_sync(result: Result<(), String>) -> Result<(), String> {
     if let Err(error) = result {
         eprintln!("Warning: settings were saved but the folder sync failed: {error}");
     }
     Ok(())
+}
+
+/// Test-only, path-scoped fault injection for the strict writer. Faults are
+/// keyed by destination path so parallel tests cannot affect unrelated files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum WriteFault {
+    /// Fail the temp-file flush: the destination keeps its old bytes.
+    FileSync,
+    /// Fail the parent-directory flush after the rename.
+    ParentSync,
+    /// Fail the parent-directory flush only for a committed transaction marker.
+    ParentSyncOnCommitMarker,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct ArmedWriteFault {
+    path: std::path::PathBuf,
+    fault: WriteFault,
+    remaining: usize,
+}
+
+#[cfg(test)]
+static WRITE_FAULTS: std::sync::Mutex<Vec<ArmedWriteFault>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn arm_write_fault(path: &std::path::Path, fault: WriteFault, remaining: usize) {
+    let mut faults = WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    faults.push(ArmedWriteFault {
+        path: path.to_path_buf(),
+        fault,
+        remaining: remaining.max(1),
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_write_faults_for(path: &std::path::Path) {
+    let mut faults = WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    faults.retain(|fault| fault.path != path);
+}
+
+#[cfg(test)]
+fn injected_write_fault(
+    path: &std::path::Path,
+    contents: &str,
+    requested: WriteFault,
+) -> Option<String> {
+    let mut faults = WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = faults.iter().position(|fault| {
+        if fault.path != path {
+            return false;
+        }
+        match fault.fault {
+            // The parent-sync retry loop asks for ParentSync; a marker-only
+            // arm additionally requires the committed payload.
+            WriteFault::ParentSyncOnCommitMarker => {
+                requested == WriteFault::ParentSync && contents.contains("\"committed\"")
+            }
+            armed => armed == requested,
+        }
+    })?;
+    let fault = &mut faults[index];
+    let armed = fault.fault;
+    fault.remaining = fault.remaining.saturating_sub(1);
+    let remaining = fault.remaining;
+    let injected = format!("injected {armed:?} failure for {}", path.display());
+    if remaining == 0 {
+        faults.remove(index);
+    }
+    Some(injected)
+}
+
+#[cfg(not(test))]
+#[inline]
+fn injected_write_fault(
+    _path: &std::path::Path,
+    _contents: &str,
+    _requested: WriteFault,
+) -> Option<String> {
+    None
 }
 
 /// Merge an incoming payload into the settings file at `path`.
@@ -625,6 +832,72 @@ mod tests {
         let result = tolerate_post_rename_sync(Err("fsync denied".to_string()));
         assert!(result.is_ok(), "rename already committed the new settings");
         assert!(tolerate_post_rename_sync(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn settings_store_transaction_writer_reports_pre_rename_and_visible_failures() {
+        let base = scratch_settings_dir("transaction-writer");
+        let path = base.join("active-transaction.json");
+
+        arm_write_fault(&path, WriteFault::FileSync, 1);
+        let failure = atomic_write_text_transactional(&path, "{\"v\":1}")
+            .expect_err("a temp-file flush failure must not publish");
+        assert!(!failure.visible_but_unconfirmed(), "{failure}");
+        assert!(
+            !path.exists(),
+            "pre-rename failure must not create the target"
+        );
+        clear_write_faults_for(&path);
+
+        std::fs::write(&path, "{\"v\":1}").expect("seed target");
+        arm_write_fault(&path, WriteFault::ParentSync, 8);
+        let failure = atomic_write_text_transactional(&path, "{\"v\":2}")
+            .expect_err("a real parent sync failure must be reported");
+        assert!(failure.visible_but_unconfirmed(), "{failure}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("target readable"),
+            "{\"v\":2}",
+            "the rename is visible even though its directory entry is unproven"
+        );
+        clear_write_faults_for(&path);
+
+        atomic_write_text_transactional(&path, "{\"v\":3}").expect("durable write");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("target readable"),
+            "{\"v\":3}"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn settings_store_transaction_writer_retries_a_transient_parent_sync_failure() {
+        let base = scratch_settings_dir("transaction-retry");
+        let path = base.join("active-transaction.json");
+        arm_write_fault(&path, WriteFault::ParentSync, 1);
+        atomic_write_text_transactional(&path, "{\"retried\":true}")
+            .expect("the bounded retry must recover a transient failure");
+        clear_write_faults_for(&path);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("target readable"),
+            "{\"retried\":true}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn settings_store_ordinary_save_keeps_visible_after_rename_tolerance() {
+        let base = scratch_settings_dir("settings-tolerance");
+        let path = base.join("settings.json");
+        arm_write_fault(&path, WriteFault::ParentSync, 8);
+        atomic_write_text(&path, "{\"theme\":\"dark\"}")
+            .expect("ordinary settings saves tolerate a post-rename sync failure");
+        clear_write_faults_for(&path);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("settings readable"),
+            "{\"theme\":\"dark\"}"
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -8,7 +8,7 @@ window is extracting (R5), and a manual Basic extraction that stops auto-start
 (R6). Files: `src/utils.ts`, `src/extract-path.ts`,
 `src/incoming-paths.ts`, `src/app-init.ts`, `src/basic/actions.ts`,
 `src/archive/args.ts`, `src/e2e-hook.ts`, `src/archive/runtime.ts`,
-`src/basic/sync.ts`.
+`src/basic/sync.ts`, `src/archive/ops.ts`, `src/basic/progress.ts`.
 
 E-numbers refer to the `it` blocks in `e2e/specs/stable-routing.spec.js`.
 V-items refer to Vitest cases in `src/tests/utils.test.ts`,
@@ -93,8 +93,10 @@ two calls in `src/app-init.ts`. The E2E hook passes it only when the spec asks.
     "appends to the user's own extract list without auto-start" (main-bootstrap).
 14. A destination typed by the user is not overwritten for an auto-started
     batch. The batch is filled and does not start. Covered by
-    "does not overwrite a destination the user typed" (main-bootstrap). This is a conservative choice: see the
-    Uncertain notes in the change report.
+    "does not overwrite a destination the user typed" (main-bootstrap) and
+    "does not start after the destination was edited while waiting"
+    (incoming-autostart). Typing, clearing or picking during the wait is
+    invalidated by the plan's destination snapshot (R7 below).
 15. The E2E hook without the option keeps today's behaviour: mode "extract"
     fills the view and nothing runs. Covered by E7 and the existing specs
     that call the hook with mode "extract".
@@ -212,6 +214,71 @@ stopped starting by themselves.
    existing "uses the picker result" cases in basic-ui and F5-4 "marks a picked
    destination as chosen" (basic-ui).
 
+## R7: a queued auto-start survives a destination edit (R13)
+
+Context: `applyIncomingPaths` released the input lock before waiting for the
+backend, and `startWhenBackendIdle` rechecked only inputs, mode and the running
+flags. A destination typed, cleared or picked during the wait was not part of
+the plan, so the run read the live field and used the edited folder without a
+click. A workspace switch also changed which run entry the plan used.
+
+1. The plan snapshots the extraction workspace and the values of both
+   destination fields (`#extract-path`, `#basic-extract-path`) when it is
+   formed, after autofill wrote them. Covered by "T13 does not start after the
+   destination was edited while waiting" and "T14 does not start after the
+   destination was cleared while waiting" (incoming-autostart).
+2. A picker selection changes the field without an input event; the snapshot
+   comparison still sees it. Covered by "T15 does not start after a Basic
+   destination was picked while waiting".
+3. A user input or change event on either destination field, or a mode/workspace
+   attribute change on `#app`, invalidates the plan even if the value is put
+   back before dispatch. Covered by "T16 does not start after a transient
+   workspace switch while waiting" and "T17 does not start after the destination
+   was changed and restored while waiting".
+4. The exact plan is checked after the final awaited idle probe and again just
+   before dispatch. No await separates that check from the start.
+5. An invalidated plan leaves the user's fields, inputs and queue order intact,
+   clears the waiting status when no job or preparation owns it, and starts
+   nothing. Covered by T13-T17 and "T18 starts an untouched waited plan exactly
+   once".
+6. An untouched plan still starts exactly once when the backend becomes idle.
+   Covered by T18 and E11.
+7. The E2E case holds the backend with a real `run_7z` probe, edits, clears and
+   picks destinations in Power and Basic, releases the backend, and asserts both
+   the derived output and the edited destination (including a sentinel file)
+   are absent or unchanged. An untouched control starts exactly once. Covered by
+   E11; the evidence file records the edited values and the destination tree.
+
+## R8: batch summaries drop retained backups and skipped links (R16)
+
+Context: the Power batch sticky toast aggregated skipped links, existing skips
+and replacements only. A `replaced-backup-kept` notice was logged per archive
+but absent from the visible total. Basic set its completion notices only when
+no archive failed, so a successful archive that skipped links followed by a
+failed archive showed only the failure.
+
+1. `BatchNoticeSummary` in `src/utils.ts` carries skipped links, existing
+   skips, replacements and retained backups. `runBatchExtract` collects it for
+   every archive and renders the same typed value in the success, mixed-failure
+   and cancelled branches. Covered by "Power batch sticky reports retained
+   backups without claiming a pending retry" and "Power cancelled batch keeps
+   the retained-backup total collected before the stop" (archive-flow).
+2. Power shows the retained-backup count. Its batch sentence is past-tense and
+   does not claim that a retry is pending, because a later job in the batch may
+   already have completed the retry. The per-archive log keeps the detailed
+   notice. Covered by the Power tests above.
+3. Basic mixed completion appends the skipped-link count of successful archives
+   without a "see the log" reference. Covered by "Basic mixed completion keeps
+   the successful archive's skipped link" (archive-flow) and E12.
+4. Every batch and single run clears pending completion notices and the
+   completion title at start, so a later unrelated run shows no stale notices.
+   Covered by "a later Basic success inherits no link notice from a mixed batch"
+   (archive-flow) and E12's second run.
+5. Cancellation keeps the totals collected before the stop in Power. In Basic the
+   title stays the neutral "Cancelled"; a skipped-link count from successful
+   archives is appended to its message with no log reference. Covered by the
+   Power cancellation test and review of the Basic branch.
+
 ## Not covered by a new test
 
 - Native Finder and Explorer hand-off: the E2E hook stands in for the OS
@@ -226,3 +293,9 @@ stopped starting by themselves.
   "does not overwrite a destination the user typed" (main-bootstrap) only.
 - A real second window: E9 keeps the backend busy with a `run_7z` call from the
   main page, which is the same backend slot the quick-extract window uses.
+- Power retained-backup cleanup failure through the real backend: the batch
+  summary is exercised with backend-shaped notices in archive-flow. Inducing a
+  real retained backup needs a committed cleanup failure, which E12 does not
+  attempt.
+- Native folder picker: E11 answers the picker through the E2E dialog queue and
+  asserts the resulting field value; no macOS/Windows native panel is opened.

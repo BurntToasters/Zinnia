@@ -23,6 +23,12 @@ import {
   syncSelectiveDestinationAfterBrowseChoice,
   testArchive,
 } from "../archive";
+import { runActionAfterNativeSave } from "../archive/ops";
+import {
+  archiveVolumeConfirmationText,
+  formatArchiveVolumeList,
+  parseArchiveOutputSelection,
+} from "../archive/output-selection";
 import {
   currentBrowsedArchivePassword,
   forgetBrowsedArchivePassword,
@@ -59,6 +65,15 @@ function pathsFromValidationPayload(payload: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+/** Raw run_7z request, for fields the shared decoder does not model. */
+function run7zRequestJson(payload: unknown): Record<string, unknown> {
+  const json = (payload as { requestJson?: unknown } | undefined)?.requestJson;
+  if (typeof json !== "string") {
+    throw new Error("run_7z payload is missing requestJson");
+  }
+  return JSON.parse(json) as Record<string, unknown>;
 }
 
 function ensureElement<T extends HTMLElement>(id: string, factory: () => T): T {
@@ -106,6 +121,10 @@ function archiveInfo(entries: ArchiveInfo["entries"]): ArchiveInfo {
     encrypted: false,
     entries,
   };
+}
+
+function finderMetadataNotice(count: number, examples: string[]) {
+  return { kind: "finder-metadata-skipped", count, examples };
 }
 
 function sltListing(entries: ArchiveInfo["entries"]): string {
@@ -156,6 +175,28 @@ function setInvokeRouter(
   });
 }
 
+/** Backend detail for one output-selection snapshot. */
+function outputSelection(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    token: "a".repeat(64),
+    basePresent: true,
+    affectedCount: 1,
+    extraCount: 0,
+    extraPreview: [],
+    ...overrides,
+  };
+}
+
+function absentOutputSelection(): Record<string, unknown> {
+  return outputSelection({
+    token: "absent",
+    basePresent: false,
+    affectedCount: 0,
+  });
+}
+
 beforeEach(() => {
   ensureArchiveDom();
   document.getElementById("toast-region")?.remove();
@@ -191,6 +232,9 @@ beforeEach(() => {
   (document.getElementById("extract-path") as HTMLInputElement).value = "";
   (document.getElementById("selective-dest") as HTMLInputElement).value = "";
   (document.getElementById("format") as HTMLSelectElement).value = "7z";
+  (
+    document.getElementById("extract-existing-policy") as HTMLSelectElement
+  ).value = "keep-both";
 
   messageMock.mockReset();
   messageMock.mockResolvedValue("Ok");
@@ -219,7 +263,8 @@ describe("addFilesToArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "a".repeat(64);
+      if (command === "archive_output_selection_token")
+        return outputSelection();
       if (command === "run_7z") {
         const args = decodeRun7zInvokePayload(payload).args;
         runArgs.push(args);
@@ -279,7 +324,8 @@ describe("addFilesToArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "a".repeat(64);
+      if (command === "archive_output_selection_token")
+        return outputSelection();
       if (command === "run_7z") {
         const args = decodeRun7zInvokePayload(payload).args;
         if (args[0] === "l") {
@@ -331,7 +377,8 @@ describe("addFilesToArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "a".repeat(64);
+      if (command === "archive_output_selection_token")
+        return outputSelection();
       if (command === "run_7z") {
         const args = decodeRun7zInvokePayload(payload).args;
         runArgs.push(args);
@@ -996,6 +1043,125 @@ describe("archive test/browse/selective flows", () => {
     expect(toast?.textContent).toBe("Selected entries extracted.");
   });
 
+  it("refuses a selective extraction whose only selection is Finder metadata", async () => {
+    const archive = "/tmp/selected-finder-only.7z";
+    state.inputs = [archive];
+    const extractArgs: string[][] = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        const paths = pathsFromValidationPayload(payload);
+        return paths.map((path) => ({ path, valid: true }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") {
+        const args = decodeRun7zInvokePayload(payload).args;
+        if (args.includes("-slt")) {
+          return {
+            stdout: sltListing([
+              {
+                path: "project/._config",
+                size: 6,
+                packedSize: 6,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+            ]),
+            stderr: "",
+            code: 0,
+            archiveIdentityAfter: `identity:${archive}`,
+          };
+        }
+        extractArgs.push(args);
+        return { stdout: "Everything is Ok", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await browseArchive();
+    await openSelectiveExtractModal();
+    state.browseSelectionsByArchive.set(archive, new Set(["project/._config"]));
+    (document.getElementById("selective-dest") as HTMLInputElement).value =
+      "/tmp/out";
+
+    await runSelectiveExtractFromModal();
+
+    expect(extractArgs).toEqual([]);
+    const region = document.getElementById("toast-region");
+    expect(region?.textContent).toContain(
+      "Nothing was extracted. The selected item matches the Finder metadata exclusion Zinnia always applies: project/._config.",
+    );
+    expect(region?.textContent).not.toContain("Selected entries extracted.");
+  });
+
+  it("does not report a selected Finder metadata member as restored", async () => {
+    const archive = "/tmp/selected-finder-mixed.7z";
+    state.inputs = [archive];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        const paths = pathsFromValidationPayload(payload);
+        return paths.map((path) => ({ path, valid: true }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") {
+        const args = decodeRun7zInvokePayload(payload).args;
+        if (args.includes("-slt")) {
+          return {
+            stdout: sltListing([
+              {
+                path: "project/keep.txt",
+                size: 4,
+                packedSize: 4,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+              {
+                path: "project/._config",
+                size: 6,
+                packedSize: 6,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+            ]),
+            stderr: "",
+            code: 0,
+            archiveIdentityAfter: `identity:${archive}`,
+          };
+        }
+        return {
+          stdout: "Everything is Ok",
+          stderr: "",
+          code: 0,
+          notices: [finderMetadataNotice(1, ["project/._config"])],
+        };
+      }
+      return undefined;
+    });
+
+    await browseArchive();
+    await openSelectiveExtractModal();
+    state.browseSelectionsByArchive.set(
+      archive,
+      new Set(["project/keep.txt", "project/._config"]),
+    );
+    (document.getElementById("selective-dest") as HTMLInputElement).value =
+      "/tmp/out";
+
+    await runSelectiveExtractFromModal();
+
+    const toast = document.querySelector("#toast-region .toast--success");
+    expect(toast?.textContent).toBe(
+      "Selected entries extracted, with items left out.",
+    );
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "Left out 1 item that matches the Finder metadata exclusion: project/._config.",
+    );
+    expect(document.getElementById("toast-region")?.textContent).not.toContain(
+      "Selected entries extracted.",
+    );
+  });
+
   it("selective Skip with every selected entry existing says nothing was extracted", async () => {
     const archive = "/tmp/selected.7z";
     state.inputs = [archive];
@@ -1067,6 +1233,144 @@ describe("archive test/browse/selective flows", () => {
     expect(toast?.textContent).toBe(
       "Nothing extracted. All files already exist.",
     );
+  });
+
+  it("selective Replace sends the archive approval for an existing destination", async () => {
+    const archive = "/tmp/selected-replace.7z";
+    const destinationToken = "a".repeat(64);
+    const inputToken = "b".repeat(64);
+    state.inputs = [archive];
+    const requests: Record<string, unknown>[] = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        const paths = pathsFromValidationPayload(payload);
+        return paths.map((path) => ({ path, valid: true }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "inspect_extract_destination") {
+        return {
+          status: "directory",
+          destinationToken,
+          inputToken,
+        };
+      }
+      if (command === "run_7z") {
+        const request = run7zRequestJson(payload);
+        if ((request.args as string[]).includes("-slt")) {
+          return {
+            stdout: sltListing([
+              {
+                path: "docs/readme.md",
+                size: 11,
+                packedSize: 8,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+            ]),
+            stderr: "",
+            code: 0,
+            archiveIdentityAfter: `identity:${archive}`,
+          };
+        }
+        requests.push(request);
+        return { stdout: "Everything is Ok", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await browseArchive();
+    await openSelectiveExtractModal();
+    state.browseSelectionsByArchive.set(archive, new Set(["docs/readme.md"]));
+    (document.getElementById("selective-dest") as HTMLInputElement).value =
+      "/tmp/out";
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+
+    const pending = runSelectiveExtractFromModal();
+    await vi.waitFor(() => {
+      expect(
+        (document.getElementById("input-modal-overlay") as HTMLElement).hidden,
+      ).toBe(false);
+    });
+    expect(document.getElementById("input-modal-title")?.textContent).toBe(
+      "Replace existing files?",
+    );
+    (
+      document.getElementById("input-modal-confirm") as HTMLButtonElement
+    ).click();
+    await pending;
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].args).toContain("-aoa");
+    expect(requests[0].replaceConsent).toEqual({
+      destinationToken,
+      inputToken,
+      inputs: [archive],
+    });
+  });
+
+  it("selective Replace keeps both for a missing destination", async () => {
+    const archive = "/tmp/selected-replace-missing.7z";
+    const inputToken = "b".repeat(64);
+    state.inputs = [archive];
+    const requests: Record<string, unknown>[] = [];
+    let inspected = 0;
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        const paths = pathsFromValidationPayload(payload);
+        return paths.map((path) => ({ path, valid: true }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "inspect_extract_destination") {
+        inspected += 1;
+        return { status: "missing", inputToken };
+      }
+      if (command === "run_7z") {
+        const request = run7zRequestJson(payload);
+        if ((request.args as string[]).includes("-slt")) {
+          return {
+            stdout: sltListing([
+              {
+                path: "docs/readme.md",
+                size: 11,
+                packedSize: 8,
+                modified: "2026-01-01 00:00:00",
+                isFolder: false,
+              },
+            ]),
+            stderr: "",
+            code: 0,
+            archiveIdentityAfter: `identity:${archive}`,
+          };
+        }
+        requests.push(request);
+        return { stdout: "Everything is Ok", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await browseArchive();
+    await openSelectiveExtractModal();
+    state.browseSelectionsByArchive.set(archive, new Set(["docs/readme.md"]));
+    (document.getElementById("selective-dest") as HTMLInputElement).value =
+      "/tmp/out";
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+
+    await runSelectiveExtractFromModal();
+
+    expect(inspected).toBe(1);
+    expect(
+      (document.getElementById("input-modal-overlay") as HTMLElement).hidden,
+    ).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(requests[0].args).not.toContain("-aoa");
+    expect(requests[0]).not.toHaveProperty("replaceConsent");
   });
 
   it("returns null immediately when browseArchive is invoked while running", async () => {
@@ -1469,7 +1773,8 @@ describe("archive test/browse/selective flows", () => {
 
     setInvokeRouter((command) => {
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "a".repeat(64);
+      if (command === "archive_output_selection_token")
+        return outputSelection();
       if (command === "run_7z") {
         throw new Error("create must not run after replacement is declined");
       }
@@ -1488,6 +1793,158 @@ describe("archive test/browse/selective flows", () => {
     expect(document.getElementById("status")?.textContent).toContain(
       "Cancelled",
     );
+  });
+
+  it("names extra split volumes after a native save and stops on cancel", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    app.dataset.workspaceMode = "basic";
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("output-path") as HTMLInputElement).value =
+      "/tmp/bundle.7z";
+    (document.getElementById("format") as HTMLSelectElement).value = "7z";
+    const token = "b".repeat(64);
+    confirmMock.mockResolvedValueOnce(false);
+
+    setInvokeRouter((command) => {
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") {
+        return outputSelection({
+          token,
+          basePresent: false,
+          affectedCount: 2,
+          extraCount: 2,
+          extraPreview: ["/tmp/bundle.7z.001", "/tmp/bundle.7z.002"],
+        });
+      }
+      if (command === "run_7z") {
+        throw new Error("native-save cancel must stop before 7-Zip");
+      }
+      return undefined;
+    });
+
+    await runActionAfterNativeSave();
+
+    expect(confirmMock).toHaveBeenCalledOnce();
+    const [text, options] = confirmMock.mock.calls[0];
+    expect(text).toContain("/tmp/bundle.7z.001");
+    expect(text).toContain("/tmp/bundle.7z.002");
+    expect(options).toMatchObject({ title: "Replace archive volumes" });
+    expect(invokeMock.mock.calls.some(([name]) => name === "run_7z")).toBe(
+      false,
+    );
+    expect(document.getElementById("status")?.textContent).toContain(
+      "Cancelled",
+    );
+  });
+
+  it("does not re-prompt for a single file the native save approved", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    app.dataset.workspaceMode = "basic";
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("output-path") as HTMLInputElement).value =
+      "/tmp/single.7z";
+    (document.getElementById("format") as HTMLSelectElement).value = "7z";
+    const token = "c".repeat(64);
+    const requests: Array<{ expectedArchiveIdentity?: string }> = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") {
+        return outputSelection({ token });
+      }
+      if (command === "run_7z") {
+        requests.push(decodeRun7zInvokePayload(payload));
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await runActionAfterNativeSave();
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(requests[0]?.expectedArchiveIdentity).toBe(token);
+  });
+
+  it("names extra split volumes for a typed Power create and reuses the token", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    app.dataset.workspaceMode = "power";
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("output-path") as HTMLInputElement).value =
+      "/tmp/bundle.7z";
+    (document.getElementById("format") as HTMLSelectElement).value = "7z";
+    const token = "d".repeat(64);
+    confirmMock.mockResolvedValueOnce(true);
+    const requests: Array<{ expectedArchiveIdentity?: string }> = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") {
+        return outputSelection({
+          token,
+          basePresent: true,
+          affectedCount: 3,
+          extraCount: 2,
+          extraPreview: ["/tmp/bundle.7z.001", "/tmp/bundle.7z.002"],
+        });
+      }
+      if (command === "run_7z") {
+        requests.push(decodeRun7zInvokePayload(payload));
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    expect(confirmMock).toHaveBeenCalledOnce();
+    const [text, options] = confirmMock.mock.calls[0];
+    expect(text).toContain("/tmp/bundle.7z.001");
+    expect(options).toMatchObject({ title: "Replace archive volumes" });
+    expect(requests[0]?.expectedArchiveIdentity).toBe(token);
+  });
+
+  it("adds no volume prompt when updating an existing archive", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "add";
+    app.dataset.workspaceMode = "power";
+    state.inputs = ["/tmp/input.txt"];
+    (document.getElementById("output-path") as HTMLInputElement).value =
+      "/tmp/update.7z";
+    (document.getElementById("format") as HTMLSelectElement).value = "7z";
+    const updateMode = document.getElementById(
+      "update-mode",
+    ) as HTMLInputElement;
+    updateMode.checked = true;
+    try {
+      confirmMock.mockResolvedValueOnce(true);
+
+      setInvokeRouter((command) => {
+        if (command === "probe_7z") return undefined;
+        if (command === "archive_output_selection_token") {
+          return outputSelection({
+            affectedCount: 3,
+            extraCount: 2,
+            extraPreview: ["/tmp/update.7z.001", "/tmp/update.7z.002"],
+          });
+        }
+        if (command === "run_7z") {
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return undefined;
+      });
+
+      await runAction();
+
+      expect(confirmMock).toHaveBeenCalledOnce();
+      const [text, options] = confirmMock.mock.calls[0];
+      expect(text).toContain("Add the selected files to it?");
+      expect(options).not.toMatchObject({ title: "Replace archive volumes" });
+    } finally {
+      updateMode.checked = false;
+    }
   });
 
   it("reports runtime probe failures without a blocking native dialog", async () => {
@@ -1521,7 +1978,8 @@ describe("archive test/browse/selective flows", () => {
 
     setInvokeRouter((command) => {
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "run_7z") {
         return {
           stdout: "25%\n100%",
@@ -1544,6 +2002,51 @@ describe("archive test/browse/selective flows", () => {
       "The operation stopped because of a warning, and nothing was saved. See the log for details.",
     );
     expect(document.getElementById("status")?.textContent).toContain("Error");
+  });
+
+  it("does not call an extraction complete when Finder metadata was left out", async () => {
+    const archive = uniqueArchivePath("finder-omitted");
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    app.dataset.workspaceMode = "power";
+    state.inputs = [archive];
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/out";
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") {
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          notices: [
+            finderMetadataNotice(2, [
+              "project/._config",
+              "project/._preferences/theme",
+            ]),
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    const region = document.getElementById("toast-region");
+    expect(region?.textContent).toContain(
+      "Extraction finished with items left out.",
+    );
+    expect(region?.textContent).not.toContain("Extraction complete.");
+    expect(region?.textContent).toContain(
+      "Left out 2 items that match the Finder metadata exclusion: project/._config and project/._preferences/theme.",
+    );
   });
 
   it("delegates runAction to batch extraction for multiple archives", async () => {
@@ -1742,7 +2245,8 @@ describe("archive test/browse/selective flows", () => {
 
     setInvokeRouter((command) => {
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "run_7z") {
         return { stdout: "", stderr: "fail", code: 2 };
       }
@@ -1755,7 +2259,8 @@ describe("archive test/browse/selective flows", () => {
     messageMock.mockClear();
     setInvokeRouter((command) => {
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "run_7z") throw new Error("backend down");
       return undefined;
     });
@@ -1918,7 +2423,8 @@ function routeArchiveValidationOnly(): void {
         valid: true,
       }));
     }
-    if (command === "archive_output_selection_token") return "absent";
+    if (command === "archive_output_selection_token")
+      return absentOutputSelection();
     return undefined;
   });
 }
@@ -2003,6 +2509,61 @@ async function convertWithDialog(
   await pending;
 }
 
+describe("archive output selection preview", () => {
+  it("rejects a preview that hides or misstates extra volumes", () => {
+    expect(() =>
+      parseArchiveOutputSelection({
+        token: "a".repeat(64),
+        basePresent: false,
+        affectedCount: 2,
+        extraCount: 2,
+        extraPreview: [],
+      }),
+    ).toThrow(/preview is unavailable/i);
+    expect(() =>
+      parseArchiveOutputSelection({
+        token: "a".repeat(64),
+        basePresent: true,
+        affectedCount: 1,
+        extraCount: 2,
+        extraPreview: ["/tmp/a", "/tmp/b"],
+      }),
+    ).toThrow(/preview is unavailable/i);
+    expect(() =>
+      parseArchiveOutputSelection({
+        token: "absent",
+        basePresent: true,
+        affectedCount: 1,
+        extraCount: 0,
+        extraPreview: [],
+      }),
+    ).toThrow(/preview is unavailable/i);
+  });
+
+  it("formats a bounded volume list with the remainder", () => {
+    const selection = parseArchiveOutputSelection({
+      token: "b".repeat(64),
+      basePresent: false,
+      affectedCount: 7,
+      extraCount: 7,
+      extraPreview: ["/tmp/a", "/tmp/b", "/tmp/c"],
+    });
+    expect(formatArchiveVolumeList(selection)).toBe(
+      "7 existing split volumes: /tmp/a, /tmp/b, /tmp/c, and 4 more",
+    );
+    expect(
+      archiveVolumeConfirmationText("/tmp/out.7z", selection, true),
+    ).toContain("Creating /tmp/out.7z will remove 7 existing split volumes");
+    expect(
+      archiveVolumeConfirmationText(
+        "/tmp/out.7z",
+        { ...selection, basePresent: true },
+        false,
+      ),
+    ).toContain("Replacing it will remove 7 existing split volumes");
+  });
+});
+
 describe("convertArchive", () => {
   beforeEach(() => {
     ensureConvertDialogDom();
@@ -2086,7 +2647,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-tmp";
       if (command === "list_managed_temp_children")
@@ -2120,7 +2682,210 @@ describe("convertArchive", () => {
     ).toEqual([`identity:${archive}`, "absent"]);
     expect(invokeMock).toHaveBeenCalledWith("archive_output_selection_token", {
       path: "/tmp/converted.7z",
+      includePreview: true,
     });
+  });
+
+  it("refuses to recompress when the extract left Finder metadata out", async () => {
+    const archive = uniqueArchivePath("convert-finder-omitted");
+    state.inputs = [archive];
+    primeSourceListing(archive);
+    saveMock.mockResolvedValueOnce("/tmp/converted-finder.7z");
+    const runArgs: string[][] = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
+      if (command === "reserve_temp_extract_path")
+        return "/tmp/zinnia-convert-finder";
+      if (command === "remove_managed_temp_dir") return undefined;
+      if (command === "list_managed_temp_children") {
+        throw new Error("convert listed children after an incomplete extract");
+      }
+      if (command === "run_7z") {
+        const args = decodeRun7zInvokePayload(payload).args;
+        runArgs.push(args);
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          notices: [
+            finderMetadataNotice(2, [
+              "project/._config",
+              "project/._preferences/theme",
+            ]),
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    await convertWithDialog();
+
+    expect(runArgs).toHaveLength(1);
+    expect(runArgs[0][0]).toBe("x");
+    expect(
+      invokeMock.mock.calls.some(
+        ([name]) => name === "list_managed_temp_children",
+      ),
+    ).toBe(false);
+    expect(invokeMock).toHaveBeenCalledWith("remove_managed_temp_dir", {
+      path: "/tmp/zinnia-convert-finder",
+    });
+    const region = document.getElementById("toast-region");
+    expect(region?.textContent).toContain(
+      "Convert stopped before recompressing because the extracted tree is incomplete.",
+    );
+    expect(region?.textContent).toContain(
+      "Left out 2 items that match the Finder metadata exclusion",
+    );
+    expect(region?.textContent).toContain(
+      "The source and destination were left unchanged.",
+    );
+    expect(region?.textContent).not.toContain("Converted archive");
+  });
+
+  it("confirms extra split volumes before converting and stops on cancel", async () => {
+    const archive = uniqueArchivePath("convert-volumes-cancel");
+    state.inputs = [archive];
+    primeSourceListing(archive);
+    saveMock.mockResolvedValueOnce("/tmp/bundle-convert.7z");
+    const token = "e".repeat(64);
+    confirmMock.mockResolvedValueOnce(false);
+
+    setInvokeRouter((command) => {
+      if (command === "validate_archive_paths") {
+        return [{ path: archive, valid: true }];
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") {
+        return outputSelection({
+          token,
+          basePresent: false,
+          affectedCount: 2,
+          extraCount: 2,
+          extraPreview: [
+            "/tmp/bundle-convert.7z.001",
+            "/tmp/bundle-convert.7z.002",
+          ],
+        });
+      }
+      if (command === "reserve_temp_extract_path" || command === "run_7z") {
+        throw new Error("cancel must stop before extraction");
+      }
+      return undefined;
+    });
+
+    await convertWithDialog();
+
+    expect(confirmMock).toHaveBeenCalledOnce();
+    const [text, options] = confirmMock.mock.calls[0];
+    expect(text).toContain("/tmp/bundle-convert.7z.001");
+    expect(text).toContain("/tmp/bundle-convert.7z.002");
+    expect(options).toMatchObject({ title: "Replace archive volumes" });
+    expect(invokeMock).toHaveBeenCalledWith("archive_output_selection_token", {
+      path: "/tmp/bundle-convert.7z",
+      includePreview: true,
+    });
+    expect(invokeMock.mock.calls.some(([name]) => name === "run_7z")).toBe(
+      false,
+    );
+  });
+
+  it("converts with the token from the volume confirmation snapshot", async () => {
+    const archive = uniqueArchivePath("convert-volumes-accept");
+    state.inputs = [archive];
+    primeSourceListing(archive);
+    saveMock.mockResolvedValueOnce("/tmp/bundle-accept.7z");
+    const token = "f".repeat(64);
+    confirmMock.mockResolvedValueOnce(true);
+    const runRequests: Array<{
+      expectedArchiveIdentity?: string;
+      args: string[];
+    }> = [];
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token") {
+        return outputSelection({
+          token,
+          basePresent: false,
+          affectedCount: 2,
+          extraCount: 2,
+          extraPreview: [
+            "/tmp/bundle-accept.7z.001",
+            "/tmp/bundle-accept.7z.002",
+          ],
+        });
+      }
+      if (command === "reserve_temp_extract_path")
+        return "/tmp/zinnia-convert-volumes";
+      if (command === "list_managed_temp_children")
+        return ["/tmp/zinnia-convert-volumes/document.txt"];
+      if (command === "remove_managed_temp_dir") return undefined;
+      if (command === "run_7z") {
+        runRequests.push(decodeRun7zInvokePayload(payload));
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await convertWithDialog();
+
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(runRequests).toHaveLength(2);
+    expect(runRequests[1].args).toContain("/tmp/bundle-accept.7z");
+    expect(runRequests[1].expectedArchiveIdentity).toBe(token);
+    expect(
+      invokeMock.mock.calls.filter(
+        ([name]) => name === "archive_output_selection_token",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not confirm a conversion whose output family is a single file", async () => {
+    const archive = uniqueArchivePath("convert-single-output");
+    state.inputs = [archive];
+    primeSourceListing(archive);
+    saveMock.mockResolvedValueOnce("/tmp/single-convert.7z");
+
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
+      if (command === "reserve_temp_extract_path")
+        return "/tmp/zinnia-convert-single";
+      if (command === "list_managed_temp_children")
+        return ["/tmp/zinnia-convert-single/document.txt"];
+      if (command === "remove_managed_temp_dir") return undefined;
+      if (command === "run_7z") {
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      return undefined;
+    });
+
+    await convertWithDialog();
+
+    expect(confirmMock).not.toHaveBeenCalled();
   });
 
   it("asks the backend to mark the converted archive before it is published", async () => {
@@ -2137,7 +2902,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-motw";
       if (command === "list_managed_temp_children")
@@ -2180,7 +2946,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
-      if (command === "archive_output_selection_token") return "absent";
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-motw-fail";
       if (command === "list_managed_temp_children")
@@ -2219,6 +2986,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/convert-warning";
       if (command === "remove_managed_temp_dir") return undefined;
@@ -2258,6 +3027,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/convert-cancel-listing";
       if (command === "list_managed_temp_children") {
@@ -2303,6 +3074,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-empty";
       if (command === "list_managed_temp_children") return [];
@@ -2342,6 +3115,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-zip";
       if (command === "list_managed_temp_children") {
@@ -2385,6 +3160,8 @@ describe("convertArchive", () => {
         }));
       }
       if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
       if (command === "reserve_temp_extract_path")
         return "/tmp/zinnia-convert-options";
       if (command === "list_managed_temp_children") {
@@ -2689,8 +3466,13 @@ describe("P05 batch extract: one destination question and named password prompts
     "2 destination folders already exist. Existing items will be kept, and extracted items with matching names will be renamed. Continue?";
   const REPLACE_ONE_MESSAGE =
     'Files in "flows-a" that have the same names as extracted files will be replaced. This cannot be undone.';
+  const REPLACE_TWO_MESSAGE =
+    "Files in 2 folders that have the same names as extracted files will be replaced. This cannot be undone.";
   const SKIP_ONE_MESSAGE =
     'The folder "flows-a" already exists. Existing items will be kept, and extracted items with matching names will be skipped. Continue?';
+  const DEST_TOKEN_A = "a".repeat(64);
+  const DEST_TOKEN_B = "b".repeat(64);
+  const BATCH_INPUT_TOKEN = "c".repeat(64);
 
   function primeBatch(archives: string[]): void {
     const app = document.getElementById("app") as HTMLElement;
@@ -2971,20 +3753,70 @@ describe("P05 batch extract: one destination question and named password prompts
     }
   });
 
-  it("Power Replace sends -aoa for each archive and asks with the replace sentence", async () => {
+  it("Power Replace sends the parent approval and -aoa to every existing folder", async () => {
     primeBatch([FLOWS_A, FLOWS_B]);
     (
       document.getElementById("extract-existing-policy") as HTMLSelectElement
     ).value = "replace";
-    const batchArgs: string[][] = [];
+    const requests: Record<string, unknown>[] = [];
     routeBatch((command, payload) => {
       if (command === "inspect_extract_destination") {
-        return destinationOf(payload) === "/tmp/out/flows-a"
-          ? "directory"
-          : "missing";
+        const path = destinationOf(payload);
+        // The parent is missing, yet it still returns the batch input approval.
+        if (path === "/tmp/out") {
+          return { status: "missing", inputToken: BATCH_INPUT_TOKEN };
+        }
+        return {
+          status: "directory",
+          destinationToken: path.endsWith("flows-a")
+            ? DEST_TOKEN_A
+            : DEST_TOKEN_B,
+        };
       }
       if (command === "run_7z") {
-        batchArgs.push(decodeRun7zInvokePayload(payload).args);
+        requests.push(run7zRequestJson(payload));
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    const pending = runBatchExtract();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(modalLabel()).toBe(REPLACE_TWO_MESSAGE);
+    clickModal("input-modal-confirm");
+    await pending;
+
+    expect(requests).toHaveLength(2);
+    for (const [index, request] of requests.entries()) {
+      expect(request.args).toContain("-aoa");
+      expect(request.args).not.toContain("-aos");
+      expect(request.args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+      expect(request.replaceConsent).toEqual({
+        destinationToken: index === 0 ? DEST_TOKEN_A : DEST_TOKEN_B,
+        inputToken: BATCH_INPUT_TOKEN,
+        inputs: [FLOWS_A, FLOWS_B],
+      });
+    }
+  });
+
+  it("Power Replace keeps both for an inspected missing folder", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    const requests: Record<string, unknown>[] = [];
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        const path = destinationOf(payload);
+        if (path === "/tmp/out") {
+          return { status: "missing", inputToken: BATCH_INPUT_TOKEN };
+        }
+        return path === "/tmp/out/flows-a"
+          ? { status: "directory", destinationToken: DEST_TOKEN_A }
+          : { status: "missing" };
+      }
+      if (command === "run_7z") {
+        requests.push(run7zRequestJson(payload));
         return OK_RESULT;
       }
       return undefined;
@@ -2996,12 +3828,90 @@ describe("P05 batch extract: one destination question and named password prompts
     clickModal("input-modal-confirm");
     await pending;
 
-    expect(batchArgs).toHaveLength(2);
-    for (const args of batchArgs) {
-      expect(args).toContain("-aoa");
-      expect(args).not.toContain("-aos");
-      expect(args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
-    }
+    expect(requests).toHaveLength(2);
+    expect(requests[0].args).toContain("-aoa");
+    expect(requests[0].replaceConsent).toEqual({
+      destinationToken: DEST_TOKEN_A,
+      inputToken: BATCH_INPUT_TOKEN,
+      inputs: [FLOWS_A, FLOWS_B],
+    });
+    expect(requests[1].args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(requests[1].args).not.toContain("-aoa");
+    expect(requests[1]).not.toHaveProperty("replaceConsent");
+  });
+
+  it("Power single Replace sends the archive approval and never asks twice", async () => {
+    primeBatch([FLOWS_A]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    const requests: Record<string, unknown>[] = [];
+    let inspected = 0;
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        expect(destinationOf(payload)).toBe("/tmp/out");
+        inspected += 1;
+        return {
+          status: "directory",
+          destinationToken: DEST_TOKEN_A,
+          inputToken: BATCH_INPUT_TOKEN,
+        };
+      }
+      if (command === "run_7z") {
+        requests.push(run7zRequestJson(payload));
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    const pending = runAction();
+    await vi.waitFor(() => expect(overlayOpen()).toBe(true));
+    expect(document.getElementById("input-modal-title")?.textContent).toBe(
+      "Replace existing files?",
+    );
+    clickModal("input-modal-confirm");
+    await pending;
+
+    const runs = requests.filter(
+      (request) => (request.args as string[])[0] === "x",
+    );
+    expect(inspected).toBe(1);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].args).toContain("-aoa");
+    expect(runs[0].replaceConsent).toEqual({
+      destinationToken: DEST_TOKEN_A,
+      inputToken: BATCH_INPUT_TOKEN,
+      inputs: [FLOWS_A],
+    });
+  });
+
+  it("Power single Replace keeps both when the destination is missing", async () => {
+    primeBatch([FLOWS_A]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    const requests: Record<string, unknown>[] = [];
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return { status: "missing", inputToken: BATCH_INPUT_TOKEN };
+      }
+      if (command === "run_7z") {
+        requests.push(run7zRequestJson(payload));
+        return OK_RESULT;
+      }
+      return undefined;
+    });
+
+    await runAction();
+
+    expect(overlayOpen()).toBe(false);
+    const runs = requests.filter(
+      (request) => (request.args as string[])[0] === "x",
+    );
+    expect(runs).toHaveLength(1);
+    expect(runs[0].args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(runs[0].args).not.toContain("-aoa");
+    expect(runs[0]).not.toHaveProperty("replaceConsent");
   });
 
   it("Power Replace: Cancel starts no archive", async () => {
@@ -3012,12 +3922,13 @@ describe("P05 batch extract: one destination question and named password prompts
     const batchArgs: string[][] = [];
     routeBatch((command, payload) => {
       if (command === "inspect_extract_destination") {
-        return destinationOf(payload) === "/tmp/out/flows-a"
-          ? "directory"
-          : "missing";
+        const path = destinationOf(payload);
+        return path === "/tmp/out"
+          ? { status: "missing", inputToken: BATCH_INPUT_TOKEN }
+          : { status: "directory", destinationToken: DEST_TOKEN_A };
       }
       if (command === "run_7z") {
-        batchArgs.push(decodeRun7zInvokePayload(payload).args);
+        batchArgs.push(run7zRequestJson(payload).args as string[]);
         return OK_RESULT;
       }
       return undefined;
@@ -3031,10 +3942,15 @@ describe("P05 batch extract: one destination question and named password prompts
     expect(batchArgs).toHaveLength(0);
   });
 
-  function batchRun(notices: unknown[][]): void {
+  function batchRun(
+    notices: unknown[][],
+    inspect: (path: string) => unknown = () => "missing",
+  ): void {
     const runs = [...notices];
-    routeBatch((command) => {
-      if (command === "inspect_extract_destination") return "missing";
+    routeBatch((command, payload) => {
+      if (command === "inspect_extract_destination") {
+        return inspect(destinationOf(payload));
+      }
       if (command === "run_7z") {
         return { stdout: "", stderr: "", code: 0, notices: runs.shift() ?? [] };
       }
@@ -3138,6 +4054,101 @@ describe("P05 batch extract: one destination question and named password prompts
     const sticky = region?.querySelector('.toast--info[data-sticky="true"]');
     expect(sticky?.textContent).toBe(
       "Skipped 2 files that already exist. See the log for each archive.",
+    );
+  });
+
+  it("Power batch success says Finder metadata was left out", async () => {
+    primeBatch([FLOWS_A]);
+    batchRun([[finderMetadataNotice(2, ["project/._config"])]]);
+
+    await runBatchExtract();
+
+    const region = document.getElementById("toast-region");
+    expect(region?.querySelector(".toast--success")?.textContent).toBe(
+      "Finished extracting 1 archive with items left out.",
+    );
+    expect(
+      region?.querySelector('.toast--info[data-sticky="true"]')?.textContent,
+    ).toBe(
+      "Left out 2 items that match the Finder metadata exclusion in this batch. See the log for each archive.",
+    );
+  });
+
+  it("Power batch sticky reports retained backups without claiming a pending retry", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    (
+      document.getElementById("extract-existing-policy") as HTMLSelectElement
+    ).value = "replace";
+    batchRun(
+      [
+        [
+          {
+            kind: "existing-replaced",
+            count: 1,
+            examples: ["kept.txt"],
+            published: 1,
+          },
+          {
+            kind: "replaced-backup-kept",
+            count: 1,
+            examples: ["/tmp/out/.zinnia-replaced-" + "a".repeat(32)],
+          },
+        ],
+        [],
+      ],
+      (path) =>
+        path === "/tmp/out"
+          ? { status: "missing", inputToken: BATCH_INPUT_TOKEN }
+          : { status: "missing" },
+    );
+
+    await runBatchExtract();
+
+    const sticky = document.querySelector(
+      '#toast-region .toast--info[data-sticky="true"]',
+    );
+    expect(sticky?.textContent).toContain(
+      "Replaced 1 existing file. See the log for each archive.",
+    );
+    expect(sticky?.textContent).toContain(
+      "Could not delete the old copy of 1 replaced file in this batch. See the log for each archive.",
+    );
+    expect(sticky?.textContent).not.toContain("tries again");
+    expect(document.getElementById("log")?.textContent).toContain(
+      "flows-a.7z: Replaced 1 existing file: kept.txt. Could not delete the old copy of 1 replaced file. Zinnia tries again at the next start or extraction.",
+    );
+  });
+
+  it("Power cancelled batch keeps the retained-backup total collected before the stop", async () => {
+    primeBatch([FLOWS_A, FLOWS_B]);
+    let runs = 0;
+    routeBatch((command) => {
+      if (command === "inspect_extract_destination") return "missing";
+      if (command !== "run_7z") return undefined;
+      runs += 1;
+      if (runs === 2) {
+        state.batchCancelled = true;
+        return OK_RESULT;
+      }
+      return {
+        ...OK_RESULT,
+        notices: [
+          {
+            kind: "replaced-backup-kept",
+            count: 2,
+            examples: ["/tmp/out/.zinnia-replaced-" + "b".repeat(32)],
+          },
+        ],
+      };
+    });
+
+    await runBatchExtract();
+
+    const region = document.getElementById("toast-region");
+    expect(region?.textContent).toContain("Batch extraction was cancelled.");
+    const sticky = region?.querySelector('.toast--info[data-sticky="true"]');
+    expect(sticky?.textContent).toContain(
+      "Could not delete the old copies of 2 replaced files in this batch. See the log for each archive.",
     );
   });
 });
@@ -3259,6 +4270,66 @@ describe("F10 Basic batch extract that ends with some archives failed", () => {
     expect(detail()).not.toMatch(/warning exit|log/i);
     expect(detail()).not.toContain("ERROR:");
     expect(detail()).not.toContain("/tmp/");
+  });
+
+  it("marks a Basic single extraction incomplete when Finder metadata was left out", async () => {
+    const archive = "/tmp/f10-finder-single.7z";
+    primeBasic([archive]);
+    routeByArchive(() => ({
+      ...OK_RESULT,
+      notices: [finderMetadataNotice(2, ["project/._config"])],
+    }));
+
+    await runAction();
+
+    expect(title()).toBe("Extraction incomplete");
+    expect(detail()).toContain("Extraction finished with items left out.");
+    expect(detail()).toContain(
+      "Left out 2 items that match the Finder metadata exclusion: project/._config and 1 more.",
+    );
+    expect(detail()).not.toContain("Files have been extracted successfully.");
+  });
+
+  it("marks a successful Basic batch incomplete when Finder metadata was left out", async () => {
+    const good = "/tmp/f10-batch-finder.7z";
+    primeBasic([good]);
+    routeByArchive(() => ({
+      ...OK_RESULT,
+      notices: [finderMetadataNotice(1, ["project/._config"])],
+    }));
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Extraction incomplete");
+    expect(detail()).toContain("Extraction finished with items left out.");
+    expect(detail()).toContain(
+      "Left out 1 item that matches the Finder metadata exclusion in this batch.",
+    );
+    expect(detail()).not.toContain("See the log");
+    expect(detail()).not.toContain("Files have been extracted successfully.");
+  });
+
+  it("reports Finder metadata omissions from successful archives in a failed batch", async () => {
+    const good = "/tmp/f10-finder-good.7z";
+    const bad = "/tmp/f10-finder-bad.7z";
+    primeBasic([good, bad]);
+    routeByArchive((archive) =>
+      archive === good
+        ? {
+            ...OK_RESULT,
+            notices: [finderMetadataNotice(1, ["project/._config"])],
+          }
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain("1 archive extracted, 1 failed.");
+    expect(detail()).toContain(
+      "Left out 1 item that matches the Finder metadata exclusion in this batch.",
+    );
+    expect(detail()).not.toContain("See the log");
   });
 
   it("uses the plain fallback for a warning exit with no hint and never shows raw stderr", async () => {
@@ -3388,6 +4459,64 @@ describe("F10 Basic batch extract that ends with some archives failed", () => {
     await runBatchExtract();
 
     expect(title()).toBe("Cancelled");
+  });
+
+  it("Basic mixed completion keeps the successful archive's skipped link", async () => {
+    const good = "/tmp/f10-good.7z";
+    const bad = "/tmp/f10-damaged.7z";
+    primeBasic([good, bad]);
+    routeByArchive((archive) =>
+      archive === good
+        ? {
+            ...OK_RESULT,
+            notices: [
+              {
+                kind: "unsafe-links-skipped",
+                count: 1,
+                examples: ["d/escape"],
+              },
+            ],
+          }
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+
+    await runBatchExtract();
+
+    expect(title()).toBe("Finished with errors");
+    expect(detail()).toContain("1 archive extracted, 1 failed.");
+    expect(detail()).toContain(
+      "Skipped 1 link that points outside the archives in this batch.",
+    );
+    expect(detail()).not.toMatch(/log/i);
+  });
+
+  it("a later Basic success inherits no link notice from a mixed batch", async () => {
+    const good = "/tmp/f10-good.7z";
+    primeBasic([good, "/tmp/f10-damaged.7z"]);
+    routeByArchive((archive) =>
+      archive === good
+        ? {
+            ...OK_RESULT,
+            notices: [
+              {
+                kind: "unsafe-links-skipped",
+                count: 1,
+                examples: ["d/escape"],
+              },
+            ],
+          }
+        : { stdout: "", stderr: NOT_ARCHIVE_STDERR, code: 2 },
+    );
+
+    await runBatchExtract();
+    expect(detail()).toContain("Skipped 1 link");
+
+    primeBasic(["/tmp/f10-clean.7z"]);
+    routeByArchive(() => OK_RESULT);
+    await runBatchExtract();
+
+    expect(title()).toBe("Extraction complete");
+    expect(detail()).not.toContain("Skipped");
   });
 
   it("does not leak the title from Power mode into a later Basic failure", async () => {

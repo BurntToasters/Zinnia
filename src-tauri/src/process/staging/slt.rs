@@ -76,6 +76,18 @@ pub(crate) fn preflight_timeout_error(label: &str, timeout: std::time::Duration)
 pub(crate) const EXTRACT_FINDER_METADATA_EXCLUSIONS: [&str; 3] =
     ["-xr!__MACOSX", "-xrw!._*", "-xr!.DS_Store"];
 
+const FINDER_METADATA_EXAMPLE_LIMIT: usize = 5;
+
+/// Member paths after the archive in an extraction command. An empty list
+/// means the whole archive; otherwise the filter reports only members the
+/// selection would reach.
+pub(crate) fn extract_member_selection(args: &[String]) -> Vec<String> {
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return Vec::new();
+    };
+    args.iter().skip(separator + 2).cloned().collect()
+}
+
 /// True for a member that extract skips: any path component that is `__MACOSX`
 /// or `.DS_Store` or starts with `._`. 7-Zip drops everything below a matching
 /// folder, and matches the two literal names case-sensitively off Windows, so
@@ -87,6 +99,25 @@ pub(crate) fn extract_member_is_finder_metadata(path: &str) -> bool {
         .filter(|part| !part.is_empty())
         .any(|component| {
             component == "__MACOSX" || component == ".DS_Store" || component.starts_with("._")
+        })
+}
+
+/// The omission-notice classifier. Windows 7-Zip matches the two literal
+/// exclusions case-insensitively, so a lowercase `__macosx` or `.ds_store` is
+/// left out there too. The quota classifier above stays conservative (those
+/// names keep their budget) and POSIX keeps its case-sensitive result.
+fn extract_member_is_reported_finder_metadata(path: &str) -> bool {
+    if extract_member_is_finder_metadata(path) {
+        return true;
+    }
+    if !cfg!(windows) {
+        return false;
+    }
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .any(|component| {
+            component.eq_ignore_ascii_case("__MACOSX")
+                || component.eq_ignore_ascii_case(".DS_Store")
         })
 }
 
@@ -197,6 +228,22 @@ fn member_key(path: &str) -> String {
         .to_lowercase()
 }
 
+/// Match extraction selectors the way 7-Zip does: case-sensitive off Windows,
+/// and a `\` is a separator only on Windows.
+fn selection_key(path: &str) -> String {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let normalized = path
+        .split(separators)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if cfg!(windows) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
 /// True for a 10-character `ls`-style mode string whose type is a symlink,
 /// as 7-Zip prints for archive members that carry Unix attributes.
 fn unix_mode_is_symlink(mode: &str) -> bool {
@@ -284,6 +331,9 @@ pub(crate) struct SltManifestParser {
     summary: ArchiveManifestSummary,
     current_member: Option<String>,
     current_member_excluded: bool,
+    /// Normalized keys selected for a selective extraction. `None` extracts
+    /// the whole archive.
+    selected_members: Option<std::collections::HashSet<String>>,
     /// Normalized key of the current member, for the member-below-link rule.
     current_member_key: Option<String>,
     /// Normalized keys of the members that are symbolic links so far.
@@ -314,11 +364,38 @@ impl SltManifestParser {
             summary: ArchiveManifestSummary::default(),
             current_member: None,
             current_member_excluded: false,
+            selected_members: None,
             current_member_key: None,
             link_members: std::collections::HashSet::new(),
             pathless: PathlessRecord::default(),
             warnings: WarningScan::default(),
         }
+    }
+
+    /// Limit the omission count to members the extraction selectors reach.
+    /// Empty selectors mean a full extraction.
+    pub(crate) fn set_selected_members(&mut self, selected: &[String]) {
+        self.selected_members = (!selected.is_empty()).then(|| {
+            selected
+                .iter()
+                .map(|path| selection_key(path))
+                .collect::<std::collections::HashSet<_>>()
+        });
+    }
+
+    /// A member is selected when its own key or one of its parent folder keys
+    /// was selected. Parent keys are looked up in a set, so the scan stays
+    /// linear in listing depth rather than selected-member count.
+    fn member_is_in_selection(&self, path: &str) -> bool {
+        let Some(selected) = self.selected_members.as_ref() else {
+            return true;
+        };
+        let key = selection_key(path);
+        if selected.contains(&key) {
+            return true;
+        }
+        key.match_indices('/')
+            .any(|(index, _)| selected.contains(&key[..index]))
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
@@ -489,6 +566,18 @@ impl SltManifestParser {
             // consume the entry/path budgets nor contribute declared bytes.
             // Their path is still checked: a listing must stay fail-closed.
             self.current_member_excluded = extract_member_is_finder_metadata(path);
+            if extract_member_is_reported_finder_metadata(path) && self.member_is_in_selection(path)
+            {
+                // The name filter hides ordinary data too. Count every member
+                // this extraction would leave out, but keep the count out of
+                // the quota counters above. On Windows the reporting classifier
+                // also sees case variants that the budget classifier keeps.
+                self.summary.finder_metadata_count =
+                    self.summary.finder_metadata_count.saturating_add(1);
+                if self.summary.finder_metadata_examples.len() < FINDER_METADATA_EXAMPLE_LIMIT {
+                    self.summary.finder_metadata_examples.push(path.to_string());
+                }
+            }
             if !self.current_member_excluded {
                 self.summary.entry_count = self.summary.entry_count.saturating_add(1);
                 if self.summary.entry_count > self.limits.max_entries {
@@ -942,6 +1031,7 @@ pub(crate) async fn assert_extract_archive_members_safe_with_summary(
     let declared_limit =
         max_declared_bytes.map(|max_bytes| declared_size_limit(&archive_path, args, max_bytes));
     let mut listing = SltManifestParser::new(&archive, declared_limit);
+    listing.set_selected_members(&extract_member_selection(args));
     let collected = collect_registered_preflight(
         app,
         state,
@@ -2024,6 +2114,104 @@ mod streaming_listing_tests {
         assert!(error.contains("CONIN$.dat"), "{error}");
         let escape = "Path = ...\nSize = 1\n\n";
         let error = parse_slt_archive_manifest(escape, ARCHIVE, None).expect_err("dots only");
+        assert!(error.contains("could escape"), "{error}");
+    }
+
+    #[test]
+    fn finder_metadata_scan_counts_all_names_with_bounded_examples_without_budget_inflation() {
+        let mut listing = String::new();
+        for index in 0..7 {
+            listing.push_str(&format!("Path = project/._{index}\nSize = 100\n\n"));
+        }
+        listing.push_str("Path = project/readme.txt\nSize = 3\n\n");
+        listing.push_str("Path = __MACOSX/info\nSize = 400\n\n");
+
+        let mut parser = SltManifestParser::new(ARCHIVE, None);
+        parser.push(listing.as_bytes());
+        let summary = parser.finish().expect("listing is accepted");
+
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.declared_bytes, 3);
+        assert_eq!(summary.path_bytes, "project/readme.txt".len() as u64);
+        assert_eq!(summary.finder_metadata_count, 8);
+        assert_eq!(
+            summary.finder_metadata_examples,
+            [
+                "project/._0",
+                "project/._1",
+                "project/._2",
+                "project/._3",
+                "project/._4"
+            ]
+        );
+    }
+
+    #[test]
+    fn finder_metadata_scan_scopes_to_a_selected_folder_and_exact_member() {
+        const LISTING: &str = "Path = project/keep.txt\nSize = 1\n\n\
+            Path = project/._config\nSize = 2\n\n\
+            Path = project/._preferences/theme\nSize = 3\n\n\
+            Path = other/._unrelated\nSize = 4\n\n\
+            Path = __MACOSX/d/x\nSize = 5\n\n";
+
+        let mut folder = SltManifestParser::new(ARCHIVE, None);
+        folder.set_selected_members(&["project".to_string()]);
+        folder.push(LISTING.as_bytes());
+        let summary = folder.finish().expect("folder selection is accepted");
+        assert_eq!(summary.finder_metadata_count, 2);
+        assert_eq!(
+            summary.finder_metadata_examples,
+            ["project/._config", "project/._preferences/theme"]
+        );
+
+        let mut exact = SltManifestParser::new(ARCHIVE, None);
+        exact.set_selected_members(&["project/._config".to_string()]);
+        exact.push(LISTING.as_bytes());
+        let summary = exact.finish().expect("exact selection is accepted");
+        assert_eq!(summary.finder_metadata_count, 1);
+        assert_eq!(summary.finder_metadata_examples, ["project/._config"]);
+    }
+
+    #[test]
+    fn finder_metadata_scan_does_not_report_unselected_members() {
+        const LISTING: &str = "Path = project/keep.txt\nSize = 1\n\n\
+            Path = project/._config\nSize = 2\n\n\
+            Path = other/._unrelated\nSize = 3\n\n";
+
+        let mut parser = SltManifestParser::new(ARCHIVE, None);
+        parser.set_selected_members(&["project/keep.txt".to_string()]);
+        parser.push(LISTING.as_bytes());
+        let summary = parser.finish().expect("selection is accepted");
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.finder_metadata_count, 0);
+        assert!(summary.finder_metadata_examples.is_empty());
+    }
+
+    #[test]
+    fn finder_metadata_scan_reads_extraction_selection_after_the_archive() {
+        let args = [
+            "x",
+            "-o/out",
+            "--",
+            "archive.7z",
+            "project",
+            "docs/._config",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert_eq!(
+            extract_member_selection(&args),
+            ["project".to_string(), "docs/._config".to_string()]
+        );
+        assert!(
+            extract_member_selection(&["x", "--", "archive.7z"].map(str::to_string)).is_empty()
+        );
+    }
+
+    #[test]
+    fn finder_metadata_filtered_escape_still_refuses_the_archive() {
+        let error = parse_slt_archive_manifest("Path = ../._evil\nSize = 1\n\n", ARCHIVE, None)
+            .expect_err("an escaping filtered member still fails closed");
         assert!(error.contains("could escape"), "{error}");
     }
 

@@ -148,6 +148,8 @@ jobs:
         run: npm run test:e2e-runner
       - name: Windows archive I/O workflow contract tests
         run: npm run test:archive-io-workflow
+      - name: Prepare Windows shell resource stubs
+        run: npm run prepare:win-shell-stubs
       - name: ACL schema drift gate (default vs e2e features)
         shell: pwsh
         run: |

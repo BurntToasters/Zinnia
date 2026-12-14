@@ -93,6 +93,263 @@ warning), `src-tauri/src/process/tests.rs` (startup path), `src/app-init.ts`
     existing Rust suites and `--only=crash-recovery`; no new acceptance is added
     to any hard path.
 
+## Beta.6 R09/R10 inventory (written before the change)
+
+The rule: a rollback that already restored every byte must leave a checkpoint
+that says only owned artifacts remain, written before either sidecar is unlinked.
+A crash or a one-time unlink failure then resumes cleanup by verified identities
+instead of refusing a state the application itself created. A genuinely
+unfinished publish (in-progress phase, plan absent, log present) must still
+refuse. When the stage has been removed externally while the authenticated plan
+survives, rollback must retract positively verified output directly and must
+never recreate the stage at its stale creation-bound name.
+
+### R09 failure inventory
+
+1. R09-F1: Cleanup removes the plan first and its second unlink fails (or the
+   process dies between the unlinks). The journal is still in progress, the log
+   and stage remain, and the retry loader returns "identity log is present
+   without an authenticated move plan." Every archive job stays blocked after
+   the transient fault clears. Must converge through a rollback-complete
+   checkpoint and repeated authenticated cleanup.
+2. R09-F2: The same interruption happens when the stage is already missing.
+   Missing-stage recovery must resume as cleanup only, not recreate or refuse.
+3. R09-F3: A checkpoint write fails before rename or after a visible rename. A
+   pre-rename failure leaves the previous in-progress journal and repeats the
+   idempotent rollback next launch. A visible-but-unconfirmed checkpoint is
+   never treated as authorization for destructive cleanup.
+4. R09-F4: The checkpoint must not overwrite a journal that changed after the
+   rollback (different stage, destination, phase or stage identity). Stale
+   evidence is preserved and the failure is hard.
+5. R09-F5: An uncommitted journal with a log and no plan, in the in-progress
+   phase and without a checkpoint, must still refuse. This control prevents the
+   checkpoint from hiding a genuinely unfinished publish.
+6. R09-F6: Format compatibility. The checkpoint is an explicit phase in a new
+   journal format (3). Older readers must refuse it as newer; existing formats 1
+   and 2 stay readable. A checkpoint phase in an older format, or a format 3
+   journal without the rollback phase, is refused and preserved.
+
+### R10 failure inventory
+
+1. R10-F1: Direct rename record, stage removed externally, published target
+   unchanged. Rollback must retract the verified target in place, leave the
+   stage absent, clear the journal, and converge on the next launch.
+2. R10-F2: Nested direct record (`sub/name`) with the same state. It must use
+   the same verified retraction and must not create the missing parent inside a
+   stale stage.
+3. R10-F3: Replace record. The verified original at the backup name is restored
+   under its old name after the verified new target is retracted. The stage is
+   never recreated.
+4. R10-F4: Target-local copy record. A verified target or verified publish temp
+   is retracted directly; a verified temp is never abandoned at a hidden name.
+5. R10-F5: A changed published file is preserved and reported as a typed,
+   acknowledgeable conflict; the stage is still not recreated and the journal
+   stays for Accept.
+6. R10-F6: Committed control. The committed phase still finishes without
+   rolling back and keeps the published bytes (existing test).
+7. R10-F7: A verified direct or target-local publish is a symbolic link with a
+   recorded `ObjectFingerprint::Symlink` and an unchanged no-follow entry
+   identity. Missing-stage retraction must unlink that link leaf, including a
+   Windows directory symlink, instead of rejecting every link. A changed target,
+   an unrecorded link, an arbitrary reparse point, or a link whose recorded form
+   is a file must stay refused.
+
+### Checks (written before the change)
+
+Rust path-based recovery tests in `process/tests.rs`:
+`rollback_checkpoint_survives_an_interrupted_cleanup`,
+`rollback_checkpoint_cleans_partial_sidecar_states`,
+`uncommitted_log_without_plan_still_refuses_recovery`,
+`missing_stage_uncommitted_log_without_plan_still_refuses`,
+`rollback_checkpoint_refuses_a_changed_journal`,
+`missing_stage_retracts_verified_direct_outputs`,
+`missing_stage_retracts_a_nested_direct_output`,
+`missing_stage_retracts_verified_target_local_output`,
+`missing_stage_restores_a_verified_replaced_original`,
+`missing_stage_preserves_a_changed_published_file`.
+Journal format tests in `journal/cleanup_journal.rs` and existing committed
+missing-stage tests remain the controls. The manager runs the crash E2E matrix;
+its existing cases exercise the same production loaders and phases.
+
+### Outcome (implemented)
+
+The extraction phase now has an explicit `rolled_back` variant in journal format 3. After a successful rollback, recovery records the checkpoint with a strict
+re-read compare of stage, destination, format, in-progress phase, stage identity
+and both sidecar identities; a changed or missing journal is never overwritten.
+Only after that durable write does either sidecar get unlinked. A later launch
+reads the checkpoint first and resumes `cleanup_transaction_artifacts` by
+verified identities, skipping absent artifacts. An uncommitted journal with a
+log but no authenticated plan still refuses, including when the stage is
+missing; only the explicit checkpoint authorizes a cleanup-only pass. A
+visible-but-unconfirmed checkpoint write returns a hard failure and retains
+stage, sidecars and journal. Format 1 and 2 remain readable; a checkpoint phase
+in an older format, or format 3 with any other phase, is refused and preserved.
+
+Missing-stage recovery with an authenticated plan now runs the existing
+reverse-order classification in an explicit missing-stage mode instead of a
+parallel state machine. The same direct, target-local and Replace
+classification and the same missing-published and missing-backup conflicts are
+reused. A verified object that would be moved back into the stage is retracted
+in place instead; a visible published target is only removed when its recorded
+content fingerprint matches, because an unsealed copy-fallback identity is
+inode-only. Hidden publish copies keep the existing unsealed-identity policy.
+It never calls `create_dir_all` for the stage and never recreates it. Changed
+targets and altered or unproven backups stay typed or hard failures with their
+paths preserved; the committed branch is unchanged. A positively verified
+symbolic link whose recorded fingerprint is `Symlink` and whose no-follow entry
+identity still matches is unlinked as a link leaf, including a Windows directory
+symlink; changed link targets, arbitrary reparse points, and unproven links stay
+refused. The existing missing-target Replace report is preserved when the
+target was already gone before the pass, while a target this pass retracted is a
+complete rollback.
+
+The listed path-based checks pass under the `rollback_checkpoint` filter,
+together with the format-phase check (eleven tests), and the journal-format
+checks pass under `journal`. The required `recovery`, `replace` and `journal`
+commands all pass on this host (macOS ARM64). E2E was not run here; the manager
+owns the crash matrix.
+
+## Beta.6 R11/R12 inventory (written before the change)
+
+The rule: the button the recovery banner offers must be the action the backend
+will actually perform. Rust derives one effective `canAcknowledge` value from
+the live journal policy and serializes it; the frontend no longer treats every
+non-error kind as acceptable. A click re-reads the journal under the recovery
+lock, binds the earlier decision to that journal's exact bytes, and re-evaluates
+the predicate that applies to it. Acknowledgment never performs recovery and
+never moves, creates, or deletes a user file. Recovery errors keep a typed cause
+from the operation that produced them; formatted text and path strings are never
+re-classified.
+
+### R11 failure inventory
+
+1. R11-F1: The banner offered Accept for a missing-stage in-progress sibling
+   publish whose destination identity no longer matched the stage. The backend
+   correctly refused, so the button could never unblock the app. The effective
+   action must be false and the guidance must say what changed.
+2. R11-F2: The same state with a matching sibling identity is a valid distinct
+   case. It must remain acknowledgeable without moving any destination bytes.
+3. R11-F3: An in-progress journal with a move identity log and no authenticated
+   plan is an unexplained publish remnant. It must stay hard even when the
+   destination identity still matches the stage. Only the opposite case, the
+   explicit rollback-complete checkpoint, authorizes cleanup-only recovery.
+4. R11-F4: A newer or older journal format, an unparseable journal, and a
+   recovery-proven user conflict keep their existing acknowledgment escapes.
+   They must remain available.
+5. R11-F5: An invalid rollback phase, such as `rolled_back` in format 1 or
+   format 3 with any other phase, is inconsistent metadata, not an old build.
+   It must not be promoted to the legacy escape.
+6. R11-F6: A previously eligible failure must not authorize a journal that was
+   replaced or rewritten afterward. The click must compare the live journal
+   bytes with the decision evidence, refuse an unrelated journal, and re-run the
+   sibling identity predicate so a destination swapped on disk is refused.
+7. R11-F7: The decision must not be an unbound process-wide flag. Evidence is
+   recorded under the recovery lock, includes a digest of the exact journal
+   bytes and the kind of predicate it came from, and is cleared by a later
+   recovery attempt or acknowledgment.
+8. R11-F8: Acknowledgment itself must not recover, roll back, or mutate any
+   file. It may only read the journal, clear the marker and its pending-stage
+   record, and report the outcome. The next archive job must become runnable.
+9. R11-F9: A mutation start can run recovery again while the startup banner and
+   its failure are unchanged. That run must not replace the startup-authorized
+   decision: a different journal or a different basis for the same bytes cannot
+   inherit the visible Accept. The click requires the latest permissive decision
+   to match the startup-bound digest and basis; a hard refusal or different
+   evidence blocks until the original journal is restored and a later recovery
+   re-establishes matching evidence.
+
+### R12 failure inventory
+
+1. R12-F1: A hard record error was aggregated with other causes as text and
+   then reclassified by searching the aggregate for an errno suffix. A path or
+   unrelated string containing that suffix could promote a hard failure.
+   Classification must use a typed cause recorded where the I/O error occurred.
+2. R12-F2: The final Unix no-replace rename and its compatibility fallback are
+   the eligible origin. Their `raw_os_error` must be preserved through rollback
+   aggregation so an unsupported-only operation keeps the intended escape.
+3. R12-F3: One independent hard error from any record or operation type must
+   dominate an unsupported operation and any conflicts. The journal stays, the
+   decision stays hard, and every conflict detail is still reported.
+4. R12-F4: Unsupported-only recovery is acknowledgeable. With no hard error it
+   must expose the action and preserve the journal until the user accepts.
+5. R12-F5: Conflict details must survive every aggregate outcome: hard plus
+   conflict, unsupported plus conflict, conflict-only, and unsupported-only.
+   Paths and details must never be inferred back from a formatted message.
+6. R12-F6: An unsupported error on one record followed by a hard error on
+   another must be hard. A hard error first, then an unsupported error, must
+   also be hard. Order must not matter.
+
+### Checks (written before the change)
+
+Rust real-journal checks in `process/tests.rs` and `process/recovery.rs`:
+`acknowledgment_gate_honors_matching_and_changed_sibling_identity`,
+`missing_stage_sibling_matching_destination_is_acknowledgeable`,
+`missing_stage_sibling_changed_destination_is_blocked`,
+`in_progress_log_without_plan_blocks_ack_even_with_matching_sibling`,
+`invalid_rollback_phase_is_not_acknowledgeable`,
+`newer_and_older_formats_remain_acknowledgeable`,
+`acknowledgment_click_refuses_a_changed_journal`,
+`acknowledgment_click_rechecks_the_sibling_identity`,
+`acknowledgment_click_keeps_the_parse_escape_for_identical_bytes`,
+`unsupported_rename_errno_is_typed_at_its_origin`,
+`rollback_report_hard_error_dominates_and_preserves_details`,
+`rollback_report_unsupported_only_is_acknowledgeable`,
+`rollback_report_conflict_only_preserves_details`, and the real mixed journal
+control `mixed_hard_conflict_journal_stays_acknowledgeable_false`.
+
+Frontend checks in `src/tests/beta2-fe-boot-stop.test.ts` and
+`src/tests/main-bootstrap.test.ts` assert the button follows
+`canAcknowledge`, that a false value stays hidden even for a non-error kind, and
+that a failed click keeps the available action only when the backend said it was
+available. E2E specs `crash-recovery.spec.js`, `older-journal.spec.js` and
+`newer-journal.spec.js` assert displayed actions agree with the serialized
+decision, that accepted files do not move, and that the next job runs.
+
+### Outcome (implemented)
+
+`RecoveryFailure` now carries a serialized `canAcknowledge` derived after
+recovery from the raw failure origin and the live journal. Newer/older formats,
+parse failures, typed conflicts, unreachable artifacts and unsupported-only
+operations keep their escapes. A matching sibling identity is acknowledgeable;
+a changed one, an in-progress log without a plan, and inconsistent rollback
+phases are not. The banner shows Accept only for the serialized decision.
+
+The click path takes the recovery lock, re-reads the raw journal, compares its
+SHA-256 with evidence recorded by the previous recovery attempt, and re-runs the
+live journal predicate. A different or rewritten journal falls back to the live
+policy or is refused; a changed sibling destination is refused. Only the marker
+and its pending record are removed; no recovery or file mutation runs.
+
+Recovery rename failures carry a typed unsupported-operation cause from the
+final Unix no-replace rename, including its compatibility fallback, using
+`raw_os_error`. Rollback aggregation keeps hard, unsupported and conflict causes
+separate. A hard cause always dominates, unsupported-only remains
+acknowledgeable, and conflict details are attached to every aggregate outcome.
+No formatted message or path is re-classified.
+
+The Rust `recovery`, `ack` and `rollback` filters, the two frontend suites, the
+typecheck and Clippy pass on this host. The manager owns the E2E matrix.
+
+Review retry: a hard `Error` can never become acknowledgeable, even when the
+live destination would satisfy a sibling predicate. Recovery derives the action
+and the stored evidence from the one bounded journal read and the predicate that
+applies to that exact content; it no longer re-reads the journal in a second
+eligibility pass. A click requires digest-bound evidence even for newer, older
+or matching-sibling journals, re-runs the applicable predicate, and refuses a
+journal whose bytes changed with restart guidance. Evidence survives a failed
+clear and a restored original sibling, and is replaced by a superseding recovery
+or cleared only after success. Unit tests use thread-local evidence so parallel
+tests cannot authorize one another; production keeps the single-journal lock
+and process evidence.
+
+A later review found that a mutation-start recovery could replace the latest
+evidence while the startup banner stayed visible. Publishing a startup failure
+now snapshots both its digest and basis. A click requires the most recent
+permissive decision to equal that startup snapshot and to match the live bytes;
+a different journal, a different basis for the same bytes, or a hard refusal
+cannot borrow the startup action. Restoring the exact startup journal and
+running another failed mutation re-establishes matching evidence safely.
+
 ## Retry 1 review defects
 
 13. F13: Four new extract/replace recovery tests and the recovery.rs missing
@@ -184,5 +441,3 @@ warning), `src-tauri/src/process/tests.rs` (startup path), `src/app-init.ts`
     and delete only that verified path. The recovery spec must wait for a detail
     line naming the payload file, not an absolute path string. Covered by the
     `extract-user-deleted-published` E2E case.
-
-

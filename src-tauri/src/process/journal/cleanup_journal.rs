@@ -110,9 +110,15 @@ pub(crate) const CLEANUP_JOURNAL_FORMAT_VERSION: u32 = 1;
 /// builds refuse it as newer, so they keep the journal and its backups.
 pub(crate) const CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION: u32 = 2;
 
+/// Format of a rollback-complete, cleanup-only extraction checkpoint. It is
+/// written before either sidecar is unlinked, so a crash between the unlinks
+/// resumes cleanup instead of refusing an unexplained log-only state. Readers
+/// that predate it refuse it as newer and keep every artifact.
+pub(crate) const CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION: u32 = 3;
+
 /// The newest format this build reads. Everything from
 /// `CLEANUP_JOURNAL_FORMAT_VERSION` up to here is accepted.
-pub(crate) const CLEANUP_JOURNAL_MAX_FORMAT_VERSION: u32 = CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION;
+pub(crate) const CLEANUP_JOURNAL_MAX_FORMAT_VERSION: u32 = CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION;
 
 /// The format an extraction journal is written in. Only Replace moves to 2.
 pub(crate) fn extract_journal_format_version(replaces_files: bool) -> u32 {
@@ -278,6 +284,9 @@ pub(crate) enum ArchiveJournalPhase {
 pub(crate) enum ExtractJournalPhase {
     InProgress,
     Committed,
+    /// Rollback finished; only owned stage and sidecar cleanup remains. Never
+    /// authored by a live publish and only valid in format 3.
+    RolledBack,
 }
 
 pub(crate) fn move_plan_path(stage: &std::path::Path) -> std::path::PathBuf {
@@ -580,6 +589,23 @@ pub(crate) fn check_journal_format_supported(
             ),
         ));
     }
+    // The cleanup-only phase and its format are one contract. A journal that
+    // pairs the phase with an older format, or the format with any other phase,
+    // is inconsistent and is preserved rather than interpreted.
+    if journal.extract_phase == Some(ExtractJournalPhase::RolledBack)
+        && journal.format_version < CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+    {
+        return Err(RecoveryFailure::error(
+            "The recovery journal records a rollback-complete phase in an older format and was preserved. No files were changed and recovery cannot continue with this build.",
+        ));
+    }
+    if journal.format_version >= CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+        && (journal.archive || journal.extract_phase != Some(ExtractJournalPhase::RolledBack))
+    {
+        return Err(RecoveryFailure::error(
+            "The recovery journal uses the rollback-checkpoint format with an unexpected phase and was preserved. No files were changed and recovery cannot continue with this build.",
+        ));
+    }
     if !journal.archive && !journal.move_plan_sidecar {
         return Err(RecoveryFailure::new(
             RecoveryKind::Older,
@@ -615,15 +641,39 @@ pub enum RecoveryKind {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryAcknowledgmentBasis {
+    /// The origin decision requires the live journal predicate to be rechecked.
+    LiveJournal,
+    /// A recovery step proved that dropping the journal is safe.
+    RecoveryDecision,
+    /// The journal could not be parsed; the exact bytes remain the authority.
+    Unreadable,
+    /// The origin decision must never offer acknowledgment.
+    Blocked,
+}
+
+impl RecoveryAcknowledgmentBasis {
+    pub(crate) fn permits_acknowledgment(self) -> bool {
+        matches!(
+            self,
+            Self::LiveJournal | Self::RecoveryDecision | Self::Unreadable
+        )
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct RecoveryFailure {
     pub kind: RecoveryKind,
     pub message: String,
-    /// Not sent to the frontend. Set only where recovery proved that dropping
-    /// the journal leaves every user file as it is, so acknowledgment may clear
-    /// it without recovering it.
+    /// Basis recorded where this failure was constructed. It is the single
+    /// source of truth for whether acknowledgment is permitted.
     #[serde(skip)]
-    pub(crate) acknowledgeable: bool,
+    pub(crate) acknowledgment_basis: RecoveryAcknowledgmentBasis,
+    /// The action the backend will actually accept for the live journal. Kept
+    /// serialized for the UI and derived from `acknowledgment_basis`.
+    #[serde(default, rename = "canAcknowledge")]
+    pub can_acknowledge: bool,
     /// Per-conflict detail lines sent with every startup failure, including a
     /// hard mixed failure, so the frontend can write them through the normal
     /// redacted, opt-in log. Never persisted.
@@ -632,13 +682,26 @@ pub struct RecoveryFailure {
 }
 
 impl RecoveryFailure {
-    pub fn new(kind: RecoveryKind, message: impl Into<String>) -> Self {
+    fn with_basis(
+        kind: RecoveryKind,
+        message: impl Into<String>,
+        acknowledgment_basis: RecoveryAcknowledgmentBasis,
+    ) -> Self {
         Self {
             kind,
             message: message.into(),
-            acknowledgeable: false,
+            can_acknowledge: acknowledgment_basis.permits_acknowledgment(),
+            acknowledgment_basis,
             details: Vec::new(),
         }
+    }
+
+    pub fn new(kind: RecoveryKind, message: impl Into<String>) -> Self {
+        let acknowledgment_basis = match kind {
+            RecoveryKind::Newer | RecoveryKind::Older => RecoveryAcknowledgmentBasis::LiveJournal,
+            RecoveryKind::Ambiguous | RecoveryKind::Error => RecoveryAcknowledgmentBasis::Blocked,
+        };
+        Self::with_basis(kind, message, acknowledgment_basis)
     }
 
     pub fn error(message: impl Into<String>) -> Self {
@@ -648,17 +711,83 @@ impl RecoveryFailure {
     /// Offer acknowledgment (ambiguous kind shows the button) for a failure
     /// that left the journal unrecoverable but the user files untouched.
     pub(crate) fn acknowledgeable(message: impl Into<String>) -> Self {
-        Self {
-            kind: RecoveryKind::Ambiguous,
-            message: message.into(),
-            acknowledgeable: true,
-            details: Vec::new(),
-        }
+        Self::with_basis(
+            RecoveryKind::Ambiguous,
+            message,
+            RecoveryAcknowledgmentBasis::RecoveryDecision,
+        )
     }
 
     pub(crate) fn with_details(mut self, details: Vec<String>) -> Self {
         self.details = details;
         self
+    }
+}
+
+/// A typed failure from a recovery operation that may be eligible for the
+/// filesystem's unsupported-operation escape. The cause is recorded where the
+/// I/O error exists and is never re-derived from a formatted message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecoveryOperationError {
+    message: String,
+    unsupported_operation: bool,
+}
+
+impl RecoveryOperationError {
+    pub(crate) fn hard(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported_operation: false,
+        }
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported_operation: true,
+        }
+    }
+
+    pub(crate) fn is_unsupported(&self) -> bool {
+        self.unsupported_operation
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl std::fmt::Display for RecoveryOperationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for RecoveryOperationError {
+    fn from(message: String) -> Self {
+        Self::hard(message)
+    }
+}
+
+impl From<&str> for RecoveryOperationError {
+    fn from(message: &str) -> Self {
+        Self::hard(message)
+    }
+}
+
+impl From<std::io::Error> for RecoveryOperationError {
+    fn from(error: std::io::Error) -> Self {
+        Self::hard(error.to_string())
+    }
+}
+
+impl From<RecoveryOperationError> for RecoveryFailure {
+    fn from(error: RecoveryOperationError) -> Self {
+        if error.unsupported_operation {
+            RecoveryFailure::acknowledgeable(error.message)
+        } else {
+            RecoveryFailure::error(error.message)
+        }
     }
 }
 
@@ -699,29 +828,126 @@ pub(crate) fn read_recoverable_cleanup_journal_at(
     Ok(Some(journal))
 }
 
-/// Refuse to replace an existing journal this build cannot read. A missing
-/// journal is fine. Parse errors also fail closed, because recovery should
-/// already have resolved any such journal before a new transaction starts.
+/// Refuse to replace an existing journal this build cannot read, or one that
+/// still owns cleanup after a completed rollback or a committed extraction
+/// whose replaced-file backups remain. A missing journal is fine. Parse errors
+/// also fail closed, because recovery should already have resolved any such
+/// journal before a new transaction starts.
 pub(crate) fn ensure_journal_path_writable_at(path: &std::path::Path) -> Result<(), String> {
-    read_cleanup_journal_at(path).map(|_| ())
+    if let Some(journal) = read_cleanup_journal_at(path)? {
+        if journal.extract_phase == Some(ExtractJournalPhase::RolledBack) {
+            return Err(
+                "A completed extraction rollback still needs its owned-artifact cleanup; recovery must finish before a new transaction starts."
+                    .to_string(),
+            );
+        }
+        // A committed extraction journal is retained only when a replaced-file
+        // backup could not be deleted and the documented retry is still owed.
+        // Overwriting it here would erase that promise.
+        if !journal.archive && journal.extract_phase == Some(ExtractJournalPhase::Committed) {
+            return Err(
+                "A committed extraction still needs its replaced-file backup cleanup and retry; recovery must finish before a new transaction starts."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A journal persistence failure. A visible-but-unconfirmed write means the
+/// rename installed the new journal bytes but the containing directory entry
+/// is not proven durable. Callers must never treat that as "nothing changed":
+/// destructive rollback, stage scrubbing, backup disposal and journal clearing
+/// are forbidden until recovery reconciles the visible phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JournalWriteFailure {
+    message: String,
+    visible_but_unconfirmed: bool,
+}
+
+impl JournalWriteFailure {
+    pub(crate) fn not_published(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            visible_but_unconfirmed: false,
+        }
+    }
+
+    pub(crate) fn visible_but_unconfirmed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            visible_but_unconfirmed: true,
+        }
+    }
+
+    pub(crate) fn from_durable_write(failure: crate::settings_store::DurableWriteFailure) -> Self {
+        if failure.visible_but_unconfirmed() {
+            Self::visible_but_unconfirmed(failure.into_message())
+        } else {
+            Self::not_published(failure.into_message())
+        }
+    }
+
+    pub(crate) fn is_visible_but_unconfirmed(&self) -> bool {
+        self.visible_but_unconfirmed
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl std::fmt::Display for JournalWriteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for JournalWriteFailure {
+    fn from(message: String) -> Self {
+        Self::not_published(message)
+    }
+}
+
+impl From<JournalWriteFailure> for String {
+    fn from(failure: JournalWriteFailure) -> Self {
+        failure.into_message()
+    }
+}
+
+/// Persist one journal revision through the strict transaction writer.
+fn persist_journal(path: &std::path::Path, json: &str) -> Result<(), JournalWriteFailure> {
+    crate::settings_store::atomic_write_text_transactional(path, json)
+        .map_err(JournalWriteFailure::from_durable_write)
 }
 
 /// Records on a committed journal that a backup could not be deleted. The
 /// journal stays, and the next recovery makes its last attempt.
-pub(crate) fn mark_replaced_backups_kept(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn mark_replaced_backups_kept(
+    path: &std::path::Path,
+) -> Result<(), JournalWriteFailure> {
     let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
-        "Extraction recovery journal disappeared before it was marked.".to_string()
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared before it was marked.".to_string(),
+        )
     })?;
     journal.backups_kept_once = true;
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(path, &json)
+    persist_journal(path, &json)
 }
 
 /// Serialize a journal in the format this build writes. Every write stamps the
 /// current format version, including rewrites of journals read from disk.
 pub(crate) fn encode_cleanup_journal(journal: &mut CleanupJournal) -> Result<String, String> {
-    // A rewrite keeps the format of the operation: a Replace journal stays 2.
-    journal.format_version = if journal.format_version == CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION {
+    // The rollback checkpoint has its own format. Other rewrites keep the
+    // operation's format: a Replace journal stays 2 and everything else 1.
+    journal.format_version = if journal.extract_phase == Some(ExtractJournalPhase::RolledBack) {
+        CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+    } else if journal.format_version >= CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION {
         CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION
     } else {
         CLEANUP_JOURNAL_FORMAT_VERSION
@@ -750,7 +976,19 @@ pub(crate) fn write_cleanup_journal_with_policy(
     app: &tauri::AppHandle,
     plan: &CleanupPlan,
     replaces_files: bool,
-) -> Result<bool, String> {
+) -> Result<bool, JournalWriteFailure> {
+    let journal_path = cleanup_journal_path(app).map_err(JournalWriteFailure::not_published)?;
+    write_cleanup_journal_at(&journal_path, plan, replaces_files)
+}
+
+/// Path-based registration used by tests and by the app wrapper. The write is
+/// strict: a real post-rename sync failure is reported as visible but
+/// unconfirmed so the caller retains the stage and pending ownership.
+pub(crate) fn write_cleanup_journal_at(
+    journal_path: &std::path::Path,
+    plan: &CleanupPlan,
+    replaces_files: bool,
+) -> Result<bool, JournalWriteFailure> {
     let journal = if let Some((stage, destination)) = &plan.staged_extract {
         Some(CleanupJournal {
             backups_kept_once: false,
@@ -818,17 +1056,16 @@ pub(crate) fn write_cleanup_journal_with_policy(
     let Some(mut journal) = journal else {
         return Ok(false);
     };
-    let journal_path = cleanup_journal_path(app)?;
-    ensure_journal_path_writable_at(&journal_path)?;
+    ensure_journal_path_writable_at(journal_path)?;
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&journal_path, &json)?;
+    persist_journal(journal_path, &json)?;
     Ok(true)
 }
 
-pub(crate) fn update_archive_journal(
-    app: &tauri::AppHandle,
+pub(crate) fn update_archive_journal_at(
+    journal_path: &std::path::Path,
     plan: &CleanupPlan,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     let Some((staged, destination)) = &plan.staged_archive else {
         return Ok(());
     };
@@ -837,8 +1074,7 @@ pub(crate) fn update_archive_journal(
         .ok_or_else(|| "Archive staging directory is missing.".to_string())?
         .to_path_buf();
     let stage_identity = captured_plan_stage_identity(plan, &stage)?;
-    let journal_path = cleanup_journal_path(app)?;
-    let existing = read_cleanup_journal_at(&journal_path)?
+    let existing = read_cleanup_journal_at(journal_path)?
         .ok_or_else(|| "Archive recovery journal disappeared before update.".to_string())?;
     if !existing.archive
         || existing.stage != stage
@@ -849,7 +1085,9 @@ pub(crate) fn update_archive_journal(
             .as_ref()
             .is_some_and(|recorded| file_identities_match(recorded, &stage_identity))
     {
-        return Err("Archive recovery journal changed before update.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal changed before update.",
+        ));
     }
     let next_archive_family = archive_family(staged)?
         .iter()
@@ -890,7 +1128,7 @@ pub(crate) fn update_archive_journal(
         child_process: existing.child_process,
     };
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&journal_path, &json)
+    persist_journal(journal_path, &json)
 }
 
 pub(crate) fn validate_extract_journal_update<'a>(
@@ -944,18 +1182,22 @@ pub(crate) fn validate_extract_journal_update<'a>(
     Ok((stage, destination, stage_identity))
 }
 
-fn record_extract_artifact_identity(
-    app: &tauri::AppHandle,
+fn record_extract_artifact_identity_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
     identity: &FileIdentity,
     move_plan: bool,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     if identity.fingerprint().is_none() {
-        return Err("Refusing to record an extraction sidecar without a fingerprint.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Refusing to record an extraction sidecar without a fingerprint.".to_string(),
+        ));
     }
-    let path = cleanup_journal_path(app)?;
-    let mut journal = read_cleanup_journal_at(&path)?
-        .ok_or_else(|| "Extraction recovery journal disappeared during publication.".to_string())?;
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared during publication.".to_string(),
+        )
+    })?;
     let (stage, _, stage_identity) = validate_extract_journal_update(&journal, plan)?;
     if move_plan {
         journal.move_plan_identity = Some(identity.clone());
@@ -963,7 +1205,7 @@ fn record_extract_artifact_identity(
         journal.move_identity_log_identity = Some(identity.clone());
     }
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)?;
+    persist_journal(path, &json)?;
     if let Some(cache_dir) = &plan.cache_dir {
         if move_plan {
             super::pending::record_pending_move_plan_identity(
@@ -984,34 +1226,39 @@ fn record_extract_artifact_identity(
     Ok(())
 }
 
-pub(crate) fn record_extract_move_plan_identity(
-    app: &tauri::AppHandle,
+pub(crate) fn record_extract_move_plan_identity_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
     identity: &FileIdentity,
-) -> Result<(), String> {
-    record_extract_artifact_identity(app, plan, identity, true)
+) -> Result<(), JournalWriteFailure> {
+    record_extract_artifact_identity_at(path, plan, identity, true)
 }
 
-pub(crate) fn record_extract_move_identity_log_identity(
-    app: &tauri::AppHandle,
+pub(crate) fn record_extract_move_identity_log_identity_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
     identity: &FileIdentity,
-) -> Result<(), String> {
-    record_extract_artifact_identity(app, plan, identity, false)
+) -> Result<(), JournalWriteFailure> {
+    record_extract_artifact_identity_at(path, plan, identity, false)
 }
 
-pub(crate) fn mark_extract_journal_committed(
-    app: &tauri::AppHandle,
+pub(crate) fn mark_extract_journal_committed_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     if plan.staged_extract.is_none() {
         return Ok(());
     }
-    let path = cleanup_journal_path(app)?;
-    let mut journal = read_cleanup_journal_at(&path)?
-        .ok_or_else(|| "Extraction recovery journal disappeared before commit.".to_string())?;
-    validate_extract_journal_update(&journal, plan)
-        .map_err(|_| "Extraction recovery journal changed before commit.".to_string())?;
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared before commit.".to_string(),
+        )
+    })?;
+    validate_extract_journal_update(&journal, plan).map_err(|_| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal changed before commit.".to_string(),
+        )
+    })?;
     match (
         journal.move_plan_identity.as_ref(),
         journal.move_identity_log_identity.as_ref(),
@@ -1020,23 +1267,87 @@ pub(crate) fn mark_extract_journal_committed(
         (Some(plan_identity), Some(log_identity))
             if plan_identity.fingerprint().is_some() && log_identity.fingerprint().is_some() => {}
         _ => {
-            return Err(
+            return Err(JournalWriteFailure::not_published(
                 "Extraction recovery sidecar identities were not durably sealed before commit."
                     .to_string(),
-            )
+            ))
         }
     }
     journal.extract_phase = Some(ExtractJournalPhase::Committed);
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)
+    persist_journal(path, &json)
 }
 
-pub(crate) fn record_archive_journal_backup(
-    app: &tauri::AppHandle,
+/// Two recorded sidecar identities name the same durable object only when both
+/// the stable identity and the recorded content fingerprint agree. A missing
+/// entry is distinct from a present one, so a changed journal never inherits
+/// authorization from the previous state.
+fn same_recorded_identity(actual: Option<&FileIdentity>, expected: Option<&FileIdentity>) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(actual), Some(expected)) => {
+            file_identities_match(actual, expected)
+                && actual.fingerprint() == expected.fingerprint()
+        }
+        _ => false,
+    }
+}
+
+/// Record that rollback finished and only owned stage and sidecars remain.
+///
+/// This is written after a successful rollback and before either sidecar is
+/// unlinked. A crash between unlinks then resumes cleanup from this phase
+/// instead of rejecting a log without a plan. The journal is re-read and its
+/// stage, destination, stage identity, sidecar identities and phase are matched
+/// first, so a journal that changed after the rollback is never overwritten
+/// with stale state.
+pub(crate) fn mark_extract_journal_rolled_back_at(
+    path: &std::path::Path,
+    expected: &CleanupJournal,
+) -> Result<(), JournalWriteFailure> {
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared before its rollback checkpoint was recorded."
+                .to_string(),
+        )
+    })?;
+    let same_stage_identity = matches!(
+        (
+            journal.extract_stage_identity.as_ref(),
+            expected.extract_stage_identity.as_ref(),
+        ),
+        (Some(actual), Some(want)) if file_identities_match(actual, want)
+    );
+    if journal.archive
+        || journal.stage != expected.stage
+        || journal.destination != expected.destination
+        || journal.extract_phase != Some(ExtractJournalPhase::InProgress)
+        || journal.format_version != expected.format_version
+        || !same_stage_identity
+        || !same_recorded_identity(
+            journal.move_plan_identity.as_ref(),
+            expected.move_plan_identity.as_ref(),
+        )
+        || !same_recorded_identity(
+            journal.move_identity_log_identity.as_ref(),
+            expected.move_identity_log_identity.as_ref(),
+        )
+    {
+        return Err(JournalWriteFailure::not_published(
+            "Extraction recovery journal changed before its rollback checkpoint was recorded.",
+        ));
+    }
+    journal.extract_phase = Some(ExtractJournalPhase::RolledBack);
+    let json = encode_cleanup_journal(&mut journal)?;
+    persist_journal(path, &json)
+}
+
+pub(crate) fn record_archive_journal_backup_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
     original: &std::path::Path,
     identity: &FileIdentity,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     let Some((staged, destination)) = &plan.staged_archive else {
         return Ok(());
     };
@@ -1046,8 +1357,7 @@ pub(crate) fn record_archive_journal_backup(
     let expected_stage_identity = plan
         .stage_identity(expected_stage)
         .ok_or_else(|| "Archive plan has no creation-bound stage identity.".to_string())?;
-    let path = cleanup_journal_path(app)?;
-    let mut journal = read_cleanup_journal_at(&path)?
+    let mut journal = read_cleanup_journal_at(path)?
         .ok_or_else(|| "Archive recovery journal disappeared during publication.".to_string())?;
     if !journal.archive
         || journal.stage != expected_stage
@@ -1058,17 +1368,21 @@ pub(crate) fn record_archive_journal_backup(
             .as_ref()
             .is_some_and(|recorded| file_identities_match(recorded, expected_stage_identity))
     {
-        return Err("Archive recovery journal changed during backup.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal changed during backup.",
+        ));
     }
     ensure_path_identity(expected_stage, expected_stage_identity)?;
     if journal.previous_archive_identities.len() != journal.previous_archive_family.len() {
-        return Err("Archive recovery journal has invalid backup identity records.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal has invalid backup identity records.",
+        ));
     }
     if identity.fingerprint().is_none() {
-        return Err(format!(
+        return Err(JournalWriteFailure::not_published(format!(
             "Refusing to journal archive backup {} without a content fingerprint.",
             original.display()
-        ));
+        )));
     }
     let index = journal
         .previous_archive_family
@@ -1082,7 +1396,7 @@ pub(crate) fn record_archive_journal_backup(
     // legacy file ID when a rename uses a longer directory entry.
     journal.previous_archive_identities[index] = Some(identity.clone());
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)?;
+    persist_journal(path, &json)?;
     if let Some(cache_dir) = &plan.cache_dir {
         super::pending::record_pending_archive_backup_identity(
             cache_dir,
@@ -1096,12 +1410,12 @@ pub(crate) fn record_archive_journal_backup(
     Ok(())
 }
 
-pub(crate) fn record_archive_journal_published(
-    app: &tauri::AppHandle,
+pub(crate) fn record_archive_journal_published_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
     published: &std::path::Path,
     identity: &FileIdentity,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     let Some((staged, destination)) = &plan.staged_archive else {
         return Ok(());
     };
@@ -1111,8 +1425,7 @@ pub(crate) fn record_archive_journal_published(
     let expected_stage_identity = plan
         .stage_identity(expected_stage)
         .ok_or_else(|| "Archive plan has no creation-bound stage identity.".to_string())?;
-    let path = cleanup_journal_path(app)?;
-    let mut journal = read_cleanup_journal_at(&path)?
+    let mut journal = read_cleanup_journal_at(path)?
         .ok_or_else(|| "Archive recovery journal disappeared during publication.".to_string())?;
     if !journal.archive
         || journal.stage != expected_stage
@@ -1123,11 +1436,15 @@ pub(crate) fn record_archive_journal_published(
             .as_ref()
             .is_some_and(|recorded| file_identities_match(recorded, expected_stage_identity))
     {
-        return Err("Archive recovery journal changed during publish.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal changed during publish.",
+        ));
     }
     ensure_path_identity(expected_stage, expected_stage_identity)?;
     if journal.next_archive_identities.len() != journal.next_archive_family.len() {
-        return Err("Archive recovery journal has invalid identity records.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal has invalid identity records.",
+        ));
     }
     let index = journal
         .next_archive_family
@@ -1142,13 +1459,13 @@ pub(crate) fn record_archive_journal_published(
         journal.next_archive_identities[index] = Some(identity.clone());
     }
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)
+    persist_journal(path, &json)
 }
 
-pub(crate) fn mark_archive_journal_committed(
-    app: &tauri::AppHandle,
+pub(crate) fn mark_archive_journal_committed_at(
+    path: &std::path::Path,
     plan: &CleanupPlan,
-) -> Result<(), String> {
+) -> Result<(), JournalWriteFailure> {
     let Some((staged, destination)) = &plan.staged_archive else {
         return Ok(());
     };
@@ -1158,8 +1475,7 @@ pub(crate) fn mark_archive_journal_committed(
     let expected_stage_identity = plan
         .stage_identity(expected_stage)
         .ok_or_else(|| "Archive plan has no creation-bound stage identity.".to_string())?;
-    let path = cleanup_journal_path(app)?;
-    let mut journal = read_cleanup_journal_at(&path)?
+    let mut journal = read_cleanup_journal_at(path)?
         .ok_or_else(|| "Archive recovery journal disappeared before commit.".to_string())?;
     if !journal.archive
         || journal.stage != expected_stage
@@ -1171,12 +1487,14 @@ pub(crate) fn mark_archive_journal_committed(
             .as_ref()
             .is_some_and(|recorded| file_identities_match(recorded, expected_stage_identity))
     {
-        return Err("Archive recovery journal changed before commit.".to_string());
+        return Err(JournalWriteFailure::not_published(
+            "Archive recovery journal changed before commit.",
+        ));
     }
     ensure_path_identity(expected_stage, expected_stage_identity)?;
     journal.archive_phase = Some(ArchiveJournalPhase::Committed);
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)
+    persist_journal(path, &json)
 }
 
 /// Remove the active journal after its transaction completed or was recovered.
@@ -1207,9 +1525,14 @@ pub(crate) fn clear_cleanup_journal(app: &tauri::AppHandle) -> Result<(), String
 }
 
 /// Record the registered 7-Zip child in the active journal. A child that has
-/// already exited has nothing to stop, so it is not recorded.
+/// already exited has nothing to stop, so it is not recorded. The typed failure
+/// keeps visible-but-unconfirmed distinct so callers never roll back a child
+/// record that may already be on disk.
 #[cfg(unix)]
-pub(crate) fn record_child_process(app: &tauri::AppHandle, pid: u32) -> Result<(), String> {
+pub(crate) fn record_child_process(
+    app: &tauri::AppHandle,
+    pid: u32,
+) -> Result<(), JournalWriteFailure> {
     let Some(start_time) = process_start_time(pid)? else {
         return Ok(());
     };
@@ -1219,11 +1542,14 @@ pub(crate) fn record_child_process(app: &tauri::AppHandle, pid: u32) -> Result<(
     })?;
     journal.child_process = Some(ChildProcessRecord { pid, start_time });
     let json = encode_cleanup_journal(&mut journal)?;
-    crate::settings_store::atomic_write_text(&path, &json)
+    persist_journal(&path, &json)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn record_child_process(_app: &tauri::AppHandle, _pid: u32) -> Result<(), String> {
+pub(crate) fn record_child_process(
+    _app: &tauri::AppHandle,
+    _pid: u32,
+) -> Result<(), JournalWriteFailure> {
     Ok(())
 }
 
@@ -1521,7 +1847,7 @@ mod format_version_tests {
     }
 
     #[test]
-    fn journal_format_range_is_one_to_two() {
+    fn journal_format_range_is_one_to_three() {
         assert!(matches!(
             check_journal_format_supported(&journal(0)),
             Err(RecoveryFailure {
@@ -1531,13 +1857,36 @@ mod format_version_tests {
         ));
         assert!(check_journal_format_supported(&journal(1)).is_ok());
         assert!(check_journal_format_supported(&journal(2)).is_ok());
+        let mut rolled_back = journal(3);
+        rolled_back.extract_phase = Some(ExtractJournalPhase::RolledBack);
+        assert!(check_journal_format_supported(&rolled_back).is_ok());
         assert!(matches!(
-            check_journal_format_supported(&journal(3)),
+            check_journal_format_supported(&journal(4)),
             Err(RecoveryFailure {
                 kind: RecoveryKind::Newer,
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn rollback_checkpoint_requires_format_three_and_its_explicit_phase() {
+        let mut encoded = journal(3);
+        encoded.extract_phase = Some(ExtractJournalPhase::RolledBack);
+        let json = encode_cleanup_journal(&mut encoded).expect("encode");
+        assert!(json.contains("\"format_version\":3"), "{json}");
+        assert!(json.contains("\"extract_phase\":\"rolled_back\""), "{json}");
+
+        // A checkpoint phase in an older format is refused, as is format 3
+        // without the cleanup-only phase.
+        let mut older_checkpoint = journal(2);
+        older_checkpoint.extract_phase = Some(ExtractJournalPhase::RolledBack);
+        assert!(check_journal_format_supported(&older_checkpoint).is_err());
+        assert!(check_journal_format_supported(&journal(3)).is_err());
+        let mut archive_checkpoint = journal(3);
+        archive_checkpoint.archive = true;
+        archive_checkpoint.extract_phase = Some(ExtractJournalPhase::RolledBack);
+        assert!(check_journal_format_supported(&archive_checkpoint).is_err());
     }
 
     #[test]

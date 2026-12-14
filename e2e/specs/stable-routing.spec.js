@@ -18,6 +18,7 @@ import {
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
 import { treeManifest, writeEvidence } from "../helpers/recovery-harness.js";
+import { buildStoredZip, buildUstarTar } from "../helpers/archive-writers.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -42,6 +43,12 @@ const BUSY_BYTES = 256 * 1024 * 1024;
 function writeTextFile(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content);
+}
+
+function writeBytes(file, bytes) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  return file;
 }
 
 function buildZip(zipPath, sourceDir, entries) {
@@ -144,6 +151,127 @@ async function startBackendBusyRun(archive) {
 
 async function busyRunState() {
   return browser.execute(() => window.__routingBusy);
+}
+
+async function waitBusyRunDone() {
+  await browser.waitUntil(
+    () => browser.execute(() => window.__routingBusy?.done === true),
+    {
+      timeout: RUN_TIMEOUT_MS,
+      interval: 100,
+      timeoutMsg: "the busy backend run never finished",
+    },
+  );
+}
+
+/**
+ * Start an OS handoff without awaiting it, so the caller can act while the
+ * backend is busy. `__routingWait` settles when the handoff returns.
+ */
+async function beginQueuedExtract(archive) {
+  await waitForE2eHook();
+  await browser.execute((target) => {
+    window.__routingWait = { done: false, error: null };
+    window.__ZINNIA_E2E__
+      .applyIncomingPaths([target], "extract", {
+        autoStart: true,
+      })
+      .then(
+        () => {
+          window.__routingWait = { done: true, error: null };
+        },
+        (err) => {
+          window.__routingWait = { done: true, error: String(err) };
+        },
+      );
+  }, archive);
+  await browser.waitUntil(
+    () =>
+      browser.execute(
+        (waitingText) =>
+          (document.getElementById("status")?.textContent ?? "").includes(
+            waitingText,
+          ),
+        WAITING_STATUS,
+      ),
+    {
+      timeout: STEP_TIMEOUT_MS,
+      interval: 50,
+      timeoutMsg: `the waiting status never showed; ui=${JSON.stringify(
+        await routingUiState(),
+      )}; busy=${JSON.stringify(await busyRunState())}; wait=${JSON.stringify(
+        await browser.execute(() => window.__routingWait),
+      )}; ${await uiDiagnostics()}`,
+    },
+  );
+}
+
+async function waitQueuedExtract() {
+  await browser.waitUntil(
+    () => browser.execute(() => window.__routingWait?.done === true),
+    {
+      timeout: STEP_TIMEOUT_MS,
+      interval: 50,
+      timeoutMsg: `the queued handoff did not settle; ${await uiDiagnostics()}`,
+    },
+  );
+  const wait = await browser.execute(() => window.__routingWait);
+  assert.equal(wait?.error, null, `the handoff failed: ${wait?.error}`);
+}
+
+async function setDestinationField(id, value) {
+  await browser.execute(
+    (fieldId, next) => {
+      const field = document.getElementById(fieldId);
+      field.value = next;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    id,
+    value,
+  );
+}
+
+async function basicDestination() {
+  return browser.execute(
+    () => document.getElementById("basic-extract-path")?.value ?? "",
+  );
+}
+
+async function basicCompletionState() {
+  return browser.execute(() => {
+    const completion = document.getElementById("basic-extract-completion");
+    return {
+      active: completion?.classList.contains("is-active") ?? false,
+      title:
+        document.getElementById("basic-extract-completion-title")
+          ?.textContent ?? "",
+      message:
+        document.getElementById("basic-extract-completion-msg")?.textContent ??
+        "",
+      status: document.getElementById("status")?.textContent ?? "",
+      mode: document.getElementById("app")?.dataset.mode ?? "",
+      view:
+        document.querySelector("#basic-workspace .basic-view.is-active")?.id ??
+        "",
+      inputs: document.querySelectorAll("#basic-input-list .basic-file-item")
+        .length,
+      runDisabled:
+        document.getElementById("basic-run-extract")?.disabled ?? null,
+      destination: document.getElementById("basic-extract-path")?.value ?? "",
+    };
+  });
+}
+
+/** Start each E11 case with no user destination so autofill may replace it. */
+async function clearDestinationFields() {
+  await browser.execute(() => {
+    for (const id of ["extract-path", "basic-extract-path"]) {
+      const field = document.getElementById(id);
+      if (!field) continue;
+      field.value = "";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
 }
 
 /** Records every status text and toast text the page shows from now on. */
@@ -853,6 +981,290 @@ describe("stable routing", function () {
       scenario: "basic-manual-extract-then-os-handoff",
       derivedDestination: derived,
       archives: [alpha, bravo],
+      tree: treeManifest(scenario),
+      durationMs: Date.now() - started,
+    });
+  });
+
+  it("E11 does not auto-start after a destination edit, clear or pick while waiting", async function () {
+    const started = Date.now();
+    const scenario = path.join(ROOT, "e11");
+    const busyArchive = buildBusyArchive(scenario);
+    const editedArchive = buildNamedArchive(scenario, "edited");
+    const clearedPowerArchive = buildNamedArchive(scenario, "cleared-power");
+    const pickedArchive = buildNamedArchive(scenario, "picked");
+    const clearedBasicArchive = buildNamedArchive(scenario, "cleared-basic");
+    const untouchedArchive = buildNamedArchive(scenario, "untouched");
+    const editedDestination = path.join(scenario, "edited-elsewhere");
+    const pickedDestination = path.join(scenario, "picked-elsewhere");
+    writeTextFile(path.join(editedDestination, "sentinel.txt"), "sentinel\n");
+    writeTextFile(path.join(pickedDestination, "sentinel.txt"), "sentinel\n");
+    const cases = [];
+
+    function derivedOutput(archive) {
+      const name = path.basename(archive, path.extname(archive));
+      return {
+        dir: path.join(scenario, name),
+        file: path.join(scenario, name, `${name}.txt`),
+      };
+    }
+
+    async function runEditCase({
+      id,
+      archive,
+      workspace,
+      edit,
+      readField,
+      editedOutput,
+    }) {
+      const editedBefore = editedOutput
+        ? treeManifest(path.dirname(editedOutput))
+        : null;
+      await resetForScenario();
+      if (workspace === "basic") await switchToBasicWorkspace();
+      await clearDestinationFields();
+      await startBackendBusyRun(busyArchive);
+      await beginQueuedExtract(archive);
+      await edit();
+      await waitQueuedExtract();
+      await waitBusyRunDone();
+      await waitForArchiveIdle();
+      await browser.pause(QUIET_WINDOW_MS);
+      const derived = derivedOutput(archive);
+      const ui = await routingUiState();
+      const field = await readField();
+      assert.equal(
+        fs.existsSync(derived.dir),
+        false,
+        `${id}: the derived destination started an extraction; ${JSON.stringify(ui)}`,
+      );
+      assert.equal(
+        fs.existsSync(derived.file),
+        false,
+        `${id}: the derived destination was written`,
+      );
+      if (editedOutput) {
+        assert.equal(
+          fs.existsSync(editedOutput),
+          false,
+          `${id}: the edited destination started an extraction; ${JSON.stringify(ui)}`,
+        );
+        assert.deepEqual(
+          treeManifest(path.dirname(editedOutput)),
+          editedBefore,
+          `${id}: the edited destination was modified`,
+        );
+      }
+      assert.equal(ui.inputs.length, 1, `${id}: the inputs were lost`);
+      assert.equal(
+        ui.workspaceMode,
+        workspace,
+        `${id}: the workspace changed unexpectedly`,
+      );
+      cases.push({
+        id,
+        workspace,
+        field,
+        inputs: ui.inputs,
+        derivedDir: derived.dir,
+        derivedFile: derived.file,
+        editedOutput: editedOutput ?? null,
+        editedUnchanged: Boolean(editedOutput),
+      });
+    }
+
+    await runEditCase({
+      id: "power-typed",
+      archive: editedArchive,
+      workspace: "power",
+      edit: async () => setDestinationField("extract-path", editedDestination),
+      readField: async () => routingUiState().then((ui) => ui.extractPath),
+      editedOutput: path.join(editedDestination, "edited.txt"),
+    });
+    await runEditCase({
+      id: "power-cleared",
+      archive: clearedPowerArchive,
+      workspace: "power",
+      edit: async () => setDestinationField("extract-path", ""),
+      readField: async () => routingUiState().then((ui) => ui.extractPath),
+      editedOutput: null,
+    });
+    await runEditCase({
+      id: "basic-picked",
+      archive: pickedArchive,
+      workspace: "basic",
+      edit: async () => {
+        await queueDialogResult(pickedDestination);
+        await browser.execute(() => {
+          document.getElementById("basic-change-extract-folder")?.click();
+        });
+        await browser.waitUntil(
+          async () => (await basicDestination()) === pickedDestination,
+          {
+            timeout: STEP_TIMEOUT_MS,
+            interval: 50,
+            timeoutMsg: "the picked Basic destination never appeared",
+          },
+        );
+      },
+      readField: async () => basicDestination(),
+      editedOutput: path.join(pickedDestination, "picked.txt"),
+    });
+    await runEditCase({
+      id: "basic-cleared",
+      archive: clearedBasicArchive,
+      workspace: "basic",
+      edit: async () => setDestinationField("basic-extract-path", ""),
+      readField: async () => basicDestination(),
+      editedOutput: null,
+    });
+
+    assert.equal(cases[0].field, editedDestination);
+    assert.equal(cases[1].field, "");
+    assert.equal(cases[2].field, pickedDestination);
+    assert.equal(cases[3].field, "");
+
+    await resetForScenario();
+    await clearDestinationFields();
+    await handOff([untouchedArchive], "extract", { autoStart: true });
+    const untouchedFile = path.join(scenario, "untouched", "untouched.txt");
+    await waitForFilesAndIdle(
+      [untouchedFile],
+      "an untouched waited plan did not start",
+    );
+    await browser.pause(QUIET_WINDOW_MS);
+    const untouchedNames = listNames(scenario).filter((name) =>
+      name.startsWith("untouched"),
+    );
+
+    assert.deepEqual(
+      untouchedNames,
+      ["untouched", "untouched.7z"],
+      `an untouched plan did not start exactly once: ${untouchedNames}`,
+    );
+    assert.equal(
+      fs.readFileSync(untouchedFile, "utf8"),
+      "untouched payload\n",
+      "the untouched plan extracted the wrong contents",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "stable-routing-e11-destination-invalidation", {
+      scenario: "destination-edited-cleared-picked-while-waiting",
+      busyArchive,
+      cases,
+      untouched: {
+        archive: untouchedArchive,
+        names: untouchedNames,
+        file: untouchedFile,
+      },
+      tree: treeManifest(scenario),
+      durationMs: Date.now() - started,
+    });
+  });
+
+  it("E12 keeps skipped links in a Basic mixed batch and starts the next run clean", async function () {
+    const started = Date.now();
+    const scenario = path.join(ROOT, "e12");
+    const linksArchive = writeBytes(
+      path.join(scenario, "links.tar"),
+      buildUstarTar([
+        { name: "d/ok.txt", data: "ok\n" },
+        { name: "d/esc", typeflag: "2", linkname: "../../../../etc/passwd" },
+      ]),
+    );
+    const damagedBytes = buildStoredZip([
+      { name: "d/bad.txt", data: "damaged-member-data\n" },
+    ]);
+    const at = damagedBytes.indexOf("damaged-member-data");
+    assert.ok(at > 0, "the damaged-member fixture was not written");
+    damagedBytes[at] = 0x58;
+    const damagedArchive = writeBytes(
+      path.join(scenario, "damaged.zip"),
+      damagedBytes,
+    );
+    const cleanArchive = buildNamedArchive(scenario, "clean");
+    const mixedDest = path.join(scenario, "mixed-out");
+    fs.mkdirSync(mixedDest, { recursive: true });
+
+    await resetForScenario();
+    await switchToBasicWorkspace();
+    await handOff([linksArchive, damagedArchive], "extract");
+    await setDestinationField("basic-extract-path", mixedDest);
+    const beforeRun = await basicCompletionState();
+    await browser.execute(() => {
+      document.getElementById("basic-run-extract")?.click();
+    });
+    await browser.waitUntil(async () => (await basicCompletionState()).active, {
+      timeout: RUN_TIMEOUT_MS,
+      interval: 200,
+      timeoutMsg: `the mixed Basic completion never appeared; state=${JSON.stringify(
+        await basicCompletionState(),
+      )}; before=${JSON.stringify(beforeRun)}; ${await uiDiagnostics()}`,
+    });
+    await waitForArchiveIdle();
+    const mixed = await basicCompletionState();
+    const archiveLog = await browser.execute(
+      () => document.getElementById("log")?.textContent ?? "",
+    );
+
+    assert.equal(
+      mixed.title,
+      "Finished with errors",
+      `mixed=${JSON.stringify(mixed)}; log=${archiveLog.slice(-2000)}`,
+    );
+    assert.match(mixed.message, /1 archive extracted, 1 failed\./);
+    assert.match(
+      mixed.message,
+      /Skipped 1 link that points outside the archives in this batch\./,
+      `the skipped link was lost: ${mixed.message}`,
+    );
+    assert.doesNotMatch(mixed.message, /log/i);
+    assert.equal(
+      fs.readFileSync(path.join(mixedDest, "links", "d", "ok.txt"), "utf8"),
+      "ok\n",
+      "the successful archive was not published",
+    );
+    assert.equal(
+      fs.existsSync(path.join(mixedDest, "damaged")),
+      false,
+      "the failed archive published a folder",
+    );
+    assert.match(archiveLog, /Skipped 1 link that points outside the archive/);
+    assert.match(archiveLog, /Failed: .*damaged\.zip/);
+
+    await resetForScenario();
+    await switchToBasicWorkspace();
+    await handOff([cleanArchive], "extract");
+    const cleanDest = path.join(scenario, "clean-out");
+    await setDestinationField("basic-extract-path", cleanDest);
+    await browser.execute(() => {
+      document.getElementById("basic-run-extract")?.click();
+    });
+    await waitForFilesAndIdle(
+      [path.join(cleanDest, "clean.txt")],
+      "the follow-up Basic extraction did not finish",
+    );
+    const clean = await browser.execute(() => ({
+      title:
+        document.getElementById("basic-extract-completion-title")
+          ?.textContent ?? "",
+      message:
+        document.getElementById("basic-extract-completion-msg")?.textContent ??
+        "",
+    }));
+
+    assert.equal(clean.title, "Extraction complete");
+    assert.doesNotMatch(
+      clean.message,
+      /Skipped 1 link/,
+      `a later Basic completion inherited the mixed notice: ${clean.message}`,
+    );
+
+    writeEvidence(EVIDENCE_DIR, "stable-routing-e12-basic-mixed-notices", {
+      scenario: "basic-mixed-failure-and-skipped-link",
+      archives: [linksArchive, damagedArchive],
+      mixed,
+      followUp: { archive: cleanArchive, destination: cleanDest, ...clean },
       tree: treeManifest(scenario),
       durationMs: Date.now() - started,
     });

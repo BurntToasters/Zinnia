@@ -12,8 +12,6 @@ use super::ArchiveDestinationSnapshot;
 /// Selection token meaning "output path must still be absent at create time".
 pub(crate) const ARCHIVE_OUTPUT_ABSENT_TOKEN: &str = "absent";
 
-const PREPARATION_RECOVERY_REQUIRED_PREFIX: &str = "\0zinnia-recovery-required:";
-
 #[derive(Debug)]
 pub(crate) enum PreparationPlanError {
     CleanupComplete(String),
@@ -21,37 +19,83 @@ pub(crate) enum PreparationPlanError {
 }
 
 impl PreparationPlanError {
+    pub(crate) fn clean(message: impl Into<String>) -> Self {
+        Self::CleanupComplete(message.into())
+    }
+
+    pub(crate) fn recovery(message: impl Into<String>) -> Self {
+        Self::RecoveryRequired(message.into())
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::CleanupComplete(message) | Self::RecoveryRequired(message) => message,
+        }
+    }
+
+    pub(crate) fn requires_recovery(&self) -> bool {
+        matches!(self, Self::RecoveryRequired(_))
+    }
+
     pub(crate) fn into_parts(self) -> (String, bool) {
         match self {
             Self::CleanupComplete(message) => (message, false),
             Self::RecoveryRequired(message) => (message, true),
         }
     }
+
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::CleanupComplete(message) | Self::RecoveryRequired(message) => message,
+        }
+    }
+
+    /// A failed cleanup always requires recovery, even when the operation
+    /// itself was an ordinary refusal. An already-required disposition stays
+    /// required and keeps its original context.
+    pub(super) fn with_cleanup_failure(self, cleanup_error: impl AsRef<str>) -> Self {
+        Self::RecoveryRequired(format!(
+            "{}; preparation cleanup also failed: {}",
+            self.message(),
+            cleanup_error.as_ref()
+        ))
+    }
+
+    /// Add context without changing whether the caller may still release
+    /// ownership. Used when a fallback combines two creation failures.
+    pub(super) fn with_context(self, context: impl FnOnce(&str) -> String) -> Self {
+        let message = context(self.message());
+        if self.requires_recovery() {
+            Self::RecoveryRequired(message)
+        } else {
+            Self::CleanupComplete(message)
+        }
+    }
+}
+
+impl From<String> for PreparationPlanError {
+    fn from(message: String) -> Self {
+        Self::CleanupComplete(message)
+    }
+}
+
+impl From<&str> for PreparationPlanError {
+    fn from(message: &str) -> Self {
+        Self::CleanupComplete(message.to_string())
+    }
+}
+
+impl std::fmt::Display for PreparationPlanError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
 }
 
 pub(super) fn preparation_cleanup_failed(
-    operation_error: impl AsRef<str>,
+    operation_error: impl Into<PreparationPlanError>,
     cleanup_error: impl AsRef<str>,
-) -> String {
-    let operation_error = operation_error
-        .as_ref()
-        .strip_prefix(PREPARATION_RECOVERY_REQUIRED_PREFIX)
-        .unwrap_or_else(|| operation_error.as_ref());
-    format!(
-        "{PREPARATION_RECOVERY_REQUIRED_PREFIX}{operation_error}; preparation cleanup also failed: {}",
-        cleanup_error.as_ref()
-    )
-}
-
-pub(super) fn preparation_error_requires_recovery(error: &str) -> bool {
-    error.starts_with(PREPARATION_RECOVERY_REQUIRED_PREFIX)
-}
-
-fn classify_preparation_error(error: String) -> PreparationPlanError {
-    match error.strip_prefix(PREPARATION_RECOVERY_REQUIRED_PREFIX) {
-        Some(message) => PreparationPlanError::RecoveryRequired(message.to_string()),
-        None => PreparationPlanError::CleanupComplete(error),
-    }
+) -> PreparationPlanError {
+    operation_error.into().with_cleanup_failure(cleanup_error)
 }
 
 /// Hash of the create destination family (base + contiguous `.001`…) at pick
@@ -59,6 +103,50 @@ fn classify_preparation_error(error: String) -> PreparationPlanError {
 pub(crate) fn archive_output_family_token(path: &std::path::Path) -> Result<String, String> {
     let family = archive_destination_family_snapshot(path)?;
     Ok(archive_output_family_token_from_snapshots(&family))
+}
+
+/// Bound on the volume names carried back with a selection token. The count
+/// still reports the whole set; the preview keeps the consent dialog readable.
+pub(crate) const ARCHIVE_OUTPUT_PREVIEW_LIMIT: usize = 6;
+
+/// One selection snapshot: the token and the consent preview must describe the
+/// same family read, never two separate reads.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArchiveOutputSelection {
+    pub(crate) token: String,
+    pub(crate) base_present: bool,
+    pub(crate) affected_count: usize,
+    pub(crate) extra_count: usize,
+    pub(crate) extra_preview: Vec<String>,
+}
+
+pub(crate) fn archive_output_selection_details(
+    path: &std::path::Path,
+) -> Result<ArchiveOutputSelection, String> {
+    let family = archive_destination_family_snapshot(path)?;
+    Ok(archive_output_selection_from_snapshots(path, &family))
+}
+
+fn archive_output_selection_from_snapshots(
+    path: &std::path::Path,
+    family: &[ArchiveDestinationSnapshot],
+) -> ArchiveOutputSelection {
+    // `archive_family` places the requested base first when it exists. Every
+    // other member is a volume the native Save dialog did not name.
+    let base_present = family.first().is_some_and(|member| member.path == path);
+    let extras = if base_present { &family[1..] } else { family };
+    ArchiveOutputSelection {
+        token: archive_output_family_token_from_snapshots(family),
+        base_present,
+        affected_count: family.len(),
+        extra_count: extras.len(),
+        extra_preview: extras
+            .iter()
+            .take(ARCHIVE_OUTPUT_PREVIEW_LIMIT)
+            .map(|member| member.path.to_string_lossy().into_owned())
+            .collect(),
+    }
 }
 
 fn archive_output_family_token_from_snapshots(family: &[ArchiveDestinationSnapshot]) -> String {
@@ -213,7 +301,7 @@ fn create_stage_dir_under(
     purpose: &str,
     cache_dir: Option<&std::path::Path>,
     create: impl Fn(&std::path::Path, &std::ffi::OsStr) -> std::io::Result<std::fs::File>,
-) -> Result<CreatedStageDir, String> {
+) -> Result<CreatedStageDir, PreparationPlanError> {
     // Keep the stage basename independent of the user destination. Besides
     // avoiding NAME_MAX failures, this prevents 7-Zip output-path wildcard
     // substitution from interpreting a literal `*` in a destination name.
@@ -232,13 +320,10 @@ fn create_stage_dir_under(
                     Ok(identity) => identity,
                     Err(error) => {
                         drop(directory);
-                        return Err(preparation_cleanup_failed(
-                            format!(
-                                "Could not identify newly created staging directory {}: {error}",
-                                candidate.display()
-                            ),
-                            "ownership of the created directory could not be recorded",
-                        ));
+                        return Err(PreparationPlanError::recovery(format!(
+                            "Could not identify newly created staging directory {}: {error}. Ownership of the created directory could not be recorded; the path is preserved for inspection. Restart Zinnia before the next archive operation.",
+                            candidate.display()
+                        )));
                     }
                 };
                 if let Some(cache_dir) = cache_dir {
@@ -247,15 +332,30 @@ fn create_stage_dir_under(
                         return match super::journal::remove_directory_if_matches(
                             &candidate, &identity,
                         ) {
-                            Ok(()) => Err(format!(
+                            Ok(()) => Err(PreparationPlanError::clean(format!(
                                 "Could not register staging directory for recovery: {error}"
-                            )),
-                            Err(cleanup_error) => Err(preparation_cleanup_failed(
-                                format!(
-                                    "Could not register staging directory for recovery: {error}"
-                                ),
-                                cleanup_error,
-                            )),
+                            ))),
+                            Err(cleanup_error) => {
+                                // The identity is known, so a second registration
+                                // can still put the orphan under startup
+                                // ownership. Never remove the record after the
+                                // checked removal failed.
+                                let registration = match register_pending_stage(
+                                    cache_dir, &candidate, &identity,
+                                ) {
+                                    Ok(()) => format!(
+                                        "the staging directory is registered for startup cleanup at {}; restart Zinnia before the next archive operation",
+                                        candidate.display()
+                                    ),
+                                    Err(registration_error) => format!(
+                                        "the staging directory at {} is preserved for inspection because it could not be registered for startup cleanup either ({registration_error}); restart Zinnia before the next archive operation",
+                                        candidate.display()
+                                    ),
+                                };
+                                Err(PreparationPlanError::recovery(format!(
+                                    "Could not register staging directory for recovery: {error}; removing the unregistered staging directory also failed: {cleanup_error}; {registration}"
+                                )))
+                            }
                         };
                     }
                 }
@@ -266,10 +366,16 @@ fn create_stage_dir_under(
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("Could not create staging directory: {error}")),
+            Err(error) => {
+                return Err(PreparationPlanError::clean(format!(
+                    "Could not create staging directory: {error}"
+                )))
+            }
         }
     }
-    Err("Could not reserve a unique staging directory.".to_string())
+    Err(PreparationPlanError::clean(
+        "Could not reserve a unique staging directory.",
+    ))
 }
 
 /// Create an app-private stage beside an anchor path.
@@ -280,7 +386,7 @@ pub(crate) fn create_private_stage_dir(
     anchor: &std::path::Path,
     purpose: &str,
     cache_dir: Option<&std::path::Path>,
-) -> Result<CreatedStageDir, String> {
+) -> Result<CreatedStageDir, PreparationPlanError> {
     let parent = anchor.parent().unwrap_or_else(|| std::path::Path::new("."));
     create_stage_dir_under(
         parent,
@@ -296,7 +402,7 @@ pub(crate) fn create_publish_stage_dir(
     target: &std::path::Path,
     purpose: &str,
     cache_dir: Option<&std::path::Path>,
-) -> Result<CreatedStageDir, String> {
+) -> Result<CreatedStageDir, PreparationPlanError> {
     let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
     create_stage_dir_under(
         parent,
@@ -314,7 +420,7 @@ pub(crate) fn create_publish_stage_dir_inside(
     destination: &std::path::Path,
     purpose: &str,
     cache_dir: Option<&std::path::Path>,
-) -> Result<CreatedStageDir, String> {
+) -> Result<CreatedStageDir, PreparationPlanError> {
     create_stage_dir_under(
         destination,
         purpose,
@@ -326,7 +432,7 @@ pub(crate) fn create_publish_stage_dir_inside(
 pub(crate) fn next_extract_stage_path(
     target: &std::path::Path,
     cache_dir: Option<&std::path::Path>,
-) -> Result<CreatedStageDir, String> {
+) -> Result<CreatedStageDir, PreparationPlanError> {
     let destination_preexisting = path_entry_exists(target)?;
     if destination_preexisting {
         let meta = std::fs::symlink_metadata(target).map_err(|e| e.to_string())?;
@@ -334,7 +440,9 @@ pub(crate) fn next_extract_stage_path(
             "Extraction destination cannot be a symbolic link or reparse point.".to_string()
         })?;
         if !meta.is_dir() {
-            return Err("Extraction destination is not a directory.".to_string());
+            return Err("Extraction destination is not a directory."
+                .to_string()
+                .into());
         }
     }
 
@@ -353,17 +461,17 @@ pub(crate) fn next_extract_stage_path(
     // ACL/mode directly. Link-bearing archives retain that sibling placement.
     match create_publish_stage_dir(target, "extract", cache_dir) {
         Ok(created) => Ok(created),
-        Err(error) if destination_preexisting => {
+        Err(error) if destination_preexisting && !error.requires_recovery() => {
             // Inside placement is a fallback for a refused sibling parent. It
             // must never replace a failed owned-stage cleanup with a new stage.
-            if preparation_error_requires_recovery(&error) {
-                return Err(error);
-            }
             match create_publish_stage_dir_inside(target, "extract", cache_dir) {
                 Ok(created) => Ok(created),
-                Err(inside_error) => Err(format!(
-                    "{error}; could not create a staging directory inside the extraction destination: {inside_error}"
-                )),
+                Err(inside_error) => Err(inside_error.with_context(|inside_message| {
+                    format!(
+                        "{}; could not create a staging directory inside the extraction destination: {inside_message}",
+                        error.message()
+                    )
+                })),
             }
         }
         Err(error) => Err(error),
@@ -555,6 +663,117 @@ mod tests {
             created.path.parent(),
             Some(root.as_path()),
             "a normal destination keeps sibling staging"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn preparation_temp_root(prefix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}",
+            super::random_token().expect("test token")
+        ))
+    }
+
+    #[test]
+    fn preparation_cleanup_failure_requires_recovery_and_keeps_context() {
+        let error = super::preparation_cleanup_failed(
+            super::PreparationPlanError::clean(
+                "Could not register staging directory for recovery: denied",
+            ),
+            "removing the staging directory also failed",
+        );
+        assert!(error.requires_recovery());
+        assert_eq!(
+            error.message(),
+            "Could not register staging directory for recovery: denied; preparation cleanup also failed: removing the staging directory also failed"
+        );
+        let (message, recovery_required) = error.into_parts();
+        assert!(recovery_required, "{message}");
+    }
+
+    #[test]
+    fn preparation_clean_refusal_stays_clean_without_a_cleanup_failure() {
+        let error = super::PreparationPlanError::clean("plain refusal");
+        assert!(!error.requires_recovery());
+        assert_eq!(error.message(), "plain refusal");
+    }
+
+    #[test]
+    fn preparation_later_cleanup_failure_keeps_the_recovery_disposition() {
+        let first = super::preparation_cleanup_failed(
+            super::PreparationPlanError::clean("first stage"),
+            "first removal failed",
+        );
+        let combined = super::preparation_cleanup_failed(first, "second removal failed");
+        assert!(combined.requires_recovery());
+        assert!(combined.message().contains("first removal failed"));
+        assert!(combined.message().contains("second removal failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparation_registration_refusal_with_successful_removal_is_clean() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Root can write inside a mode-0500 directory.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let root = preparation_temp_root("zinnia-preparation-registration");
+        let source = root.join("source");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&source).expect("source");
+        std::fs::create_dir_all(&cache).expect("cache");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only cache");
+
+        let error =
+            super::create_private_stage_dir(&source.join("archive.7z"), "input", Some(&cache))
+                .expect_err("registration must be refused");
+        assert!(!error.requires_recovery(), "{}", error.message());
+        assert!(error.message().contains("register"), "{}", error.message());
+        assert!(
+            std::fs::read_dir(&source)
+                .expect("source listing")
+                .next()
+                .is_none(),
+            "the created stage must be removed after the registration refusal"
+        );
+        assert!(
+            crate::process::read_pending_stages(&cache)
+                .expect("pending registry")
+                .is_empty(),
+            "a clean refusal has no pending record"
+        );
+
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700))
+            .expect("restore cache");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preparation_failed_checked_removal_keeps_the_pending_record() {
+        let root = preparation_temp_root("zinnia-preparation-cleanup");
+        let cache = root.join("cache");
+        let destination = root.join("destination");
+        std::fs::create_dir_all(&cache).expect("cache");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let created = super::create_publish_stage_dir(&destination, "extract", Some(&cache))
+            .expect("created stage");
+        let displaced = root.join("displaced");
+        std::fs::rename(&created.path, &displaced).expect("displace stage");
+        std::fs::create_dir(&created.path).expect("replacement directory");
+
+        let error = super::cleanup_owned_stage(&created.path, &created.identity, Some(&cache))
+            .expect_err("a replacement must not be removed through the old identity");
+        assert!(error.contains("preserved"), "{error}");
+        assert!(created.path.is_dir(), "the replacement stays untouched");
+        assert_eq!(
+            crate::process::read_pending_stages(&cache).expect("pending registry"),
+            vec![created.path.to_string_lossy().to_string()],
+            "a failed removal keeps the stage registered"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

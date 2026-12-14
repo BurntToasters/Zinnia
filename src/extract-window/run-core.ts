@@ -18,7 +18,12 @@ import {
   SAFE_COPY_PROGRESS_LABEL,
   type ProgressUpdate,
 } from "../progress-update";
-import { describeRunNotices, redactSensitiveText } from "../utils";
+import {
+  completionWithNotices,
+  describeRunNotices,
+  finderMetadataOmittedCount,
+  redactSensitiveText,
+} from "../utils";
 import { sanitizeCommandArgsForPreview } from "../archive/command-sanitize";
 import {
   formatArchiveIoDiagnosticsForDebug,
@@ -667,32 +672,51 @@ export async function runExtractWindow(): Promise<void> {
         return;
       }
 
+      const noticeLines = describeRunNotices(result);
+      const finderOmitted = finderMetadataOmittedCount(result) > 0;
+      const markFinderIncomplete = () => {
+        if (!finderOmitted) return;
+        const heading = document.querySelector<HTMLHeadingElement>("h1");
+        if (heading) {
+          heading.textContent = "Extraction finished with items left out";
+        }
+      };
       if (result.warning_code) {
         await notifyExtractionSucceeded(true);
-        // The warning text must stay on screen, so the window stays open.
+        // The warning and any omission note must stay on screen, so the
+        // window stays open.
         finish(
-          "Finished with warnings. Check the extracted files.",
+          completionWithNotices(
+            "Finished with warnings. Check the extracted files.",
+            noticeLines,
+          ),
           100,
           false,
           true,
           false,
           false,
         );
+        markFinderIncomplete();
         return;
       }
-      const noticeLines = describeRunNotices(result);
       if (noticeLines.length > 0) {
         await notifyExtractionSucceeded(true);
-        // Keep the window open so the skipped-link note can be read. Open
+        // Keep the window open so the omission note can be read. Open
         // destination stays available, and auto-close does not run.
         finish(
-          `Extracted. ${noticeLines.join(" ")}`,
+          finderOmitted
+            ? completionWithNotices(
+                "Extraction finished with items left out.",
+                noticeLines,
+              )
+            : `Extracted. ${noticeLines.join(" ")}`,
           100,
           false,
           true,
           false,
           false,
         );
+        markFinderIncomplete();
         return;
       }
       await notifyExtractionSucceeded(false);
