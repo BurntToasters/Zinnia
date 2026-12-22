@@ -66,6 +66,14 @@ const REVIEWED_ADVISORIES = new Map([
   ["GHSA-4X64-245J-54H4", "css-what"],
   ["GHSA-2XP8-P559-R942", "css-what"],
   ["GHSA-9J36-46C5-8QFF", "css-what"],
+  // Reviewed 2026-12-21. Uncaught RangeError on two consecutive low surrogates
+  // in parse5 >=7.0.0 <8.1.1. cheerio 1.2.0, the latest release, still needs
+  // parse5 ^7.3.0, and no patched 7.x exists. npm suggests @wdio/cli 10.2.0, but
+  // that resolves to the same cheerio and parse5 7.3.0. All affected copies are
+  // parse5 7.3.0, dev-only, reached via webdriverio -> cheerio, which is loaded
+  // only in getHTML(). No spec here calls it directly or through a matcher.
+  // jsdom uses the patched parse5 8.1.1.
+  ["GHSA-WP8C-JM64-5G84", "parse5"],
 ]);
 
 function advisoryId(via) {
