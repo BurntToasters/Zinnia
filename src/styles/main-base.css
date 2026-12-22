@@ -26,7 +26,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
 }
 
 #main-content {
@@ -47,7 +47,7 @@
   --session-card-pad-y: 9px;
   --session-card-pad-x: 10px;
   --session-card-gap: 7px;
-  --field-label-size: 11px;
+  --field-label-size: 0.75rem;
   --field-label-gap: 4px;
   --input-pad-y: 6px;
   --input-pad-x: 8px;
@@ -66,7 +66,7 @@
   --session-card-pad-y: 7px;
   --session-card-pad-x: 8px;
   --session-card-gap: 5px;
-  --field-label-size: 10px;
+  --field-label-size: 0.75rem;
   --field-label-gap: 3px;
   --input-pad-y: 5px;
   --input-pad-x: 7px;
@@ -141,17 +141,8 @@
 }
 
 .support-btn .support-heart {
-  color: #e11d48;
-  fill: #e11d48;
+  color: var(--heart);
+  fill: var(--heart);
   width: 14px;
   height: 14px;
-}
-
-.btn.btn--explorer {
-  display: none;
-}
-
-.platform-windows .btn.btn--explorer,
-.platform-linux .btn.btn--explorer {
-  display: inline-flex;
 }

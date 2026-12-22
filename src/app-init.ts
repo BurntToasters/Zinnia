@@ -6,12 +6,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { showToast } from "./toast";
 import { $ } from "./utils";
-import { SETTING_DEFAULTS, state, dom } from "./state";
+import { state, dom } from "./state";
 import {
   applyTheme,
   loadSettingsWithMetadata,
   applySettingsToForm,
-  openSettingsModal,
 } from "./settings";
 import {
   log,
@@ -31,9 +30,8 @@ import {
   updateCompressionOptionsForFormat,
   onCompressionOptionChange,
 } from "./presets";
-import { checkUpdates, autoCheckUpdates } from "./updater";
-import { openLicensesModal } from "./licenses";
-import { openExternalUrl } from "./external-links";
+import { autoCheckUpdates } from "./updater";
+import { handleAppMenuAction } from "./app-menu";
 import { refreshQuickActionRepeatState } from "./quick-actions";
 import { isE2eFrontend } from "./e2e-env";
 import { shouldShowSetupWizard } from "./setup-wizard";
@@ -49,24 +47,41 @@ import {
   allPathsAreArchives,
   applyIncomingPaths,
   acquireIncomingPathLock,
+  backendWaitStarted,
   isIncomingPathBusy,
+  notifyIncomingPathsQueuedIfBusy,
   releaseIncomingPathLock,
 } from "./incoming-paths";
 import {
-  wireEvents,
-  openShortcutsModal,
-  runSetupWizardFlow,
-} from "./power-events";
+  getDefaultThreads,
+  listenForStopRequests,
+  setDetectedCpuCount,
+} from "./window-events";
+import { wireEvents, runSetupWizardFlow } from "./power-events";
 import { MAX_ARCHIVE_PATHS } from "./archive-rules";
 import { installE2eHookIfEnabled } from "./e2e-hook";
 import { installNativeWebviewContextMenuGuard } from "./webview-context-menu";
 
 let persistentAlertDismissWired = false;
+const PERSISTENT_BANNER_MAX_MESSAGES = 3;
+let persistentBannerMessages: string[] = [];
 let preservedRecoveryAcknowledgementAvailable = false;
-/** The preserved journal came from a newer Zinnia build this one cannot read. */
-let preservedRecoveryFromNewerVersion = false;
+type StartupRecoveryKind = "newer" | "older" | "ambiguous" | "error";
+type StartupRecoveryStatus = {
+  kind: StartupRecoveryKind;
+  message: string;
+  details?: string[];
+  canAcknowledge?: boolean;
+};
+type PreservedRecoveryKind = Exclude<StartupRecoveryKind, "error">;
 
-function showPersistentAlertBanner(message: string): void {
+let preservedRecoveryKind: PreservedRecoveryKind = "ambiguous";
+
+function showPersistentAlertBanner(
+  message: string,
+  kind: StartupRecoveryKind = "error",
+  canAcknowledge?: boolean,
+): void {
   const banner = document.getElementById("startup-recovery-banner");
   const text = document.getElementById("startup-recovery-banner-text");
   const dismiss = document.getElementById("startup-recovery-banner-dismiss");
@@ -74,48 +89,74 @@ function showPersistentAlertBanner(message: string): void {
     "startup-recovery-banner-acknowledge",
   ) as HTMLButtonElement | null;
   if (!banner || !text) return;
-  const existing = text.textContent?.trim() ?? "";
-  text.textContent =
-    existing && existing !== message ? `${existing} ${message}` : message;
-  banner.hidden = false;
-  if (/was preserved|were preserved/i.test(message)) {
-    preservedRecoveryAcknowledgementAvailable = true;
-    preservedRecoveryFromNewerVersion = /newer Zinnia version/i.test(message);
+  const trimmed = message.trim();
+  if (trimmed) {
+    persistentBannerMessages = [
+      ...persistentBannerMessages.filter((existing) => existing !== trimmed),
+      trimmed,
+    ].slice(-PERSISTENT_BANNER_MAX_MESSAGES);
   }
+  // Reveal the live region before changing its text so screen readers
+  // announce the message, not just the presence of the banner.
+  if (canAcknowledge !== undefined) {
+    preservedRecoveryAcknowledgementAvailable =
+      canAcknowledge && kind !== "error";
+    if (preservedRecoveryAcknowledgementAvailable) {
+      if (kind !== "error") preservedRecoveryKind = kind;
+    }
+  }
+  banner.hidden =
+    persistentBannerMessages.length === 0 &&
+    !preservedRecoveryAcknowledgementAvailable;
+  text.textContent = persistentBannerMessages.join(" ");
   if (acknowledge) {
     if (preservedRecoveryAcknowledgementAvailable) {
       acknowledge.hidden = false;
       acknowledge.onclick ??= async () => {
-        const proceed = await confirmWithE2eQueue(() =>
-          ask(
-            preservedRecoveryFromNewerVersion
-              ? "A newer Zinnia version left an unfinished archive job that this " +
-                  "version cannot read. Opening that newer version is the safest " +
-                  "way to finish it. Accepting here leaves the files exactly as " +
-                  "they are and only clears the recovery marker so archive jobs " +
-                  "can run again."
-              : "Zinnia cannot prove whether it wrote the kept extraction result " +
-                  "itself. Accepting leaves the files exactly as they are and only " +
-                  "clears the recovery marker so archive jobs can run again.",
-            {
-              title: preservedRecoveryFromNewerVersion
-                ? "Accept job from newer Zinnia"
-                : "Accept kept extraction result",
-              kind: "warning",
-              okLabel: "Accept and continue",
-              cancelLabel: "Keep blocked",
-            },
-          ),
+        const dialogTitle =
+          preservedRecoveryKind === "newer"
+            ? "Accept job from newer Zinnia"
+            : preservedRecoveryKind === "older"
+              ? "Accept job from older Zinnia"
+              : "Accept interrupted job";
+        const proceed = await confirmWithE2eQueue(
+          () =>
+            ask(
+              preservedRecoveryKind === "newer"
+                ? "A newer Zinnia version left an unfinished archive job that this " +
+                    "version cannot read. Opening that newer version is the safest " +
+                    "way to finish it. Accepting here leaves the files exactly as " +
+                    "they are and only clears the recovery marker so archive jobs " +
+                    "can run again."
+                : preservedRecoveryKind === "older"
+                  ? "An older Zinnia version left an unfinished archive job in a legacy " +
+                    "format. Opening Zinnia 0.6.2 or earlier is the safest way to " +
+                    "recover it. Accepting here leaves the files exactly as they are " +
+                    "and only clears the recovery marker so archive jobs can run again."
+                  : "Zinnia could not finish rolling back this interrupted job. " +
+                    "The banner lists what was kept. Accepting leaves those files " +
+                    "as they are and only clears the recovery marker so archive " +
+                    "jobs can run again.",
+              {
+                title: dialogTitle,
+                kind: "warning",
+                okLabel: "Accept and continue",
+                cancelLabel: "Keep blocked",
+              },
+            ),
+          dialogTitle,
         );
         if (!proceed) return;
+        acknowledge.hidden = true;
         try {
-          acknowledge.hidden = true;
+          const outcome = await invoke<string>(
+            "acknowledge_preserved_transaction",
+          );
+          persistentBannerMessages = [];
           text.textContent = "";
           preservedRecoveryAcknowledgementAvailable = false;
-          preservedRecoveryFromNewerVersion = false;
-          showPersistentAlertBanner(
-            await invoke<string>("acknowledge_preserved_transaction"),
-          );
+          preservedRecoveryKind = "ambiguous";
+          showPersistentAlertBanner(outcome);
         } catch (err) {
           preservedRecoveryAcknowledgementAvailable = true;
           acknowledge.hidden = false;
@@ -131,6 +172,7 @@ function showPersistentAlertBanner(message: string): void {
   if (persistentAlertDismissWired) return;
   persistentAlertDismissWired = true;
   dismiss?.addEventListener("click", () => {
+    persistentBannerMessages = [];
     text.textContent = "";
     if (acknowledge && preservedRecoveryAcknowledgementAvailable) {
       acknowledge.hidden = false;
@@ -139,6 +181,44 @@ function showPersistentAlertBanner(message: string): void {
       banner.hidden = true;
     }
   });
+}
+
+/** True only when settings.json holds a threads value. Unknown counts as absent. */
+async function hasPersistedThreadsSetting(): Promise<boolean> {
+  try {
+    const raw = await invoke<string>("load_settings");
+    const parsed: unknown = JSON.parse(raw);
+    return (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Object.prototype.hasOwnProperty.call(parsed, "threads")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function armBatchCancelForStop(): void {
+  state.batchCancelled = true;
+  state.cancelRequested = true;
+}
+
+function reportTitlebarError(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  devLog(`Unable to update the titlebar: ${msg}`);
+}
+
+async function syncMaximizeLabel(): Promise<void> {
+  const maxBtn = document.getElementById("titlebar-max");
+  if (!maxBtn) return;
+  const basic = getWorkspaceMode() === "basic";
+  const label =
+    !basic && (await getCurrentWebviewWindow().isMaximized())
+      ? "Restore"
+      : "Maximize";
+  maxBtn.setAttribute("aria-label", label);
+  if (!basic) maxBtn.title = label;
 }
 
 function wireTitlebar(): void {
@@ -169,6 +249,15 @@ function wireTitlebar(): void {
       void appWindow.close();
     });
   }
+  void appWindow
+    .onResized(() => syncMaximizeLabel().catch(reportTitlebarError))
+    .catch(reportTitlebarError);
+  void syncMaximizeLabel().catch(reportTitlebarError);
+}
+
+/** File manager that hands paths to Zinnia on this platform, for log text. */
+function fileManagerName(): string {
+  return state.platformName === "macos" ? "Finder" : "Explorer";
 }
 
 export async function init() {
@@ -185,12 +274,14 @@ export async function init() {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      log(`Failed to read pending Explorer paths: ${msg}`, "error");
+      log(`Failed to read pending ${fileManagerName()} paths: ${msg}`, "error");
       return;
     }
     for (const batch of batches) {
       if (batch.paths.length > 0) {
-        await applyIncomingPaths(batch.paths, batch.mode, "Explorer");
+        await applyIncomingPaths(batch.paths, batch.mode, fileManagerName(), {
+          autoStart: true,
+        });
       }
     }
   }
@@ -200,40 +291,36 @@ export async function init() {
       if (!uiReadyForOpenPaths) return;
       openPathsQueue = openPathsQueue.then(drainPendingPaths).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        log(`Failed to process incoming Explorer paths: ${msg}`, "error");
+        log(
+          `Failed to process incoming ${fileManagerName()} paths: ${msg}`,
+          "error",
+        );
       });
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    log(`Failed to subscribe to Explorer open events: ${msg}`, "error");
+    log(
+      `Failed to subscribe to ${fileManagerName()} open events: ${msg}`,
+      "error",
+    );
   }
 
   try {
     await listen<string>("app-menu", (event) => {
       const action = typeof event.payload === "string" ? event.payload : "";
-      switch (action) {
-        case "menu-settings":
-          openSettingsModal();
-          break;
-        case "menu-check-updates":
-          void checkUpdates();
-          break;
-        case "menu-shortcuts":
-          openShortcutsModal();
-          break;
-        case "menu-licenses":
-          openLicensesModal();
-          break;
-        case "menu-support":
-          void openExternalUrl("https://rosie.run/support");
-          break;
-        default:
-          break;
-      }
+      handleAppMenuAction(action);
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Failed to subscribe to app menu events: ${msg}`, "error");
+  }
+
+  try {
+    // Quit (Cmd+Q) and close while a run is active ask first. See main.rs.
+    await listenForStopRequests(armBatchCancelForStop);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Failed to subscribe to stop requests: ${msg}`, "error");
   }
 
   try {
@@ -268,11 +355,20 @@ export async function init() {
   // Basic archive pickers need platform capability policy during their setup,
   // before the later version/package probes complete.
   state.platformName = platform;
+  if (platform === "macos") {
+    // Run and Extract tooltips show the Command key here; markup says Ctrl.
+    document
+      .getElementById("run-action")
+      ?.setAttribute("title", "Run operation (⌘+Enter)");
+    document
+      .getElementById("extract-run")
+      ?.setAttribute("title", "Extract archives (⌘+Enter)");
+  }
   wireTitlebar();
 
   try {
     const cpuCount = await invoke<number>("get_cpu_count");
-    SETTING_DEFAULTS.threads = cpuCount;
+    setDetectedCpuCount(cpuCount);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     devLog(`Unable to determine CPU count, using default: ${msg}`);
@@ -282,12 +378,30 @@ export async function init() {
   state.currentSettings = loadedSettings.settings;
   state.lastPersistedSettings = { ...loadedSettings.settings };
   state.settingsExtras = { ...loadedSettings.extras };
+  if (!(await hasPersistedThreadsSetting())) {
+    // First run: start from the detected CPU count, not the static default.
+    state.currentSettings.threads = getDefaultThreads();
+    state.lastPersistedSettings.threads = getDefaultThreads();
+  }
   if (isE2eFrontend()) {
     state.currentSettings.autoCheckUpdates = false;
     state.currentSettings.basicWindowEffects = false;
-    state.currentSettings.setupComplete = true;
-    state.settingsExtras._setupComplete = true;
-    state.settingsExtras._setupWizardVersion = 3;
+    let persistedSetupExplicitlyIncomplete = false;
+    try {
+      const raw = await invoke<string>("load_settings");
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        persistedSetupExplicitlyIncomplete =
+          Object.prototype.hasOwnProperty.call(parsed, "setupComplete") &&
+          (parsed as { setupComplete?: unknown }).setupComplete === false;
+      }
+    } catch {
+      persistedSetupExplicitlyIncomplete = false;
+    }
+    if (!persistedSetupExplicitlyIncomplete) {
+      state.currentSettings.setupComplete = true;
+      state.settingsExtras._setupWizardVersion = 3;
+    }
   }
 
   let isFlatpak = false;
@@ -309,6 +423,11 @@ export async function init() {
     }
   }
 
+  applyTheme(state.currentSettings.theme);
+  setUiDensity(state.currentSettings.uiDensity, { persist: false });
+  registerIconRefreshHook(refreshIcons);
+  refreshIcons();
+
   if (shouldShowSetupWizard()) {
     try {
       await runSetupWizardFlow({ skipUpdates: isFlatpak });
@@ -325,8 +444,7 @@ export async function init() {
   applySettingsToForm();
   updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
   onCompressionOptionChange();
-  registerIconRefreshHook(refreshIcons);
-  refreshIcons();
+  void syncMaximizeLabel().catch(reportTitlebarError);
 
   void invoke<string>("get_log_dir")
     .then((directory) => {
@@ -360,14 +478,19 @@ export async function init() {
   uiReadyForOpenPaths = true;
   refreshQuickActionRepeatState();
 
-  const startupRecoveryStatus = invoke<string | null>(
+  const startupRecoveryStatus = invoke<StartupRecoveryStatus | null>(
     "get_startup_recovery_status",
   );
   void startupRecoveryStatus
-    .then((message) => {
-      if (!message) return;
+    .then((status) => {
+      if (!status) return;
+      for (const detail of status.details ?? []) {
+        log(detail, "error");
+      }
       showPersistentAlertBanner(
-        `Could not finish recovering an interrupted archive job: ${message}`,
+        `Could not finish recovering an interrupted archive job: ${status.message}`,
+        status.kind,
+        status.canAcknowledge === true,
       );
     })
     .catch((err) => {
@@ -449,15 +572,27 @@ export async function init() {
     log(`Failed to read launch paths: ${msg}`, "error");
   }
   openPathsQueue = openPathsQueue
-    .then(() => applyIncomingPaths(initialPaths, initialMode, "launch args"))
+    .then(() =>
+      applyIncomingPaths(initialPaths, initialMode, "launch args", {
+        autoStart: true,
+      }),
+    )
     .catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Failed to process launch paths: ${msg}`, "error");
     });
-  await openPathsQueue;
 
   // Drain any paths that queued up while we were initializing
-  await drainPendingPaths();
+  openPathsQueue = openPathsQueue.then(drainPendingPaths).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(
+      `Failed to process incoming ${fileManagerName()} paths: ${msg}`,
+      "error",
+    );
+  });
+  // A launch or pending batch that waits for another window's job must not hold
+  // startup: continue once the queue starts waiting. The queue keeps its place.
+  await Promise.race([openPathsQueue, backendWaitStarted]);
   await shellHandoffError;
   await invoke("mark_main_window_ready").catch((err) => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -465,6 +600,7 @@ export async function init() {
   });
 
   const appWindow = getCurrentWebviewWindow();
+  let dragDropErrorReported = false;
   await appWindow.onDragDropEvent(async (event) => {
     try {
       const isDrop = event.payload.type === "drop";
@@ -489,6 +625,7 @@ export async function init() {
         dom.inputList.classList.remove("list--dragover");
         const paths = event.payload.paths;
         if (!paths.length) return;
+        notifyIncomingPathsQueuedIfBusy();
         await acquireIncomingPathLock();
         try {
           const previousPrimary = state.inputs[0] ?? null;
@@ -511,7 +648,7 @@ export async function init() {
           }
           renderInputs();
           if (rejected > 0) {
-            const detail = `Added the first ${MAX_ARCHIVE_PATHS} unique items; ${rejected} more were not added.`;
+            const detail = `Added the first ${MAX_ARCHIVE_PATHS.toLocaleString()} unique items; ${rejected} more ${rejected === 1 ? "item was" : "items were"} not added.`;
             showToast(detail, "error", 5000);
             log(detail, "error");
           }
@@ -534,6 +671,10 @@ export async function init() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       devLog(`Drag-drop handler error: ${msg}`);
+      if (!dragDropErrorReported) {
+        dragDropErrorReported = true;
+        showToast(`Could not add the dropped items. ${msg}`, "error", 0);
+      }
     }
   });
 }

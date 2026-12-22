@@ -15,10 +15,13 @@
       "description": "Functional split-volume (.001) detection markers: open_routing.rs, dllmain.cpp, FinderSync.swift."
     },
     "extractFolderSuffixes": {
-      "description": "Suffixes stripped to derive an extract folder name (open_path.rs SUFFIXES, extract-path.ts). Longest first."
+      "description": "Suffixes stripped to derive an extract folder name (open_path.rs SUFFIXES, extract-path.ts). Longest first. archive_detect.rs KNOWN_NAME_SUFFIXES lists the same set for the name rule."
+    },
+    "singleStreamSuffixes": {
+      "description": "Single-stream suffixes (.gz, .bz2, .xz, .zst): a one-file archive extracts into the folder that holds it. Compound TAR names are excluded by isSingleStreamArchive. Keep in sync with archive_detect.rs SINGLE_STREAM_SUFFIXES and extract-path.ts SINGLE_STREAM_SUFFIXES."
     },
     "compoundTarSuffixes": {
-      "description": "Compound TAR suffixes: rejected as create output and treated as streams for list/test (Rust + args.ts) and macOS Finder Sync."
+      "description": "Compound TAR suffixes: rejected as create output, treated as streams for list/test (archive_detect.rs COMPOUND_TAR_SUFFIXES, validation.rs, args.ts), and matched by Finder Sync isArchiveURL on macOS."
     },
     "finderSyncArchiveExtensions": {
       "description": "macOS FinderSync.swift archiveExtensions Set (single-extension matches)."
@@ -27,7 +30,7 @@
       "description": "Windows shell extension dllmain.cpp LooksLikeArchiveExtension kExts."
     },
     "windowsClassicArchiveVerbs": {
-      "description": "NSIS classic Extract verbs (register, legacy cleanup, uninstall unregister)."
+      "description": "NSIS classic Extract verbs (register and uninstall unregister)."
     },
     "windowsProgIdOpenVerb": {
       "description": "NSIS ZINNIA_REGISTER_PROGID_OPEN: 'Open with Zinnia' label on the ProgId open verb."
@@ -67,6 +70,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -117,6 +121,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -167,6 +172,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -217,6 +223,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": true,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -267,6 +274,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": {
@@ -313,6 +321,7 @@
         "openRouting": false,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": false,
@@ -339,6 +348,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": true,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -389,6 +399,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": {
@@ -435,6 +446,7 @@
         "openRouting": false,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": false,
@@ -461,6 +473,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": true,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -511,6 +524,7 @@
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": {
@@ -557,6 +571,7 @@
         "openRouting": false,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": true,
         "finderSyncArchiveExtensions": false,
         "windowsShellArchiveExtensions": false,
@@ -572,17 +587,18 @@
       }
     },
     {
-      "id": "rar",
-      "extensions": [".rar"],
-      "mimeType": "application/vnd.rar",
-      "detectFamily": "rar",
-      "description": "RAR archive (read-only; 7-Zip cannot create RAR).",
+      "id": "zst",
+      "extensions": [".zst"],
+      "mimeType": "application/zstd",
+      "detectFamily": "zstd",
+      "description": "Zstandard single-stream file (extract only).",
       "layers": {
         "frontendArchiveExtensions": true,
         "basicPickerExtensions": true,
         "openRouting": true,
         "splitVolumeDetection": false,
         "extractFolderSuffixes": true,
+        "singleStreamSuffixes": true,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -610,7 +626,132 @@
           "linux": false
         },
         "fileAssociation": true,
+        "fileAssociationBase": true,
+        "linuxMimeTypes": {
+          "windows": false,
+          "macos": false,
+          "linux": true
+        },
+        "defaultHandlerTargets": true,
+        "splitBaseSuffixes": true,
+        "createOutput": false
+      }
+    },
+    {
+      "id": "tzst",
+      "extensions": [".tzst"],
+      "mimeType": "application/x-zstd-compressed-tar",
+      "detectFamily": "zstd",
+      "description": "Zstandard-compressed TAR, short extension (extract only).",
+      "layers": {
+        "frontendArchiveExtensions": true,
+        "basicPickerExtensions": true,
+        "openRouting": true,
+        "splitVolumeDetection": false,
+        "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
+        "compoundTarSuffixes": true,
+        "finderSyncArchiveExtensions": false,
+        "windowsShellArchiveExtensions": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "windowsClassicArchiveVerbs": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "windowsProgIdOpenVerb": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "win11ExtractMenuItemTypes": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "fileAssociation": true,
+        "fileAssociationBase": true,
+        "linuxMimeTypes": {
+          "windows": false,
+          "macos": false,
+          "linux": true
+        },
+        "defaultHandlerTargets": true,
+        "splitBaseSuffixes": false,
+        "createOutput": false
+      }
+    },
+    {
+      "id": "tar-zst",
+      "extensions": [".tar.zst"],
+      "mimeType": "application/x-zstd-compressed-tar",
+      "detectFamily": null,
+      "description": "Zstandard-compressed TAR, compound extension (extract only).",
+      "layers": {
+        "frontendArchiveExtensions": false,
+        "basicPickerExtensions": false,
+        "openRouting": false,
+        "splitVolumeDetection": false,
+        "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
+        "compoundTarSuffixes": true,
+        "finderSyncArchiveExtensions": false,
+        "windowsShellArchiveExtensions": false,
+        "windowsClassicArchiveVerbs": false,
+        "windowsProgIdOpenVerb": false,
+        "win11ExtractMenuItemTypes": false,
+        "fileAssociation": false,
         "fileAssociationBase": false,
+        "linuxMimeTypes": false,
+        "defaultHandlerTargets": false,
+        "splitBaseSuffixes": false,
+        "createOutput": false
+      }
+    },
+    {
+      "id": "rar",
+      "extensions": [".rar"],
+      "mimeType": "application/vnd.rar",
+      "detectFamily": "rar",
+      "description": "RAR archive (read-only; 7-Zip cannot create RAR).",
+      "layers": {
+        "frontendArchiveExtensions": true,
+        "basicPickerExtensions": true,
+        "openRouting": true,
+        "splitVolumeDetection": false,
+        "extractFolderSuffixes": true,
+        "singleStreamSuffixes": false,
+        "compoundTarSuffixes": false,
+        "finderSyncArchiveExtensions": {
+          "windows": false,
+          "macos": true,
+          "linux": false
+        },
+        "windowsShellArchiveExtensions": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "windowsClassicArchiveVerbs": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "windowsProgIdOpenVerb": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "win11ExtractMenuItemTypes": {
+          "windows": true,
+          "macos": false,
+          "linux": false
+        },
+        "fileAssociation": true,
+        "fileAssociationBase": true,
         "linuxMimeTypes": {
           "windows": false,
           "macos": false,
@@ -633,6 +774,7 @@
         "openRouting": false,
         "splitVolumeDetection": true,
         "extractFolderSuffixes": false,
+        "singleStreamSuffixes": false,
         "compoundTarSuffixes": false,
         "finderSyncArchiveExtensions": {
           "windows": false,
@@ -663,7 +805,7 @@
   "asymmetries": [
     {
       "layer": "frontendArchiveExtensions",
-      "formats": ["tar-gz", "tar-bz2", "tar-xz"],
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst"],
       "note": "Compound forms are not listed. isArchiveFile uses endsWith, so .tar.gz is caught by .gz."
     },
     {
@@ -673,17 +815,17 @@
     },
     {
       "layer": "openRouting",
-      "formats": ["tar-gz", "tar-bz2", "tar-xz"],
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst"],
       "note": "Compound forms are not listed. endsWith on .gz/.bz2/.xz covers them. The split-volume check is separate (splitVolumeDetection)."
     },
     {
       "layer": "openRouting",
       "formats": ["rar"],
-      "note": "ARCHITECTURE.md says .rar routing is Windows-only. open_routing.rs has no platform gate, so .rar is routed on every OS. This records the code."
+      "note": "ARCHITECTURE.md and open_routing.rs treat .rar as recognized and routed on every platform; there is no Windows-only gate in routing."
     },
     {
       "layer": "fileAssociation",
-      "formats": ["tar-gz", "tar-bz2", "tar-xz"],
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst"],
       "note": "OS file associations use the short forms (.tgz/.tbz2/.txz). Compound .tar.* extensions are not registered."
     },
     {
@@ -693,23 +835,23 @@
     },
     {
       "layer": "fileAssociationBase",
-      "formats": ["rar"],
-      "note": "Base tauri.conf.json omits .rar. Each platform file replaces the whole array (Tauri merges arrays by replacement) and includes .rar, so the base list is not used on a supported OS."
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst", "split-volume"],
+      "note": "Matches fileAssociation: OS file associations use the short forms (.tgz/.tbz2/.txz) and do not register compound .tar.* or .001."
     },
     {
       "layer": "windowsProgIdOpenVerb",
-      "formats": ["rar", "tgz", "tbz2", "txz", "split-volume"],
-      "note": "The NSIS ProgId macro writes the 'Open with Zinnia' label only for the six classic formats."
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst", "split-volume"],
+      "note": "The NSIS ProgId macro writes the 'Open with Zinnia' label for every format that has a Windows fileAssociation ProgId; compound .tar.* and .001 have no ProgId."
     },
     {
       "layer": "finderSyncArchiveExtensions",
-      "formats": ["tgz", "tbz2", "txz"],
+      "formats": ["tgz", "tbz2", "txz", "tzst"],
       "note": "Not in the Set. They match only through the compoundTarSuffixes hasSuffix list in isArchiveURL."
     },
     {
       "layer": "finderSyncArchiveExtensions",
-      "formats": ["tar-gz", "tar-bz2", "tar-xz"],
-      "note": "Not in the Set. pathExtension is gz/bz2/xz, which is in the Set, so they route as gzip/bzip2/xz."
+      "formats": ["tar-gz", "tar-bz2", "tar-xz", "tar-zst"],
+      "note": "Not in the Set. pathExtension is gz/bz2/xz/zst, which is in the Set, so they route as gzip/bzip2/xz/zstd."
     },
     {
       "layer": "splitBaseSuffixes",
@@ -726,14 +868,27 @@
         "tar-gz",
         "tar-bz2",
         "tar-xz",
-        "split-volume"
+        "split-volume",
+        "zst",
+        "tzst",
+        "tar-zst"
       ],
-      "note": "Not creatable. RAR cannot be created with 7-Zip, and compound TAR output is rejected (compoundTarSuffixes)."
+      "note": "Not creatable. RAR cannot be created with 7-Zip, compound TAR output is rejected (compoundTarSuffixes), and Zstandard is extract-only because the bundled 7-Zip cannot write zstd."
     },
     {
       "layer": null,
       "formats": ["tgz", "tbz2", "txz", "tar-gz", "tar-bz2", "tar-xz"],
       "note": "detectFamily is null. archive_detect.rs has no explicit arm for these. The generic arm accepts any known signature or tar, so no family check runs."
+    },
+    {
+      "layer": "splitBaseSuffixes",
+      "formats": ["tzst", "tar-zst"],
+      "note": "tzst is not in KNOWN_ARCHIVE_SUFFIXES. tar-zst is accepted only through its .zst ending, as tar-xz is through .xz."
+    },
+    {
+      "layer": null,
+      "formats": ["tar-zst"],
+      "note": "detectFamily is null, but archive_detect.rs checks .tar.zst through its .zst arm, so the zstd magic is required. tzst has its own zstd arm."
     }
   ]
 }

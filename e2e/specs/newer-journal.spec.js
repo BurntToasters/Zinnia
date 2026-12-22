@@ -5,6 +5,8 @@ import { browser } from "@wdio/globals";
 import {
   awaitStartupRecoveryStatus,
   bannerState,
+  confirmDialogTitles,
+  dismissToasts,
   queueConfirmResult,
   startPowerExtract,
   uiDiagnostics,
@@ -60,7 +62,13 @@ describe("newer-format recovery journal", () => {
     );
     assert.match(banner.text, /newer Zinnia version/i);
     const status = await awaitStartupRecoveryStatus();
-    assert.match(String(status.value), /newer Zinnia version/);
+    assert.equal(status.value?.kind, "newer");
+    assert.equal(
+      status.value?.canAcknowledge,
+      true,
+      "the newer-version escape must be serialized as available",
+    );
+    assert.match(String(status.value?.message), /newer Zinnia version/);
     assert.deepEqual(
       treeManifest(CASE.root),
       CASE.preManifest,
@@ -69,7 +77,12 @@ describe("newer-format recovery journal", () => {
     observed.push({ step: "banner", text: banner.text });
   });
 
-  it("blocks archive jobs while the journal is preserved", async () => {
+  it("blocks archive jobs and refuses a stale Accept after journal changes", async () => {
+    const originalJournal = fs.readFileSync(CASE.journal);
+    fs.writeFileSync(
+      CASE.journal,
+      Buffer.concat([originalJournal, Buffer.from("\n")]),
+    );
     const dest = path.join(CASE.root, "blocked-extract");
     await startPowerExtract(ARCHIVE, dest);
     await browser.waitUntil(
@@ -83,13 +96,92 @@ describe("newer-format recovery journal", () => {
     );
     await waitForArchiveIdle();
     assert.equal(fs.existsSync(dest), false, "archive job ran while blocked");
+    assert.equal(
+      fs.existsSync(CASE.journal),
+      true,
+      "the changed journal disappeared during the blocked job",
+    );
+
+    // The banner still shows the startup decision. The attempted job's recovery
+    // observed different bytes, so this stale click must not authorize them.
+    const titlesBeforeStaleAccept = (await confirmDialogTitles()).length;
+    await queueConfirmResult(true);
+    await clickDom("#startup-recovery-banner-acknowledge");
+    await browser.waitUntil(
+      async () =>
+        (await confirmDialogTitles()).length > titlesBeforeStaleAccept,
+      {
+        timeout: 10_000,
+        timeoutMsg: "stale Accept did not open the confirmation dialog",
+      },
+    );
+    assert.deepEqual(
+      (await confirmDialogTitles()).slice(titlesBeforeStaleAccept),
+      ["Accept job from newer Zinnia"],
+    );
+    const refused = await waitUntilBanner(
+      (state) => /Could not clear the recovery marker/.test(state.text),
+      "the stale Accept was not refused",
+    );
+    assert.equal(
+      fs.existsSync(CASE.journal),
+      true,
+      "stale Accept cleared the changed journal",
+    );
+    assert.deepEqual(
+      fs.readFileSync(CASE.journal),
+      Buffer.concat([originalJournal, Buffer.from("\n")]),
+      "stale Accept changed the changed journal bytes",
+    );
+    observed.push({ step: "stale-accept-refused", text: refused.text });
+
+    // Restore the exact startup journal and run another blocked mutation so the
+    // latest permissive decision matches the startup evidence again.
+    fs.writeFileSync(CASE.journal, originalJournal);
+    await dismissToasts();
+    await browser.execute(() => {
+      document.getElementById("clear-log")?.click();
+    });
+    const refreshed = path.join(CASE.root, "blocked-refresh");
+    await startPowerExtract(ARCHIVE, refreshed);
+    await browser.waitUntil(
+      async () =>
+        (await uiDiagnostics()).includes("requires recovery") ||
+        fs.existsSync(refreshed),
+      {
+        timeout: 30_000,
+        timeoutMsg: `refreshing blocked extraction did not report recovery: ${await uiDiagnostics()}`,
+      },
+    );
+    await waitForArchiveIdle();
+    assert.equal(
+      fs.existsSync(refreshed),
+      false,
+      "refreshing archive job ran while blocked",
+    );
+    assert.deepEqual(
+      fs.readFileSync(CASE.journal),
+      originalJournal,
+      "the restored journal changed during the refreshing job",
+    );
     assert.deepEqual(treeManifest(CASE.root), CASE.preManifest);
     observed.push({ step: "blocked-extract", destinationExists: false });
   });
 
   it("keeps the journal when Accept is declined", async () => {
+    const titlesBeforeDecline = (await confirmDialogTitles()).length;
     await queueConfirmResult(false);
     await clickDom("#startup-recovery-banner-acknowledge");
+    await browser.waitUntil(
+      async () => (await confirmDialogTitles()).length > titlesBeforeDecline,
+      {
+        timeout: 10_000,
+        timeoutMsg: "Accept did not open the confirmation dialog",
+      },
+    );
+    assert.deepEqual((await confirmDialogTitles()).slice(titlesBeforeDecline), [
+      "Accept job from newer Zinnia",
+    ]);
     await browser.pause(1_000);
     assert.equal(
       fs.existsSync(CASE.journal),

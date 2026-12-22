@@ -7,8 +7,14 @@ import {
   type UiDensity,
   sanitizePowerWindowSize,
 } from "../settings-model";
-import { saveSettings } from "../settings";
+import {
+  isSettingsFileUnreadable,
+  persistableSettingsSnapshot,
+  saveSettings,
+  takeSettingsReplacementPermit,
+} from "../settings";
 import { syncWorkspaceWindowFx } from "../window-fx";
+import { showToast } from "../toast";
 import { devLog } from "./log";
 
 export { syncWorkspaceWindowFx } from "../window-fx";
@@ -19,6 +25,24 @@ const BASIC_WINDOW_HEIGHT = 650;
 let workingContextPersistTimer: number | undefined;
 let settingsPersistQueue: Promise<void> = Promise.resolve();
 let settingsPersistGeneration = 0;
+let workingContextFailureReported = false;
+type WorkspaceModeListener = (mode: WorkspaceMode) => void;
+const workspaceModeListeners = new Set<WorkspaceModeListener>();
+
+export function onWorkspaceModeChange(listener: WorkspaceModeListener): void {
+  workspaceModeListeners.add(listener);
+}
+
+export class SettingsPersistSupersededError extends Error {
+  constructor() {
+    super("Settings save was superseded by a newer save.");
+    this.name = "SettingsPersistSupersededError";
+  }
+}
+
+export function isSettingsPersistSupersededError(err: unknown): boolean {
+  return err instanceof SettingsPersistSupersededError;
+}
 let workspaceResizeQueue: Promise<void> = Promise.resolve();
 let workspaceResizeGeneration = 0;
 
@@ -30,15 +54,19 @@ function enqueueSettingsPersist(
   snapshot: typeof state.currentSettings,
   extras: typeof state.settingsExtras,
   generation: number,
+  replacementAllowed: boolean,
 ): Promise<void> {
   const operation = settingsPersistQueue
     .catch(() => undefined)
     .then(async () => {
-      if (generation < settingsPersistGeneration) return;
-      await saveSettings(snapshot, extras);
-      if (generation === settingsPersistGeneration) {
-        state.lastPersistedSettings = { ...snapshot };
+      if (generation < settingsPersistGeneration) {
+        throw new SettingsPersistSupersededError();
       }
+      await saveSettings(snapshot, extras, { replacementAllowed });
+      if (generation !== settingsPersistGeneration) {
+        throw new SettingsPersistSupersededError();
+      }
+      state.lastPersistedSettings = { ...snapshot };
     });
   settingsPersistQueue = operation.catch(() => undefined);
   return operation;
@@ -52,8 +80,14 @@ export async function persistSettingsImmediately(
     clearTimeout(workingContextPersistTimer);
     workingContextPersistTimer = undefined;
   }
+  const replacementAllowed = takeSettingsReplacementPermit();
   const generation = ++settingsPersistGeneration;
-  await enqueueSettingsPersist({ ...snapshot }, { ...extras }, generation);
+  await enqueueSettingsPersist(
+    { ...snapshot },
+    { ...extras },
+    generation,
+    replacementAllowed,
+  );
 }
 
 /**
@@ -61,6 +95,14 @@ export async function persistSettingsImmediately(
  * Reset-settings uses this barrier before deleting backend settings so a stale
  * frontend snapshot cannot be written back after the reset completes.
  */
+/**
+ * Wait for queued or in-flight settings writes without bumping generation
+ * (unlike flushPendingSettingsPersistence, which cancels stale snapshots).
+ */
+export async function awaitInFlightSettingsPersistence(): Promise<void> {
+  await settingsPersistQueue.catch(() => undefined);
+}
+
 export async function flushPendingSettingsPersistence(): Promise<void> {
   if (workingContextPersistTimer !== undefined) {
     clearTimeout(workingContextPersistTimer);
@@ -73,22 +115,56 @@ export async function flushPendingSettingsPersistence(): Promise<void> {
 export function queuePersistWorkingContext(): void {
   if (workingContextPersistTimer !== undefined) {
     clearTimeout(workingContextPersistTimer);
+    workingContextPersistTimer = undefined;
   }
-  const snapshot = { ...state.currentSettings };
+  if (isSettingsFileUnreadable()) return;
+  const snapshot = persistableSettingsSnapshot();
   const extras = { ...state.settingsExtras };
   const generation = ++settingsPersistGeneration;
   workingContextPersistTimer = window.setTimeout(() => {
     workingContextPersistTimer = undefined;
-    void enqueueSettingsPersist(snapshot, extras, generation).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      devLog(`Failed to persist working context: ${msg}`);
-    });
+    if (isSettingsFileUnreadable()) return;
+    void enqueueSettingsPersist(snapshot, extras, generation, false)
+      .then(() => {
+        workingContextFailureReported = false;
+      })
+      .catch((err) => {
+        if (isSettingsPersistSupersededError(err)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        devLog(`Failed to persist working context: ${msg}`);
+        if (workingContextFailureReported) return;
+        workingContextFailureReported = true;
+        showToast(`Could not save settings. ${msg}`, "error", 0);
+      });
   }, WORKING_CONTEXT_PERSIST_DEBOUNCE_MS);
 }
 
 export function getWorkspaceMode(): WorkspaceMode {
   const mode = dom.appEl.dataset.workspaceMode;
   return mode === "power" ? "power" : "basic";
+}
+
+const FULLSCREEN_EXIT_WAIT_MS = 1000;
+const FULLSCREEN_EXIT_DEFER_MS = 5000;
+const FULLSCREEN_EXIT_POLL_MS = 50;
+
+/**
+ * Waits, bounded by the timeout, for native fullscreen to end. macOS animates
+ * out of fullscreen, and resize or unmaximize requests sent during that
+ * animation are dropped.
+ */
+async function waitForFullscreenExit(
+  appWindow: ReturnType<typeof getCurrentWebviewWindow>,
+  timeoutMs = FULLSCREEN_EXIT_WAIT_MS,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await appWindow.isFullscreen())) return true;
+    await new Promise((resolve) =>
+      window.setTimeout(resolve, FULLSCREEN_EXIT_POLL_MS),
+    );
+  }
+  return !(await appWindow.isFullscreen());
 }
 
 export async function resizeWorkspaceWindow(
@@ -100,7 +176,7 @@ export async function resizeWorkspaceWindow(
   const generation = ++workspaceResizeGeneration;
   const size =
     mode === "basic"
-      ? { width: BASIC_WINDOW_WIDTH, height: BASIC_WINDOW_HEIGHT }
+      ? { width: BASIC_WINDOW_WIDTH, height: basicWindowHeight() }
       : sanitizePowerWindowSize(
           state.currentSettings.powerWindowWidth,
           state.currentSettings.powerWindowHeight,
@@ -116,6 +192,36 @@ export async function resizeWorkspaceWindow(
 
       try {
         if (!resizable) {
+          try {
+            if (
+              typeof appWindow.isFullscreen === "function" &&
+              typeof appWindow.setFullscreen === "function" &&
+              (await appWindow.isFullscreen())
+            ) {
+              await appWindow.setFullscreen(false);
+              let exited = await waitForFullscreenExit(appWindow);
+              if (!exited) {
+                // The native animation can outlast the short wait. Locking a
+                // still-fullscreen window leaves Basic at the wrong size and
+                // non-maximizable, so keep waiting before applying the lock.
+                exited = await waitForFullscreenExit(
+                  appWindow,
+                  FULLSCREEN_EXIT_DEFER_MS,
+                );
+              }
+              if (!exited) {
+                console.warn(
+                  "Basic window lock skipped: the window is still fullscreen.",
+                );
+                return;
+              }
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            devLog(
+              `Unable to leave fullscreen before locking basic window: ${msg}`,
+            );
+          }
           try {
             if (
               typeof appWindow.isMaximized === "function" &&
@@ -148,6 +254,18 @@ export async function resizeWorkspaceWindow(
     });
   workspaceResizeQueue = operation;
   await operation;
+}
+
+function basicWindowHeight(): number {
+  const available = window.screen?.availHeight;
+  if (
+    typeof available === "number" &&
+    Number.isFinite(available) &&
+    available > 0
+  ) {
+    return Math.min(BASIC_WINDOW_HEIGHT, Math.floor(available));
+  }
+  return BASIC_WINDOW_HEIGHT;
 }
 
 function syncBasicWindowChrome(resizable: boolean): void {
@@ -185,6 +303,7 @@ export function setWorkspaceMode(
     "s-workspace-mode",
   ) as HTMLSelectElement | null;
   if (workspaceSelect) workspaceSelect.value = mode;
+  for (const listener of workspaceModeListeners) listener(mode);
   if (options.persist !== false && previousMode !== mode) {
     queuePersistWorkingContext();
   }
@@ -211,7 +330,6 @@ export function setUiDensity(
   if (toggle) {
     toggle.classList.toggle("is-active", compactEnabled);
     toggle.setAttribute("aria-pressed", String(compactEnabled));
-    toggle.textContent = compactEnabled ? "Comfortable" : "Compact";
   }
   state.currentSettings.uiDensity = density;
   const densitySelect = document.getElementById(
@@ -223,12 +341,66 @@ export function setUiDensity(
   }
 }
 
+let powerWindowSizeSeq = 0;
+// The OS animates maximize and restore for a few hundred milliseconds, and the
+// resize events can end before the final size is reported. Sample until two
+// reads agree, so the saved size is the settled one.
+const POWER_SIZE_SETTLE_MS = 150;
+const POWER_SIZE_SETTLE_ATTEMPTS = 12;
+
+/**
+ * Saves the Power size only once the window is normal and its size has settled.
+ * A maximized or fullscreen size would restore as a very large normal window.
+ * When the state cannot be read, nothing is saved.
+ */
+async function savePowerWindowSizeWhenSettled(seq: number): Promise<void> {
+  let previous: { width: number; height: number } | null = null;
+  for (let attempt = 0; attempt < POWER_SIZE_SETTLE_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, POWER_SIZE_SETTLE_MS),
+      );
+    }
+    if (seq !== powerWindowSizeSeq || getWorkspaceMode() !== "power") return;
+    let normal: boolean;
+    try {
+      const appWindow = getCurrentWebviewWindow();
+      const [maximized, fullscreen] = await Promise.all([
+        appWindow.isMaximized(),
+        appWindow.isFullscreen(),
+      ]);
+      normal = !maximized && !fullscreen;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      devLog(`Skipped saving Power window size: ${msg}`);
+      return;
+    }
+    // A newer resize owns the decision now.
+    if (seq !== powerWindowSizeSeq) return;
+    if (!normal) {
+      previous = null;
+      continue;
+    }
+    // Read after the state answer: the size captured at event time can be
+    // mid-animation by now.
+    const sample = { width: window.innerWidth, height: window.innerHeight };
+    if (
+      previous?.width === sample.width &&
+      previous?.height === sample.height
+    ) {
+      state.currentSettings.powerWindowWidth = sample.width;
+      state.currentSettings.powerWindowHeight = sample.height;
+      queuePersistWorkingContext();
+      return;
+    }
+    previous = sample;
+  }
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("resize", () => {
-    if (getWorkspaceMode() === "power") {
-      state.currentSettings.powerWindowWidth = window.innerWidth;
-      state.currentSettings.powerWindowHeight = window.innerHeight;
-      queuePersistWorkingContext();
-    }
+    if (getWorkspaceMode() !== "power") return;
+    const seq = ++powerWindowSizeSeq;
+    void savePowerWindowSizeWhenSettled(seq);
   });
 }

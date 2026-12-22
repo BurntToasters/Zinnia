@@ -11,6 +11,19 @@ import {
 } from "../presets";
 import { state } from "../state";
 import { syncBasicToPower } from "../basic/sync";
+import { mergeSettingsPayload, parseSettingsRaw } from "../settings-model";
+
+function makeCustomPresets(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    name: `Preset ${index}`,
+    format: "7z",
+    level: "5",
+    method: "lzma2",
+    dict: "64m",
+    wordSize: "64",
+    solid: "off",
+  }));
+}
 
 function getSelectValue(id: string): string {
   return (document.getElementById(id) as HTMLSelectElement).value;
@@ -167,6 +180,52 @@ describe("custom presets", () => {
     expect(state.currentSettings.customPresets[0].level).toBe("9");
   });
 
+  it("allows the 50th custom preset", () => {
+    state.currentSettings.customPresets = makeCustomPresets(49);
+
+    saveCustomPreset("Preset 49");
+
+    expect(state.currentSettings.customPresets).toHaveLength(50);
+    expect(state.currentSettings.customPresets[49].name).toBe("Preset 49");
+  });
+
+  it("rejects a 51st custom preset without changing the saved list", () => {
+    state.currentSettings.customPresets = makeCustomPresets(50);
+    const before = state.currentSettings.customPresets.map((preset) => ({
+      ...preset,
+    }));
+
+    expect(() => saveCustomPreset("One Too Many")).toThrow(
+      /50.*(?:delete|remove|replace)|(?:delete|remove|replace).*50/i,
+    );
+    expect(state.currentSettings.customPresets).toEqual(before);
+  });
+
+  it("replaces a preset in place at capacity and survives a settings round trip", () => {
+    state.currentSettings.customPresets = makeCustomPresets(50);
+    const expectedNames = state.currentSettings.customPresets.map(
+      (preset) => preset.name,
+    );
+    setSelectValue("level", "9");
+
+    saveCustomPreset("Preset 24");
+
+    const saved = state.currentSettings.customPresets;
+    expect(saved).toHaveLength(50);
+    expect(saved.map((preset) => preset.name)).toEqual(expectedNames);
+    expect(saved[24].level).toBe("9");
+
+    const persisted = mergeSettingsPayload(
+      state.currentSettings,
+      state.settingsExtras,
+    );
+    const restored = parseSettingsRaw(JSON.stringify(persisted)).settings
+      .customPresets;
+    expect(restored).toHaveLength(50);
+    expect(restored.map((preset) => preset.name)).toEqual(expectedNames);
+    expect(restored[24].level).toBe("9");
+  });
+
   it("applies a saved custom preset by prefixed value", () => {
     setSelectValue("format", "zip");
     setSelectValue("level", "1");
@@ -304,5 +363,67 @@ describe("onCompressionOptionChange", () => {
     setSelectValue("solid", "off");
     onCompressionOptionChange();
     expect(getSelectValue("preset")).toBe("custom");
+  });
+});
+
+describe("applyPreset end state", () => {
+  function readControls() {
+    return {
+      format: getSelectValue("format"),
+      level: getSelectValue("level"),
+      method: getSelectValue("method"),
+      dict: getSelectValue("dict"),
+      wordSize: getSelectValue("word-size"),
+      solid: getSelectValue("solid"),
+    };
+  }
+
+  it("P-builtin-end-state: every built-in preset ends with its own values from every other state", () => {
+    const names = Object.keys(PRESETS);
+    for (const from of names) {
+      for (const to of names) {
+        applyPreset(from);
+        applyPreset(to);
+        expect(readControls(), `${from} -> ${to}`).toEqual(PRESETS[to]);
+      }
+    }
+  });
+
+  it("P-zip-lzma-custom: a ZIP+LZMA custom preset enables dictionary and word size", () => {
+    setSelectValue("format", "zip");
+    setSelectValue("level", "5");
+    setSelectValue("method", "lzma");
+    setSelectValue("dict", "64m");
+    setSelectValue("word-size", "64");
+    setSelectValue("solid", "off");
+    saveCustomPreset("Zip LZMA");
+
+    applyPreset("ultra");
+    applyPreset("custom:Zip LZMA");
+
+    expect(readControls()).toEqual({
+      format: "zip",
+      level: "5",
+      method: "lzma",
+      dict: "64m",
+      wordSize: "64",
+      solid: "off",
+    });
+    expect(
+      (document.getElementById("dict") as HTMLSelectElement).disabled,
+    ).toBe(false);
+    expect(
+      (document.getElementById("word-size") as HTMLSelectElement).disabled,
+    ).toBe(false);
+    expect(detectPreset()).toBe("custom:Zip LZMA");
+  });
+
+  it("P-zip-deflate-dict-off: a ZIP+Deflate preset keeps the dictionary disabled and empty", () => {
+    applyPreset("quick");
+
+    expect(
+      (document.getElementById("dict") as HTMLSelectElement).disabled,
+    ).toBe(true);
+    expect(getSelectValue("dict")).toBe("");
   });
 });

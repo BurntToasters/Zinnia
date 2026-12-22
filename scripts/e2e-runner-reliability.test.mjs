@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -97,6 +96,15 @@ function windowsChild(pid) {
       return this;
     },
   };
+}
+
+async function lastRejectedWindowsCaptureFailure(child) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const failure = archiveBenchmark.windowsProcessCaptureFailure(child);
+    if (failure?.includes("last rejected")) return failure;
+    await delay(2);
+  }
+  return archiveBenchmark.windowsProcessCaptureFailure(child);
 }
 
 test("test:all outer timeout leaves time for E2E cleanup", () => {
@@ -546,6 +554,122 @@ test("Windows cleanup fails closed when a new subchild appears after leader exit
   );
 });
 
+test("Windows identity accepts a small spawn clock skew when the parent matches", async () => {
+  const child = windowsChild(51_300);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 11);
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  assert.deepEqual(identity, {
+    pid: child.pid,
+    created: leader.created,
+  });
+  child.exitCode = 0;
+});
+
+test("Windows identity rejects a parent mismatch within the spawn clock skew", async () => {
+  const child = windowsChild(51_301);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 1, 11);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: process.pid,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.match(failure, /last rejected/);
+  assert.match(failure, /parent 1\b/);
+  assert.equal(
+    archiveBenchmark.hasCapturedWindowsProcessIdentity(child),
+    false,
+  );
+});
+
+test("Windows identity rejects a spawn clock skew over the tolerance", async () => {
+  const child = windowsChild(51_302);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 13);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.match(failure, /delta 3000ms/);
+  assert.equal(
+    archiveBenchmark.hasCapturedWindowsProcessIdentity(child),
+    false,
+  );
+});
+
+test("Windows identity rejects a skewed leader that exits during the scan", async () => {
+  const child = windowsChild(51_303);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, process.pid, 11);
+  let reads = 0;
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    identityRetryTimeoutMs: 20,
+    captureIntervalMs: 2,
+    readWindowsProcessTable: async () => {
+      reads += 1;
+      if (reads === 1) {
+        child.exitCode = 1;
+        return [leader];
+      }
+      return [];
+    },
+  });
+  assert.equal(identity, null);
+  assert.match(
+    archiveBenchmark.windowsProcessCaptureFailure(child),
+    /last rejected/,
+  );
+});
+
+test("Windows identity strict path still accepts a foreign parent", async () => {
+  const child = windowsChild(51_304);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 1, 9);
+  const identity = await archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: process.pid,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  assert.deepEqual(identity, {
+    pid: child.pid,
+    created: leader.created,
+  });
+  child.exitCode = 0;
+});
+
+test("Windows identity failure names the created time, delta, and parent", async () => {
+  const child = windowsChild(51_305);
+  const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
+  const leader = windowsProcess(child.pid, 4_242, 13);
+  void archiveBenchmark.captureWindowsProcessIdentity(child, {
+    platform: "win32",
+    spawnObservedAt,
+    parentPid: 4_242,
+    readWindowsProcessTable: async () => [leader],
+    captureIntervalMs: 2,
+  });
+  const failure = await lastRejectedWindowsCaptureFailure(child);
+  assert.ok(failure.includes(leader.created), failure);
+  assert.match(failure, /delta 3000ms/);
+  assert.match(failure, /parent 4242\b/);
+});
+
 test("bounded command reports unproven Windows cleanup after delayed capture", async () => {
   const root = temporaryRoot();
   const leader = windowsProcess(51_234, 1, 0);
@@ -930,6 +1054,7 @@ test(
         launch.child,
         { waitForSpawn: true },
       );
+      assert.ok(identity, "identity is captured before release");
       await launch.release(identity);
       assert.equal(launch.jobAssigned, true);
       for (let attempt = 0; attempt < 200 && !existsSync(pidFile); attempt++) {
@@ -944,7 +1069,13 @@ test(
       if (grandchildPid && processIsAlive(grandchildPid)) {
         process.kill(grandchildPid, "SIGKILL");
       }
-      rmSync(root, { recursive: true, force: true });
+      // A stopped Windows process can hold its working folder for a moment.
+      rmSync(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 100,
+      });
     }
   },
 );
@@ -963,7 +1094,7 @@ test(
       "const [triggerFile, latePidFile] = process.argv.slice(1);",
       "let spawned = false;",
       'process.on("SIGTERM", () => {});',
-      'const timer = setInterval(() => { if (!spawned && fs.existsSync(triggerFile)) { spawned = true; const late = spawn(process.execPath, ["-e", "process.on(\\\"SIGTERM\\\",()=>{});setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true }); fs.writeFileSync(latePidFile, String(late.pid)); } }, 10);',
+      'const timer = setInterval(() => { if (!spawned && fs.existsSync(triggerFile)) { spawned = true; const late = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\",()=>{});setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true }); fs.writeFileSync(latePidFile, String(late.pid)); } }, 10);',
       "setInterval(() => {}, 1000);",
     ].join(" ");
     const leaderSource = [
@@ -1964,4 +2095,577 @@ test("Windows E2E artifact accepts a session capture gap", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Failure modes: scripts/e2e-background.failure-modes.md (env rules, modes 1-6).
+test("local macOS E2E runs default to background mode", () => {
+  assert.equal(
+    e2eRunner.e2eBackgroundValue({ env: {}, platform: "darwin" }),
+    "1",
+  );
+});
+
+test("CI keeps the foreground E2E behavior", () => {
+  for (const CI of ["true", "1"]) {
+    assert.equal(
+      e2eRunner.e2eBackgroundValue({ env: { CI }, platform: "darwin" }),
+      null,
+    );
+  }
+});
+
+test("empty, false, or 0 CI values are not CI", () => {
+  for (const CI of ["", "false", "0"]) {
+    assert.equal(
+      e2eRunner.e2eBackgroundValue({ env: { CI }, platform: "darwin" }),
+      "1",
+    );
+  }
+});
+
+test("ZINNIA_E2E_FOREGROUND=1 opts a local macOS run out", () => {
+  assert.equal(
+    e2eRunner.e2eBackgroundValue({
+      env: { ZINNIA_E2E_FOREGROUND: "1" },
+      platform: "darwin",
+    }),
+    null,
+  );
+});
+
+test("an explicit ZINNIA_E2E_BACKGROUND value wins over CI and defaults", () => {
+  assert.equal(
+    e2eRunner.e2eBackgroundValue({
+      env: { ZINNIA_E2E_BACKGROUND: "0" },
+      platform: "darwin",
+    }),
+    "0",
+  );
+  assert.equal(
+    e2eRunner.e2eBackgroundValue({
+      env: { ZINNIA_E2E_BACKGROUND: "1", CI: "true" },
+      platform: "darwin",
+    }),
+    "1",
+  );
+});
+
+test("local Windows runs use background mode unless foreground is requested", () => {
+  const platform = "win32";
+  assert.equal(e2eRunner.e2eBackgroundValue({ env: {}, platform }), "1");
+  for (const env of [{ CI: "true" }, { ZINNIA_E2E_FOREGROUND: "1" }]) {
+    assert.equal(e2eRunner.e2eBackgroundValue({ env, platform }), null);
+  }
+});
+
+test("Linux keeps its existing display mode", () => {
+  assert.equal(
+    e2eRunner.e2eBackgroundValue({ env: {}, platform: "linux" }),
+    null,
+  );
+});
+
+// Keep-going mode (ZINNIA_E2E_KEEP_GOING=1); failure cases are listed in
+// scripts/e2e-runner-failure-modes.md under "Keep-going mode".
+async function commandFailure(script) {
+  try {
+    await e2eRunner.runBoundedCommand(process.execPath, ["-e", script], {
+      timeoutMs: 10_000,
+    });
+  } catch (error) {
+    return error;
+  }
+  throw new Error(`command did not fail: ${script}`);
+}
+
+function keepGoingPlan() {
+  return {
+    suiteCount: 8,
+    crashCases: [{ id: "c1" }, { id: "c2" }],
+    scenarioSpecs: ["./specs/a.spec.js", "./specs/b.spec.js"],
+  };
+}
+
+// Drives runRecoveryScenarios with a fake launcher. `fail` maps a log name to
+// a function returning the error that launch throws.
+async function driveRecoveryScenarios({
+  keepGoing,
+  fail = {},
+  logs = {},
+  only = null,
+}) {
+  const root = temporaryRoot();
+  const reportDir = join(root, "report");
+  const suites = [
+    { spec: "./specs/main.spec.js", status: "passed", logFile: "main.log" },
+    { spec: "./specs/x.spec.js", status: "passed", logFile: "x.log" },
+  ];
+  const failedSuites = [];
+  const notRunSuites = [];
+  const launched = [];
+  const created = [];
+  const cleaned = [];
+  let outcome = null;
+  try {
+    await e2eRunner
+      .runRecoveryScenarios({
+        reportDir,
+        suites,
+        processCleanup: [],
+        only,
+        keepGoing,
+        failedSuites,
+        notRunSuites,
+        hooks: {
+          plan: keepGoingPlan(),
+          createProfile: () => {
+            const profile = { profileDir: `profile-${created.length}` };
+            created.push(profile.profileDir);
+            return profile;
+          },
+          cleanupProfile: (dir) => cleaned.push(dir),
+          prepareCrashCase: (profile, testCase) => ({
+            id: testCase.id,
+            marker: "marker",
+          }),
+          runPhase: async (profile, spec, logName) => {
+            launched.push(logName);
+            mkdirSync(reportDir, { recursive: true });
+            writeFileSync(
+              join(reportDir, logName),
+              logs[logName] ?? `${logName}\n`,
+            );
+            const failure = fail[logName];
+            if (failure) {
+              const error = await failure();
+              error.logFile = join(reportDir, logName);
+              throw error;
+            }
+          },
+        },
+      })
+      .then(
+        () => {
+          outcome = { error: null };
+        },
+        (error) => {
+          outcome = { error };
+        },
+      );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  return {
+    ...outcome,
+    suites,
+    failedSuites,
+    notRunSuites,
+    launched,
+    created,
+    cleaned,
+  };
+}
+
+test("keep-going mode is on only for the exact value 1", () => {
+  assert.equal(typeof e2eRunner.e2eKeepGoingEnabled, "function");
+  assert.equal(
+    e2eRunner.e2eKeepGoingEnabled({ ZINNIA_E2E_KEEP_GOING: "1" }),
+    true,
+  );
+  for (const value of ["", "0", "true", "yes", " 1", "1 ", "11", undefined]) {
+    assert.equal(
+      e2eRunner.e2eKeepGoingEnabled({ ZINNIA_E2E_KEEP_GOING: value }),
+      false,
+      `value ${JSON.stringify(value)} must not enable keep-going`,
+    );
+  }
+  assert.equal(e2eRunner.e2eKeepGoingEnabled({}), false);
+});
+
+test("keep-going classifies only a finished suite launch as a suite failure", async () => {
+  assert.equal(typeof e2eRunner.classifyE2eKeepGoingFailure, "function");
+  const classify = e2eRunner.classifyE2eKeepGoingFailure;
+  assert.equal(classify(await commandFailure("process.exit(1)")), "suite");
+  assert.equal(
+    classify(await commandFailure("process.exit(143)")),
+    "interrupt",
+  );
+  assert.equal(
+    classify(await commandFailure("process.exit(130)")),
+    "interrupt",
+  );
+  // On Windows the deadline also covers the first process snapshot, which can
+  // take longer than 300 ms. Cleanup of a timeout before it is never proven.
+  const timeout = await e2eRunner
+    .runBoundedCommand(process.execPath, ["-e", "setTimeout(()=>{},60000)"], {
+      timeoutMs: process.platform === "win32" ? 10_000 : 300,
+    })
+    .catch((error) => error);
+  assert.match(timeout.message, /timed out/);
+  assert.equal(classify(timeout), "suite");
+  const missing = await e2eRunner
+    .runBoundedCommand("zinnia-e2e-no-such-tool", [], { timeoutMs: 10_000 })
+    .catch((error) => error);
+  // The Windows launch fence passes on the spawn error text, not its code.
+  assert.match(missing.message, /ENOENT/);
+  assert.equal(classify(missing), "harness");
+  assert.equal(classify(new Error("E2E fixture manifest changed")), "harness");
+  assert.equal(classify("not an error"), "harness");
+  assert.equal(classify(undefined), "harness");
+});
+
+test(
+  "keep-going treats a signal-killed launch as an interrupt, not a suite failure",
+  { skip: process.platform === "win32" },
+  async () => {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      const error = await commandFailure(
+        `process.kill(process.pid,"${signal}")`,
+      );
+      assert.equal(e2eRunner.classifyE2eKeepGoingFailure(error), "interrupt");
+    }
+    const killed = await commandFailure('process.kill(process.pid,"SIGKILL")');
+    assert.equal(e2eRunner.classifyE2eKeepGoingFailure(killed), "suite");
+  },
+);
+
+test("keep-going never treats unproven process cleanup as a suite failure", async () => {
+  const root = temporaryRoot();
+  try {
+    const failedAndUnproven = await e2eRunner
+      .runBoundedCommand(process.execPath, ["-e", "process.exit(3)"], {
+        cwd: root,
+        timeoutMs: 5_000,
+        ...unprovableWindowsCleanup,
+      })
+      .catch((error) => error);
+    assert.match(failedAndUnproven.message, /cleanup could not be verified/);
+    assert.equal(
+      e2eRunner.classifyE2eKeepGoingFailure(failedAndUnproven),
+      "harness",
+    );
+    const passedButUnproven = await e2eRunner
+      .runBoundedCommand(process.execPath, ["-e", "process.exit(0)"], {
+        cwd: root,
+        timeoutMs: 5_000,
+        ...unprovableWindowsCleanup,
+      })
+      .catch((error) => error);
+    assert.match(passedButUnproven.message, /cleanup could not be verified/);
+    assert.equal(
+      e2eRunner.classifyE2eKeepGoingFailure(passedButUnproven),
+      "harness",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("without keep-going the first failed suite still stops the run", async () => {
+  const suiteFailure = () => commandFailure("process.exit(1)");
+  const run = await driveRecoveryScenarios({
+    keepGoing: false,
+    fail: { "recovery-c1-restart.log": suiteFailure },
+  });
+  assert.match(run.error?.message ?? "", /exited with 1/);
+  assert.deepEqual(run.launched, [
+    "recovery-c1-crash.log",
+    "recovery-c1-restart.log",
+  ]);
+  assert.deepEqual(run.failedSuites, []);
+  assert.deepEqual(run.notRunSuites, []);
+  assert.equal(run.cleaned.length, run.created.length);
+});
+
+test("keep-going records a failed scenario suite and runs the next one", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "a.log": () => commandFailure("process.exit(1)") },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["a"]);
+  assert.deepEqual(run.notRunSuites, []);
+  assert.deepEqual(run.launched.slice(-2), ["a.log", "b.log"]);
+  assert.equal(run.suites.length, 8, "failed suites stay in the suite list");
+  assert.equal(
+    run.suites.filter((suite) => suite.status === "failed").length,
+    1,
+  );
+  assert.equal(
+    run.suites.find((s) => s.status === "failed").logFile.endsWith("a.log"),
+    true,
+  );
+  assert.equal(
+    run.cleaned.length,
+    run.created.length,
+    "every profile is removed, also after a failed suite",
+  );
+});
+
+test("keep-going skips the recovery launch after a failed crash launch", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "recovery-c1-crash.log": () => commandFailure("process.exit(1)") },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["recovery-c1-crash"]);
+  assert.deepEqual(run.notRunSuites, ["recovery-c1-restart"]);
+  assert.equal(
+    run.launched.includes("recovery-c1-restart.log"),
+    false,
+    "recovery must not run against a profile with no crash state",
+  );
+  assert.deepEqual(
+    run.launched.filter((name) => name.startsWith("recovery-c2")),
+    ["recovery-c2-crash.log", "recovery-c2-restart.log"],
+  );
+  assert.equal(run.suites.length + run.notRunSuites.length, 8);
+  assert.equal(run.cleaned.length, run.created.length);
+});
+
+test("keep-going records a failed recovery launch after a good crash launch", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: {
+      "recovery-c1-restart.log": () => commandFailure("process.exit(1)"),
+      "b.log": () => commandFailure("process.exit(2)"),
+    },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["recovery-c1-restart", "b"]);
+  assert.deepEqual(run.notRunSuites, []);
+  assert.equal(run.suites.length, 8);
+});
+
+test("keep-going does not report a not-run recovery when only the crash launch was selected", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    only: {
+      filter: ["crash-injection"],
+      runMain: false,
+      runExtractWindow: false,
+      crashCaseIds: new Set(),
+      runAllCrashLaunches: true,
+      runAllCrashRecoveries: false,
+      scenarioSpecs: new Set(),
+    },
+    fail: { "recovery-c1-crash.log": () => commandFailure("process.exit(1)") },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["recovery-c1-crash"]);
+  assert.deepEqual(run.notRunSuites, []);
+});
+
+test("keep-going stops at once on a harness error and still cleans up", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: {
+      "recovery-c1-crash.log": async () =>
+        new Error("E2E WebDriver port reservation failed"),
+    },
+  });
+  assert.match(run.error?.message ?? "", /port reservation failed/);
+  assert.deepEqual(run.launched, ["recovery-c1-crash.log"]);
+  assert.deepEqual(run.failedSuites, []);
+  assert.equal(run.cleaned.length, run.created.length);
+});
+
+test("keep-going stops at once on an interrupt and does not record it as a failed suite", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "a.log": () => commandFailure("process.exit(143)") },
+  });
+  assert.match(run.error?.message ?? "", /exited with 143/);
+  assert.equal(run.launched.at(-1), "a.log");
+  assert.equal(run.launched.includes("b.log"), false);
+  assert.deepEqual(run.failedSuites, []);
+  assert.equal(run.cleaned.length, run.created.length);
+});
+
+test("keep-going stops at once on unproven cleanup after a failed launch", async () => {
+  const root = temporaryRoot();
+  try {
+    const unproven = await e2eRunner
+      .runBoundedCommand(process.execPath, ["-e", "process.exit(3)"], {
+        cwd: root,
+        timeoutMs: 5_000,
+        ...unprovableWindowsCleanup,
+      })
+      .catch((error) => error);
+    const run = await driveRecoveryScenarios({
+      keepGoing: true,
+      fail: { "a.log": async () => unproven },
+    });
+    assert.match(run.error?.message ?? "", /cleanup could not be verified/);
+    assert.equal(run.launched.includes("b.log"), false);
+    assert.deepEqual(run.failedSuites, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("keep-going records a startup-only crash failure once, after the retries", async () => {
+  const startupLog = 'element ("#app") still not existing\n';
+  const failure = () => commandFailure("process.exit(1)");
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: {
+      "recovery-c1-crash.log": failure,
+      "recovery-c1-crash-attempt2.log": failure,
+      "recovery-c1-crash-attempt3.log": failure,
+    },
+    logs: {
+      "recovery-c1-crash.log": startupLog,
+      "recovery-c1-crash-attempt2.log": startupLog,
+      "recovery-c1-crash-attempt3.log": startupLog,
+    },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(
+    run.launched.filter((name) => name.startsWith("recovery-c1-crash")),
+    [
+      "recovery-c1-crash.log",
+      "recovery-c1-crash-attempt2.log",
+      "recovery-c1-crash-attempt3.log",
+    ],
+  );
+  assert.deepEqual(run.failedSuites, ["recovery-c1-crash"]);
+  assert.deepEqual(run.notRunSuites, ["recovery-c1-restart"]);
+  assert.equal(run.cleaned.length, run.created.length);
+});
+
+test("keep-going still rejects a run that lost a suite without recording it", async () => {
+  const root = temporaryRoot();
+  try {
+    await assert.rejects(
+      e2eRunner.runRecoveryScenarios({
+        reportDir: join(root, "report"),
+        suites: [
+          { spec: "./specs/main.spec.js", status: "passed", logFile: "m.log" },
+        ],
+        processCleanup: [],
+        keepGoing: true,
+        failedSuites: [],
+        notRunSuites: [],
+        hooks: {
+          plan: keepGoingPlan(),
+          createProfile: () => ({ profileDir: "p" }),
+          cleanupProfile: () => {},
+          prepareCrashCase: () => ({}),
+          runPhase: async () => {},
+        },
+      }),
+      /E2E ran \d+ suites; e2e\/recovery-plan\.json expects 8/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("keep-going run where everything passes adds nothing", async () => {
+  const run = await driveRecoveryScenarios({ keepGoing: true });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, []);
+  assert.deepEqual(run.notRunSuites, []);
+  assert.equal(run.suites.length, 8);
+  assert.equal(
+    run.suites.every((suite) => suite.status === "passed"),
+    true,
+  );
+  assert.equal(run.launched.length, 6);
+});
+
+test("E2E artifact adds failed and not-run suite lists only when there are some", () => {
+  const root = temporaryRoot();
+  try {
+    const binary = join(root, "zinnia");
+    const manifest = join(root, "manifest.json");
+    const reportDir = join(root, "report");
+    mkdirSync(reportDir, { recursive: true });
+    const logFile = join(reportDir, "main.log");
+    const failedLog = join(reportDir, "a.log");
+    writeFileSync(binary, "feature-enabled binary\n");
+    writeFileSync(manifest, '{"payloadFile":"hello.txt"}\n');
+    writeFileSync(logFile, "1 passing\n");
+    writeFileSync(failedLog, "1 failing\n");
+    addSidecarFixture(root);
+    initializeGit(root);
+    const evidence = e2eRunner.captureE2eEvidence({
+      root,
+      binary,
+      fixtureManifest: manifest,
+    });
+    const write = (extra) =>
+      e2eRunner.writeE2eArtifact({
+        reportDir,
+        root,
+        binary,
+        fixtureManifest: manifest,
+        commit: evidence.commit,
+        evidence,
+        platform: "linux",
+        ...extra,
+      });
+    const passed = write({
+      status: "passed",
+      suites: [{ spec: "./specs/main.spec.js", status: "passed", logFile }],
+      failedSuites: [],
+      notRunSuites: [],
+    });
+    assert.equal(passed.status, "passed");
+    assert.equal("failedSuites" in passed, false);
+    assert.equal("notRunSuites" in passed, false);
+    const failed = write({
+      status: "failed",
+      failure: "E2E keep-going recorded failures.",
+      suites: [
+        { spec: "./specs/main.spec.js", status: "passed", logFile },
+        { spec: "./specs/a.spec.js", status: "failed", logFile: failedLog },
+      ],
+      failedSuites: ["a"],
+      notRunSuites: ["recovery-c1-restart"],
+    });
+    const onDisk = JSON.parse(
+      readFileSync(join(reportDir, "result.json"), "utf8"),
+    );
+    assert.equal(failed.status, "failed");
+    assert.equal(onDisk.status, "failed");
+    assert.deepEqual(onDisk.failedSuites, ["a"]);
+    assert.deepEqual(onDisk.notRunSuites, ["recovery-c1-restart"]);
+    assert.equal(onDisk.suites.length, 2);
+    assert.equal(onDisk.suites[1].status, "failed");
+    assert.equal(onDisk.schemaVersion, 1);
+    assert.equal(onDisk.replay.command, "npm run test:e2e");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("keep-going summary names every failed and not-run suite", () => {
+  assert.equal(typeof e2eRunner.e2eKeepGoingSummary, "function");
+  assert.equal(e2eRunner.e2eKeepGoingSummary([], []), "");
+  const summary = e2eRunner.e2eKeepGoingSummary(
+    ["a", "recovery-c1-crash"],
+    ["recovery-c1-restart"],
+  );
+  for (const name of ["a", "recovery-c1-crash", "recovery-c1-restart"]) {
+    assert.ok(summary.includes(name), `${name} missing from: ${summary}`);
+  }
+});
+
+test("CI sets keep-going on the GUI E2E step and the quality-gate step only", () => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  const stepAfter = (marker) => {
+    const start = workflow.indexOf(marker);
+    assert.ok(start >= 0, `${marker} not found`);
+    const next = workflow.indexOf("\n      - ", start + marker.length);
+    return workflow.slice(start, next < 0 ? undefined : next);
+  };
+  for (const marker of ["- name: Unpackaged GUI E2E", "- name: Quality gate"]) {
+    assert.match(stepAfter(marker), /ZINNIA_E2E_KEEP_GOING: "1"/, marker);
+  }
+  assert.equal(workflow.match(/ZINNIA_E2E_KEEP_GOING/g)?.length, 2);
 });

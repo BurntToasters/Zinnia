@@ -29,8 +29,11 @@ node scripts/generate-test-archives.js
 ```
 
 That rebuilds every fixture 7-Zip can write. It does **not** overwrite
-`hello.rar` (bundled 7-Zip cannot create RAR). To recreate the RAR4 stored
-sample once:
+`hello.rar` (bundled 7-Zip cannot create RAR). The three zstd fixtures
+(`hello.zst`, `hello.tar.zst`, `hello.tzst`) are built with the system `zstd`
+when it is installed; without it the committed copies are kept.
+
+To recreate the RAR4 stored sample once:
 
 ```sh
 node scripts/generate-test-archives.js --write-rar
@@ -38,9 +41,9 @@ node scripts/generate-test-archives.js --write-rar
 
 ## Layout
 
-- Simple extract samples: `hello.{7z,zip,tar,gz,bz2,xz,rar}`
+- Simple extract samples: `hello.{7z,zip,tar,gz,bz2,xz,zst,rar}`
 - Compound TAR extract samples: `hello.tar.gz`, `hello.tgz`, `hello.tar.bz2`,
-  `hello.tbz2`, `hello.tar.xz`, `hello.txz`
+  `hello.tbz2`, `hello.tar.xz`, `hello.txz`, `hello.tar.zst`, `hello.tzst`
 - Path variants: `nested.zip`, `unicode.zip`
 - Encrypted: `encrypted.7z` (header encrypt), `encrypted-aes.zip` (AES-256)
 - Negative: `not-an-archive.bin` (detection must fail), `truncated.zip` (ZIP

@@ -595,3 +595,41 @@ describe("computeNodeCheckState", () => {
     expect(computeNodeCheckState(file, new Set())).toBe("unchecked");
   });
 });
+
+describe("buildSelectiveExtractArgs overwrite switch", () => {
+  it("sends the chosen overwrite switch and keeps the default", () => {
+    const skip = buildSelectiveExtractArgs(
+      "/tmp/archive.7z",
+      "/tmp/output",
+      "",
+      [],
+      ["a.txt"],
+      "-aos",
+    );
+    expect(skip).toContain("-aos");
+    expect(skip).not.toContain("-aou");
+    const defaults = buildSelectiveExtractArgs(
+      "/tmp/archive.7z",
+      "/tmp/output",
+      "",
+      [],
+      ["a.txt"],
+    );
+    expect(defaults).toContain("-aou");
+    expect(defaults).not.toContain("-aos");
+  });
+});
+
+describe("selective extract with the Replace policy", () => {
+  it("sends -aoa once, in place of -aou", () => {
+    const args = buildSelectiveExtractArgs(
+      "/tmp/archive.7z",
+      "/tmp/output",
+      "",
+      [],
+      ["docs/readme.md"],
+      "-aoa",
+    );
+    expect(args.filter((arg) => arg.startsWith("-ao"))).toEqual(["-aoa"]);
+  });
+});

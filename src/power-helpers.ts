@@ -1,6 +1,23 @@
 import { $ } from "./utils";
 import { SETTING_DEFAULTS, state, dom } from "./state";
 
+/**
+ * True while any sheet or the setup wizard owns the screen. Every modal overlay
+ * (settings, convert, selective, preview, licenses, shortcuts, input) and the
+ * wizard blocks the global shortcuts and native menu sheets, so Tab inside an
+ * invisible lower sheet cannot run behind the visible one. Pass an overlay id
+ * to ignore that one sheet, e.g. so Settings can toggle itself closed.
+ */
+export function isBlockingModalOpen(ignoreOverlayId?: string): boolean {
+  const open = document.querySelectorAll(
+    ".modal-overlay:not([hidden]), .setup-wizard-overlay:not([hidden])",
+  );
+  for (const el of open) {
+    if (el.id !== ignoreOverlayId) return true;
+  }
+  return false;
+}
+
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -22,10 +39,12 @@ export function togglePasswordVisibility(
   if (input.type === "password") {
     input.type = "text";
     btn.textContent = "Hide";
+    btn.setAttribute("aria-label", "Hide password");
     btn.setAttribute("aria-pressed", "true");
   } else {
     input.type = "password";
     btn.textContent = "Show";
+    btn.setAttribute("aria-label", "Show password");
     btn.setAttribute("aria-pressed", "false");
   }
 }
@@ -48,6 +67,7 @@ export function resetRuntimeStateForFirstRun(): void {
   state.lastAutoExtractDestination = null;
   state.lastAutoOutputPath = null;
   state.browseArchiveInfoByPath.clear();
+  state.browseArchiveIdentityByPath.clear();
   state.browseSelectionsByArchive.clear();
   state.selectiveSearchQuery = "";
   state.selectiveActiveArchive = null;

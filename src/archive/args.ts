@@ -1,12 +1,18 @@
 import { $, parseThreads, splitArgs } from "../utils";
-import { SETTING_DEFAULTS, state } from "../state";
-import { getMode } from "../ui";
+import { state } from "../state";
+import { getDefaultThreads } from "../window-events";
+import { getMode, getWorkspaceMode } from "../ui";
 import { validateExtraArgs } from "../archive-rules";
 import {
   normalizeCompressionSecurityOptions,
   validateCompressionSecurityOptions,
 } from "../compression-security";
 import { buildSelectiveExtractArgs } from "../selective-extract";
+import {
+  isExistingFilePolicy,
+  OVERWRITE_SWITCH_FOR_POLICY,
+  type ExistingFilePolicy,
+} from "../extract-policy";
 export { withPassword } from "../password-args";
 
 export function isEncryptedFlag(value: string): boolean {
@@ -29,11 +35,39 @@ export function methodLooksEncrypted(value: string): boolean {
   );
 }
 
+/**
+ * The Power choice for an existing item. Basic always keeps both, so a Basic
+ * run never depends on the Power select.
+ */
+export function currentExistingFilePolicy(): ExistingFilePolicy {
+  if (getWorkspaceMode() === "basic") return "keep-both";
+  const value = $<HTMLSelectElement>("extract-existing-policy").value;
+  if (!isExistingFilePolicy(value)) {
+    throw new Error(
+      'Choose "Keep both", "Skip" or "Replace" for "If a file already exists".',
+    );
+  }
+  return value;
+}
+
+/**
+ * Replace is destructive and approved for one extraction attempt. Reset the
+ * Power control to Keep both after the attempt; Skip and Basic are untouched.
+ */
+export function resetReplacePolicyAfterExtraction(): void {
+  if (getWorkspaceMode() !== "power") return;
+  const select = document.getElementById(
+    "extract-existing-policy",
+  ) as HTMLSelectElement | null;
+  if (select?.value === "replace") select.value = "keep-both";
+}
+
 export function buildExtractArgsFor(
   archive: string,
   selectedPaths: string[] = [],
   passwordOverride?: string,
   destinationOverride?: string,
+  policyOverride?: ExistingFilePolicy,
 ): string[] {
   const dest = destinationOverride ?? $<HTMLInputElement>("extract-path").value;
   const password =
@@ -45,12 +79,20 @@ export function buildExtractArgsFor(
 
   if (!dest) throw new Error("Choose a destination folder.");
 
+  // A run only gets Replace through the policy it resolved before publishing.
+  // Basic always keeps both, and the live select is never re-read here.
+  const policy =
+    getWorkspaceMode() === "basic"
+      ? "keep-both"
+      : (policyOverride ?? currentExistingFilePolicy());
+
   return buildSelectiveExtractArgs(
     archive,
     dest,
     password,
     extraArgs,
     selectedPaths,
+    OVERWRITE_SWITCH_FOR_POLICY[policy],
   );
 }
 
@@ -64,7 +106,7 @@ export function buildCompressionMethodSwitches(format: string): string[] {
   const solid = $<HTMLSelectElement>("solid").value;
   const threads = parseThreads(
     $<HTMLInputElement>("threads").value,
-    SETTING_DEFAULTS.threads,
+    getDefaultThreads(),
   );
 
   const normalizedFormat = format.toLowerCase();
@@ -74,7 +116,11 @@ export function buildCompressionMethodSwitches(format: string): string[] {
       (normalizedMethod === "lzma2" || normalizedMethod === "lzma")) ||
     (normalizedFormat === "zip" &&
       (normalizedMethod === "deflate" || normalizedMethod === "lzma"));
-  const effectiveMethod = methodSupported ? normalizedMethod : "";
+  // Level 0 means store. An explicit -m0= makes 7-Zip deflate ZIP entries, so
+  // leave the method unset there and let -mx=0 pick Store (or copy for 7z).
+  const storeLevel = level.trim() === "0";
+  const effectiveMethod =
+    methodSupported && !storeLevel ? normalizedMethod : "";
   const switches = [`-t${normalizedFormat}`, `-mx=${level}`];
   if (effectiveMethod) switches.push(`-m0=${effectiveMethod}`);
   // 7-Zip method switches are not format-agnostic. In particular, Deflate and
@@ -97,7 +143,7 @@ export function buildCompressionMethodSwitches(format: string): string[] {
   if (normalizedFormat === "7z") {
     if (solid === "solid") switches.push("-ms=on");
     else if (solid === "off") switches.push("-ms=off");
-    else switches.push(`-ms=${solid}`);
+    else if (solid) switches.push(`-ms=${solid}`);
   }
   if (threads) switches.push(`-mmt=${threads}`);
   if (normalizedFormat === "zip") switches.push("-mcu=on");
@@ -131,13 +177,19 @@ const OUTPUT_SUFFIXES: Record<string, string[]> = {
   xz: [".xz"],
 };
 
+// Zstandard is extract-only. Checked before the compound list so a .tar.zst
+// name gets the Zstandard message, not the compound one.
+const ZSTD_OUTPUT_SUFFIXES = [".tar.zst", ".tzst", ".zst"];
+
 const COMPOUND_TAR_SUFFIXES = [
   ".tar.gz",
   ".tar.bz2",
   ".tar.xz",
+  ".tar.zst",
   ".tgz",
   ".tbz2",
   ".txz",
+  ".tzst",
 ];
 
 export function validateArchiveOutputExtension(
@@ -147,6 +199,9 @@ export function validateArchiveOutputExtension(
   const suffixes = OUTPUT_SUFFIXES[format];
   if (!suffixes) return `Unsupported archive format: ${format}`;
   const lower = outputPath.toLocaleLowerCase("en-US");
+  if (ZSTD_OUTPUT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+    return "Creating Zstandard output (.zst, .tzst or .tar.zst) is not supported. Zinnia extracts these archives only.";
+  }
   if (COMPOUND_TAR_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
     return "Creating compound TAR output (.tar.gz/.tgz, .tar.bz2/.tbz2, or .tar.xz/.txz) is not supported yet. Create a .tar archive first, then compress that one file.";
   }
@@ -173,7 +228,7 @@ export function buildArgs() {
     throw new Error("Choose an output archive path.");
   }
   if (state.inputs.length === 0) {
-    throw new Error("Add at least one input.");
+    throw new Error("Add at least one file or folder.");
   }
 
   const format = $<HTMLSelectElement>("format").value;
@@ -197,7 +252,6 @@ export function buildArgs() {
   if (inputShapeError) throw new Error(inputShapeError);
   const rawPassword = $<HTMLInputElement>("password").value;
   const rawEncryptHeaders = $<HTMLInputElement>("encrypt-headers").checked;
-  const deleteAfter = $<HTMLInputElement>("delete-after").checked;
   const storeTimestamps = $<HTMLInputElement>("store-timestamps").checked;
 
   const validationError = validateCompressionSecurityOptions(
@@ -216,13 +270,17 @@ export function buildArgs() {
   );
 
   // -snl/-snh preserve symlinks/hardlinks (macOS .app / .framework bundles).
+  // -bsp1 sends progress lines to stdout so the UI can show a percent.
+  // No -sse: a create leaves out items it cannot read and reports them. Update
+  // keeps -sse below, so a locked file fails the add.
   const switches = [
-    "-sse",
     "-snl",
     "-snh",
     "-spd",
+    "-bsp1",
     ...buildCompressionMethodSwitches(format),
   ];
+  if (updateMode) switches.push("-sse");
   if (password) switches.push(`-p${password}`);
   // ZIP defaults to weak ZipCrypto; upgrade to AES-256 when a password is set.
   if (password && format === "zip") switches.push("-mem=AES256");
@@ -230,11 +288,6 @@ export function buildArgs() {
   if (storeTimestamps) switches.push("-mtc=on", "-mta=on");
   // Modification time is stored by default (-mtm=on). -mtc/-mta add creation
   // and access; 7-Zip has no separate portable "birth" switch beyond -mtc.
-  if (deleteAfter) {
-    throw new Error(
-      "Delete after compression is unavailable because source deletion cannot be rolled back safely. Delete the sources manually after testing the archive.",
-    );
-  }
 
   // 7-Zip does not support -v (split volumes) with the "u" update command;
   // Rust's validate_run_7z_args also rejects it there. Previously the UI

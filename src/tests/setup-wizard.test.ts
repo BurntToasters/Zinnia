@@ -12,7 +12,7 @@ const e2eEnv = vi.hoisted(() => ({
 }));
 vi.mock("../e2e-env", () => e2eEnv);
 
-const mockSaveSettings = vi.fn().mockResolvedValue(undefined);
+const mockPersistSettingsImmediately = vi.fn().mockResolvedValue(undefined);
 const mockApplyTheme = vi.fn();
 const mockRefreshDefaultArchiverActionButton = vi
   .fn()
@@ -20,8 +20,12 @@ const mockRefreshDefaultArchiverActionButton = vi
 const mockRunDefaultArchiverAction = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("../settings", () => ({
-  saveSettings: (...args: unknown[]) => mockSaveSettings(...args),
   applyTheme: (...args: unknown[]) => mockApplyTheme(...args),
+}));
+
+vi.mock("../ui/workspace", () => ({
+  persistSettingsImmediately: (...args: unknown[]) =>
+    mockPersistSettingsImmediately(...args),
 }));
 
 vi.mock("../os-integration", () => ({
@@ -31,6 +35,28 @@ vi.mock("../os-integration", () => ({
     mockRunDefaultArchiverAction(...args),
 }));
 
+// The shared setup DOM has step titles but no actions rows, so give each step
+// a row with a primary button. The wizard puts Skip setup into these rows.
+for (const step of document.querySelectorAll<HTMLElement>(
+  ".setup-wizard-step",
+)) {
+  if (step.querySelector(".setup-wizard-step__actions")) continue;
+  const row = document.createElement("div");
+  row.className = "setup-wizard-step__actions";
+  const primary = document.createElement("button");
+  primary.className = "btn btn--primary";
+  primary.id = `primary-step-${step.dataset.step}`;
+  primary.textContent = "Next";
+  row.append(primary);
+  step.append(row);
+}
+
+function skipButtonFor(step: number): HTMLButtonElement | null {
+  return document.getElementById(
+    `setup-skip-step-${step}`,
+  ) as HTMLButtonElement | null;
+}
+
 beforeEach(() => {
   state.currentSettings = { ...SETTING_DEFAULTS };
   state.settingsExtras = {};
@@ -39,7 +65,7 @@ beforeEach(() => {
     "setup-wizard-overlay",
   ) as HTMLElement;
   overlay.hidden = true;
-  mockSaveSettings.mockClear();
+  mockPersistSettingsImmediately.mockClear();
   mockApplyTheme.mockClear();
   mockRefreshDefaultArchiverActionButton.mockClear();
   mockRunDefaultArchiverAction.mockClear();
@@ -51,28 +77,14 @@ describe("setup wizard state", () => {
     expect(shouldShowSetupWizard()).toBe(true);
   });
 
-  it("never shows the wizard in unpackaged E2E builds", () => {
-    e2eEnv.isE2eFrontend.mockReturnValue(true);
-    expect(shouldShowSetupWizard()).toBe(false);
-  });
-
   it("does not show wizard when setup is complete for current version", () => {
     state.currentSettings.setupComplete = true;
-    state.settingsExtras._setupComplete = true;
     state.settingsExtras._setupWizardVersion = 3;
     expect(shouldShowSetupWizard()).toBe(false);
   });
 
-  it("shows the upgraded wizard for legacy completion without a version", () => {
-    state.currentSettings.setupComplete = false;
-    state.settingsExtras._setupComplete = true;
-    delete state.settingsExtras._setupWizardVersion;
-    expect(shouldShowSetupWizard()).toBe(true);
-  });
-
   it("shows wizard again when setup version is outdated", () => {
     state.currentSettings.setupComplete = true;
-    state.settingsExtras._setupComplete = true;
     state.settingsExtras._setupWizardVersion = 0;
     expect(shouldShowSetupWizard()).toBe(true);
   });
@@ -80,9 +92,9 @@ describe("setup wizard state", () => {
   it("marks setup complete and persists settings", async () => {
     await markSetupComplete();
     expect(state.currentSettings.setupComplete).toBe(true);
-    expect(state.settingsExtras._setupComplete).toBe(true);
+    expect(state.settingsExtras._setupComplete).toBeUndefined();
     expect(state.settingsExtras._setupWizardVersion).toBe(3);
-    expect(mockSaveSettings).toHaveBeenCalledOnce();
+    expect(mockPersistSettingsImmediately).toHaveBeenCalledOnce();
   });
 });
 
@@ -275,5 +287,74 @@ describe("showSetupWizard", () => {
       updateChannel: "stable",
       osIntegrationDismissed: true,
     });
+  });
+});
+
+describe("setup wizard skip buttons", () => {
+  it("offers Skip setup on steps 1 to 3 and not on the last step", async () => {
+    const promise = showSetupWizard();
+
+    expect(skipButtonFor(1)).not.toBeNull();
+    expect(skipButtonFor(2)).not.toBeNull();
+    expect(skipButtonFor(3)).not.toBeNull();
+    expect(skipButtonFor(4)).toBeNull();
+
+    skipButtonFor(1)?.click();
+    expect(await promise).toBeNull();
+  });
+
+  it("puts Skip setup first in each actions row so the primary button stays last", async () => {
+    const promise = showSetupWizard();
+
+    for (const step of [1, 2, 3]) {
+      const row = document.querySelector<HTMLElement>(
+        `.setup-wizard-step[data-step="${step}"] .setup-wizard-step__actions`,
+      );
+      expect(row?.firstElementChild?.id).toBe(`setup-skip-step-${step}`);
+      expect(row?.lastElementChild?.id).toBe(`primary-step-${step}`);
+    }
+
+    skipButtonFor(1)?.click();
+    await promise;
+  });
+
+  it("does not add a second Skip setup button when the wizard is shown again", async () => {
+    const first = showSetupWizard();
+    skipButtonFor(2)?.click();
+    await first;
+
+    const second = showSetupWizard();
+    expect(document.querySelectorAll('[id="setup-skip-step-2"]').length).toBe(
+      1,
+    );
+    skipButtonFor(2)?.click();
+    await second;
+  });
+
+  it("closes the wizard from Skip setup on the theme step when updates are skipped", async () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const promise = showSetupWizard({ skipUpdates: true });
+
+    (
+      document.getElementById("setup-welcome-next") as HTMLButtonElement
+    ).click();
+    (
+      document.getElementById("setup-workspace-next") as HTMLButtonElement
+    ).click();
+    const themeStep = document.querySelector<HTMLElement>(
+      '.setup-wizard-step[data-step="2"]',
+    );
+    expect(themeStep?.hidden).toBe(false);
+
+    skipButtonFor(2)?.click();
+
+    expect(await promise).toBeNull();
+    expect(
+      (document.getElementById("setup-wizard-overlay") as HTMLElement).hidden,
+    ).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

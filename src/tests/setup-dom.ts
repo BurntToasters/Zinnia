@@ -41,7 +41,7 @@ vi.mock("@tauri-apps/plugin-updater", () => ({
   check: vi.fn().mockResolvedValue(null),
 }));
 vi.mock("@tauri-apps/plugin-process", () => ({
-  relaunch: vi.fn().mockResolvedValue(undefined),
+  exit: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@tauri-apps/plugin-notification", () => ({
   isPermissionGranted: vi.fn().mockResolvedValue(false),
@@ -85,6 +85,8 @@ addEl("div", "input-list");
 addEl("div", "log");
 addEl("div", "status");
 addEl("div", "progress");
+addEl("button", "update-ready-indicator").hidden = true;
+addEl("button", "basic-update-indicator").hidden = true;
 addEl("div", "version-label");
 addEl("div", "platform-label");
 
@@ -189,15 +191,12 @@ const DICT_OPTIONS = ["", "16m", "32m", "64m", "128m", "256m", "512m"];
 const WORD_SIZE_OPTIONS = ["", "16", "32", "64", "128", "256"];
 const SOLID_OPTIONS = ["off", "4g", "16g", "solid"];
 const FORMAT_OPTIONS = ["7z", "zip", "tar", "gzip", "bzip2", "xz"];
-const PATH_MODE_OPTIONS = ["relative", "absolute"];
-
 addSelect("format", FORMAT_OPTIONS);
 addSelect("level", LEVEL_OPTIONS);
 addSelect("method", METHOD_OPTIONS);
 addSelect("dict", DICT_OPTIONS);
 addSelect("word-size", WORD_SIZE_OPTIONS);
 addSelect("solid", SOLID_OPTIONS);
-addSelect("path-mode", PATH_MODE_OPTIONS);
 addSelect("preset", ["store", "quick", "balanced", "high", "ultra", "custom"]);
 addEl("button", "save-preset");
 addEl("button", "delete-preset");
@@ -209,8 +208,6 @@ addEl("input", "password");
 addEl("input", "extra-args");
 const encryptHeaders = addEl("input", "encrypt-headers") as HTMLInputElement;
 encryptHeaders.type = "checkbox";
-const sfxInput = addEl("input", "sfx") as HTMLInputElement;
-sfxInput.type = "checkbox";
 const updateModeInput = addEl("input", "update-mode") as HTMLInputElement;
 updateModeInput.type = "checkbox";
 const storeTimestampsInput = addEl(
@@ -218,8 +215,6 @@ const storeTimestampsInput = addEl(
   "store-timestamps",
 ) as HTMLInputElement;
 storeTimestampsInput.type = "checkbox";
-const deleteAfter = addEl("input", "delete-after") as HTMLInputElement;
-deleteAfter.type = "checkbox";
 addEl("button", "toggle-password");
 addSelect("split-size", ["", "100m", "700m", "1g", "4g", "custom"]);
 addEl("div", "split-custom-field");
@@ -228,6 +223,7 @@ addEl("input", "split-custom");
 // Extract form inputs
 addEl("input", "extract-path");
 addEl("input", "extract-password");
+addSelect("extract-existing-policy", ["keep-both", "skip", "replace"]);
 addEl("input", "extract-extra-args");
 addEl("button", "toggle-extract-password");
 
@@ -239,7 +235,6 @@ addSelect("s-method", METHOD_OPTIONS);
 addSelect("s-dict", DICT_OPTIONS);
 addSelect("s-word-size", WORD_SIZE_OPTIONS);
 addSelect("s-solid", SOLID_OPTIONS);
-addSelect("s-path-mode", PATH_MODE_OPTIONS);
 addSelect("s-update-channel", ["auto", "stable", "beta"]);
 addSelect("s-log-verbosity", ["info", "debug"]);
 addSelect("s-workspace-mode", ["basic", "power"]);
@@ -247,12 +242,8 @@ addSelect("s-ui-density", ["comfortable", "compact"]);
 
 // Settings modal inputs
 addEl("input", "s-threads");
-const ssfx = addEl("input", "s-sfx") as HTMLInputElement;
-ssfx.type = "checkbox";
 const seh = addEl("input", "s-encrypt-headers") as HTMLInputElement;
 seh.type = "checkbox";
-const sda = addEl("input", "s-delete-after") as HTMLInputElement;
-sda.type = "checkbox";
 const sacu = addEl("input", "s-auto-check-updates") as HTMLInputElement;
 sacu.type = "checkbox";
 const sll = addEl("input", "s-local-logging") as HTMLInputElement;
@@ -263,12 +254,20 @@ const sqekw = addEl("input", "s-quick-extract-keep-warm") as HTMLInputElement;
 sqekw.type = "checkbox";
 addSelect("s-quick-extract-warm-idle", ["5", "10", "30", "60"]);
 addSelect("s-extract-auto-close", ["-1", "0", "1.5", "3", "5", "10"]);
+addSelect("s-open-archive-action", ["extract", "browse"]);
+const sExtractNotify = addEl("input", "s-extract-notify") as HTMLInputElement;
+sExtractNotify.type = "checkbox";
+const sExtractNotifyBlocked = addEl("span", "s-extract-notify-blocked");
+sExtractNotifyBlocked.textContent =
+  "Notifications are blocked in the system settings.";
+sExtractNotifyBlocked.hidden = true;
 const sBasicFx = addEl("input", "s-basic-window-effects") as HTMLInputElement;
 sBasicFx.type = "checkbox";
 const basicFxRow = addEl("div", "setting-basic-window-effects");
 basicFxRow.hidden = true;
 addEl("div", "s-log-dir");
 addEl("button", "run-benchmark");
+addEl("button", "cancel-benchmark").hidden = true;
 addEl("div", "benchmark-result");
 addEl("div", "os-integration-help").setAttribute("aria-live", "polite");
 addEl("div", "os-platform-label");

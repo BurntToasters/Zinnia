@@ -39,7 +39,6 @@ export {
   handleBasicDragDrop,
   runBasicBrowseArchive,
   partitionByArchive,
-  testArchivePassword,
   isArchiveEncrypted,
   openPathWithFeedback,
   togglePasswordVisibility,
@@ -67,4 +66,5 @@ export {
   wireBasicExtractEvents,
   wireBasicBrowseEvents,
   wireBasicKeyboardEvents,
+  pickBasicBrowseArchive,
 } from "./wire";

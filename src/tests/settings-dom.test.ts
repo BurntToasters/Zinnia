@@ -1,4 +1,18 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  describe,
+  it,
+  expect,
+  beforeEach,
+  vi,
+} from "vitest";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  isPermissionGranted,
+  requestPermission,
+} from "@tauri-apps/plugin-notification";
 import {
   applyTheme,
   applySettingsToForm,
@@ -10,6 +24,7 @@ import {
   toggleSettingsModal,
   syncQuickExtractWarmIdleControl,
 } from "../settings";
+import { wireSettingsEvents } from "../power-events/settings";
 import { state } from "../state";
 import { SETTING_DEFAULTS } from "../settings-model";
 
@@ -94,10 +109,7 @@ describe("applySettingsToForm", () => {
       wordSize: "128",
       solid: "solid",
       threads: 4,
-      pathMode: "relative",
-      sfx: true,
       encryptHeaders: true,
-      deleteAfter: true,
     };
 
     applySettingsToForm();
@@ -109,10 +121,7 @@ describe("applySettingsToForm", () => {
     expect(getSelectValue("word-size")).toBe("128");
     expect(getSelectValue("solid")).toBe("solid");
     expect(getInputValue("threads")).toBe("4");
-    expect(getSelectValue("path-mode")).toBe("relative");
-    expect(getChecked("sfx")).toBe(false);
     expect(getChecked("encrypt-headers")).toBe(true);
-    expect(getChecked("delete-after")).toBe(false);
   });
 
   it("applies defaults when state has defaults", () => {
@@ -121,9 +130,7 @@ describe("applySettingsToForm", () => {
 
     expect(getSelectValue("format")).toBe(SETTING_DEFAULTS.format);
     expect(getSelectValue("level")).toBe(SETTING_DEFAULTS.level);
-    expect(getChecked("sfx")).toBe(false);
     expect(getChecked("encrypt-headers")).toBe(false);
-    expect(getChecked("delete-after")).toBe(false);
   });
 });
 
@@ -139,10 +146,7 @@ describe("populateSettingsModal", () => {
       wordSize: "32",
       solid: "4g",
       threads: 8,
-      pathMode: "relative",
-      sfx: true,
       encryptHeaders: false,
-      deleteAfter: true,
       autoCheckUpdates: false,
       updateChannel: "beta",
       localLoggingEnabled: true,
@@ -167,10 +171,7 @@ describe("populateSettingsModal", () => {
     expect(getSelectValue("s-word-size")).toBe("32");
     expect(getSelectValue("s-solid")).toBe("4g");
     expect(getInputValue("s-threads")).toBe("8");
-    expect(getSelectValue("s-path-mode")).toBe("relative");
-    expect(getChecked("s-sfx")).toBe(false);
     expect(getChecked("s-encrypt-headers")).toBe(false);
-    expect(getChecked("s-delete-after")).toBe(false);
     expect(getChecked("s-auto-check-updates")).toBe(false);
     expect(getSelectValue("s-update-channel")).toBe("beta");
     expect(getChecked("s-local-logging")).toBe(true);
@@ -208,10 +209,7 @@ describe("readSettingsModal", () => {
     setSelectValue("s-word-size", "128");
     setSelectValue("s-solid", "solid");
     setInputValue("s-threads", "4");
-    setSelectValue("s-path-mode", "relative");
-    setChecked("s-sfx", false);
     setChecked("s-encrypt-headers", true);
-    setChecked("s-delete-after", false);
     setChecked("s-auto-check-updates", true);
     setSelectValue("s-update-channel", "beta");
     setChecked("s-local-logging", true);
@@ -232,10 +230,7 @@ describe("readSettingsModal", () => {
     expect(settings.wordSize).toBe("128");
     expect(settings.solid).toBe("solid");
     expect(settings.threads).toBe(4);
-    expect(settings.pathMode).toBe("relative");
-    expect(settings.sfx).toBe(false);
     expect(settings.encryptHeaders).toBe(true);
-    expect(settings.deleteAfter).toBe(false);
     expect(settings.autoCheckUpdates).toBe(true);
     expect(settings.updateChannel).toBe("beta");
     expect(settings.localLoggingEnabled).toBe(true);
@@ -280,10 +275,7 @@ describe("readSettingsModal", () => {
       wordSize: "64",
       solid: "16g",
       threads: 2,
-      pathMode: "relative" as const,
-      sfx: true,
       encryptHeaders: true,
-      deleteAfter: false,
       autoCheckUpdates: true,
       updateChannel: "stable" as const,
       localLoggingEnabled: false,
@@ -305,7 +297,6 @@ describe("readSettingsModal", () => {
     expect(result.format).toBe(original.format);
     expect(result.level).toBe(original.level);
     expect(result.threads).toBe(original.threads);
-    expect(result.sfx).toBe(false);
     expect(result.encryptHeaders).toBe(original.encryptHeaders);
     expect(result.autoCheckUpdates).toBe(original.autoCheckUpdates);
     expect(result.updateChannel).toBe(original.updateChannel);
@@ -365,7 +356,7 @@ describe("openSettingsModal / closeSettingsModal", () => {
     overlay.hidden = true;
     openSettingsModal();
     expect(overlay.hidden).toBe(false);
-    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.hasAttribute("aria-expanded")).toBe(false);
   });
 
   it.each(["running", "operationPreparing", "incomingPathsApplying"] as const)(
@@ -399,10 +390,10 @@ describe("openSettingsModal / closeSettingsModal", () => {
     overlay.hidden = true;
     toggleSettingsModal();
     expect(overlay.hidden).toBe(false);
-    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.hasAttribute("aria-expanded")).toBe(false);
     toggleSettingsModal();
     expect(overlay.hidden).toBe(true);
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger.hasAttribute("aria-expanded")).toBe(false);
   });
 
   it("hides settings overlay on close", () => {
@@ -411,10 +402,10 @@ describe("openSettingsModal / closeSettingsModal", () => {
     overlay.hidden = false;
     closeSettingsModal();
     expect(overlay.hidden).toBe(true);
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger.hasAttribute("aria-expanded")).toBe(false);
   });
 
-  it("restores the live window-effects preview when settings are cancelled", () => {
+  it("restores the live window-effects preview when unsaved edits are discarded", async () => {
     state.currentSettings.basicWindowEffects = true;
     openSettingsModal();
     const basicFx = document.getElementById(
@@ -424,8 +415,225 @@ describe("openSettingsModal / closeSettingsModal", () => {
     basicFx.dispatchEvent(new Event("change"));
 
     expect(state.currentSettings.basicWindowEffects).toBe(false);
+    // Edits exist, so closing asks first; the user confirms the discard.
+    vi.mocked(ask).mockResolvedValueOnce(true);
     closeSettingsModal();
+    await vi.waitFor(() =>
+      expect(document.getElementById("settings-overlay")!.hidden).toBe(true),
+    );
 
     expect(state.currentSettings.basicWindowEffects).toBe(true);
+  });
+});
+
+describe("open archive action and extraction notification controls", () => {
+  it("shows the saved values and reads back a change", () => {
+    state.currentSettings = {
+      ...SETTING_DEFAULTS,
+      archiveOpenAction: "browse",
+      extractNotify: true,
+    };
+    populateSettingsModal();
+    expect(getSelectValue("s-open-archive-action")).toBe("browse");
+    expect(getChecked("s-extract-notify")).toBe(true);
+
+    setSelectValue("s-open-archive-action", "extract");
+    setChecked("s-extract-notify", false);
+    const settings = readSettingsModal();
+    expect(settings.archiveOpenAction).toBe("extract");
+    expect(settings.extractNotify).toBe(false);
+  });
+
+  it("shows the defaults when nothing is stored", () => {
+    state.currentSettings = { ...SETTING_DEFAULTS };
+    populateSettingsModal();
+    expect(getSelectValue("s-open-archive-action")).toBe("extract");
+    expect(getChecked("s-extract-notify")).toBe(false);
+  });
+});
+
+describe("extraction notification permission from Settings", () => {
+  const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function turnNotifyOn(): void {
+    setChecked("s-extract-notify", true);
+    document
+      .getElementById("s-extract-notify")!
+      .dispatchEvent(new Event("change"));
+  }
+
+  beforeEach(() => {
+    vi.mocked(isPermissionGranted).mockReset();
+    vi.mocked(requestPermission).mockReset();
+    vi.mocked(isPermissionGranted).mockResolvedValue(false);
+    vi.mocked(requestPermission).mockResolvedValue("denied");
+    state.currentSettings = { ...SETTING_DEFAULTS };
+    populateSettingsModal();
+    openSettingsModal();
+  });
+
+  it("asks once when turned on and keeps it on when granted", async () => {
+    vi.mocked(requestPermission).mockResolvedValue("granted");
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(requestPermission).toHaveBeenCalledOnce();
+    expect(getChecked("s-extract-notify")).toBe(true);
+    expect(document.getElementById("s-extract-notify-blocked")!.hidden).toBe(
+      true,
+    );
+  });
+
+  it("turns the box back off and says notifications are blocked when refused", async () => {
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(getChecked("s-extract-notify")).toBe(false);
+    const blocked = document.getElementById("s-extract-notify-blocked")!;
+    expect(blocked.hidden).toBe(false);
+    expect(blocked.textContent).toContain(
+      "Notifications are blocked in the system settings",
+    );
+  });
+
+  it("treats a failed permission check as a refusal", async () => {
+    vi.mocked(isPermissionGranted).mockRejectedValue(new Error("no plugin"));
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(getChecked("s-extract-notify")).toBe(false);
+    expect(document.getElementById("s-extract-notify-blocked")!.hidden).toBe(
+      false,
+    );
+  });
+
+  it("does not ask again when permission is already granted", async () => {
+    vi.mocked(isPermissionGranted).mockResolvedValue(true);
+
+    turnNotifyOn();
+    await flushPromises();
+
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(getChecked("s-extract-notify")).toBe(true);
+  });
+
+  it("never asks when turned off", async () => {
+    setChecked("s-extract-notify", false);
+    document
+      .getElementById("s-extract-notify")!
+      .dispatchEvent(new Event("change"));
+    await flushPromises();
+
+    expect(isPermissionGranted).not.toHaveBeenCalled();
+    expect(requestPermission).not.toHaveBeenCalled();
+  });
+});
+
+describe("reset settings while a job runs", () => {
+  const RECENT_KEY = "zinnia.basic.recentArchives";
+  const BUSY_TOAST =
+    "Another archive operation is running. Wait for it to finish, then reset Zinnia.";
+
+  function ensureButton(id: string): void {
+    if (document.getElementById(id)) return;
+    const button = document.createElement("button");
+    button.id = id;
+    document.body.appendChild(button);
+  }
+
+  beforeAll(() => {
+    ensureButton("close-settings");
+    ensureButton("cancel-settings");
+    ensureButton("save-settings");
+    ensureButton("reset-settings");
+    if (!document.getElementById("settings-overlay")) {
+      const overlay = document.createElement("div");
+      overlay.id = "settings-overlay";
+      overlay.hidden = true;
+      document.body.appendChild(overlay);
+    }
+    wireSettingsEvents();
+  });
+
+  beforeEach(() => {
+    document.getElementById("toast-region")?.remove();
+    localStorage.setItem(RECENT_KEY, '["/tmp/kept.7z"]');
+    vi.mocked(ask).mockResolvedValue(true);
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue("");
+  });
+
+  afterEach(() => {
+    localStorage.removeItem(RECENT_KEY);
+    vi.mocked(ask).mockResolvedValue(false);
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue("");
+  });
+
+  /** Answers is_7z_running with `busy`, or rejects when `busy` is an Error. */
+  function routeBackendBusy(busy: boolean | Error): void {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "is_7z_running") {
+        if (busy instanceof Error) throw busy;
+        return busy;
+      }
+      return "";
+    });
+  }
+
+  function commandsCalled(): string[] {
+    return vi.mocked(invoke).mock.calls.map(([command]) => command);
+  }
+
+  function toastText(): string {
+    return document.getElementById("toast-region")?.textContent ?? "";
+  }
+
+  it("refuses to reset while the backend reports a running job and touches nothing", async () => {
+    routeBackendBusy(true);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(toastText()).toContain(BUSY_TOAST));
+
+    expect(commandsCalled()).toEqual(["is_7z_running"]);
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
+    expect(
+      document.querySelector("#toast-region .toast--error")?.textContent,
+    ).toContain(BUSY_TOAST);
+  });
+
+  it("treats a failed busy check as busy", async () => {
+    routeBackendBusy(new Error("backend unavailable"));
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(toastText()).toContain(BUSY_TOAST));
+
+    expect(commandsCalled()).toEqual(["is_7z_running"]);
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
+  });
+
+  it("resets normally when the backend is idle", async () => {
+    routeBackendBusy(false);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(commandsCalled()).toContain("relaunch_app"));
+
+    expect(commandsCalled()).toContain("reset_settings");
+    expect(localStorage.getItem(RECENT_KEY)).toBeNull();
+    expect(toastText()).not.toContain(BUSY_TOAST);
+  });
+
+  it("does not check the backend unless the reset is confirmed", async () => {
+    routeBackendBusy(false);
+    vi.mocked(ask).mockResolvedValue(false);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(commandsCalled()).not.toContain("is_7z_running");
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
   });
 });

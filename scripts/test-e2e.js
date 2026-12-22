@@ -6,9 +6,11 @@ import { createHash } from "node:crypto";
 import {
   captureWindowsProcessIdentity,
   createE2eWebdriverPortHandoff,
+  readWindowsProcessTable,
   reserveE2eWebdriverPort,
   classifyProcessTreeCleanup,
   terminateAndWaitForProcessTree,
+  windowsProcessCaptureFailure,
   windowsProcessCleanupFailure,
   windowsProcessCleanupFailureKind,
 } from "../e2e/helpers/archive-benchmark.js";
@@ -27,20 +29,50 @@ import {
   CRASH_SPEC,
   RECOVERY_SPEC,
   collectEvidence,
+  corruptVerifiedJournalAfterCrash,
+  crashCaseHasOrphanSweepRestart,
+  deleteVerifiedPublishedItem,
   expectedRecoverySuiteCount,
   journalPathForProfile,
   loadRecoveryPlan,
+  moveVerifiedOutputFolderAway,
+  moveVerifiedStageAsideAndInstallChangedDestination,
+  prepareCancelRace,
   prepareCrashCase,
+  preparePendingRegistry,
   prepareNewerJournal,
+  prepareOlderJournal,
+  removeVerifiedEmptyExtractStage,
+  writeUserFilesAfterCrash,
+  renameVerifiedStageToMissingDestination,
 } from "../e2e/helpers/recovery-harness.js";
 export { reserveE2eWebdriverPort };
 
 import { usesWindowsCmdShell } from "./npm-safe-update.mjs";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
+import { requireHostSidecar, run7z } from "./archive-fixtures.js";
 
 const EXTRACT_WINDOW_AUTO_CLOSE_SECONDS = 10;
 // Crash launches are retried only for a startup timeout before #app (see runRecoveryScenarios).
 const CRASH_LAUNCH_ATTEMPTS = 3;
+// Scenario specs that hold the app at a pause point, then cancel inside it.
+const CANCEL_RACE_SPECS = new Set([
+  "./specs/cancel-race.spec.js",
+  "./specs/cancel-race-compound.spec.js",
+]);
+// Specs that only run through a dedicated --only path, not through the
+// recovery plan's scenario loop. Keep every e2e/specs/*.spec.js registered in
+// either the plan or this list; assertEveryE2eSpecRegistered enforces it.
+const E2E_OPT_IN_SPECS = new Map([
+  ["main", "./specs/main.spec.js"],
+  ["extract-window", "./specs/extract-window.spec.js"],
+  ["extract-window-encrypted", "./specs/extract-window-encrypted.spec.js"],
+  ["exfat-extract", "./specs/exfat-extract.spec.js"],
+  ["crash-injection", "./specs/crash-injection.spec.js"],
+  ["crash-recovery", "./specs/crash-recovery.spec.js"],
+]);
+// Harness-owned spec run by scripts/benchmark-archive-io.js, never by test:e2e.
+const E2E_HARNESS_SPECS = new Set(["./specs/archive-io-benchmark.spec.js"]);
 
 function npmCommand() {
   return process.platform === "win32" ? "npm.cmd" : "npm";
@@ -56,6 +88,71 @@ function e2eChildEnv(extra = {}) {
   // src-tauri/target/debug, where the stamp and WDIO launcher look.
   delete env.CARGO_TARGET_DIR;
   return env;
+}
+
+/**
+ * Keep-going mode: record a failed suite and go on, so one CI run lists every
+ * failing suite. Only the exact value "1" enables it.
+ * See scripts/e2e-runner-failure-modes.md.
+ */
+export function e2eKeepGoingEnabled(env = process.env) {
+  return env.ZINNIA_E2E_KEEP_GOING === "1";
+}
+
+// Exit statuses that mean the launch was interrupted or terminated, not that
+// the suite failed.
+const INTERRUPT_EXIT_STATUSES = new Set([
+  "SIGINT",
+  "SIGTERM",
+  "SIGHUP",
+  "SIGBREAK",
+  "130",
+  "143",
+]);
+
+/**
+ * "suite" for a launch that ran and failed (non-zero exit or timeout, cleanup
+ * proven), "interrupt" for a launch ended by an interrupt or termination, and
+ * "harness" for everything else (build, preflight, missing tool, port,
+ * configuration, unproven cleanup). Only "suite" is recorded by keep-going.
+ */
+export function classifyE2eKeepGoingFailure(error) {
+  const result = error instanceof Error ? error.e2eSuiteResult : undefined;
+  if (!result) return "harness";
+  if (result.kind === "exit" && INTERRUPT_EXIT_STATUSES.has(result.status)) {
+    return "interrupt";
+  }
+  return "suite";
+}
+
+/** One line naming every failed and not-run suite, or "" when there are none. */
+export function e2eKeepGoingSummary(failedSuites = [], notRunSuites = []) {
+  const parts = [];
+  if (failedSuites.length > 0) {
+    parts.push(
+      `${failedSuites.length} failed suite(s): ${failedSuites.join(", ")}`,
+    );
+  }
+  if (notRunSuites.length > 0) {
+    parts.push(
+      `${notRunSuites.length} suite(s) not run: ${notRunSuites.join(", ")}`,
+    );
+  }
+  return parts.length > 0 ? `E2E keep-going: ${parts.join("; ")}.` : "";
+}
+
+// Marks an error as the result of a finished launch so keep-going can tell it
+// from a harness error. Spawn errors (they carry a code) are never marked.
+function markE2eSuiteResult(error, timedOut) {
+  if (!(error instanceof Error)) return;
+  if (timedOut) {
+    error.e2eSuiteResult = { kind: "timeout" };
+    return;
+  }
+  const exited = / exited with (\S+)$/.exec(error.message);
+  if (exited && error.code === undefined) {
+    error.e2eSuiteResult = { kind: "exit", status: exited[1] };
+  }
 }
 
 const E2E_BUILD_TIMEOUT_MS = 45 * 60 * 1000;
@@ -96,6 +193,166 @@ const IGNORED_INPUT_DIRECTORIES = new Set([
 const IGNORED_INPUT_PATHS = new Set(["src-tauri/binaries"]);
 // Keep in sync with the E2E proof validators in .github/workflows/ci.yml.
 const ACCEPTED_CLEANUP_STATUSES = ["verified", "build-unproven", "capture-gap"];
+
+/** Names accepted by `--only` / `ZINNIA_E2E_ONLY` for error messages and validation. */
+export function listE2eOnlyAvailableNames(root = REPO_ROOT) {
+  const plan = loadRecoveryPlan(path.join(root, "e2e", "recovery-plan.json"));
+  const names = [
+    ...E2E_OPT_IN_SPECS.keys(),
+    ...plan.crashCases.map((testCase) => testCase.id),
+    ...plan.scenarioSpecs.map((spec) => path.basename(spec, ".spec.js")),
+  ];
+  return [...new Set(names)].sort((left, right) => left.localeCompare(right));
+}
+
+/**
+ * Fail fast when a spec file is not reachable from the full run's plan or from
+ * a dedicated --only entry. A new spec must never silently skip E2E coverage.
+ */
+export function assertEveryE2eSpecRegistered(root = REPO_ROOT) {
+  const plan = loadRecoveryPlan(path.join(root, "e2e", "recovery-plan.json"));
+  const registered = new Set([
+    ...plan.scenarioSpecs,
+    ...E2E_OPT_IN_SPECS.values(),
+    ...E2E_HARNESS_SPECS,
+  ]);
+  const specDir = path.join(root, "e2e", "specs");
+  const orphans = fs
+    .readdirSync(specDir)
+    .filter((name) => name.endsWith(".spec.js"))
+    .map((name) => `./specs/${name}`)
+    .filter((spec) => !registered.has(spec))
+    .sort();
+  if (orphans.length > 0) {
+    throw new Error(
+      `Unregistered E2E spec(s): ${orphans.join(", ")}. Add each to e2e/recovery-plan.json scenarioSpecs (and update suiteCount) or to the opt-in --only list in scripts/test-e2e.js.`,
+    );
+  }
+}
+
+/**
+ * Value for ZINNIA_E2E_BACKGROUND, or null for foreground. Local Windows and macOS runs
+ * default to background; CI and ZINNIA_E2E_FOREGROUND=1 keep the foreground.
+ * See scripts/e2e-background.failure-modes.md.
+ */
+export function e2eBackgroundValue({ env, platform }) {
+  if (env.ZINNIA_E2E_BACKGROUND !== undefined) return env.ZINNIA_E2E_BACKGROUND;
+  if (platform !== "darwin" && platform !== "win32") return null;
+  if (env.ZINNIA_E2E_FOREGROUND === "1") return null;
+  const ci = (env.CI ?? "").trim().toLowerCase();
+  if (ci !== "" && ci !== "false" && ci !== "0") return null;
+  return "1";
+}
+
+export function parseE2eOnlyTokens(argv = process.argv, env = process.env) {
+  const tokens = [];
+  let onlyRequested = false;
+  const args = argv.slice(2);
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg.startsWith("--only=")) {
+      onlyRequested = true;
+      for (const piece of arg.slice("--only=".length).split(",")) {
+        const trimmed = piece.trim();
+        if (trimmed) tokens.push(trimmed);
+      }
+      continue;
+    }
+    if (arg === "--only") {
+      onlyRequested = true;
+      const next = args[index + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new Error("--only requires a spec name.");
+      }
+      for (const piece of next.split(",")) {
+        const trimmed = piece.trim();
+        if (trimmed) tokens.push(trimmed);
+      }
+      index += 1;
+    }
+  }
+  const fromEnv = env.ZINNIA_E2E_ONLY?.trim();
+  if (fromEnv) {
+    onlyRequested = true;
+    for (const piece of fromEnv.split(",")) {
+      const trimmed = piece.trim();
+      if (trimmed) tokens.push(trimmed);
+    }
+  }
+  if (onlyRequested && tokens.length === 0) {
+    throw new Error(
+      `E2E --only was supplied but named no suites. Pass a comma-separated name from: ${listE2eOnlyAvailableNames().join(", ")}`,
+    );
+  }
+  return tokens.length > 0 ? tokens : null;
+}
+
+function normalizeE2eOnlyToken(token) {
+  const trimmed = token.trim();
+  const withoutSpecSuffix = trimmed.replace(/\.spec\.js$/i, "");
+  return withoutSpecSuffix.replace(/^\.\/specs\//, "");
+}
+
+export function resolveE2eOnlySelection(tokens, root = REPO_ROOT) {
+  const plan = loadRecoveryPlan(path.join(root, "e2e", "recovery-plan.json"));
+  const available = listE2eOnlyAvailableNames(root);
+  const selection = {
+    filter: [...tokens],
+    runMain: false,
+    runExtractWindow: false,
+    runExtractWindowEncrypted: false,
+    runExfatExtract: false,
+    crashCaseIds: new Set(),
+    runAllCrashLaunches: false,
+    runAllCrashRecoveries: false,
+    scenarioSpecs: new Set(),
+  };
+  for (const token of tokens) {
+    const bare = normalizeE2eOnlyToken(token);
+    if (bare === "main") {
+      selection.runMain = true;
+      continue;
+    }
+    if (bare === "extract-window") {
+      selection.runExtractWindow = true;
+      continue;
+    }
+    if (bare === "extract-window-encrypted") {
+      selection.runExtractWindowEncrypted = true;
+      continue;
+    }
+    if (bare === "exfat-extract") {
+      selection.runExfatExtract = true;
+      continue;
+    }
+    const crashCase = plan.crashCases.find(
+      (testCase) => testCase.id === bare || testCase.id === token.trim(),
+    );
+    if (crashCase) {
+      selection.crashCaseIds.add(crashCase.id);
+      continue;
+    }
+    if (bare === "crash-injection") {
+      selection.runAllCrashLaunches = true;
+      continue;
+    }
+    if (bare === "crash-recovery") {
+      selection.runAllCrashRecoveries = true;
+      continue;
+    }
+    const scenario = plan.scenarioSpecs.find(
+      (spec) => path.basename(spec, ".spec.js") === bare,
+    );
+    if (scenario) {
+      selection.scenarioSpecs.add(scenario);
+      continue;
+    }
+    throw new Error(
+      `Unknown E2E spec filter ${JSON.stringify(token)}. Available: ${available.join(", ")}`,
+    );
+  }
+  return selection;
+}
 
 function positiveTimeout(value, fallback) {
   const parsed = Number(value);
@@ -269,6 +526,8 @@ export async function runBoundedCommand(command, args, options = {}) {
   const commandCwd = options.cwd ?? REPO_ROOT;
   const commandEnv = e2eChildEnv(options.env);
   const commandStdio = logFd === null ? "inherit" : ["ignore", "pipe", "pipe"];
+  const processPlatform = options.processPlatform ?? process.platform;
+  const windowsProcessOptions = options.windowsProcessOptions ?? {};
   let fencedLaunch = null;
   let child;
   try {
@@ -279,6 +538,9 @@ export async function runBoundedCommand(command, args, options = {}) {
         stdio: commandStdio,
         shell: usesWindowsCmdShell(command),
         startupTimeoutMs: Math.min(timeoutMs, 20_000),
+        readWindowsProcessTable:
+          windowsProcessOptions.readWindowsProcessTable ??
+          readWindowsProcessTable,
       });
       child = fencedLaunch.child;
     } else {
@@ -295,8 +557,6 @@ export async function runBoundedCommand(command, args, options = {}) {
     if (logFd !== null) fs.closeSync(logFd);
     throw error;
   }
-  const processPlatform = options.processPlatform ?? process.platform;
-  const windowsProcessOptions = options.windowsProcessOptions ?? {};
   const identityCapture = captureWindowsProcessIdentity(child, {
     ...windowsProcessOptions,
     platform: processPlatform,
@@ -337,14 +597,14 @@ export async function runBoundedCommand(command, args, options = {}) {
   childExit.catch(() => {});
   let timer;
   let timedOut = false;
+  let deadlineError = null;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
-      reject(
-        new Error(
-          `${command} ${args.join(" ")} timed out after ${timeoutMs}ms`,
-        ),
+      deadlineError = new Error(
+        `${command} ${args.join(" ")} timed out after ${timeoutMs}ms`,
       );
+      reject(deadlineError);
     }, timeoutMs);
   });
   let commandError = null;
@@ -354,7 +614,7 @@ export async function runBoundedCommand(command, args, options = {}) {
       const identity = await Promise.race([identityCapture, deadline]);
       if (!identity || identity.pid !== child.pid) {
         throw new Error(
-          `${command} Windows launch fence could not capture its exact leader identity.`,
+          `${command} Windows launch fence could not capture its exact leader identity: ${windowsProcessCaptureFailure(child) ?? "capture returned no identity"}`,
         );
       }
       await fencedLaunch.release(identity);
@@ -363,6 +623,7 @@ export async function runBoundedCommand(command, args, options = {}) {
     await Promise.race([childExit, deadline]);
   } catch (error) {
     commandError = error;
+    markE2eSuiteResult(error, error === deadlineError);
   } finally {
     clearTimeout(timer);
   }
@@ -607,6 +868,8 @@ async function runWdio(
     // Only the crash-injection phase sets a crash point; every other launch
     // must not inherit one from the developer's shell.
     ZINNIA_E2E_CRASH_AT: "",
+    // Only the cancel-race launches set a pause point; never inherit one.
+    ZINNIA_E2E_PAUSE_AT: "",
     ZINNIA_E2E_JOURNAL: journalPathForProfile(profile.profileDir),
     ZINNIA_E2E: "1",
     ZINNIA_E2E_BINARY: e2eBinaryPath(),
@@ -661,9 +924,11 @@ async function runWdio(
         log,
       )
     ) {
-      throw new Error(
+      const claimed = new Error(
         "E2E WebDriver port was claimed before the app bound it; refusing a session on an unrelated driver.",
       );
+      claimed.e2eSuiteResult = { kind: "port-claimed" };
+      throw claimed;
     }
   } finally {
     if (handoff) await handoff.release();
@@ -760,6 +1025,9 @@ export function writeE2eArtifact({
   failure = null,
   processCleanup = [],
   platform = process.platform,
+  filter = null,
+  failedSuites = [],
+  notRunSuites = [],
 }) {
   fs.mkdirSync(reportDir, { recursive: true });
   const current = captureE2eEvidence({
@@ -835,18 +1103,17 @@ export function writeE2eArtifact({
   const windowsCleanupUnproven =
     platform === "win32" &&
     !ACCEPTED_CLEANUP_STATUSES.includes(processCleanupStatus);
+  const evidenceFailed =
+    !inputsUnchanged ||
+    missingRequiredEvidence ||
+    !suiteProofComplete ||
+    windowsCleanupUnproven;
   const finalStatus =
-    status === "passed" &&
-    (!inputsUnchanged ||
-      missingRequiredEvidence ||
-      !suiteProofComplete ||
-      windowsCleanupUnproven)
+    (status === "passed" || status === "partial") && evidenceFailed
       ? "failed"
       : status;
-  const evidenceFailed =
-    !inputsUnchanged || missingRequiredEvidence || !suiteProofComplete;
   const finalFailure =
-    finalStatus === "failed" && status === "passed"
+    finalStatus === "failed" && (status === "passed" || status === "partial")
       ? [
           evidenceFailed
             ? `E2E evidence ${missingRequiredEvidence || !suiteProofComplete ? "is incomplete" : "changed during run"}.`
@@ -880,6 +1147,9 @@ export function writeE2eArtifact({
     nodeVersion: process.version,
     suites: recordedSuites,
     replay: { command: "npm run test:e2e" },
+    ...(filter ? { filter } : {}),
+    ...(failedSuites.length > 0 ? { failedSuites } : {}),
+    ...(notRunSuites.length > 0 ? { notRunSuites } : {}),
     ...(finalFailure ? { failure: finalFailure } : {}),
   };
   fs.writeFileSync(
@@ -907,12 +1177,41 @@ function cleanupE2eProfile(profileDir) {
 }
 
 /**
- * Crash-recovery matrix and hazard scenarios. Each crash case is two launches
- * on one fresh profile (crash, then clean relaunch); each scenario spec gets
- * its own profile. Every launch is a suite entry in the result artifact.
+ * Crash-recovery matrix and hazard scenarios. Each crash case runs crash then
+ * clean relaunch on one fresh profile; a case with orphanSweepRestart adds a
+ * third recovery-spec launcher on that same profile after acknowledgment. Each
+ * scenario spec gets its own profile. Every launch is a suite entry in the
+ * result artifact.
  */
-async function runRecoveryScenarios({ reportDir, suites, processCleanup }) {
-  const plan = loadRecoveryPlan();
+export async function runRecoveryScenarios({
+  reportDir,
+  suites,
+  processCleanup,
+  only = null,
+  keepGoing = false,
+  failedSuites = [],
+  notRunSuites = [],
+  // Test seams: a plan, launcher, profile factory, cleanup and crash-case
+  // preparation that replace the real ones.
+  hooks = {},
+}) {
+  const plan = hooks.plan ?? loadRecoveryPlan();
+  const createProfile = hooks.createProfile ?? createE2eProfile;
+  const cleanupProfile = hooks.cleanupProfile ?? cleanupE2eProfile;
+  const prepareCrash = hooks.prepareCrashCase ?? prepareCrashCase;
+  const applyFixtureChange =
+    hooks.applyFixtureChange ?? removeVerifiedEmptyExtractStage;
+  const deletePublishedItem =
+    hooks.deletePublishedItem ?? deleteVerifiedPublishedItem;
+  const renameStageToDestination =
+    hooks.renameStageToDestination ?? renameVerifiedStageToMissingDestination;
+  const moveStageAsideAndInstallDestination =
+    hooks.moveStageAsideAndInstallDestination ??
+    moveVerifiedStageAsideAndInstallChangedDestination;
+  const corruptJournal =
+    hooks.corruptJournal ?? corruptVerifiedJournalAfterCrash;
+  const moveOutputFolderAway =
+    hooks.moveOutputFolderAway ?? moveVerifiedOutputFolderAway;
   if (expectedRecoverySuiteCount(plan) !== plan.suiteCount) {
     throw new Error(
       "e2e/recovery-plan.json suiteCount does not match its crash cases and scenario specs.",
@@ -921,64 +1220,253 @@ async function runRecoveryScenarios({ reportDir, suites, processCleanup }) {
   const evidenceDir = path.join(reportDir, "evidence");
   fs.rmSync(evidenceDir, { recursive: true, force: true });
   fs.mkdirSync(evidenceDir, { recursive: true });
+  const launchPhase =
+    hooks.runPhase ??
+    (async (profile, spec, logName, envOverrides) => {
+      const webdriver = await reserveE2eWebdriverPort();
+      try {
+        await runWdio(
+          profile,
+          spec,
+          [],
+          reportDir,
+          {
+            ...envOverrides,
+            ZINNIA_E2E_EVIDENCE_DIR: evidenceDir,
+            // Without this the app and the service fall back to the default
+            // port 4445, which may be held by something else.
+            TAURI_WEBDRIVER_PORT: String(webdriver.port),
+          },
+          webdriver,
+          processCleanup,
+          logName,
+        );
+      } catch (error) {
+        error.logFile = path.join(reportDir, logName);
+        throw error;
+      }
+    });
   const runPhase = async (profile, spec, logName, envOverrides) => {
-    const webdriver = await reserveE2eWebdriverPort();
-    try {
-      await runWdio(
-        profile,
-        spec,
-        [],
-        reportDir,
-        {
-          ...envOverrides,
-          ZINNIA_E2E_EVIDENCE_DIR: evidenceDir,
-          // Without this the app and the service fall back to the default
-          // port 4445, which may be held by something else.
-          TAURI_WEBDRIVER_PORT: String(webdriver.port),
-        },
-        webdriver,
-        processCleanup,
-        logName,
-      );
-    } catch (error) {
-      error.logFile = path.join(reportDir, logName);
-      throw error;
-    }
+    await launchPhase(profile, spec, logName, envOverrides);
     suites.push({
       spec,
       status: "passed",
       logFile: path.join(reportDir, logName),
     });
   };
+  // Keep-going: record a finished-and-failed launch and go on. Harness errors
+  // and interrupts return false, so the caller rethrows them at once.
+  const recordFailedSuite = (error, spec, name, logName) => {
+    if (!keepGoing || classifyE2eKeepGoingFailure(error) !== "suite") {
+      return false;
+    }
+    failedSuites.push(name);
+    suites.push({
+      spec,
+      status: "failed",
+      logFile: error.logFile ?? path.join(reportDir, logName),
+    });
+    return true;
+  };
   try {
     for (const testCase of plan.crashCases) {
+      const runRecovery =
+        !only ||
+        only.runAllCrashRecoveries ||
+        only.crashCaseIds.has(testCase.id);
+      // A recovery phase reads the transaction state its crash launch leaves.
+      const runCrash =
+        !only ||
+        only.runAllCrashLaunches ||
+        only.crashCaseIds.has(testCase.id) ||
+        runRecovery;
+      if (only && !runCrash && !runRecovery) continue;
+
       const retries = [];
       for (let attempt = 1; ; attempt += 1) {
-        const profile = createE2eProfile();
+        const profile = createProfile();
+        let phase = null;
         const logName =
           attempt === 1
             ? `recovery-${testCase.id}-crash.log`
             : `recovery-${testCase.id}-crash-attempt${attempt}.log`;
         try {
-          const info = prepareCrashCase(profile, testCase);
+          const info = prepareCrash(profile, testCase);
           const caseEnv = { ZINNIA_E2E_CASE: JSON.stringify(info) };
-          await runPhase(profile, CRASH_SPEC, logName, {
-            ...caseEnv,
-            ZINNIA_E2E_CRASH_AT: testCase.point,
-            ZINNIA_E2E_CRASH_MARKER: info.marker,
-          });
-          if (retries.length > 0) {
+          if (runCrash) {
+            phase = "crash";
+            await runPhase(profile, CRASH_SPEC, logName, {
+              ...caseEnv,
+              ZINNIA_E2E_CRASH_AT: testCase.point,
+              ZINNIA_E2E_CRASH_MARKER: info.marker,
+            });
+            if (retries.length > 0) {
+              fs.writeFileSync(
+                path.join(evidenceDir, `${testCase.id}.launch-retries.json`),
+                `${JSON.stringify({ scenario: testCase.id, phase: "launch-retries", retries }, null, 2)}\n`,
+              );
+            }
+          }
+          if (runRecovery && testCase.deleteEmptyStageAfterCrash) {
+            const fixtureChange = applyFixtureChange(profile, info);
             fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.launch-retries.json`),
-              `${JSON.stringify({ scenario: testCase.id, phase: "launch-retries", retries }, null, 2)}\n`,
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.deletePublishedItemBetweenLaunches) {
+            const fixtureChange = deletePublishedItem(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.renameStageToMissingDestination) {
+            const fixtureChange = renameStageToDestination(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (
+            runRecovery &&
+            testCase.moveStageAsideAndInstallChangedDestination
+          ) {
+            const fixtureChange = moveStageAsideAndInstallDestination(
+              profile,
+              info,
+            );
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.moveOutputFolderAwayAfterCrash) {
+            const fixtureChange = moveOutputFolderAway(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.corruptJournalAfterCrash) {
+            const fixtureChange = corruptJournal(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
+          if (runRecovery && testCase.userFilesAfterCrash) {
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.user-files.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "user-files",
+                  ...writeUserFilesAfterCrash(
+                    info,
+                    testCase.userFilesAfterCrash,
+                  ),
+                },
+                null,
+                2,
+              )}\n`,
             );
           }
-          await runPhase(
-            profile,
-            RECOVERY_SPEC,
-            `recovery-${testCase.id}-restart.log`,
-            caseEnv,
-          );
+          if (runRecovery) {
+            phase = "recovery";
+            await runPhase(
+              profile,
+              RECOVERY_SPEC,
+              `recovery-${testCase.id}-restart.log`,
+              caseEnv,
+            );
+            if (crashCaseHasOrphanSweepRestart(testCase)) {
+              phase = "orphan-sweep";
+              await runPhase(
+                profile,
+                RECOVERY_SPEC,
+                `recovery-${testCase.id}-orphan-sweep.log`,
+                {
+                  ZINNIA_E2E_CASE: JSON.stringify({
+                    ...JSON.parse(caseEnv.ZINNIA_E2E_CASE),
+                    launchPhase: "orphan-sweep",
+                  }),
+                },
+              );
+            }
+          }
           break;
         } catch (error) {
           // Retry only a crash launch that never reached the main window: the
@@ -990,28 +1478,93 @@ async function runRecoveryScenarios({ reportDir, suites, processCleanup }) {
           const startupOnly =
             /element \("#app"\) still not existing/.test(log) &&
             !/ZINNIA_E2E_EVIDENCE/.test(log);
-          if (!startupOnly || attempt >= CRASH_LAUNCH_ATTEMPTS) throw error;
+          if (!startupOnly || attempt >= CRASH_LAUNCH_ATTEMPTS) {
+            const recorded =
+              phase === "crash"
+                ? recordFailedSuite(
+                    error,
+                    CRASH_SPEC,
+                    `recovery-${testCase.id}-crash`,
+                    logName,
+                  )
+                : phase === "recovery"
+                  ? recordFailedSuite(
+                      error,
+                      RECOVERY_SPEC,
+                      `recovery-${testCase.id}-restart`,
+                      `recovery-${testCase.id}-restart.log`,
+                    )
+                  : phase === "orphan-sweep"
+                    ? recordFailedSuite(
+                        error,
+                        RECOVERY_SPEC,
+                        `recovery-${testCase.id}-orphan-sweep`,
+                        `recovery-${testCase.id}-orphan-sweep.log`,
+                      )
+                    : false;
+            if (!recorded) throw error;
+            // The recovery launch reads the state its crash launch leaves, so
+            // it is not run after a failed crash launch.
+            if (phase === "crash" && runRecovery) {
+              notRunSuites.push(`recovery-${testCase.id}-restart`);
+              if (crashCaseHasOrphanSweepRestart(testCase)) {
+                notRunSuites.push(`recovery-${testCase.id}-orphan-sweep`);
+              }
+            } else if (
+              phase === "recovery" &&
+              crashCaseHasOrphanSweepRestart(testCase)
+            ) {
+              notRunSuites.push(`recovery-${testCase.id}-orphan-sweep`);
+            }
+            break;
+          }
           retries.push({ attempt, log: path.basename(error.logFile) });
         } finally {
-          cleanupE2eProfile(profile.profileDir);
+          cleanupProfile(profile.profileDir);
         }
       }
     }
     for (const spec of plan.scenarioSpecs) {
-      const profile = createE2eProfile();
+      if (only && !only.scenarioSpecs.has(spec)) continue;
+      const profile = createProfile();
       try {
-        const envOverrides =
-          spec === "./specs/newer-journal.spec.js"
-            ? { ZINNIA_E2E_CASE: JSON.stringify(prepareNewerJournal(profile)) }
-            : {};
-        await runPhase(
-          profile,
-          spec,
-          `${path.basename(spec, ".spec.js")}.log`,
-          envOverrides,
-        );
+        let envOverrides = {};
+        if (spec === "./specs/newer-journal.spec.js") {
+          envOverrides = {
+            ZINNIA_E2E_CASE: JSON.stringify(prepareNewerJournal(profile)),
+          };
+        } else if (spec === "./specs/older-journal.spec.js") {
+          envOverrides = {
+            ZINNIA_E2E_CASE: JSON.stringify(prepareOlderJournal(profile)),
+          };
+        } else if (spec === "./specs/pending-registry.spec.js") {
+          envOverrides = {
+            ZINNIA_E2E_CASE: JSON.stringify(preparePendingRegistry(profile)),
+          };
+        } else if (CANCEL_RACE_SPECS.has(spec)) {
+          const info = prepareCancelRace(
+            profile,
+            path.basename(spec, ".spec.js"),
+          );
+          envOverrides = {
+            ZINNIA_E2E_CASE: JSON.stringify(info),
+            ZINNIA_E2E_PAUSE_AT: info.point,
+            ZINNIA_E2E_PAUSE_MARKER: info.marker,
+            ZINNIA_E2E_PAUSE_MS: String(info.pauseMs),
+          };
+        }
+        const scenarioName = path.basename(spec, ".spec.js");
+        try {
+          await runPhase(profile, spec, `${scenarioName}.log`, envOverrides);
+        } catch (error) {
+          if (
+            !recordFailedSuite(error, spec, scenarioName, `${scenarioName}.log`)
+          ) {
+            throw error;
+          }
+        }
       } finally {
-        cleanupE2eProfile(profile.profileDir);
+        cleanupProfile(profile.profileDir);
       }
     }
   } finally {
@@ -1020,11 +1573,24 @@ async function runRecoveryScenarios({ reportDir, suites, processCleanup }) {
       `${JSON.stringify({ schemaVersion: 1, scenarios: collectEvidence(evidenceDir) }, null, 2)}\n`,
     );
   }
-  if (suites.length !== plan.suiteCount) {
+  // Failed suites are in `suites`; suites skipped after a failed crash launch
+  // are only in `notRunSuites`. Both count toward the plan.
+  const accounted = suites.length + (keepGoing ? notRunSuites.length : 0);
+  if (!only && accounted !== plan.suiteCount) {
     throw new Error(
       `E2E ran ${suites.length} suites; e2e/recovery-plan.json expects ${plan.suiteCount}.`,
     );
   }
+}
+
+function recoveryScenariosScheduled(only) {
+  if (!only) return true;
+  return (
+    only.runAllCrashLaunches ||
+    only.runAllCrashRecoveries ||
+    only.crashCaseIds.size > 0 ||
+    only.scenarioSpecs.size > 0
+  );
 }
 
 async function main() {
@@ -1033,7 +1599,21 @@ async function main() {
       "SKIP_E2E=1 is not allowed. Unset it and run the unpackaged WebdriverIO suite.",
     );
   }
+  assertEveryE2eSpecRegistered();
+  const onlyTokens = parseE2eOnlyTokens();
+  const only = onlyTokens ? resolveE2eOnlySelection(onlyTokens) : null;
+  // Set before any app launch so every spawned launch inherits the mode.
+  const background = e2eBackgroundValue({
+    env: process.env,
+    platform: process.platform,
+  });
+  if (background !== null) process.env.ZINNIA_E2E_BACKGROUND = background;
   if (await reexecUnderXvfb()) return;
+  console.log(
+    process.env.ZINNIA_E2E_BACKGROUND === "1"
+      ? "E2E background mode: on (the app will not take focus). Set ZINNIA_E2E_FOREGROUND=1 to run in the foreground."
+      : "E2E background mode: off (foreground run).",
+  );
   const reportDir = path.resolve(
     process.env.ZINNIA_E2E_REPORT_DIR ||
       path.join(REPO_ROOT, "coverage", "e2e"),
@@ -1057,6 +1637,28 @@ async function main() {
   let status = "failed";
   let failure = null;
   let runError = null;
+  const keepGoing = e2eKeepGoingEnabled();
+  const failedSuites = [];
+  const notRunSuites = [];
+  // Profiles left behind by a failed shared-profile suite; removed at the end.
+  const retiredProfiles = [];
+  // Runs one suite on the shared profile. In keep-going mode a failed suite is
+  // recorded and the next one gets a fresh profile, so it cannot read what the
+  // failed app left behind. Everything else is rethrown at once.
+  const runSharedSuite = async (suite, name, launch) => {
+    suites.push(suite);
+    try {
+      await launch();
+      suite.status = "passed";
+    } catch (error) {
+      if (!keepGoing || classifyE2eKeepGoingFailure(error) !== "suite") {
+        throw error;
+      }
+      failedSuites.push(name);
+      retiredProfiles.push(profile);
+      profile = createE2eProfile();
+    }
+  };
   try {
     if (!isE2eBinaryFresh() || process.env.ZINNIA_E2E_REBUILD === "1") {
       await buildE2eBinary(reportDir, processCleanup);
@@ -1092,58 +1694,169 @@ async function main() {
     if (evidence.fixtureManifestSha256 !== manifestAtProfileStart) {
       throw new Error("E2E fixture manifest changed before suite startup.");
     }
-    const mainWebdriver = await reserveE2eWebdriverPort();
-    const mainSuite = {
-      spec: "./specs/main.spec.js",
-      status: "failed",
-      logFile: path.join(reportDir, "main.log"),
-    };
-    suites.push(mainSuite);
-    await runWdio(
-      profile,
-      mainSuite.spec,
-      [],
-      reportDir,
-      {
-        TAURI_WEBDRIVER_PORT: String(mainWebdriver.port),
-      },
-      mainWebdriver,
-      processCleanup,
-    );
-    mainSuite.status = "passed";
+    const runMain = !only || only.runMain;
+    const runExtractWindow = !only || only.runExtractWindow;
+    if (runMain) {
+      const mainWebdriver = await reserveE2eWebdriverPort();
+      const mainSuite = {
+        spec: "./specs/main.spec.js",
+        status: "failed",
+        logFile: path.join(reportDir, "main.log"),
+      };
+      await runSharedSuite(mainSuite, "main", () =>
+        runWdio(
+          profile,
+          mainSuite.spec,
+          [],
+          reportDir,
+          {
+            TAURI_WEBDRIVER_PORT: String(mainWebdriver.port),
+          },
+          mainWebdriver,
+          processCleanup,
+        ),
+      );
+    }
     updateE2eSettings(profile.profileDir, {
       extractAutoCloseSeconds: EXTRACT_WINDOW_AUTO_CLOSE_SECONDS,
     });
-    const extractWebdriver = await reserveE2eWebdriverPort();
-    const extractSuite = {
-      spec: "./specs/extract-window.spec.js",
-      status: "failed",
-      logFile: path.join(reportDir, "extract-window.log"),
-    };
-    suites.push(extractSuite);
-    await runWdio(
-      profile,
-      extractSuite.spec,
-      ["--extract", extractWindowArchive],
-      reportDir,
-      {
-        ZINNIA_E2E_HELLO_7Z: extractWindowArchive,
-        ZINNIA_E2E_AUTO_CLOSE_SECONDS: String(
-          EXTRACT_WINDOW_AUTO_CLOSE_SECONDS,
+    if (runExtractWindow) {
+      const extractWebdriver = await reserveE2eWebdriverPort();
+      const extractSuite = {
+        spec: "./specs/extract-window.spec.js",
+        status: "failed",
+        logFile: path.join(reportDir, "extract-window.log"),
+      };
+      await runSharedSuite(extractSuite, "extract-window", () =>
+        runWdio(
+          profile,
+          extractSuite.spec,
+          ["--extract", extractWindowArchive],
+          reportDir,
+          {
+            ZINNIA_E2E_HELLO_7Z: extractWindowArchive,
+            ZINNIA_E2E_AUTO_CLOSE_SECONDS: String(
+              EXTRACT_WINDOW_AUTO_CLOSE_SECONDS,
+            ),
+            TAURI_WEBDRIVER_PORT: String(extractWebdriver.port),
+          },
+          extractWebdriver,
+          processCleanup,
         ),
-        TAURI_WEBDRIVER_PORT: String(extractWebdriver.port),
-      },
-      extractWebdriver,
-      processCleanup,
-    );
-    extractSuite.status = "passed";
-    await runRecoveryScenarios({ reportDir, suites, processCleanup });
-    status = "passed";
+      );
+    }
+    if (only?.runExtractWindowEncrypted) {
+      // Header-encrypted 7z: the safety listing must hit the password prompt.
+      const encryptedDir = path.join(
+        profile.work,
+        "extract-window-encrypted-case",
+      );
+      fs.mkdirSync(encryptedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(encryptedDir, profile.manifest.payloadFile),
+        profile.manifest.payloadText,
+      );
+      const encryptedArchive = path.join(encryptedDir, "encrypted-headers.7z");
+      run7z(
+        requireHostSidecar(),
+        [
+          "a",
+          "-t7z",
+          "-mx=5",
+          "-mhe=on",
+          "-psecret",
+          encryptedArchive,
+          "--",
+          profile.manifest.payloadFile,
+        ],
+        { cwd: encryptedDir },
+      );
+      const encryptedEvidenceDir = path.join(
+        reportDir,
+        "extract-window-encrypted-evidence",
+      );
+      fs.rmSync(encryptedEvidenceDir, { recursive: true, force: true });
+      fs.mkdirSync(encryptedEvidenceDir, { recursive: true });
+      const encryptedWebdriver = await reserveE2eWebdriverPort();
+      const encryptedSuite = {
+        spec: "./specs/extract-window-encrypted.spec.js",
+        status: "failed",
+        logFile: path.join(reportDir, "extract-window-encrypted.log"),
+      };
+      await runSharedSuite(encryptedSuite, "extract-window-encrypted", () =>
+        runWdio(
+          profile,
+          encryptedSuite.spec,
+          ["--extract", encryptedArchive],
+          reportDir,
+          {
+            ZINNIA_E2E_HEADER_ENCRYPTED_7Z: encryptedArchive,
+            ZINNIA_E2E_EVIDENCE_DIR: encryptedEvidenceDir,
+            TAURI_WEBDRIVER_PORT: String(encryptedWebdriver.port),
+          },
+          encryptedWebdriver,
+          processCleanup,
+          "extract-window-encrypted.log",
+        ),
+      );
+    }
+    if (only?.runExfatExtract) {
+      const exfatEvidenceDir = path.join(reportDir, "exfat-extract-evidence");
+      fs.rmSync(exfatEvidenceDir, { recursive: true, force: true });
+      fs.mkdirSync(exfatEvidenceDir, { recursive: true });
+      const exfatWebdriver = await reserveE2eWebdriverPort();
+      const exfatSuite = {
+        spec: "./specs/exfat-extract.spec.js",
+        status: "failed",
+        logFile: path.join(reportDir, "exfat-extract.log"),
+      };
+      await runSharedSuite(exfatSuite, "exfat-extract", () =>
+        runWdio(
+          profile,
+          exfatSuite.spec,
+          [],
+          reportDir,
+          {
+            ZINNIA_E2E_EVIDENCE_DIR: exfatEvidenceDir,
+            TAURI_WEBDRIVER_PORT: String(exfatWebdriver.port),
+          },
+          exfatWebdriver,
+          processCleanup,
+          "exfat-extract.log",
+        ),
+      );
+    }
+    if (recoveryScenariosScheduled(only)) {
+      await runRecoveryScenarios({
+        reportDir,
+        suites,
+        processCleanup,
+        only,
+        keepGoing,
+        failedSuites,
+        notRunSuites,
+      });
+    }
+    if (keepGoing && (failedSuites.length > 0 || notRunSuites.length > 0)) {
+      throw new Error(e2eKeepGoingSummary(failedSuites, notRunSuites));
+    }
+    status = only ? "partial" : "passed";
   } catch (error) {
     failure = error instanceof Error ? error.message : String(error);
+    const keepGoingSummary = keepGoing
+      ? e2eKeepGoingSummary(failedSuites, notRunSuites)
+      : "";
+    if (keepGoingSummary && !failure.includes(keepGoingSummary)) {
+      failure = `${failure} ${keepGoingSummary}`;
+    }
     runError = error;
   } finally {
     let artifact = null;
+    if (keepGoing && (failedSuites.length > 0 || notRunSuites.length > 0)) {
+      console.error(e2eKeepGoingSummary(failedSuites, notRunSuites));
+      for (const name of failedSuites) console.error(`  failed: ${name}`);
+      for (const name of notRunSuites) console.error(`  not run: ${name}`);
+    }
     try {
       artifact = writeE2eArtifact({
         reportDir,
@@ -1154,11 +1867,17 @@ async function main() {
         suites,
         failure,
         processCleanup,
+        ...(only ? { filter: only.filter } : {}),
+        failedSuites,
+        notRunSuites,
       });
       console.log(
         `E2E result artifact: ${path.join(reportDir, "result.json")} (${artifact.status})`,
       );
-      if (status === "passed" && artifact.status !== "passed") {
+      if (
+        (status === "passed" || status === "partial") &&
+        artifact.status !== status
+      ) {
         runError = new Error(
           `E2E suites passed, but ${artifact.failure ?? "evidence verification failed"}`,
         );
@@ -1172,6 +1891,9 @@ async function main() {
         : error;
     } finally {
       if (profile) cleanupE2eProfile(profile.profileDir);
+      for (const retired of retiredProfiles) {
+        cleanupE2eProfile(retired.profileDir);
+      }
     }
   }
   if (runError) throw runError;

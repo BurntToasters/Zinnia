@@ -2,9 +2,11 @@ const KNOWN_ARCHIVE_SUFFIXES = [
   ".tar.gz",
   ".tar.bz2",
   ".tar.xz",
+  ".tar.zst",
   ".tbz2",
   ".tgz",
   ".txz",
+  ".tzst",
   ".7z",
   ".zip",
   ".rar",
@@ -12,7 +14,11 @@ const KNOWN_ARCHIVE_SUFFIXES = [
   ".gz",
   ".bz2",
   ".xz",
+  ".zst",
 ];
+
+// One-file formats. Keep in sync with archive_detect.rs SINGLE_STREAM_SUFFIXES.
+const SINGLE_STREAM_SUFFIXES = [".gz", ".bz2", ".xz", ".zst"];
 
 interface PathParts {
   parent: string;
@@ -20,11 +26,15 @@ interface PathParts {
   separator: "/" | "\\";
 }
 
-function looksLikeWindowsPath(path: string): boolean {
+/**
+ * True for drive-letter and UNC paths. Only these treat `\` as a separator;
+ * on POSIX (macOS, Linux) `\` is a legal file name character.
+ */
+export function looksLikeWindowsPath(path: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
 }
 
-function splitPathParts(rawPath: string): PathParts {
+export function splitPathParts(rawPath: string): PathParts {
   const archivePath = rawPath;
   if (!archivePath) return { parent: "", name: "", separator: "/" };
 
@@ -59,10 +69,17 @@ function splitPathParts(rawPath: string): PathParts {
 
 function joinPath(parent: string, name: string, separator: "/" | "\\"): string {
   if (!parent) return name;
-  if (parent.endsWith("/") || parent.endsWith("\\")) return `${parent}${name}`;
+  // On POSIX a trailing backslash is a literal file name character. Only
+  // Windows drive/UNC paths treat either slash as an existing separator.
+  const parentEndsWithSeparator =
+    parent.endsWith(separator) ||
+    (looksLikeWindowsPath(parent) &&
+      (parent.endsWith("/") || parent.endsWith("\\")));
+  if (parentEndsWithSeparator) return `${parent}${name}`;
   return `${parent}${separator}${name}`;
 }
 
+/** File name without a known archive suffix, or "" when there is none. */
 function stripKnownArchiveSuffix(fileName: string): string {
   const lower = fileName.toLowerCase();
   for (const suffix of KNOWN_ARCHIVE_SUFFIXES) {
@@ -71,6 +88,10 @@ function stripKnownArchiveSuffix(fileName: string): string {
     }
   }
   return "";
+}
+
+export function archiveExtensionForFormat(format: string): string {
+  return format === "gzip" ? "gz" : format === "bzip2" ? "bz2" : format;
 }
 
 // Win32 device names, matched on the dot-stem, case-insensitively, with the
@@ -122,23 +143,106 @@ function sanitizeExtractFolderName(folder: string): string {
   return folder;
 }
 
+/**
+ * Base name of a split volume (`a.7z.001`, `a.zip.001`, `a.part1.rar`,
+ * `a.z01`), or null when the name is not a volume. A bare numeric suffix only
+ * counts when the base already ends in a known archive extension, so a name
+ * such as `report.2024` is left alone.
+ */
+export function splitVolumeBaseName(archiveName: string): string | null {
+  const partMatch = archiveName.match(/^(.+)\.part0*\d+\.rar$/i);
+  if (partMatch) return partMatch[1];
+  const zipSplitMatch = archiveName.match(/^(.+)\.z\d{2,}$/i);
+  if (zipSplitMatch) return zipSplitMatch[1];
+  const numericMatch = archiveName.match(/^(.+)\.\d{3,}$/);
+  if (numericMatch && stripKnownArchiveSuffix(numericMatch[1])) {
+    return numericMatch[1];
+  }
+  return null;
+}
+
 export function deriveExtractFolderName(archiveName: string): string {
   const cleanedName = archiveName;
   if (!cleanedName) return "";
+
+  const volumeBase = splitVolumeBaseName(cleanedName);
+  if (volumeBase) {
+    const volumeStem = stripKnownArchiveSuffix(volumeBase) || volumeBase;
+    return sanitizeExtractFolderName(volumeStem);
+  }
 
   const stripped = stripKnownArchiveSuffix(cleanedName);
   const folder = stripped || `${cleanedName}_extracted`;
   return sanitizeExtractFolderName(folder);
 }
 
+/**
+ * True for a single-stream archive name (`notes.txt.gz`, `a.zst`): one file, so
+ * no folder is needed. Compound TAR names (`a.tar.gz`) and split volumes
+ * (`a.gz.001`) are not. A bare suffix (`.gz`) has no stem, so it is not either.
+ * Mirrors is_single_stream_archive in open_path.rs.
+ */
+export function isSingleStreamArchive(name: string): boolean {
+  const lower = name.toLowerCase();
+  const suffix = SINGLE_STREAM_SUFFIXES.find((ext) => lower.endsWith(ext));
+  if (!suffix || name.length <= suffix.length) return false;
+  return !name
+    .slice(0, name.length - suffix.length)
+    .toLowerCase()
+    .endsWith(".tar");
+}
+
 export function deriveExtractDestinationPath(archivePath: string): string {
   const { parent, name, separator } = splitPathParts(archivePath);
   if (!name) return "";
+
+  // The archive's own folder: a one-file archive extracts beside itself.
+  // Without a parent part the folder rule below keeps today's result.
+  if (parent && isSingleStreamArchive(name)) return parent;
 
   const folderName = deriveExtractFolderName(name);
   if (!folderName) return "";
 
   return joinPath(parent, folderName, separator);
+}
+
+export function deriveBatchExtractDestinations(
+  destination: string,
+  archivePaths: readonly string[],
+): string[] {
+  const { separator } = splitPathParts(destination);
+  const used = new Set<string>();
+  return archivePaths.map((archivePath) => {
+    const name = splitPathParts(archivePath).name;
+    // A single-stream archive writes into the batch folder and takes no name.
+    if (isSingleStreamArchive(name)) return destination;
+    const stem = deriveExtractFolderName(name) || "_extracted";
+    let folder = stem;
+    for (let n = 2; used.has(folder.toLowerCase()); n += 1) {
+      folder = `${stem} (${n})`;
+    }
+    used.add(folder.toLowerCase());
+    return joinPath(destination, folder, separator);
+  });
+}
+
+export function deriveBatchExtractParent(inputs: readonly string[]): string {
+  const parents = inputs.map((raw) => splitPathParts(normalizeInputPath(raw)));
+  if (parents.length === 0 || parents.some((parts) => !parts.parent)) return "";
+  const { separator } = parents[0];
+  const [first, ...rest] = parents.map((parts) =>
+    parts.parent.split(looksLikeWindowsPath(parts.parent) ? /[\\/]/ : /\//),
+  );
+  let shared = 0;
+  while (
+    shared < first.length &&
+    rest.every((segments) => segments[shared] === first[shared])
+  ) {
+    shared += 1;
+  }
+  const joined = first.slice(0, shared).join(separator);
+  if (!joined) return shared > 0 ? separator : "";
+  return /^[A-Za-z]:$/.test(joined) ? `${joined}${separator}` : joined;
 }
 
 export function shouldAutofillExtractDestination(
@@ -155,19 +259,44 @@ export function resolveExtractDestinationAutofill(
   currentValue: string,
   lastAutoValue: string | null,
   primaryArchivePath: string | null | undefined,
+  inputs: readonly string[] = [],
 ): string | null {
   const archive = primaryArchivePath ?? "";
   if (!archive) return null;
   if (!shouldAutofillExtractDestination(currentValue, lastAutoValue))
     return null;
 
-  const next = deriveExtractDestinationPath(archive);
+  const next =
+    inputs.length > 1
+      ? deriveBatchExtractParent(inputs)
+      : deriveExtractDestinationPath(archive);
   return next || null;
 }
 
 // ---------------------------------------------------------------------------
 // Output archive path autofill (compress / add mode)
 // ---------------------------------------------------------------------------
+
+/** POSIX system areas (macOS and Linux) that are read-only for users. */
+const POSIX_PROTECTED_PREFIXES = [
+  "/system/",
+  "/library/",
+  "/usr/",
+  "/bin/",
+  "/sbin/",
+];
+
+function isPreferredPosixCompressParent(parent: string): boolean {
+  const normalized = `${parent.replace(/\/+$/, "").toLowerCase()}/`;
+  if (
+    POSIX_PROTECTED_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  ) {
+    return false;
+  }
+  // Inside an app bundle (…/Foo.app/Contents/…), not the bundle folder itself.
+  if (/\.app\/[^/]/.test(normalized)) return false;
+  return true;
+}
 
 /**
  * True when `parent` is a reasonable default save location for a new archive.
@@ -176,6 +305,8 @@ export function resolveExtractDestinationAutofill(
  */
 export function isPreferredCompressParent(parent: string): boolean {
   if (!parent) return false;
+  if (!looksLikeWindowsPath(parent))
+    return isPreferredPosixCompressParent(parent);
   const normalized = parent.replace(/\//g, "\\").toLowerCase();
   if (normalized.includes("\\start menu\\")) return false;
   if (normalized.includes("\\program files")) return false;
@@ -199,32 +330,53 @@ export function fallbackCompressParent(sourcePath: string): string | null {
   return null;
 }
 
+function normalizeInputPath(raw: string): string {
+  if (!raw) return "";
+  if (raw === "/") return raw;
+  if (/^[A-Za-z]:[\\/]*$/.test(raw)) return `${raw.slice(0, 2)}\\`;
+  if (looksLikeWindowsPath(raw)) return raw.replace(/[\\/]+$/, "");
+  // POSIX backslashes are literal file name characters, not separators.
+  return raw.replace(/\/+$/, "");
+}
+
+/**
+ * Folder name shared by every input, or "" when the inputs come from different
+ * folders or the shared folder has no name (a drive or filesystem root).
+ */
+function sharedParentFolderName(inputs: string[]): string {
+  if (inputs.length < 2) return "";
+  const parents = inputs.map(
+    (raw) => splitPathParts(normalizeInputPath(raw)).parent,
+  );
+  const [first] = parents;
+  if (!first || parents.some((parent) => parent !== first)) return "";
+  return splitPathParts(first).name;
+}
+
 /**
  * Derives the default output archive path from the first input and the chosen
  * format.  For files the full filename is kept as the stem (so `file.exe`
  * becomes `file.exe.7z`).  For folders the folder name is used.  A trailing
  * separator is stripped so both `/folder` and `/folder/` work correctly.
  *
- * When `customName` is provided it replaces the auto-derived stem.
- * Protected parents (Start Menu, Program Files, …) fall back to the user's
- * Desktop (or home) so staging never lands under a relative CWD / install dir.
+ * When `customName` is provided it replaces the auto-derived stem. Several
+ * inputs in one folder are named after that folder. Protected parents (Start
+ * Menu, Program Files, …) fall back to the user's Desktop (or home) so staging
+ * never lands under a relative CWD / install dir.
  */
 export function deriveOutputArchivePath(
   inputs: string[],
   format: string,
   customName?: string,
 ): string | null {
-  const firstRaw = inputs[0] ?? "";
-  const first = (() => {
-    if (!firstRaw) return "";
-    if (firstRaw === "/" || firstRaw === "\\") return firstRaw;
-    if (/^[A-Za-z]:[\\/]*$/.test(firstRaw)) return `${firstRaw.slice(0, 2)}\\`;
-    return firstRaw.replace(/[/\\]+$/, "");
-  })();
+  const first = normalizeInputPath(inputs[0] ?? "");
   if (!first) return null;
   const { parent, name, separator } = splitPathParts(first);
   if (!name) return null;
-  const archiveStem = customName && customName.length > 0 ? customName : name;
+  const archiveStem =
+    customName && customName.length > 0
+      ? customName
+      : sharedParentFolderName(inputs) || name;
   if (!archiveStem) return null;
   const extension = archiveExtensionForFormat(format);
   const fileName = `${archiveStem}.${extension}`;
@@ -236,12 +388,103 @@ export function deriveOutputArchivePath(
     const fallbackSep = fallback.includes("\\") ? "\\" : "/";
     return joinPath(fallback, fileName, fallbackSep);
   }
-  // Last resort: bare name for OS save dialogs only, never for silent Run.
-  return fileName;
+  return null;
 }
 
-export function archiveExtensionForFormat(format: string): string {
-  return format === "gzip" ? "gz" : format === "bzip2" ? "bz2" : format;
+/** Typed names are a file name only; folders come from the output path. */
+export function archiveNameHasSeparator(typed: string): boolean {
+  return /[\\/]/.test(typed);
+}
+
+export const ARCHIVE_NAME_SEPARATOR_MESSAGE =
+  "Archive names cannot contain / or \\. Use Browse to choose a folder.";
+
+/**
+ * Typed archive name without the format's own extension, so `photos.7z` with
+ * format 7z becomes `photos`. Returns "" when nothing is left.
+ */
+export function normalizeTypedArchiveStem(
+  typed: string,
+  format: string,
+): string {
+  const trimmed = typed.trim();
+  const suffix = `.${archiveExtensionForFormat(format.toLowerCase())}`;
+  if (trimmed.toLowerCase() === suffix) return "";
+  if (
+    trimmed.length > suffix.length &&
+    trimmed.toLowerCase().endsWith(suffix)
+  ) {
+    return trimmed.slice(0, trimmed.length - suffix.length).trimEnd();
+  }
+  return trimmed;
+}
+
+/** Output path for the current folder with the file name of `derivedPath`. */
+export function withArchiveFileName(
+  currentPath: string,
+  derivedPath: string,
+): string {
+  const derived = splitPathParts(derivedPath);
+  if (!derived.name) return derivedPath;
+  if (!currentPath) return derivedPath;
+  const current = splitPathParts(currentPath);
+  // A bare current name has no folder, so use the derived folder.
+  const folder = current.parent ? current : derived;
+  return joinPath(folder.parent, derived.name, folder.separator);
+}
+
+/**
+ * Output path for a typed archive name. `deriveDefault` builds the default
+ * path for the inputs (with an optional custom stem). The folder of
+ * `currentPath` is kept, so a Browse choice survives typing.
+ */
+export function outputPathForArchiveName(
+  currentPath: string,
+  format: string,
+  typedName: string,
+  deriveDefault: (customName?: string) => string | null,
+): string | null {
+  if (archiveNameHasSeparator(typedName)) return null;
+  const stem = normalizeTypedArchiveStem(typedName, format);
+  const derived = deriveDefault(stem || undefined);
+  if (!derived) return null;
+  return withArchiveFileName(currentPath, derived);
+}
+
+/**
+ * Output path after a manual or autofilled format change. An empty path gets
+ * the default. An autofilled path is rebuilt from the typed name. A manual
+ * path only swaps its extension (compound extensions included).
+ */
+export function outputPathForFormatChange(
+  currentPath: string,
+  lastAutoPath: string | null,
+  format: string,
+  typedName: string,
+  deriveDefault: (customName?: string) => string | null,
+): string | null {
+  if (!currentPath) {
+    const stem = normalizeTypedArchiveStem(typedName, format);
+    return deriveDefault(stem || undefined);
+  }
+  if (currentPath === lastAutoPath) {
+    return outputPathForArchiveName(
+      currentPath,
+      format,
+      typedName,
+      deriveDefault,
+    );
+  }
+  return swapArchiveExtension(currentPath, format);
+}
+
+/** Output path with the format's extension, keeping the folder and name. */
+export function swapArchiveExtension(path: string, format: string): string {
+  const { parent, name, separator } = splitPathParts(path);
+  if (!name) return path;
+  const stem = stripKnownArchiveSuffix(name) || name;
+  const extension = archiveExtensionForFormat(format.toLowerCase());
+  return joinPath(parent, `${stem}.${extension}`, separator);
 }
 
 export function shouldAutofillOutputPath(

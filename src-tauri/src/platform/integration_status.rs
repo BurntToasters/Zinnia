@@ -1,4 +1,4 @@
-//! Finder PBS / Win11 modern menu / classic verbs / OS integration status.
+//! Finder PBS / Windows 11 modern menu / classic verbs / OS integration status.
 
 #[cfg(target_os = "macos")]
 use objc2::msg_send;
@@ -9,9 +9,13 @@ use std::process::Command;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::os_command::command_output_with_timeout;
+#[cfg(any(target_os = "windows", test))]
+use super::windows_defaults::command_launches_zinnia;
+#[cfg(target_os = "windows")]
+use super::windows_defaults::open_command_for_progid;
 use super::{
-    default_action_help, default_action_label, fallback_archive_defaults, is_flatpak, is_packaged,
-    linux_desktop_session_available, query_archive_defaults, OsIntegrationStatus,
+    default_action_help, default_action_label, fallback_archive_defaults, is_packaged,
+    linux_default_action_available, query_archive_defaults, OsIntegrationStatus,
 };
 
 struct FinderServicesInfo {
@@ -170,19 +174,19 @@ fn macos_finder_services_info() -> FinderServicesInfo {
 
     let help = match (&override_state, registered) {
         (Some(FinderServicesOverride::Disabled), _) => {
-            "Extract / Compress with Zinnia are turned off. In Keyboard Shortcuts, click Services (not Login Items & Extensions) and enable both."
+            "Extract / Compress with Zinnia are turned off. In Keyboard Shortcuts, click Services (not Login Items & Extensions) and turn on both."
                 .to_string()
         }
         (_, Some(true)) => {
-            "Services are registered but not enabled yet. Click Enable…; Keyboard Shortcuts checkboxes alone may not update this status on current macOS."
+            "Services are registered but not turned on yet. Click Enable…; Keyboard Shortcuts checkboxes alone may not update this status on current macOS."
                 .to_string()
         }
         (_, Some(false)) => {
-            "Services are not enabled. Launch Zinnia once if menus are missing, then enable them under Keyboard Shortcuts → Services (not File Providers)."
+            "Services are not turned on. Open Zinnia once if menus are missing, then turn them on under Keyboard Shortcuts → Services (not File Providers)."
                 .to_string()
         }
         _ => {
-            "Services are not enabled. Open Keyboard Shortcuts → Services and turn on Extract with Zinnia and Compress with Zinnia."
+            "Services are not turned on. Open Keyboard Shortcuts → Services and turn on Extract with Zinnia and Compress with Zinnia."
                 .to_string()
         }
     };
@@ -241,17 +245,27 @@ fn windows_modern_menu_registered() -> Option<bool> {
     }
 }
 
+/// Decide whether the `7z` open verb is Zinnia's.
+///
+/// A bare `7z` class can belong to another app, so the key alone is not
+/// enough: its open command must launch `zinnia.exe`.
+#[cfg(any(target_os = "windows", test))]
+fn progid_open_is_zinnia(key_present: bool, open_command: Option<&str>) -> bool {
+    key_present && open_command.is_some_and(command_launches_zinnia)
+}
+
 /// Probe Explorer shell integration written by NSIS / Win11 sparse packages.
 ///
 /// After beta.21, classic Extract/Compress registry verbs are removed when the
 /// Win11 packages register successfully (they also appear under Show more
-/// options). Treat ProgId open + (classic compress OR modern menu) as Ready.
+/// options). Treat the Zinnia open verb + (classic compress OR modern menu) as Ready.
 #[cfg(target_os = "windows")]
 fn windows_classic_verbs_registered(modern_registered: Option<bool>) -> Option<bool> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PROGID_OPEN: &str = r"HKCU\Software\Classes\run.rosie.zinnia.7z\shell\open";
+    // Tauri registers each archive type under its bare extension class.
+    const PROGID_OPEN: &str = r"HKCU\Software\Classes\7z\shell\open";
     const CLASSIC_COMPRESS: &str = r"HKCU\Software\Classes\*\shell\ZinniaCompress";
 
     // Resolve the absolute System32 path rather than a bare "reg" name: NSIS
@@ -267,7 +281,9 @@ fn windows_classic_verbs_registered(modern_registered: Option<bool>) -> Option<b
             std::time::Duration::from_secs(5),
         )
         .ok()?;
-        output.status.success()
+        let key_present = output.status.success();
+        let open_command = open_command_for_progid("7z");
+        progid_open_is_zinnia(key_present, open_command.as_deref())
     };
     if !progid_open {
         return Some(false);
@@ -304,7 +320,7 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: false,
-            help: "Install a signed NSIS build to register the Win11 modern context menu (sparse identity package + shell DLL). Classic Explorer verbs still work without it.".to_string(),
+            help: "Install Zinnia to add it to the Windows 11 right-click menu.".to_string(),
         };
     }
 
@@ -318,19 +334,19 @@ fn win11_modern_menu_status_for(platform: &str, packaged: bool) -> Win11ModernMe
             available: true,
             known: true,
             registered: true,
-            help: "Win11 modern menu package is registered (sparse identity only; Zinnia remains a normal NSIS install). Confirm Extract/Compress launch from the primary menu. Classic HKCU Extract/Compress verbs are removed on success so they do not stack under Show more options; they return only if package registration fails.".to_string(),
+            help: "Zinnia is in the Windows 11 right-click menu.".to_string(),
         },
         Some(false) => Win11ModernMenuInfo {
             available: true,
             known: true,
             registered: false,
-            help: "Win11 modern menu package is not registered. Classic Explorer verbs still work. Check zinnia-context-menu-register.log in the install folder, or reinstall a signed build.".to_string(),
+            help: "Zinnia is not in the Windows 11 right-click menu. Use Show more options, or reinstall Zinnia.".to_string(),
         },
         None => Win11ModernMenuInfo {
             available: true,
             known: false,
             registered: false,
-            help: "Could not verify Win11 modern menu package registration. Classic Explorer verbs should still work if this is a packaged install.".to_string(),
+            help: "Could not check the Windows 11 right-click menu. Extract and Compress are also under Show more options.".to_string(),
         },
     }
 }
@@ -359,27 +375,95 @@ fn finder_sync_controller_class() -> Option<&'static AnyClass> {
 }
 
 #[cfg(target_os = "macos")]
+fn current_thread_is_main() -> bool {
+    let Some(thread_class) = AnyClass::get(c"NSThread") else {
+        return false;
+    };
+    // SAFETY: `thread_class` is the NSThread class object from AnyClass::get. `isMainThread` is a
+    // class method that takes no arguments and returns BOOL, matching the Rust bool return type.
+    unsafe { msg_send![thread_class, isMainThread] }
+}
+
+/// Ask FinderSync to show its management UI. Returns true when the request was
+/// issued on the main thread or is queued for it, so the caller does not open a
+/// second settings UI while the queued closure is still pending.
+#[cfg(target_os = "macos")]
 pub(crate) fn show_finder_sync_management_interface(app: &tauri::AppHandle) -> bool {
-    if finder_sync_controller_class().is_none() {
+    let Some(controller) = finder_sync_controller_class() else {
+        return false;
+    };
+    // Availability is checked before queueing so the outcome reflects only whether the
+    // management UI was requested, not whether the queued closure has run yet.
+    // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
+    // The selector is checked with `respondsToSelector:` before any send to it.
+    let responds: bool = unsafe {
+        msg_send![controller, respondsToSelector: objc2::sel!(showExtensionManagementInterface)]
+    };
+    if !responds {
         return false;
     }
-    app.run_on_main_thread(|| {
-        if let Some(controller) = finder_sync_controller_class() {
-            // `showExtensionManagementInterface` is FinderSync's documented
-            // route to the system-managed enablement interface.
-            // SAFETY: `controller` is the FIFinderSyncController class object returned by
-            // AnyClass::get, and the selector is a class method that takes no arguments and returns
-            // nothing. It is sent on the main thread. Caveat: the selector is not checked with
-            // respondsToSelector:, so this assumes it exists on every supported macOS version.
-            unsafe { msg_send![controller, showExtensionManagementInterface] }
+
+    // `showExtensionManagementInterface` is FinderSync's documented route to the
+    // system-managed enablement interface.
+    if current_thread_is_main() {
+        // Blocking on the main thread for a closure that needs the main thread would deadlock.
+        // SAFETY: Selector presence was checked immediately above on the same class object.
+        unsafe {
+            let _: () = msg_send![controller, showExtensionManagementInterface];
         }
+        return true;
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let queued = app.run_on_main_thread(move || {
+        if let Some(controller) = finder_sync_controller_class() {
+            // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
+            // This closure runs on the main thread. Selector presence was checked by the caller
+            // on the same class object before the closure was queued.
+            unsafe {
+                let _: () = msg_send![controller, showExtensionManagementInterface];
+            }
+            let _ = tx.send(true);
+        } else {
+            let _ = tx.send(false);
+        }
+    });
+    if queued.is_err() {
+        return false;
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(showed) => showed,
+        // The closure is queued and has not run yet. It owns the request; a
+        // false here would make the caller open Login Items as well.
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+        // The closure ran and dropped its sender without reporting a result.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn path_is_app_translocated(path: &std::path::Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(part) => part.eq_ignore_ascii_case("AppTranslocation"),
+        _ => false,
     })
-    .is_ok()
+}
+
+/// True when macOS is running this bundle from a randomized App Translocation
+/// mount. Registration and relaunch must not target that transient path.
+#[cfg(target_os = "macos")]
+pub(crate) fn running_from_app_translocation() -> bool {
+    std::env::current_exe().is_ok_and(|exe| path_is_app_translocated(&exe))
 }
 
 #[cfg(target_os = "macos")]
 fn macos_finder_sync_appex_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
+    // A translocated bundle root disappears when the process exits; pluginkit
+    // would register a path that no longer exists.
+    if path_is_app_translocated(&exe) {
+        return None;
+    }
     let contents = exe.parent()?.parent()?;
     let appex = contents.join("PlugIns").join("ZinniaFinderSync.appex");
     appex.exists().then_some(appex)
@@ -388,6 +472,12 @@ fn macos_finder_sync_appex_path() -> Option<std::path::PathBuf> {
 /// Register the embedded Finder Sync appex with pluginkit (best-effort).
 #[cfg(target_os = "macos")]
 pub fn register_macos_finder_sync() {
+    if running_from_app_translocation() {
+        eprintln!(
+            "Skipped Finder Sync registration: Zinnia is running from an App Translocation path."
+        );
+        return;
+    }
     let Some(appex) = macos_finder_sync_appex_path() else {
         return;
     };
@@ -402,9 +492,16 @@ pub(crate) fn macos_finder_sync_enabled() -> Option<bool> {
     if let Some(controller) = finder_sync_controller_class() {
         // `isExtensionEnabled` is the public FinderSync status API. Retain the
         // pluginkit query below only for compatibility if the framework loads.
-        // SAFETY: same class object as above. `isExtensionEnabled` is a class method returning
-        // BOOL, which matches the bool return type. It has the same unchecked existence assumption
-        // as the note on the previous block.
+        // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
+        // The selector is checked with `respondsToSelector:` before send. The method returns BOOL,
+        // which matches the Rust bool return type.
+        // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
+        let responds: bool =
+            unsafe { msg_send![controller, respondsToSelector: objc2::sel!(isExtensionEnabled)] };
+        if !responds {
+            return None;
+        }
+        // SAFETY: Selector presence was checked immediately above on the same class object.
         return Some(unsafe { msg_send![controller, isExtensionEnabled] });
     }
     // `+` election means the user (or pluginkit -e use) enabled the extension.
@@ -441,18 +538,27 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
             available: true,
             known: true,
             enabled: false,
-            help: "Install a packaged build to embed the Finder Sync extension for primary Finder context menus.".to_string(),
+            help: "Install Zinnia to add Extract and Compress with Zinnia to Finder's right-click menu.".to_string(),
         };
     }
 
     #[cfg(target_os = "macos")]
     {
+        if running_from_app_translocation() {
+            return FinderSyncInfo {
+                available: true,
+                known: true,
+                enabled: false,
+                help: "Zinnia is running from a temporary copy, so Finder cannot use it yet. Move Zinnia to Applications, then open it again.".to_string(),
+            };
+        }
         if macos_finder_sync_appex_path().is_none() {
             return FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: false,
-                help: "Finder Sync extension is missing from this install. Reinstall a current packaged build.".to_string(),
+                help: "The Finder right-click menu is missing from this install. Reinstall Zinnia."
+                    .to_string(),
             };
         }
         match macos_finder_sync_enabled() {
@@ -460,19 +566,19 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: true,
-                help: "Finder Sync is enabled. Extract / Compress with Zinnia appear in Finder's primary right-click menu on Desktop, Documents, Downloads, Movies, Music, Pictures, and mounted volumes. Use Finder Services elsewhere.".to_string(),
+                help: "The Finder right-click menu is on. Extract / Compress with Zinnia appear on Desktop, Documents, Downloads, Movies, Music, Pictures, and mounted volumes. Use Finder Services elsewhere.".to_string(),
             },
             Some(false) => FinderSyncInfo {
                 available: true,
                 known: true,
                 enabled: false,
-                help: "Finder Sync is installed but not enabled. Click Enable… or turn on Zinnia under System Settings → General → Login Items & Extensions → File Providers / Finder extensions.".to_string(),
+                help: "The Finder right-click menu is installed but not turned on. Click Enable… or turn on Zinnia under System Settings → General → Login Items & Extensions.".to_string(),
             },
             None => FinderSyncInfo {
                 available: true,
                 known: false,
                 enabled: false,
-                help: "Could not query Finder Sync status via pluginkit. Open Login Items & Extensions and enable Zinnia Finder.".to_string(),
+                help: "Could not check the Finder right-click menu. Open Login Items & Extensions and turn on Zinnia.".to_string(),
             },
         }
     }
@@ -482,7 +588,7 @@ fn finder_sync_status_for(platform: &str, packaged: bool) -> FinderSyncInfo {
             available: true,
             known: true,
             enabled: true,
-            help: "Finder Sync is enabled. Extract / Compress with Zinnia appear in Finder's primary right-click menu.".to_string(),
+            help: "The Finder right-click menu is on. Extract / Compress with Zinnia appear in Finder's right-click menu.".to_string(),
         }
     }
 }
@@ -502,7 +608,9 @@ fn finder_services_status_for(platform: &str, packaged: bool) -> FinderServicesI
             available: true,
             known: true,
             enabled: false,
-            help: "Install a packaged build to register Extract / Compress with Zinnia in Finder's Services menu.".to_string(),
+            help:
+                "Install Zinnia to add Extract and Compress with Zinnia to Finder's Services menu."
+                    .to_string(),
         };
     }
 
@@ -569,8 +677,7 @@ fn get_os_integration_status_blocking() -> OsIntegrationStatus {
     let mut status = os_integration_status_for(platform, packaged);
     status.archive_defaults = query_archive_defaults(platform, packaged);
     if platform == "linux" {
-        status.default_archiver_action_available =
-            packaged && !is_flatpak() && linux_desktop_session_available();
+        status.default_archiver_action_available = packaged && linux_default_action_available();
         status.default_app_help_available = status.default_archiver_action_available;
         status.default_archiver_help =
             default_action_help(platform, packaged, status.default_archiver_action_available)
@@ -673,7 +780,7 @@ mod tests {
         assert!(macos_dev.finder_sync_available);
         assert!(!macos_dev.finder_sync_enabled);
         assert!(!macos_dev.context_actions_known);
-        assert!(macos_dev.finder_services_help.contains("packaged"));
+        assert!(macos_dev.finder_services_help.contains("Install Zinnia"));
 
         // Packaged macOS: Open/extract actions track Finder Sync and/or Services.
         let macos_pkg = os_integration_status_for("macos", true);
@@ -814,5 +921,16 @@ mod tests {
             FinderServicesOverride::Indeterminate
         );
         assert_eq!(finder_services_enabled_from_pbs(&malformed), None);
+    }
+
+    #[test]
+    fn progid_open_requires_zinnia_command() {
+        let zinnia = r#""C:\Users\me\AppData\Local\Zinnia\zinnia.exe" "%1""#;
+        let other = r#""C:\Program Files\7-Zip\7zFM.exe" "%1""#;
+        assert!(progid_open_is_zinnia(true, Some(zinnia)));
+        // A bare `7z` class can belong to another app.
+        assert!(!progid_open_is_zinnia(true, Some(other)));
+        assert!(!progid_open_is_zinnia(true, None));
+        assert!(!progid_open_is_zinnia(false, Some(zinnia)));
     }
 }

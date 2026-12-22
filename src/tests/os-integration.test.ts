@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { log } from "../ui/log";
 import {
   configureDefaultArchiverActionButton,
   openFinderServicesSettings,
@@ -11,6 +14,10 @@ import {
   setZinniaDefaultArchiver,
   wireOsIntegrationEvents,
 } from "../os-integration";
+
+vi.mock("../ui/log", () => ({
+  log: vi.fn(),
+}));
 
 const invokeMock = vi.mocked(invoke);
 
@@ -30,7 +37,8 @@ describe("OS integration UI", () => {
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
       defaultArchiverActionLabel: "Open Default Apps",
-      defaultArchiverHelp: "Windows requires selecting defaults in Settings.",
+      defaultArchiverHelp:
+        "Choose Zinnia for each archive type in Default Apps.",
       archiveDefaults: [
         {
           key: "zip",
@@ -87,7 +95,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: false,
       defaultAppHelpAvailable: false,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "Zinnia can ask xdg-mime to set archive defaults.",
       archiveDefaults: [],
     });
@@ -115,8 +123,8 @@ describe("OS integration UI", () => {
       contextActionsKnown: false,
       defaultAppHelpAvailable: false,
       defaultArchiverActionAvailable: false,
-      defaultArchiverActionLabel: "Make Zinnia Default",
-      defaultArchiverHelp: "Install a packaged build first.",
+      defaultArchiverActionLabel: "Make Zinnia default",
+      defaultArchiverHelp: "Install Zinnia before changing archive defaults.",
       archiveDefaults: [],
     });
 
@@ -137,8 +145,6 @@ describe("OS integration UI", () => {
 
   it("shows Unable to check when OS integration status refresh fails", async () => {
     invokeMock.mockRejectedValueOnce(new Error("backend offline"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
     await refreshOsIntegrationStatus();
 
     expect(document.getElementById("os-integration-help")?.textContent).toBe(
@@ -181,7 +187,10 @@ describe("OS integration UI", () => {
     expect(document.getElementById("os-context-status")?.textContent).toBe(
       "Unable to check",
     );
-    warn.mockRestore();
+    expect(log).toHaveBeenCalledWith(
+      "Failed to refresh OS integration status: backend offline",
+      "error",
+    );
   });
 
   it("sets Zinnia as the default archiver and refreshes status", async () => {
@@ -209,7 +218,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: false,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "Zinnia can ask xdg-mime to set archive defaults.",
       archiveDefaults: [],
     });
@@ -233,12 +242,12 @@ describe("OS integration UI", () => {
       contextActionsKnown: true,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "macOS may ask you to confirm each archive type.",
       archiveDefaults: [],
     });
 
-    expect(button.textContent).toBe("Make Zinnia Default");
+    expect(button.textContent).toBe("Make Zinnia default");
     expect(button.disabled).toBe(false);
     expect(button.title).toContain("macOS");
   });
@@ -252,7 +261,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: true,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "macOS may ask you to confirm each archive type.",
       archiveDefaults: [],
     });
@@ -280,7 +289,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: true,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "macOS may ask you to confirm each archive type.",
       archiveDefaults: [],
     });
@@ -304,7 +313,8 @@ describe("OS integration UI", () => {
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: false,
       defaultArchiverActionLabel: "Open Default Apps",
-      defaultArchiverHelp: "Windows requires selecting defaults in Settings.",
+      defaultArchiverHelp:
+        "Choose Zinnia for each archive type in Default Apps.",
       archiveDefaults: [],
     });
 
@@ -338,7 +348,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: true,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "macOS may ask you to confirm each archive type.",
       archiveDefaults: [],
     });
@@ -385,7 +395,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: false,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "help",
       archiveDefaults: [],
     });
@@ -405,7 +415,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: false,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "help",
       archiveDefaults: [],
     });
@@ -491,7 +501,7 @@ describe("OS integration UI", () => {
 
     invokeMock.mockReset();
     invokeMock
-      .mockResolvedValueOnce("")
+      .mockRejectedValueOnce(new Error("pluginkit -e use failed"))
       .mockResolvedValueOnce({
         platform: "macos",
         packaged: true,
@@ -526,7 +536,7 @@ describe("OS integration UI", () => {
       contextActionsKnown: true,
       defaultAppHelpAvailable: true,
       defaultArchiverActionAvailable: true,
-      defaultArchiverActionLabel: "Make Zinnia Default",
+      defaultArchiverActionLabel: "Make Zinnia default",
       defaultArchiverHelp: "macOS may ask you to confirm each archive type.",
       finderServicesAvailable: true,
       finderServicesKnown: true,
@@ -620,5 +630,281 @@ describe("OS integration UI", () => {
     expect(document.getElementById("os-win11-menu-status")?.textContent).toBe(
       "Not registered",
     );
+  });
+});
+
+function osStatus(
+  platform: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    platform,
+    packaged: true,
+    fileAssociationsKnown: true,
+    contextActionsKnown: true,
+    defaultAppHelpAvailable: true,
+    defaultArchiverActionAvailable: true,
+    defaultArchiverActionLabel: "Make Zinnia default",
+    archiveDefaults: [],
+    ...overrides,
+  };
+}
+
+function helpText(id: string): string {
+  return document.getElementById(id)?.textContent ?? "";
+}
+
+describe("OS integration plain copy", () => {
+  beforeEach(() => {
+    document.getElementById("toast-region")?.remove();
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue("");
+  });
+
+  it("uses plain fallback help when the backend sends none", () => {
+    renderOsIntegrationStatus(
+      osStatus("macos", {
+        finderSyncAvailable: true,
+        finderSyncKnown: true,
+        finderSyncEnabled: false,
+        finderServicesAvailable: true,
+        finderServicesKnown: true,
+        finderServicesEnabled: false,
+      }) as never,
+    );
+    expect(helpText("os-finder-sync-help")).toBe(
+      "Adds Extract and Compress to the Finder right-click menu. Turn it on in System Settings.",
+    );
+    expect(
+      (document.getElementById("open-finder-sync-settings") as HTMLElement)
+        .title,
+    ).toBe("Turn on the Finder right-click menu");
+    expect(helpText("os-finder-services-help")).toBe(
+      "Adds Extract and Compress with Zinnia to the Services menu in Finder.",
+    );
+    expect(helpText("os-integration-help")).toBe(
+      "Use Finder's Get Info to choose the app that opens archives.",
+    );
+  });
+
+  it("uses plain fallback help for Windows 11 and unpackaged builds", () => {
+    renderOsIntegrationStatus(
+      osStatus("windows", {
+        win11ModernMenuAvailable: true,
+        win11ModernMenuKnown: true,
+        win11ModernMenuRegistered: false,
+      }) as never,
+    );
+    expect(helpText("os-win11-menu-help")).toBe(
+      "Adds Zinnia to the Windows 11 right-click menu.",
+    );
+
+    renderOsIntegrationStatus(
+      osStatus("linux", {
+        packaged: false,
+        defaultArchiverHelp: undefined,
+      }) as never,
+    );
+    expect(helpText("os-integration-help")).toBe(
+      "Install Zinnia to open archives with it and add right-click menu actions.",
+    );
+    expect(
+      (document.getElementById("reset-os-integration-defaults") as HTMLElement)
+        .title,
+    ).toBe("Install Zinnia before changing archive defaults.");
+  });
+
+  it("uses plain fallback help for packaged Linux", () => {
+    renderOsIntegrationStatus(
+      osStatus("linux", { defaultArchiverHelp: undefined }) as never,
+    );
+    expect(helpText("os-integration-help")).toBe(
+      "Support varies by desktop environment. If archives do not open in Zinnia, set the default app in your file manager.",
+    );
+    expect(
+      (
+        document.getElementById(
+          "reset-os-integration-defaults",
+        ) as HTMLButtonElement
+      ).textContent,
+    ).toBe("Restore the system default app");
+  });
+});
+
+describe("default archiver feedback", () => {
+  beforeEach(() => {
+    document.getElementById("toast-region")?.remove();
+    invokeMock.mockReset();
+  });
+
+  function setResult(
+    platform: string,
+    results: { isDefault: boolean; key: string }[],
+  ) {
+    return {
+      platform,
+      changed: true,
+      message: "Some formats still open in another app.",
+      results: results.map((entry) => ({
+        key: entry.key,
+        label: entry.key.toUpperCase(),
+        extension: entry.key,
+        mimeType: "application/octet-stream",
+        currentHandler: entry.isDefault ? "run.rosie.zinnia" : "other.app",
+        isDefault: entry.isDefault,
+        canChange: true,
+        status: entry.isDefault ? "Default" : "Other",
+      })),
+    };
+  }
+
+  it("shows a success toast after every format becomes Zinnia on macOS", async () => {
+    invokeMock
+      .mockResolvedValueOnce(
+        setResult("macos", [
+          { key: "zip", isDefault: true },
+          { key: "7z", isDefault: true },
+        ]),
+      )
+      .mockResolvedValueOnce(osStatus("macos"));
+
+    await setZinniaDefaultArchiver(
+      document.createElement("button") as HTMLButtonElement,
+    );
+
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "Zinnia is now your default archive app.",
+    );
+  });
+
+  it("marks the wizard button as done after full success and keeps the toast", async () => {
+    const button = document.getElementById(
+      "setup-os-open",
+    ) as HTMLButtonElement;
+    invokeMock
+      .mockResolvedValueOnce(
+        setResult("linux", [{ key: "zip", isDefault: true }]),
+      )
+      .mockResolvedValueOnce(
+        osStatus("linux", {
+          defaultArchiverActionLabel: "Make Zinnia default",
+        }),
+      );
+
+    await setZinniaDefaultArchiver(button);
+
+    expect(button.textContent).toBe("Zinnia is the default");
+    expect(button.disabled).toBe(true);
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "Zinnia is now your default archive app.",
+    );
+  });
+
+  it("keeps the current feedback after partial success", async () => {
+    const button = document.getElementById(
+      "setup-os-open",
+    ) as HTMLButtonElement;
+    button.textContent = "Make Zinnia default";
+    button.disabled = false;
+    invokeMock
+      .mockResolvedValueOnce(
+        setResult("linux", [
+          { key: "zip", isDefault: true },
+          { key: "rar", isDefault: false },
+        ]),
+      )
+      .mockResolvedValueOnce(osStatus("linux"));
+
+    await setZinniaDefaultArchiver(button);
+
+    expect(button.textContent).toBe("Make Zinnia default");
+    expect(button.disabled).toBe(false);
+    expect(document.getElementById("toast-region")?.textContent).toContain(
+      "Some formats still open in another app.",
+    );
+    expect(document.getElementById("toast-region")?.textContent).not.toContain(
+      "now your default archive app",
+    );
+  });
+
+  it("does not claim success on Windows, which only opens system settings", async () => {
+    const button = document.getElementById(
+      "setup-os-open",
+    ) as HTMLButtonElement;
+    button.textContent = "Make Zinnia default";
+    button.disabled = false;
+    renderOsIntegrationStatus(
+      osStatus("windows", {
+        defaultArchiverActionLabel: "Open default apps",
+      }) as never,
+    );
+    invokeMock.mockResolvedValueOnce("");
+
+    await runDefaultArchiverAction(button);
+
+    expect(invokeMock).toHaveBeenCalledWith("open_os_integration_settings");
+    expect(invokeMock).not.toHaveBeenCalledWith("set_zinnia_default_archiver");
+    expect(button.textContent).toBe("Make Zinnia default");
+    expect(button.disabled).toBe(false);
+    expect(
+      document.getElementById("toast-region")?.textContent ?? "",
+    ).not.toContain("now your default archive app");
+  });
+});
+
+describe("OS archive registration text and configuration", () => {
+  const read = (file: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), file), "utf8");
+  const configs = [
+    "src-tauri/tauri.conf.json",
+    "src-tauri/tauri.windows.conf.json",
+    "src-tauri/tauri.macos.conf.json",
+    "src-tauri/tauri.linux.conf.json",
+  ];
+  const associations = (file: string) =>
+    (
+      JSON.parse(read(file)) as {
+        bundle: { fileAssociations: { ext: string[]; mimeType: string }[] };
+      }
+    ).bundle.fileAssociations;
+
+  it("names zstd in both supported-format sentences", () => {
+    const html = read("src/index.html").replace(/\s+/g, " ");
+    expect(html).toContain(
+      "Supported formats: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2, XZ/TXZ, ZST/TZST, and RAR.",
+    );
+    expect(html).toContain(
+      "Supported types: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2, XZ/TXZ, ZST/TZST, and RAR",
+    );
+  });
+
+  it("registers zst and tzst with their MIME types on every platform config", () => {
+    for (const file of configs) {
+      const list = associations(file);
+      const zst = list.find((entry) => entry.ext.includes("zst"));
+      const tzst = list.find((entry) => entry.ext.includes("tzst"));
+      expect(zst?.mimeType, file).toBe("application/zstd");
+      expect(tzst?.mimeType, file).toBe("application/x-zstd-compressed-tar");
+    }
+  });
+
+  it("registers only short extensions, never compound .tar.zst names", () => {
+    for (const file of configs) {
+      for (const entry of associations(file)) {
+        for (const ext of entry.ext) expect(ext, file).not.toContain(".");
+      }
+    }
+  });
+
+  it("lists the zstd MIME types in the Linux desktop entry, template and metainfo", () => {
+    for (const file of [
+      "run.rosie.zinnia.desktop",
+      "src-tauri/linux/desktop-template.hbs",
+      "run.rosie.zinnia.metainfo.xml",
+    ]) {
+      const text = read(file);
+      expect(text, file).toContain("application/zstd");
+      expect(text, file).toContain("application/x-zstd-compressed-tar");
+    }
   });
 });

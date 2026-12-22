@@ -101,14 +101,16 @@ export function selectEntries(
   windowsPaths = false,
 ): Set<string> {
   const next = new Set(current);
+  const index = indexArchiveChildren(scopeEntries, windowsPaths);
   for (const entry of targetEntries) {
-    const recursiveTargets = getRecursiveSelectionPaths(
-      scopeEntries,
-      entry.path,
-      entry.isFolder,
-      windowsPaths,
-    );
-    for (const path of recursiveTargets) next.add(path);
+    if (!entry.isFolder) {
+      next.add(entry.path);
+      continue;
+    }
+    const members = folderMembers(entry.path, index, windowsPaths);
+    for (const path of members.length > 0 ? members : [entry.path]) {
+      next.add(path);
+    }
   }
   return next;
 }
@@ -221,13 +223,18 @@ export function buildEntryTree(
   return root.children;
 }
 
+const TREE_NAME_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
 function sortTree(node: TreeNode): void {
   const pending = [node];
   while (pending.length > 0) {
     const current = pending.pop()!;
     current.children.sort((a, b) => {
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
-      return a.name.localeCompare(b.name);
+      return TREE_NAME_COLLATOR.compare(a.name, b.name);
     });
     pending.push(...current.children);
   }
@@ -235,37 +242,109 @@ function sortTree(node: TreeNode): void {
 
 export type NodeCheckState = "checked" | "unchecked" | "indeterminate";
 
+interface LeafSummary {
+  checked: boolean;
+  unchecked: boolean;
+}
+
+function stateFromSummary(summary: LeafSummary): NodeCheckState {
+  if (summary.checked && summary.unchecked) return "indeterminate";
+  return summary.checked ? "checked" : "unchecked";
+}
+
 // Tri-state for a node: checked if all descendant files are selected,
 // unchecked if none, indeterminate if mixed.
+export function computeNodeCheckStates(
+  roots: TreeNode[],
+  selected: Set<string>,
+): Map<TreeNode, NodeCheckState> {
+  const states = new Map<TreeNode, NodeCheckState>();
+  const summarize = (node: TreeNode): LeafSummary => {
+    if (!node.isFolder || node.children.length === 0) {
+      const checked = selected.has(node.path);
+      states.set(node, checked ? "checked" : "unchecked");
+      return { checked, unchecked: !checked };
+    }
+    const summary: LeafSummary = { checked: false, unchecked: false };
+    for (const child of node.children) {
+      const childSummary = summarize(child);
+      if (childSummary.checked) summary.checked = true;
+      if (childSummary.unchecked) summary.unchecked = true;
+    }
+    states.set(node, stateFromSummary(summary));
+    return summary;
+  };
+  for (const root of roots) summarize(root);
+  return states;
+}
+
 export function computeNodeCheckState(
   node: TreeNode,
   selected: Set<string>,
 ): NodeCheckState {
-  if (!node.isFolder) {
-    return selected.has(node.path) ? "checked" : "unchecked";
-  }
-  if (node.children.length === 0) {
-    return selected.has(node.path) ? "checked" : "unchecked";
-  }
-  let hasChecked = false;
-  let hasUnchecked = false;
-  const visit = (n: TreeNode): void => {
-    if (!n.isFolder) {
-      if (selected.has(n.path)) hasChecked = true;
-      else hasUnchecked = true;
-      return;
+  return computeNodeCheckStates([node], selected).get(node) ?? "unchecked";
+}
+
+type ArchiveChildIndex = {
+  children: Map<string, string[]>;
+  paths: Set<string>;
+};
+
+/**
+ * For each folder prefix, list the distinct archive paths nested under it.
+ * Built once per call so folder checks cost O(1) instead of a scan of every
+ * entry. Matches `isPathWithinFolder` at separator boundaries only.
+ */
+function indexArchiveChildren(
+  entries: BrowseEntry[],
+  windowsPaths: boolean,
+): ArchiveChildIndex {
+  const children = new Map<string, string[]>();
+  const paths = new Set<string>();
+  for (const entry of entries) {
+    if (paths.has(entry.path)) continue;
+    paths.add(entry.path);
+    const path = entry.path;
+    for (let i = 0; i < path.length; i += 1) {
+      const ch = path[i];
+      if (ch !== "/" && !(windowsPaths && ch === "\\")) continue;
+      const prefix = path.slice(0, i);
+      const nested = children.get(prefix);
+      if (nested) nested.push(path);
+      else children.set(prefix, [path]);
     }
-    if (n.children.length === 0) {
-      if (selected.has(n.path)) hasChecked = true;
-      else hasUnchecked = true;
-      return;
-    }
-    for (const child of n.children) visit(child);
-  };
-  for (const child of node.children) visit(child);
-  if (hasChecked && hasUnchecked) return "indeterminate";
-  if (hasChecked) return "checked";
-  return "unchecked";
+  }
+  return { children, paths };
+}
+
+function folderMembers(
+  folderPath: string,
+  index: ArchiveChildIndex,
+  windowsPaths: boolean,
+): string[] {
+  const normalized = normalizeFolderPath(folderPath, windowsPaths);
+  if (!normalized) return index.paths.has(folderPath) ? [folderPath] : [];
+  const nested = index.children.get(normalized) ?? [];
+  return index.paths.has(normalized) ? [normalized, ...nested] : nested;
+}
+
+/** Same answer as `entries.some(c => c.path !== folder && within(c, folder))`. */
+function folderHasArchiveChildren(
+  folderPath: string,
+  index: ArchiveChildIndex,
+  windowsPaths: boolean,
+): boolean {
+  const normalized = normalizeFolderPath(folderPath, windowsPaths);
+  // isPathWithinFolder matches nothing but the folder itself for an empty name.
+  if (!normalized) return false;
+  // A folder with trailing separators is itself counted under its own
+  // normalized prefix, so remove that one self-match.
+  const selfMatch = normalized !== folderPath ? 1 : 0;
+  if ((index.children.get(normalized)?.length ?? 0) - selfMatch > 0) {
+    return true;
+  }
+  // The same folder without its trailing separators is a distinct child.
+  return normalized !== folderPath && index.paths.has(normalized);
 }
 
 /**
@@ -279,6 +358,7 @@ export function resolveSelectiveExtractMemberPaths(
   windowsPaths = false,
 ): string[] {
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+  const index = indexArchiveChildren(entries, windowsPaths);
   const resolved: string[] = [];
   const seen = new Set<string>();
   for (const path of selectedPaths) {
@@ -291,10 +371,10 @@ export function resolveSelectiveExtractMemberPaths(
       }
       continue;
     }
-    const hasArchiveChildren = entries.some(
-      (candidate) =>
-        candidate.path !== path &&
-        isPathWithinFolder(candidate.path, path, windowsPaths),
+    const hasArchiveChildren = folderHasArchiveChildren(
+      path,
+      index,
+      windowsPaths,
     );
     // Empty folders must still be passed so 7-Zip creates the directory.
     if (!hasArchiveChildren && !seen.has(path)) {
@@ -311,11 +391,12 @@ export function buildSelectiveExtractArgs(
   password: string,
   extraArgs: string[],
   selectedPaths: string[],
+  overwriteMode: string = SAFE_EXTRACT_OVERWRITE_MODE,
 ): string[] {
   const args = [
     "x",
     `-o${destination}`,
-    SAFE_EXTRACT_OVERWRITE_MODE,
+    overwriteMode,
     "-bb1",
     "-spd",
     "-bsp1",

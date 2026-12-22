@@ -666,14 +666,43 @@ describe("release script safeguards", () => {
     },
   );
 
-  it("keeps a recovery beta→latest sync entry point", () => {
-    const source = fs.readFileSync("scripts/gpg-sign.js", "utf8");
+  describe("defers beta feed promotion until publish verifies the public tag", () => {
+    const signer = fs.readFileSync("scripts/gpg-sign.js", "utf8");
+    const publisher = fs.readFileSync("scripts/publish-release.cjs", "utf8");
     const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
-    expect(source).toContain("--sync-beta-manifests");
-    expect(source).toContain("syncBetaManifestsAfterPublish");
-    expect(packageJson.scripts["release:sync-beta-manifests"]).toContain(
-      "--sync-beta-manifests",
-    );
+
+    it("keeps every signing upload off the live beta feed", () => {
+      const signerMain = signer.slice(
+        signer.indexOf("async function main()"),
+        signer.indexOf("async function syncBetaManifestsAfterPublish()"),
+      );
+      expect(signerMain).not.toContain("syncBetaManifestsToLatestStable(");
+      expect(signerMain).toContain("npm run release:publish");
+    });
+
+    it("publishes, proves public downloads, then promotes the complete feed", () => {
+      const publishedAt = publisher.indexOf("draft: false,");
+      const validatedAt = publisher.indexOf("assertReleaseTagName(");
+      const promotedAt = publisher.indexOf("await runPostPublishBetaSync()");
+      const liveProofAt = publisher.indexOf("release:verify:published");
+      expect(publishedAt).toBeGreaterThan(-1);
+      expect(validatedAt).toBeGreaterThan(publishedAt);
+      expect(promotedAt).toBeGreaterThan(validatedAt);
+      expect(liveProofAt).toBeGreaterThan(promotedAt);
+      expect(publisher).toContain("if (expectedPrerelease)");
+      expect(publisher).toContain("--sync-beta-manifests");
+      expect(packageJson.scripts["release:sync-beta-manifests"]).toContain(
+        "--sync-beta-manifests",
+      );
+      expect(signer).toContain("syncBetaManifestsAfterPublish");
+    });
+
+    it("keeps stable publishes off the feed and offers a feed-only retry", () => {
+      expect(publisher).toContain("npm run release:sync-beta-manifests");
+      expect(publisher).toContain("Do not republish");
+      expect(publisher).toContain("afterPublish");
+      expect(publisher).toMatch(/if \(error\?\.afterPublish\)/);
+    });
   });
 
   it("stages live feed replacements before swapping asset names", () => {
@@ -715,14 +744,17 @@ describe("release script safeguards", () => {
         "latest-darwin-beta-x86_64-app.json",
         "latest-darwin-beta-aarch64-app.json",
         "latest-linux-beta-x86_64-appimage.json",
-        "latest-linux-beta-x86_64-deb.json",
-        "latest-linux-beta-x86_64-rpm.json",
       ]),
     );
+    expect(
+      requiredPublishedBetaManifestNames().filter((name) =>
+        /-(?:deb|rpm)\.json$/.test(name),
+      ),
+    ).toEqual([]);
   });
 
   it("accepts a complete optional Linux ARM64 updater target group", () => {
-    const arm64 = ["", "-appimage", "-deb", "-rpm"].map(
+    const arm64 = ["", "-appimage"].map(
       (suffix) => `latest-linux-beta-aarch64${suffix}.json`,
     );
     expect(expectedPublishedBetaManifestNames(arm64)).toEqual(
@@ -1165,9 +1197,9 @@ describe("release script safeguards", () => {
     expect(names).not.toContain("latest-linux-beta-aarch64.json");
     expect(requiredDraftAssetNames({ requireLinuxAarch64: true })).toEqual(
       expect.arrayContaining([
-        "Zinnia-Linux-arm64.deb",
+        "Zinnia-Linux-arm64.AppImage",
         "latest-linux-aarch64.json",
-        "latest-linux-beta-aarch64-rpm.json",
+        "latest-linux-beta-aarch64-appimage.json",
         "SHA256SUMS-linux-aarch64.txt",
       ]),
     );
@@ -1411,6 +1443,71 @@ describe("release script safeguards", () => {
         }),
       ]),
     ).toThrow(/unsafe artifact filename/);
+  });
+
+  it("deduplicates shared updater artifacts only when signatures also match", () => {
+    const url =
+      "https://github.com/BurntToasters/zinnia/releases/download/v0.7.0/Zinnia-macOS-universal.dmg";
+    const manifest = (entries: Array<[string, string]>) =>
+      JSON.stringify({
+        platforms: Object.fromEntries(
+          entries.map(([target, signature]) => [target, { url, signature }]),
+        ),
+      });
+    const refs = collectManifestArtifactRefs([
+      manifest([
+        ["darwin-aarch64", "shared-signature"],
+        ["darwin-x86_64", "shared-signature"],
+      ]),
+      manifest([["darwin-universal", "shared-signature"]]),
+    ]);
+
+    expect(refs.size).toBe(1);
+    expect(refs.get("Zinnia-macOS-universal.dmg")).toEqual({
+      url,
+      signature: "shared-signature",
+    });
+  });
+
+  it("rejects conflicting signatures for a shared updater artifact in either order", () => {
+    const url =
+      "https://github.com/BurntToasters/zinnia/releases/download/v0.7.0/Zinnia-macOS-universal.dmg";
+    const manifest = (entries: Array<[string, string]>) =>
+      JSON.stringify({
+        platforms: Object.fromEntries(
+          entries.map(([target, signature]) => [target, { url, signature }]),
+        ),
+      });
+    const arm = ["darwin-aarch64", "arm-signature"] as [string, string];
+    const intel = ["darwin-x86_64", "intel-signature"] as [string, string];
+    const cases = [
+      [manifest([arm, intel])],
+      [manifest([intel, arm])],
+      [manifest([arm]), manifest([intel])],
+      [manifest([intel]), manifest([arm])],
+    ];
+
+    for (const bodies of cases) {
+      expect(() => collectManifestArtifactRefs(bodies)).toThrow(
+        /conflicting signatures for Zinnia-macOS-universal\.dmg/,
+      );
+    }
+  });
+
+  it("continues rejecting conflicting updater artifact URLs", () => {
+    const artifact = (url: string) =>
+      JSON.stringify({
+        platforms: {
+          windows: { url, signature: "same-signature" },
+        },
+      });
+
+    expect(() =>
+      collectManifestArtifactRefs([
+        artifact("https://example.invalid/releases/a/Zinnia-Windows-x64.exe"),
+        artifact("https://example.invalid/releases/b/Zinnia-Windows-x64.exe"),
+      ]),
+    ).toThrow(/conflicting URLs for Zinnia-Windows-x64\.exe/);
   });
 
   it("requires an explicit 7z:update action and treats --help as non-mutating", () => {

@@ -25,6 +25,7 @@ import {
   toggleActivity,
   registerBasicHooks,
   persistSettingsImmediately,
+  awaitInFlightSettingsPersistence,
   flushPendingSettingsPersistence,
   syncWorkspaceWindowFx,
 } from "../ui";
@@ -139,8 +140,49 @@ describe("settings persistence queue", () => {
     await Promise.resolve();
     expect(barrierFinished).toBe(false);
     releaseSave?.();
-    await Promise.all([pendingSave, barrier]);
+    await expect(pendingSave).rejects.toMatchObject({
+      name: "SettingsPersistSupersededError",
+    });
+    await barrier;
     expect(barrierFinished).toBe(true);
+  });
+
+  it("rejects when a newer save supersedes a queued write", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockResolvedValue(undefined);
+
+    const first = persistSettingsImmediately(
+      { ...state.currentSettings, theme: "dark" },
+      state.settingsExtras,
+    );
+    const second = persistSettingsImmediately(
+      { ...state.currentSettings, theme: "light" },
+      state.settingsExtras,
+    );
+    await expect(first).rejects.toMatchObject({
+      name: "SettingsPersistSupersededError",
+    });
+    await expect(second).resolves.toBeUndefined();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets awaitInFlightSettingsPersistence follow a superseded write", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockResolvedValue(undefined);
+
+    const first = persistSettingsImmediately(
+      { ...state.currentSettings, theme: "dark" },
+      state.settingsExtras,
+    );
+    const second = persistSettingsImmediately(
+      { ...state.currentSettings, theme: "light" },
+      state.settingsExtras,
+    );
+    await expect(first).rejects.toMatchObject({
+      name: "SettingsPersistSupersededError",
+    });
+    await awaitInFlightSettingsPersistence();
+    await expect(second).resolves.toBeUndefined();
   });
 });
 
@@ -306,6 +348,7 @@ describe("workspace and density", () => {
     expect(invoke).toHaveBeenCalledWith("set_workspace_window_fx", {
       enabled: true,
       dark: true,
+      followSystem: true,
     });
 
     state.currentSettings.basicWindowEffects = false;
@@ -314,6 +357,7 @@ describe("workspace and density", () => {
     expect(invoke).toHaveBeenCalledWith("set_workspace_window_fx", {
       enabled: false,
       dark: true,
+      followSystem: true,
     });
   });
 
@@ -434,10 +478,15 @@ describe("workspace and density", () => {
 });
 
 describe("setBrowsePasswordFieldVisible", () => {
+  beforeEach(() => {
+    setBrowsePasswordFieldVisible(false);
+  });
+
   function ensureBasicBrowsePasswordDom(): {
     field: HTMLElement;
     input: HTMLInputElement;
     toggle: HTMLButtonElement;
+    unlock: HTMLButtonElement;
   } {
     let field = document.getElementById(
       "basic-browse-password-field",
@@ -469,7 +518,15 @@ describe("setBrowsePasswordFieldVisible", () => {
       toggle.appendChild(icon);
       document.body.appendChild(toggle);
     }
-    return { field, input, toggle };
+    let unlock = document.getElementById(
+      "basic-browse-unlock",
+    ) as HTMLButtonElement | null;
+    if (!unlock) {
+      unlock = document.createElement("button");
+      unlock.id = "basic-browse-unlock";
+      document.body.appendChild(unlock);
+    }
+    return { field, input, toggle, unlock };
   }
 
   it("shows the browse password field", () => {
@@ -567,6 +624,76 @@ describe("setBrowsePasswordFieldVisible", () => {
     expect(order).toContain("browse-password");
     expect(basic.input.value).toBe("");
     expect(power.value).toBe("");
+  });
+
+  it("V-presentation-locked: a boolean true shows the locked Basic field", () => {
+    const basic = ensureBasicBrowsePasswordDom();
+    basic.field.hidden = true;
+    basic.unlock.hidden = true;
+    basic.input.placeholder = "Needed to test or extract";
+
+    setBrowsePasswordFieldVisible(true);
+
+    expect(basic.field.hidden).toBe(false);
+    expect(basic.input.placeholder).toBe("Enter password to list contents");
+    expect(basic.unlock.hidden).toBe(false);
+    expect(
+      (document.getElementById("browse-password-field") as HTMLElement).hidden,
+    ).toBe(false);
+  });
+
+  it("V-presentation-listed: shows the test and extract hint without Unlock", () => {
+    const basic = ensureBasicBrowsePasswordDom();
+
+    setBrowsePasswordFieldVisible("listed");
+
+    expect(basic.field.hidden).toBe(false);
+    expect(basic.input.placeholder).toBe("Needed to test or extract");
+    expect(basic.unlock.hidden).toBe(true);
+    expect(
+      (document.getElementById("browse-password-field") as HTMLElement).hidden,
+    ).toBe(false);
+  });
+
+  it("V-presentation-unlocked: hides Basic and keeps the remembered Power value", () => {
+    const basic = ensureBasicBrowsePasswordDom();
+    const power = document.getElementById(
+      "browse-password",
+    ) as HTMLInputElement;
+    const powerField = document.getElementById("browse-password-field")!;
+    power.value = "remembered-secret";
+    powerField.hidden = true;
+
+    setBrowsePasswordFieldVisible("unlocked");
+
+    expect(basic.field.hidden).toBe(true);
+    expect(powerField.hidden).toBe(false);
+    expect(power.value).toBe("remembered-secret");
+  });
+
+  it("V-presentation-reveal: a status-driven true keeps the unlocked field hidden", () => {
+    const basic = ensureBasicBrowsePasswordDom();
+    const power = document.getElementById(
+      "browse-password",
+    ) as HTMLInputElement;
+    power.value = "remembered-secret";
+
+    setBrowsePasswordFieldVisible("unlocked");
+    setBrowsePasswordFieldVisible(true);
+
+    expect(basic.field.hidden).toBe(true);
+    expect(power.value).toBe("remembered-secret");
+  });
+
+  it("V-presentation-reset: a locked call after unlocked shows the field again", () => {
+    const basic = ensureBasicBrowsePasswordDom();
+    setBrowsePasswordFieldVisible("unlocked");
+
+    setBrowsePasswordFieldVisible("locked");
+
+    expect(basic.field.hidden).toBe(false);
+    expect(basic.input.placeholder).toBe("Enter password to list contents");
+    expect(basic.unlock.hidden).toBe(false);
   });
 });
 

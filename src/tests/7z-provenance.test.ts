@@ -1,7 +1,83 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { syncChangelog7zVersion } from "../../scripts/update-7z.js";
+
+describe("7-Zip changelog sync", () => {
+  const bullet = "- **7-Zip:** Updated bundled 7-Zip to `26.07`.";
+
+  it("keeps the bullet inside the current release before collapsed history", () => {
+    const changelog = [
+      "## Changes in `v0.7.0-beta.1:`",
+      "",
+      "- **Fix:** Something.",
+      "",
+      "### FULL CHANGELOG:",
+      "",
+      "<details>",
+      "  <summary>Older</summary>",
+      "- **7-Zip:** Updated bundled 7-Zip to `26.06`.",
+      "",
+      "## Changes in `v0.6.0:`",
+      "",
+      "- **Old:** Entry.",
+      "",
+    ].join("\n");
+    const synced = syncChangelog7zVersion(changelog, "0.7.0-beta.1", "26.07");
+    const current = synced.slice(0, synced.indexOf("### FULL CHANGELOG:"));
+    expect(current).toBe(
+      [
+        "## Changes in `v0.7.0-beta.1:`",
+        "",
+        "- **Fix:** Something.",
+        bullet,
+        "",
+        "",
+      ].join("\n"),
+    );
+    expect(synced.slice(synced.indexOf("### FULL CHANGELOG:"))).toBe(
+      changelog.slice(changelog.indexOf("### FULL CHANGELOG:")),
+    );
+  });
+
+  it("replaces an existing bullet instead of stacking one", () => {
+    const changelog = [
+      "## Changes in `v0.6.6:`",
+      "",
+      "- **7-Zip:** Updated bundled 7-Zip to `26.06`.",
+      "- **macOS - 7-Zip:** Kept.",
+      "",
+      "## Changes in `v0.6.5:`",
+      "",
+      "- **7-Zip:** Updated bundled 7-Zip to `26.05`.",
+      "",
+    ].join("\n");
+    const synced = syncChangelog7zVersion(changelog, "0.6.6", "26.07");
+    expect(synced).toBe(
+      [
+        "## Changes in `v0.6.6:`",
+        "",
+        "- **macOS - 7-Zip:** Kept.",
+        bullet,
+        "",
+        "## Changes in `v0.6.5:`",
+        "",
+        "- **7-Zip:** Updated bundled 7-Zip to `26.05`.",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("handles a final section and CRLF line endings", () => {
+    const changelog = "## Changes in `v1.0.0:`\r\n\r\n- **Fix:** One.\r\n";
+    expect(syncChangelog7zVersion(changelog, "1.0.0", "26.07")).toBe(
+      `## Changes in \`v1.0.0:\`\r\n\r\n- **Fix:** One.\r\n${bullet}\r\n`,
+    );
+  });
+});
 
 describe("bundled 7-Zip provenance", () => {
   it("maps every tracked binary to a hashed official archive member", () => {
@@ -132,5 +208,157 @@ describe("bundled 7-Zip provenance", () => {
         false,
       );
     }
+  });
+});
+
+describe("prepare-7z host sidecar DLL", () => {
+  const workDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of workDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Runs the real script in a scratch root with a copy of assets/, while
+  // process.platform and process.arch are spoofed by a preload module.
+  function runPrepare7z(platform: string, arch: string) {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zinnia-7z-dll-"));
+    workDirs.push(workDir);
+    fs.cpSync(
+      path.resolve(process.cwd(), "assets"),
+      path.join(workDir, "assets"),
+      {
+        recursive: true,
+      },
+    );
+    const preload = path.join(workDir, "host-preload.mjs");
+    fs.writeFileSync(
+      preload,
+      [
+        `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });`,
+        `Object.defineProperty(process, "arch", { value: ${JSON.stringify(arch)} });`,
+        "",
+      ].join("\n"),
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(preload).href,
+        path.resolve(process.cwd(), "scripts", "prepare-7z.js"),
+      ],
+      { cwd: workDir, encoding: "utf8" },
+    );
+    const binaries = path.join(workDir, "src-tauri", "binaries");
+    return { result, workDir, dll: path.join(binaries, "7z.dll") };
+  }
+
+  function assetBytes(workDir: string, asset: string) {
+    return fs.readFileSync(path.join(workDir, "assets", asset));
+  }
+
+  it("copies the verified arm64 DLL beside the Windows arm64 sidecar", () => {
+    const { result, workDir, dll } = runPrepare7z("win32", "arm64");
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(
+      fs.existsSync(
+        path.join(
+          workDir,
+          "src-tauri",
+          "binaries",
+          "7z-aarch64-pc-windows-msvc.exe",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      fs.readFileSync(dll).equals(assetBytes(workDir, "win/arm64/7z.dll")),
+    ).toBe(true);
+  });
+
+  it("copies the verified x64 DLL for a Windows x64 host", () => {
+    const { result, workDir, dll } = runPrepare7z("win32", "x64");
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(
+      fs.readFileSync(dll).equals(assetBytes(workDir, "win/x64/7z.dll")),
+    ).toBe(true);
+    expect(
+      fs.readFileSync(dll).equals(assetBytes(workDir, "win/arm64/7z.dll")),
+    ).toBe(false);
+  });
+
+  it("refuses to copy a DLL whose bytes differ from the tracked checksum", () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zinnia-7z-dll-"));
+    workDirs.push(workDir);
+    fs.cpSync(
+      path.resolve(process.cwd(), "assets"),
+      path.join(workDir, "assets"),
+      {
+        recursive: true,
+      },
+    );
+    fs.appendFileSync(
+      path.join(workDir, "assets", "win", "arm64", "7z.dll"),
+      "tampered",
+    );
+    const preload = path.join(workDir, "host-preload.mjs");
+    fs.writeFileSync(
+      preload,
+      'Object.defineProperty(process, "platform", { value: "win32" });\nObject.defineProperty(process, "arch", { value: "arm64" });\n',
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(preload).href,
+        path.resolve(process.cwd(), "scripts", "prepare-7z.js"),
+      ],
+      { cwd: workDir, encoding: "utf8" },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Checksum mismatch for win/arm64/7z.dll");
+    expect(
+      fs.existsSync(path.join(workDir, "src-tauri", "binaries", "7z.dll")),
+    ).toBe(false);
+  });
+
+  it("fails without copying when the host DLL source is missing", () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zinnia-7z-dll-"));
+    workDirs.push(workDir);
+    fs.cpSync(
+      path.resolve(process.cwd(), "assets"),
+      path.join(workDir, "assets"),
+      {
+        recursive: true,
+      },
+    );
+    fs.rmSync(path.join(workDir, "assets", "win", "arm64", "7z.dll"));
+    const preload = path.join(workDir, "host-preload.mjs");
+    fs.writeFileSync(
+      preload,
+      'Object.defineProperty(process, "platform", { value: "win32" });\nObject.defineProperty(process, "arch", { value: "arm64" });\n',
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(preload).href,
+        path.resolve(process.cwd(), "scripts", "prepare-7z.js"),
+      ],
+      { cwd: workDir, encoding: "utf8" },
+    );
+    expect(result.status).not.toBe(0);
+    expect(
+      fs.existsSync(path.join(workDir, "src-tauri", "binaries", "7z.dll")),
+    ).toBe(false);
+  });
+
+  it("does not add a DLL to a non-Windows sidecar directory", () => {
+    const { result, dll } = runPrepare7z("linux", "x64");
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(fs.existsSync(dll)).toBe(false);
   });
 });

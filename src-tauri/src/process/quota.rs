@@ -3,7 +3,8 @@
 use tauri::Manager;
 
 use super::{
-    commands::terminate_registered_child, lock_process, ArchiveManifestSummary, RunningProcess,
+    commands::terminate_registered_child_async, lock_process, ArchiveManifestSummary,
+    RunningProcess,
 };
 
 // Large SDK/source/app archives routinely exceed 25k entries. Keep a high
@@ -12,22 +13,94 @@ use super::{
 pub(crate) const MAX_EXTRACT_ENTRIES: u64 = 1_000_000;
 pub(crate) const MAX_EXTRACT_PATH_BYTES: u64 = 32 * 1024 * 1024;
 
-pub(crate) fn available_space_for_path(path: &std::path::Path) -> Result<u64, String> {
+fn existing_extract_parent(path: &std::path::Path) -> Result<&std::path::Path, String> {
     // Do not follow directory symlinks: free-space for a redirected mount could
     // disagree with where staged output actually lands.
-    let existing = path
-        .ancestors()
+    path.ancestors()
         .find(|candidate| {
             std::fs::symlink_metadata(candidate)
                 .map(|meta| meta.is_dir() && !crate::path_safety::is_link_or_reparse(&meta))
                 .unwrap_or(false)
         })
-        .ok_or_else(|| "Could not find an existing extraction parent directory.".to_string())?;
-    available_space(existing)
+        .ok_or_else(|| "Could not find an existing extraction parent directory.".to_string())
+}
+
+/// Free bytes for unprivileged writers on the volume holding `path`. `None`
+/// means the macOS important-usage query failed; the failure is logged and the
+/// caller skips its disk-space gate rather than failing the operation.
+pub(crate) fn free_space_for_path(path: &std::path::Path) -> Result<Option<u64>, String> {
+    volume_free_space(existing_extract_parent(path)?)
+}
+
+/// Free bytes for callers without a degraded mode: falls back to the statvfs
+/// figure when the macOS important-usage query fails.
+pub(crate) fn available_space_for_path(path: &std::path::Path) -> Result<u64, String> {
+    let existing = existing_extract_parent(path)?;
+    match volume_free_space(existing)? {
+        Some(bytes) => Ok(bytes),
+        None => available_space(existing),
+    }
+}
+
+#[cfg(target_os = "macos")]
+static IMPORTANT_USAGE_FAILURE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn volume_free_space(path: &std::path::Path) -> Result<Option<u64>, String> {
+    let statvfs_bytes = available_space(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        // statvfs excludes APFS purgeable space; Finder reports the important-usage
+        // figure, which includes it. Use whichever is larger.
+        match important_usage_capacity(path) {
+            Ok(bytes) => Ok(Some(statvfs_bytes.max(bytes))),
+            Err(error) => {
+                if !IMPORTANT_USAGE_FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "Warning: could not read macOS important-usage free space; skipping the disk-space reserve check: {error}"
+                    );
+                }
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Some(statvfs_bytes))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn important_usage_capacity(path: &std::path::Path) -> Result<u64, String> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSString, NSURLVolumeAvailableCapacityForImportantUsageKey, NSURL};
+
+    let path = path
+        .to_str()
+        .ok_or_else(|| "Extraction path is not valid UTF-8.".to_string())?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let mut value: Option<Retained<AnyObject>> = None;
+    // SAFETY: the key is a Foundation-provided NSURLResourceKey constant and
+    // `value` is the Option<Retained<AnyObject>> out-parameter Foundation fills.
+    unsafe {
+        url.getResourceValue_forKey_error(
+            &mut value,
+            NSURLVolumeAvailableCapacityForImportantUsageKey,
+        )
+    }
+    .map_err(|error| error.localizedDescription().to_string())?;
+    let value = value.ok_or_else(|| "Volume reported no important-usage capacity.".to_string())?;
+    // SAFETY: the resource value for this key is an NSNumber, which responds to longLongValue.
+    let bytes: i64 = unsafe { msg_send![&*value, longLongValue] };
+    u64::try_from(bytes)
+        .map_err(|_| "Volume reported a negative important-usage capacity.".to_string())
 }
 
 #[cfg(unix)]
-pub(crate) fn available_space(path: &std::path::Path) -> Result<u64, String> {
+fn available_space(path: &std::path::Path) -> Result<u64, String> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "Extraction path contains an invalid NUL byte.".to_string())?;
@@ -46,7 +119,7 @@ pub(crate) fn available_space(path: &std::path::Path) -> Result<u64, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn available_space(path: &std::path::Path) -> Result<u64, String> {
+fn available_space(path: &std::path::Path) -> Result<u64, String> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let has_trailing_separator = wide
@@ -121,7 +194,11 @@ pub(crate) fn staged_tree_usage(
                 Err(error) => return Err(error.to_string()),
             };
             if metadata.file_type().is_symlink() {
-                crate::path_safety::assert_relative_symlink_during_write(root, &path)?;
+                // The walker never follows a link. A link that vanished since
+                // the stat is skipped, as the NotFound case above is.
+                if !crate::path_safety::in_flight_symlink_check(root, &path)? {
+                    continue;
+                }
                 files = files.saturating_add(1);
                 if files > max_files {
                     return Err(format!(
@@ -157,17 +234,12 @@ pub(crate) fn staged_tree_usage(
     Ok((files, bytes))
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) async fn monitor_extract_quota(
-    app: tauri::AppHandle,
-    staged: std::path::PathBuf,
-    max_bytes: u64,
-    min_free_bytes: u64,
-    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    monitor_extract_quota_with_manifest(app, staged, max_bytes, min_free_bytes, finished, None)
-        .await;
+/// Free space the poll keeps above the reserve for transient 7-Zip writes. It
+/// scales with the extract budget so a small volume is not stopped by the
+/// first poll: preparation accepts any free space above the reserve, and the
+/// budget never exceeds that free space, so `max_bytes / 8` always leaves room.
+fn transient_free_space_headroom(max_bytes: u64) -> u64 {
+    (64 * 1024 * 1024u64).min(max_bytes / 8)
 }
 
 pub(crate) async fn monitor_extract_quota_with_manifest(
@@ -175,7 +247,7 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
     staged: std::path::PathBuf,
     max_bytes: u64,
     min_free_bytes: u64,
-    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut finished: tauri::async_runtime::Receiver<()>,
     manifest: Option<ArchiveManifestSummary>,
 ) {
     // A trusted SLT manifest already bounds member bytes, entries, and path
@@ -192,13 +264,18 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
     let mut next_tree_scan = std::time::Instant::now();
     let mut poll_delay = std::time::Duration::from_millis(250);
     let mut first_poll = true;
-    const TRANSIENT_FREE_SPACE_HEADROOM: u64 = 64 * 1024 * 1024;
-    while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-        if !first_poll {
-            tokio::time::sleep(poll_delay).await;
+    let headroom = transient_free_space_headroom(max_bytes);
+    while !finished.is_closed() {
+        // Channel close means the child finished; it only interrupts this idle wait.
+        if !first_poll
+            && tokio::time::timeout(poll_delay, finished.recv())
+                .await
+                .is_ok()
+        {
+            break;
         }
         first_poll = false;
-        if finished.load(std::sync::atomic::Ordering::Relaxed) {
+        if finished.is_closed() {
             break;
         }
 
@@ -206,11 +283,10 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
         // adaptive so a very large extraction cannot spend most of its time repeatedly walking
         // the same tree; the mandatory pre-promotion scan remains the final authority.
         let free_path = staged.clone();
-        let free_space = tokio::task::spawn_blocking(move || available_space(&free_path)).await;
+        let free_space = tokio::task::spawn_blocking(move || free_space_for_path(&free_path)).await;
         let low_space_reason = match free_space {
-            Ok(Ok(bytes))
-                if bytes
-                    <= min_free_bytes.saturating_add(TRANSIENT_FREE_SPACE_HEADROOM) =>
+            Ok(Ok(Some(bytes)))
+                if bytes <= min_free_bytes.saturating_add(headroom) =>
             {
                 Some(format!(
                     "Extraction stopped near its free-space reserve ({:.1} GiB plus transient headroom).",
@@ -222,7 +298,7 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
             Ok(Ok(_)) => None,
         };
         if let Some(reason) = low_space_reason {
-            stop_extract_for_quota(&app, reason);
+            stop_extract_for_quota(&app, reason).await;
             break;
         }
         if skip_recursive_scans || std::time::Instant::now() < next_tree_scan {
@@ -276,13 +352,13 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
             }
         };
         if let Some(reason) = reason {
-            stop_extract_for_quota(&app, reason);
+            stop_extract_for_quota(&app, reason).await;
             break;
         }
     }
 }
 
-pub(crate) fn stop_extract_for_quota(app: &tauri::AppHandle, reason: String) {
+pub(crate) async fn stop_extract_for_quota(app: &tauri::AppHandle, reason: String) {
     let state = app.state::<RunningProcess>();
     let child = match lock_process(&state) {
         Ok(mut process) => {
@@ -293,7 +369,7 @@ pub(crate) fn stop_extract_for_quota(app: &tauri::AppHandle, reason: String) {
         Err(_) => None,
     };
     if let Some(child) = child {
-        if let Err(error) = terminate_registered_child(&state, &child) {
+        if let Err(error) = terminate_registered_child_async(app, &child).await {
             if let Ok(mut process) = lock_process(&state) {
                 let prior = process.abort_reason.take().unwrap_or_default();
                 process.abort_reason = Some(if prior.is_empty() {
@@ -313,6 +389,41 @@ mod tests {
     use super::available_space_for_path;
     #[cfg(unix)]
     use super::staged_tree_usage;
+    use super::transient_free_space_headroom;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn transient_headroom_is_zero_at_zero_budget() {
+        assert_eq!(transient_free_space_headroom(0), 0);
+    }
+
+    #[test]
+    fn transient_headroom_is_an_eighth_of_a_small_budget() {
+        assert_eq!(transient_free_space_headroom(36 * MIB), 36 * MIB / 8);
+    }
+
+    #[test]
+    fn transient_headroom_keeps_64_mib_on_large_budgets() {
+        assert_eq!(transient_free_space_headroom(512 * MIB), 64 * MIB);
+        assert_eq!(transient_free_space_headroom(u64::MAX), 64 * MIB);
+    }
+
+    #[test]
+    fn accepted_small_volume_is_not_stopped_on_first_poll() {
+        for free_mib in 65..=128u64 {
+            let free = free_mib * MIB;
+            let reserve = crate::process::extract_disk_reserve_bytes(free);
+            // Preparation accepts free space above the reserve, and the budget
+            // is never more than the free space left above that reserve.
+            let budget = free - reserve;
+            let stop_at = reserve.saturating_add(transient_free_space_headroom(budget));
+            assert!(
+                stop_at < free,
+                "free {free_mib} MiB would stop at {stop_at} bytes"
+            );
+        }
+    }
 
     fn temp_root() -> std::path::PathBuf {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

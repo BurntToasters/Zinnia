@@ -31,8 +31,23 @@ body {
   font-size: 0.8125rem;
   color: var(--text);
   background: var(--bg);
-  min-height: 100vh;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   -webkit-font-smoothing: antialiased;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0 !important;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0 !important;
 }
 
 /* Native glass: let OS vibrancy show through (matches Basic main window). */
@@ -42,18 +57,16 @@ html[data-window-fx="basic"] body {
 }
 
 .extract-app {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-height: calc(100vh - 32px);
   padding: 20px 24px;
   gap: 16px;
 }
 
-body.platform-macos .extract-app {
-  min-height: calc(100vh - 38px);
-}
-
 .extract-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -71,25 +84,30 @@ body.platform-macos .extract-app {
 
 .extract-body {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .extract-info {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .extract-field {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
 .extract-label {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -99,6 +117,7 @@ body.platform-macos .extract-app {
 .extract-value {
   font-size: 0.75rem;
   color: var(--text);
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -113,6 +132,8 @@ body.platform-macos .extract-app {
 }
 
 .extract-progress-area {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -165,11 +186,16 @@ body.platform-macos .extract-app {
 }
 
 .extract-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 0.75rem;
   color: var(--text-secondary);
 }
 
 .extract-error {
+  min-width: 0;
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
   border-radius: var(--radius);
@@ -194,13 +220,16 @@ body.platform-macos .extract-app {
 
 .extract-error-detail {
   margin: 0;
-  font-size: 0.6875rem;
+  min-width: 0;
+  font-size: 0.75rem;
   color: var(--text);
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
   max-height: 120px;
   overflow-y: auto;
   font-family: "Cascadia Code", "SF Mono", "Fira Code", "Consolas", monospace;
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -209,7 +238,9 @@ body.platform-macos .extract-app {
 }
 
 .extract-footer {
+  flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 8px;
@@ -246,7 +277,7 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   place-items: center;
   padding: 20px;
   background: rgb(0 0 0 / 45%);
-  z-index: 10;
+  z-index: 10000;
 }
 
 .extract-input-modal {
@@ -290,7 +321,7 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   padding: 7px 8px;
   color: var(--text);
   background: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius);
   font: inherit;
 }
@@ -336,7 +367,10 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   background: transparent;
 }
 
-.btn--close {
+/* Filled primary action. .btn--recommended is the recovery button after a
+   failure; run-core.ts moves the filled style from Close to it. */
+.btn--close,
+.btn--recommended {
   background: var(--accent);
   color: var(--text-on-accent);
   border-color: var(--accent-fg);
@@ -354,9 +388,36 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   color: var(--accent-fg-hover);
 }
 
-.btn--close:hover {
+.btn--close:hover,
+.btn--recommended:hover {
   background: var(--accent-hover);
   border-color: var(--accent-fg-hover);
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn:disabled:hover {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+
+.btn--ghost:disabled:hover {
+  background: transparent;
+}
+
+.btn--open:disabled:hover {
+  background: transparent;
+  border-color: var(--accent-fg);
+  color: var(--accent-fg);
+}
+
+.btn--close:disabled:hover,
+.btn--recommended:disabled:hover {
+  background: var(--accent);
+  border-color: var(--accent-fg);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -366,6 +427,12 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
 
   .extract-progress-fill {
     animation: none;
+  }
+
+  .extract-progress-fill.is-indeterminate {
+    animation: none;
+    width: 40%;
+    margin-left: 30%;
   }
 }
 
@@ -384,11 +451,12 @@ html[data-window-fx="basic"] .extract-input-modal-overlay {
   color: var(--text);
   font-size: 0.75rem;
   font-weight: 500;
+  -webkit-user-select: none;
   user-select: none;
   border-bottom: 1px solid var(--border);
   position: relative;
   z-index: 9999;
-  -webkit-app-region: drag !important;
+  -webkit-app-region: drag;
 }
 
 /* Display titlebar on platforms with custom window chrome */
@@ -427,7 +495,7 @@ body.platform-linux #titlebar {
   position: absolute;
   right: 0;
   top: 0;
-  -webkit-app-region: no-drag !important;
+  -webkit-app-region: no-drag;
 }
 
 .titlebar-btn {
@@ -439,11 +507,11 @@ body.platform-linux #titlebar {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  cursor: default !important;
+  cursor: default;
   transition:
     background var(--transition),
     color var(--transition);
-  -webkit-app-region: no-drag !important;
+  -webkit-app-region: no-drag;
 }
 
 .titlebar-btn svg {
@@ -461,14 +529,14 @@ body.platform-linux #titlebar {
 }
 
 .titlebar-btn--close:hover {
-  background: #e81123 !important;
-  color: #fff !important;
+  background: var(--titlebar-close-hover) !important;
+  color: var(--titlebar-close-hover-fg) !important;
 }
 
 /* Platform Adjustments */
 body.platform-macos #titlebar {
   height: 38px;
-  background: transparent !important;
+  background: transparent;
   border-bottom: none !important;
 }
 
@@ -477,7 +545,7 @@ body.platform-macos .titlebar-logo {
 }
 
 body.platform-macos #titlebar-controls {
-  display: none !important;
+  display: none;
 }
 
 /* Windows High Contrast / forced-colors support */

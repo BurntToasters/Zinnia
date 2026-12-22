@@ -1,17 +1,35 @@
 import { describe, it, expect } from "vitest";
 import {
+  describeRunNotices,
+  batchExistingSkipNotice,
+  batchSkipToastText,
+  batchNoticeToastText,
+  emptyBatchNoticeSummary,
+  addRunNoticeCounts,
+  finderMetadataOmittedCount,
+  isFinderMetadataMember,
+  nothingExtractedMessage,
   $,
-  escapeHtml,
   parseThreads,
   formatSize,
   splitArgs,
   redactSensitiveText,
   safeHref,
   isArchiveFile,
+  isArchiveForRouting,
   assertRunResult,
   trapFocus,
   releaseFocusTrap,
 } from "../utils";
+import {
+  deriveBatchExtractDestinations,
+  deriveExtractDestinationPath,
+  deriveOutputArchivePath,
+  resolveExtractDestinationAutofill,
+  resolveOutputArchiveAutofill,
+  swapArchiveExtension,
+  withArchiveFileName,
+} from "../extract-path";
 
 function setVisibleForFocus(el: HTMLElement, parent: HTMLElement): void {
   Object.defineProperty(el, "offsetParent", {
@@ -85,6 +103,49 @@ describe("redactSensitiveText", () => {
   });
 });
 
+describe("isArchiveForRouting", () => {
+  it("routes a backend-accepted archive name as an archive", () => {
+    expect(isArchiveForRouting("/tmp/plain.zip", true)).toBe(true);
+    expect(isArchiveForRouting("C:\\Users\\me\\plain.7z", true)).toBe(true);
+    expect(isArchiveForRouting("/tmp/plain.zip", false)).toBe(false);
+  });
+
+  it("does not route ZIP-based documents as archives even when the backend opens them", () => {
+    for (const name of [
+      "memo.docx",
+      "sheet.xlsx",
+      "deck.pptx",
+      "lib.jar",
+      "book.epub",
+      "doc.odt",
+      "app.apk",
+    ]) {
+      expect(isArchiveForRouting(`/tmp/${name}`, true)).toBe(false);
+    }
+  });
+
+  it("accepts split volume names the backend accepts", () => {
+    for (const name of [
+      "set.7z.001",
+      "set.zip.001",
+      "set.part1.rar",
+      "set.z01",
+    ]) {
+      expect(isArchiveForRouting(`/tmp/${name}`, true)).toBe(true);
+    }
+  });
+
+  it("does not treat a plain numeric suffix as a split volume", () => {
+    expect(isArchiveForRouting("/tmp/report.2024", true)).toBe(false);
+  });
+
+  it("checks the file name only, so a folder named like an archive follows the backend", () => {
+    expect(isArchiveForRouting("/tmp/x.zip", true)).toBe(true);
+    expect(isArchiveForRouting("/tmp/x.zip", false)).toBe(false);
+    expect(isArchiveForRouting("/tmp/x.zip/data.txt", true)).toBe(false);
+  });
+});
+
 describe("isArchiveFile", () => {
   it("recognises known archive extensions", () => {
     expect(isArchiveFile("C:/tmp/file.7z")).toBe(true);
@@ -98,30 +159,17 @@ describe("isArchiveFile", () => {
     expect(isArchiveFile("file.bz2")).toBe(true);
   });
 
+  it("recognises Zstandard files in any case", () => {
+    expect(isArchiveFile("C:/tmp/file.zst")).toBe(true);
+    expect(isArchiveFile("C:/tmp/file.tzst")).toBe(true);
+    expect(isArchiveFile("/home/user/file.tar.zst")).toBe(true);
+    expect(isArchiveFile("/home/user/FILE.TAR.ZST")).toBe(true);
+  });
+
   it("rejects non-archive files", () => {
     expect(isArchiveFile("C:/tmp/file.txt")).toBe(false);
     expect(isArchiveFile("file.pdf")).toBe(false);
     expect(isArchiveFile("file")).toBe(false);
-  });
-});
-
-describe("escapeHtml", () => {
-  it("escapes special HTML characters", () => {
-    expect(escapeHtml('<script>"test"</script>')).toBe(
-      "&lt;script&gt;&quot;test&quot;&lt;/script&gt;",
-    );
-  });
-
-  it("escapes single quotes", () => {
-    expect(escapeHtml("it's")).toBe("it&#39;s");
-  });
-
-  it("escapes ampersands", () => {
-    expect(escapeHtml("A & B")).toBe("A &amp; B");
-  });
-
-  it("returns empty string unchanged", () => {
-    expect(escapeHtml("")).toBe("");
   });
 });
 
@@ -149,8 +197,8 @@ describe("parseThreads", () => {
 });
 
 describe("formatSize", () => {
-  it("returns dash for zero bytes", () => {
-    expect(formatSize(0)).toBe("-");
+  it("returns 0 B for zero bytes so an empty file is not shown as a folder", () => {
+    expect(formatSize(0)).toBe("0 B");
   });
 
   it("formats bytes", () => {
@@ -180,6 +228,28 @@ describe("assertRunResult", () => {
         stdout_truncated: false,
       }),
     ).not.toThrow();
+  });
+
+  it("accepts notices when present and when absent", () => {
+    expect(() =>
+      assertRunResult({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [
+          { kind: "unsafe-links-skipped", count: 1, examples: ["d/abs"] },
+        ],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertRunResult({ stdout: "", stderr: "", code: 0, notices: [] }),
+    ).not.toThrow();
+  });
+
+  it("rejects a notices value that is not a list", () => {
+    expect(() =>
+      assertRunResult({ stdout: "", stderr: "", code: 0, notices: "bad" }),
+    ).toThrow(/Unexpected run_7z response/);
   });
 
   it("rejects malformed payloads", () => {
@@ -324,7 +394,7 @@ describe("focus trap helpers", () => {
     overlay.remove();
   });
 
-  it("keeps titlebar and header interactive while a modal is open", () => {
+  it("makes titlebar, header, and extract UI inert while a modal is open, keeping toasts and recovery interactive", () => {
     const app = document.createElement("div");
     app.id = "app";
     const titlebar = document.createElement("div");
@@ -359,14 +429,14 @@ describe("focus trap helpers", () => {
     setVisibleForFocus(modalBtn, modal);
 
     trapFocus(modal);
-    expect(Boolean(titlebar.inert)).toBe(false);
-    expect(Boolean(header.inert)).toBe(false);
-    expect(Boolean(extractApp.inert)).toBe(false);
+    expect(titlebar.inert).toBe(true);
+    expect(header.inert).toBe(true);
+    expect(extractApp.inert).toBe(true);
     expect(Boolean(toastRegion.inert)).toBe(false);
     expect(Boolean(recoveryBanner.inert)).toBe(false);
     expect(main.inert).toBe(true);
-    expect(closeBtn.closest("[inert]")).toBeNull();
-    expect(settingsBtn.closest("[inert]")).toBeNull();
+    expect(titlebar.contains(closeBtn)).toBe(true);
+    expect(header.contains(settingsBtn)).toBe(true);
 
     releaseFocusTrap(modal);
     expect(main.inert).toBe(false);
@@ -433,5 +503,309 @@ describe("focus trap helpers", () => {
     releaseFocusTrap(lower);
     lower.remove();
     upper.remove();
+  });
+});
+
+describe("existing-replaced notices", () => {
+  const replaced = (count: number, examples: string[], published: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "existing-replaced", count, examples, published }],
+  });
+
+  it("names one replaced file", () => {
+    expect(describeRunNotices(replaced(1, ["report.txt"], 1))).toEqual([
+      "Replaced 1 existing file: report.txt.",
+    ]);
+  });
+
+  it("names the first three and counts the rest", () => {
+    expect(
+      describeRunNotices(replaced(5, ["a", "b", "c", "d", "e"], 5)),
+    ).toEqual(["Replaced 5 existing files: a, b, c and 2 more."]);
+  });
+
+  it("uses only the leaf name of a member path", () => {
+    expect(describeRunNotices(replaced(1, ["sub/deeper/b.txt"], 1))).toEqual([
+      "Replaced 1 existing file: b.txt.",
+    ]);
+  });
+
+  it("shows no notice when nothing was replaced", () => {
+    expect(describeRunNotices(replaced(0, [], 1))).toEqual([]);
+  });
+
+  it("batch Replace toast: one count sentence, singular for one", () => {
+    expect(batchSkipToastText(0, 0, 1)).toBe(
+      "Replaced 1 existing file. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 0, 3)).toBe(
+      "Replaced 3 existing files. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 2, 3)).toBe(
+      "Skipped 2 files that already exist. See the log for each archive. Replaced 3 existing files. See the log for each archive.",
+    );
+  });
+});
+
+describe("existing-skipped notices", () => {
+  const skipped = (count: number, examples: string[], published: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "existing-skipped", count, examples, published }],
+  });
+
+  it("names one skipped file", () => {
+    expect(describeRunNotices(skipped(1, ["report.txt"], 2))).toEqual([
+      "Skipped 1 file that already exists: report.txt.",
+    ]);
+  });
+
+  it("names the first three and counts the rest", () => {
+    expect(
+      describeRunNotices(skipped(5, ["a", "b", "c", "d", "e"], 1)),
+    ).toEqual(["Skipped 5 files that already exist: a, b, c and 2 more."]);
+  });
+
+  it("uses only the leaf name of a member path", () => {
+    expect(describeRunNotices(skipped(1, ["sub/deeper/b.txt"], 1))).toEqual([
+      "Skipped 1 file that already exists: b.txt.",
+    ]);
+  });
+
+  it("says nothing was extracted only when nothing was published", () => {
+    expect(nothingExtractedMessage(skipped(2, ["a", "b"], 0))).toBe(
+      "Nothing extracted. All files already exist.",
+    );
+    expect(nothingExtractedMessage(skipped(2, ["a", "b"], 1))).toBeNull();
+    expect(
+      nothingExtractedMessage({ stdout: "", stderr: "", code: 0 }),
+    ).toBeNull();
+  });
+
+  it("batch Skip toast: one count sentence per kind, singular for one", () => {
+    expect(batchExistingSkipNotice(1)).toBe(
+      "Skipped 1 file that already exists. See the log for each archive.",
+    );
+    expect(batchExistingSkipNotice(4)).toBe(
+      "Skipped 4 files that already exist. See the log for each archive.",
+    );
+    expect(batchSkipToastText(0, 0)).toBe("");
+    expect(batchSkipToastText(0, 2)).toBe(
+      "Skipped 2 files that already exist. See the log for each archive.",
+    );
+    expect(batchSkipToastText(1, 1)).toBe(
+      "Skipped 1 link that points outside the archives in this batch. See the log for each archive. Skipped 1 file that already exists. See the log for each archive.",
+    );
+  });
+
+  it("ignores a notice with a malformed count", () => {
+    expect(
+      describeRunNotices({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [{ kind: "existing-skipped", count: 0, examples: [] }],
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("POSIX trailing literal backslash paths", () => {
+  // On POSIX a trailing backslash is part of the directory name, not a separator.
+  const backslashDir = "/tmp/work\\";
+
+  it("joins extract destinations inside a directory whose name ends in a backslash", () => {
+    expect(deriveExtractDestinationPath(`${backslashDir}/example.zip`)).toBe(
+      `${backslashDir}/example`,
+    );
+    expect(deriveExtractDestinationPath(`${backslashDir}/archive.tar.gz`)).toBe(
+      `${backslashDir}/archive`,
+    );
+  });
+
+  it("joins batch extract destinations and keeps the literal backslash folder", () => {
+    expect(
+      deriveBatchExtractDestinations(backslashDir, [
+        "/in/a.7z",
+        "/in/notes.txt.gz",
+      ]),
+    ).toEqual([`${backslashDir}/a`, backslashDir]);
+    expect(
+      resolveExtractDestinationAutofill("", null, `${backslashDir}/a.zip`, [
+        `${backslashDir}/a.zip`,
+        `${backslashDir}/b.zip`,
+      ]),
+    ).toBe(backslashDir);
+  });
+
+  it("keeps a compress folder name ending in a backslash and places output beside it", () => {
+    expect(deriveOutputArchivePath([backslashDir], "7z")).toBe(
+      `${backslashDir}.7z`,
+    );
+    expect(resolveOutputArchiveAutofill("", null, [backslashDir], "gzip")).toBe(
+      `${backslashDir}.gz`,
+    );
+    expect(
+      deriveOutputArchivePath(
+        [`${backslashDir}/a.txt`, `${backslashDir}/b.txt`],
+        "zip",
+      ),
+    ).toBe(`${backslashDir}/work\\.zip`);
+  });
+
+  it("does not double or drop separators when replacing a file name or extension", () => {
+    expect(
+      withArchiveFileName(`${backslashDir}/current.7z`, "/other/derived.zip"),
+    ).toBe(`${backslashDir}/derived.zip`);
+    expect(swapArchiveExtension(`${backslashDir}/report.7z`, "zip")).toBe(
+      `${backslashDir}/report.zip`,
+    );
+  });
+
+  it("preserves trailing separators on POSIX slash paths", () => {
+    expect(deriveOutputArchivePath(["/home/user/folder/"], "7z")).toBe(
+      "/home/user/folder.7z",
+    );
+    expect(
+      deriveBatchExtractDestinations("/out/", ["/in/a.7z", "/in/b.zip"]),
+    ).toEqual(["/out/a", "/out/b"]);
+  });
+
+  it("preserves Windows drive, UNC, and mixed-slash joining", () => {
+    expect(deriveOutputArchivePath(["C:\\docs\\readme.txt"], "zip")).toBe(
+      "C:\\docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs/readme.txt"], "zip")).toBe(
+      "C:/docs/readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs\\readme.txt"], "zip")).toBe(
+      "C:/docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:\\docs\\"], "zip")).toBe("C:\\docs.zip");
+    expect(
+      deriveOutputArchivePath(["\\\\server\\share\\folder\\readme.txt"], "zip"),
+    ).toBe("\\\\server\\share\\folder\\readme.txt.zip");
+    expect(deriveExtractDestinationPath("C:/docs\\example.zip")).toBe(
+      "C:/docs\\example",
+    );
+  });
+});
+
+describe("replaced-backup-kept notices", () => {
+  const kept = (count: number) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [
+      {
+        kind: "replaced-backup-kept",
+        count,
+        examples: ["/out/.zinnia-replaced-" + "a".repeat(32)],
+      },
+    ],
+  });
+
+  it("says the old copy could not be deleted and that the next start retries", () => {
+    expect(describeRunNotices(kept(1))).toEqual([
+      "Could not delete the old copy of 1 replaced file. Zinnia tries again at the next start or extraction.",
+    ]);
+  });
+
+  it("uses the plural for several old copies and never shows the paths", () => {
+    expect(describeRunNotices(kept(2))).toEqual([
+      "Could not delete the old copies of 2 replaced files. Zinnia tries again at the next start or extraction.",
+    ]);
+  });
+});
+
+describe("finder-metadata-skipped notices", () => {
+  const omitted = (count: number, examples: string[]) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "finder-metadata-skipped", count, examples }],
+  });
+
+  it("names one ordinary member whose name matches the exclusion", () => {
+    expect(describeRunNotices(omitted(1, ["project/._config"]))).toEqual([
+      "Left out 1 item that matches the Finder metadata exclusion: project/._config.",
+    ]);
+  });
+
+  it("shows at most three paths and counts the rest", () => {
+    expect(
+      describeRunNotices(
+        omitted(5, [
+          "project/._config",
+          "project/._preferences/theme",
+          "project/._photo.jpg",
+          "project/.DS_Store",
+          "project/__MACOSX/info",
+        ]),
+      ),
+    ).toEqual([
+      "Left out 5 items that match the Finder metadata exclusion: project/._config, project/._preferences/theme, project/._photo.jpg and 2 more.",
+    ]);
+  });
+
+  it("still gives a meaningful count when the backend sends no examples", () => {
+    expect(describeRunNotices(omitted(2, []))).toEqual([
+      "Left out 2 items that match the Finder metadata exclusion.",
+    ]);
+  });
+
+  it("matches the same member names the extractor excludes", () => {
+    for (const path of [
+      "project/._config",
+      "project/._preferences/theme",
+      "project/__MACOSX/info",
+      "project/.DS_Store",
+    ]) {
+      expect(isFinderMetadataMember(path), path).toBe(true);
+    }
+    for (const path of [
+      "project/keep.txt",
+      "project/k._z",
+      "_./x",
+      "dir/.DS_Store.txt",
+      "project/__MACOSX2/x",
+    ]) {
+      expect(isFinderMetadataMember(path), path).toBe(false);
+    }
+  });
+
+  it("counts finder notices separately and adds them to batch totals", () => {
+    const result = omitted(3, ["a/._x"]);
+    expect(finderMetadataOmittedCount(result)).toBe(3);
+    expect(finderMetadataOmittedCount(omitted(0, []))).toBe(0);
+    expect(
+      finderMetadataOmittedCount({ stdout: "", stderr: "", code: 0 }),
+    ).toBe(0);
+
+    const summary = emptyBatchNoticeSummary();
+    addRunNoticeCounts(summary, result);
+    addRunNoticeCounts(summary, omitted(2, ["b/._y"]));
+    expect(summary.finderMetadata).toBe(5);
+    expect(batchNoticeToastText(summary)).toBe(
+      "Left out 5 items that match the Finder metadata exclusion in this batch. See the log for each archive.",
+    );
+  });
+
+  it("ignores malformed and unknown entries", () => {
+    expect(
+      describeRunNotices({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [
+          { kind: "finder-metadata-skipped", count: 0, examples: ["x"] },
+          { kind: "finder-metadata-skipped", count: 1.5, examples: ["x"] },
+          { kind: "future-kind", count: 1, examples: ["x"] },
+        ],
+      }),
+    ).toEqual([]);
   });
 });

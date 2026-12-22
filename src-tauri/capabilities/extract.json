@@ -9,17 +9,22 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
+    "process:allow-exit",
     "allow-run-7z",
     "allow-cancel-7z",
+    "allow-is-7z-running",
     "allow-validate-archive-paths",
     "allow-get-extract-paths",
     "allow-inspect-extract-destination",
     "allow-close-extract-window",
+    "allow-choose-extract-destination",
     "allow-open-path",
     "allow-register-extract-open-path",
     "allow-get-platform-info",
     "allow-load-settings",
     "allow-set-workspace-window-fx",
-    "allow-supports-workspace-window-fx"
+    "allow-supports-workspace-window-fx",
+    "notification:allow-is-permission-granted",
+    "notification:allow-notify"
   ]
 }

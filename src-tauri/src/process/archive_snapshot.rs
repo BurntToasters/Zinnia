@@ -1,5 +1,20 @@
 //! Stable archive-input snapshots shared by extraction preflight and 7-Zip.
 
+mod copy;
+mod identity;
+mod motw;
+mod volumes;
+
+pub(crate) use copy::SnapshotStrategy;
+pub(crate) use identity::ArchiveFileIdentity;
+pub(crate) use identity::{
+    archive_file_identity, archive_identity_token, archive_identity_token_from_open_file,
+};
+#[cfg(windows)]
+pub(crate) use motw::{copy_windows_zone_identifier, copy_windows_zone_identifier_with_identity};
+pub(crate) use volumes::archive_compression_input_family;
+pub(crate) use volumes::archive_input_family;
+pub(crate) use volumes::assert_archive_identity_unchanged;
 #[cfg(windows)]
 type WindowsSnapshotHandle = (std::path::PathBuf, std::sync::Arc<std::fs::File>);
 
@@ -26,1083 +41,31 @@ pub(crate) fn release_snapshot_handles(stage: &std::path::Path) {
 #[cfg(windows)]
 pub(super) fn archive_identity_from_snapshot_handle(
     path: &std::path::Path,
-) -> Option<ArchiveFileIdentity> {
+) -> Option<identity::ArchiveFileIdentity> {
     let stage = path.parent()?;
     let handles = windows_snapshot_handles().lock().ok()?;
     handles
         .get(stage)?
         .iter()
         .find(|(snapshot, _)| snapshot == path)
-        .and_then(|(_, file)| archive_file_identity_from_open_file(path, file).ok())
+        .and_then(|(_, file)| identity::archive_file_identity_from_open_file(path, file).ok())
 }
 
 #[cfg(not(windows))]
 pub(super) fn archive_identity_from_snapshot_handle(
     _path: &std::path::Path,
-) -> Option<ArchiveFileIdentity> {
+) -> Option<identity::ArchiveFileIdentity> {
     None
 }
 
 #[cfg(not(windows))]
 pub(crate) fn release_snapshot_handles(_stage: &std::path::Path) {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ArchiveFileIdentity {
-    canonical_path: std::path::PathBuf,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    created: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(windows)]
-    volume_serial: u32,
-    #[cfg(windows)]
-    file_index: u64,
-    #[cfg(windows)]
-    volume_serial_64: Option<u64>,
-    #[cfg(windows)]
-    file_id_128: Option<[u8; 16]>,
-}
-
-fn archive_file_identity_from_open_file(
-    canonical_path: &std::path::Path,
-    file: &std::fs::File,
-) -> Result<ArchiveFileIdentity, String> {
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Could not read archive identity: {e}"))?;
-    if !metadata.is_file() {
-        return Err("Archive path is no longer a regular file.".to_string());
-    }
-
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt as _;
-    #[cfg(windows)]
-    let windows_identity = windows_file_identity(file)?;
-
-    Ok(ArchiveFileIdentity {
-        canonical_path: canonical_path.to_path_buf(),
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-        created: metadata.created().ok(),
-        #[cfg(unix)]
-        device: metadata.dev(),
-        #[cfg(unix)]
-        inode: metadata.ino(),
-        #[cfg(windows)]
-        volume_serial: windows_identity.volume_serial,
-        #[cfg(windows)]
-        file_index: windows_identity.file_index,
-        #[cfg(windows)]
-        volume_serial_64: windows_identity.volume_serial_64,
-        #[cfg(windows)]
-        file_id_128: windows_identity.file_id_128,
-    })
-}
-
-#[cfg(windows)]
-struct WindowsArchiveFileIdentity {
-    volume_serial: u32,
-    file_index: u64,
-    volume_serial_64: Option<u64>,
-    file_id_128: Option<[u8; 16]>,
-}
-
-#[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> Result<WindowsArchiveFileIdentity, String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
-    };
-
-    let handle = file.as_raw_handle() as HANDLE;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is the raw handle of `file`, which is borrowed for this call, and `info` is
-    // a live, writable BY_HANDLE_FILE_INFORMATION that the API fills.
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    if ok == 0 {
-        return Err(format!(
-            "Could not read Windows archive file identity: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-
-    // ReFS uses 128-bit file IDs; the legacy 64-bit index is not guaranteed
-    // unique there. Keep the legacy pair as a compatibility fallback for
-    // filesystems and SMB servers that do not implement FileIdInfo.
-    // SAFETY: FILE_ID_INFO holds only integers and byte arrays, so all-zero is valid. It is read
-    // only when the call below succeeds.
-    let mut extended: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: `handle` is still open. The pointer and size describe `extended`, a live
-    // FILE_ID_INFO, and the API writes at most `size_of::<FILE_ID_INFO>()` bytes into it.
-    let has_extended_id = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&mut extended as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0;
-    Ok(WindowsArchiveFileIdentity {
-        volume_serial: info.dwVolumeSerialNumber,
-        file_index,
-        volume_serial_64: has_extended_id.then_some(extended.VolumeSerialNumber),
-        file_id_128: has_extended_id.then_some(extended.FileId.Identifier),
-    })
-}
-
-pub(super) fn archive_file_identity(path: &std::path::Path) -> Result<ArchiveFileIdentity, String> {
-    let canonical_path = path
-        .canonicalize()
-        .map_err(|e| format!("Could not resolve archive identity: {e}"))?;
-    let file = crate::path_safety::open_regular_file_nofollow(&canonical_path)
-        .map_err(|e| format!("Could not open archive identity: {e}"))?;
-    archive_file_identity_from_open_file(&canonical_path, &file)
-}
-
-fn hash_identity_bytes(hasher: &mut sha2::Sha256, bytes: &[u8]) {
-    use sha2::Digest as _;
-
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
-
-fn hash_identity_time(hasher: &mut sha2::Sha256, value: Option<std::time::SystemTime>) {
-    use sha2::Digest as _;
-
-    let Some(value) = value else {
-        hasher.update([0]);
-        return;
-    };
-    match value.duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => {
-            hasher.update([1]);
-            hasher.update(duration.as_secs().to_le_bytes());
-            hasher.update(duration.subsec_nanos().to_le_bytes());
-        }
-        Err(error) => {
-            let duration = error.duration();
-            hasher.update([2]);
-            hasher.update(duration.as_secs().to_le_bytes());
-            hasher.update(duration.subsec_nanos().to_le_bytes());
-        }
-    }
-}
-
-fn hash_archive_file_identity(hasher: &mut sha2::Sha256, identity: &ArchiveFileIdentity) {
-    use sha2::Digest as _;
-
-    hash_identity_bytes(
-        hasher,
-        identity.canonical_path.as_os_str().as_encoded_bytes(),
-    );
-    hasher.update(identity.len.to_le_bytes());
-    hash_identity_time(hasher, identity.modified);
-    hash_identity_time(hasher, identity.created);
-    #[cfg(unix)]
-    {
-        hasher.update(identity.device.to_le_bytes());
-        hasher.update(identity.inode.to_le_bytes());
-    }
-    #[cfg(windows)]
-    {
-        hasher.update(identity.volume_serial.to_le_bytes());
-        hasher.update(identity.file_index.to_le_bytes());
-        match identity.volume_serial_64 {
-            Some(value) => {
-                hasher.update([1]);
-                hasher.update(value.to_le_bytes());
-            }
-            None => hasher.update([0]),
-        }
-        match identity.file_id_128 {
-            Some(value) => {
-                hasher.update([1]);
-                hasher.update(value);
-            }
-            None => hasher.update([0]),
-        }
-    }
-}
-
-fn archive_identity_token_from_family(
-    resolved: &std::path::Path,
-    selected_file: Option<&std::fs::File>,
-) -> Result<String, String> {
-    use sha2::Digest as _;
-
-    let family = archive_input_family(resolved)?;
-    let mut hasher = sha2::Sha256::new();
-    let mut used_selected = false;
-    for member in &family {
-        let identity = if member == resolved {
-            if let Some(file) = selected_file {
-                used_selected = true;
-                archive_file_identity_from_open_file(member, file)?
-            } else {
-                archive_file_identity(member)?
-            }
-        } else {
-            archive_file_identity(member)?
-        };
-        hash_identity_bytes(&mut hasher, member.as_os_str().as_encoded_bytes());
-        hash_archive_file_identity(&mut hasher, &identity);
-    }
-    if selected_file.is_some() && !used_selected {
-        return Err("Selected archive is not a member of its resolved volume family.".to_string());
-    }
-    let after = archive_input_family(resolved)?;
-    if after != family {
-        return Err("Archive volume family changed while its identity was generated.".to_string());
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-pub(crate) fn archive_identity_token_from_open_file(
-    resolved: &std::path::Path,
-    file: &std::fs::File,
-) -> Result<String, String> {
-    archive_identity_token_from_family(resolved, Some(file))
-}
-
-pub(crate) fn archive_identity_token(path: &std::path::Path) -> Result<String, String> {
-    let resolved = crate::path_safety::resolve_regular_file_input(path)?;
-    archive_identity_token_from_family(&resolved, None)
-}
-
-/// Attempt a copy-on-write clone of `source` into the already-created,
-/// still-empty `destination` file. Returns `Ok(true)` on a successful clone,
-/// `Ok(false)` when the filesystem/platform does not support cloning here
-/// (different filesystem, unsupported fs, no kernel support, etc: the plain
-/// byte copy remains correct in every one of those cases), and `Err` only for
-/// an I/O failure that is not a "clone unsupported" signal.
-///
-/// This exists because extraction snapshots the *entire* input archive (and
-/// every volume of a split family) into a private staging copy before 7-Zip
-/// ever touches it, so a byte-for-byte `io::copy` of a large archive read and
-/// wrote its full size again for every extraction. APFS/Btrfs/XFS clone
-/// primitives make the snapshot instant and use no extra disk space until a
-/// write actually diverges the two files, while keeping the exact same
-/// TOCTOU-safe identity checks around this call unchanged.
-#[cfg(target_os = "macos")]
-fn try_clone_snapshot_file(
-    source: &std::fs::File,
-    destination: &std::path::Path,
-) -> Result<bool, String> {
-    use std::os::fd::AsRawFd as _;
-
-    // `fclonefileat` clones from an already-open source handle (closing the
-    // TOCTOU window between the caller's earlier identity check and this
-    // call) into a path that must not already exist, matching `create_new`.
-    let dest_c = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())
-        .map_err(|_| "Snapshot destination path contains a NUL byte.".to_string())?;
-    let result =
-        // SAFETY: `source` is an open File, so its fd is valid for the call. `dest_c` is a live
-        // NUL-terminated string. AT_FDCWD is the documented dirfd for a cwd-relative destination.
-        // fclonefileat does not retain either pointer, and its create-new behavior comes from the
-        // kernel (EEXIST).
-        unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, dest_c.as_ptr(), 0) };
-    if result == 0 {
-        return Ok(true);
-    }
-    match std::io::Error::last_os_error().raw_os_error() {
-        // Cross-device, unsupported filesystem, or no kernel/fs clone
-        // support: fall back to the byte copy. Anything else (e.g. the
-        // destination unexpectedly already existing) is a real error.
-        // `EINVAL` / `EOPNOTSUPP` cover FUSE and shared-folder clone refusals
-        // (on Darwin `ENOTSUP` and `EOPNOTSUPP` are distinct values).
-        Some(libc::EXDEV | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL) => {
-            Ok(false)
-        }
-        _ => Err(std::io::Error::last_os_error().to_string()),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn try_clone_snapshot_file(
-    source: &std::fs::File,
-    destination_file: &std::fs::File,
-) -> Result<bool, String> {
-    use std::os::fd::AsRawFd as _;
-
-    // linux/fs.h: `#define FICLONE _IOW(0x94, 9, int)`. Not exposed by the
-    // `libc` crate; the encoding is a stable kernel UAPI constant.
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    // SAFETY: `source` and `destination_file` are open Files, so both fds are valid for the call.
-    // FICLONE takes the source fd as a plain int argument and does not retain it.
-    let result = unsafe {
-        libc::ioctl(
-            destination_file.as_raw_fd(),
-            FICLONE as _,
-            source.as_raw_fd(),
-        )
-    };
-    if result == 0 {
-        return Ok(true);
-    }
-    match std::io::Error::last_os_error().raw_os_error() {
-        // Cross-device, unsupported filesystem, or no kernel/fs clone
-        // support: fall back to the byte copy.
-        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL) => Ok(false),
-        _ => Err(std::io::Error::last_os_error().to_string()),
-    }
-}
-
-/// A Windows hard link plus a source handle that denies write/delete sharing
-/// gives 7-Zip stable, zero-copy input without weakening source replacement
-/// protection. Unsupported filesystems fall back to ordinary snapshot copy.
-#[cfg(windows)]
-fn try_hardlink_snapshot_file(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> Result<bool, String> {
-    // Attributes belong to the file, not the link. Stage cleanup clears the
-    // read-only attribute before deleting, which would also strip it from the
-    // user's archive. Copy read-only archives instead.
-    match std::fs::metadata(source) {
-        Ok(metadata) if !metadata.permissions().readonly() => {}
-        _ => return Ok(false),
-    }
-    match std::fs::hard_link(source, destination) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::AlreadyExists
-                    | std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(_) => Ok(false),
-    }
-}
-
-#[cfg(windows)]
-struct CopyFile2Context<'a> {
-    should_cancel: &'a dyn Fn() -> bool,
-    cancel: *mut windows_sys::core::BOOL,
-}
-
-/// # Safety
-/// Called only by CopyFile2, synchronously, with `callback_context` set to the address of a live
-/// `CopyFile2Context` whose `cancel` pointer refers to a live BOOL for the duration of the call.
-#[cfg(windows)]
-unsafe extern "system" fn copy_file2_progress(
-    _message: *const windows_sys::Win32::Storage::FileSystem::COPYFILE2_MESSAGE,
-    callback_context: *const std::ffi::c_void,
-) -> windows_sys::Win32::Storage::FileSystem::COPYFILE2_MESSAGE_ACTION {
-    use windows_sys::Win32::Storage::FileSystem::{
-        COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE,
-    };
-    if callback_context.is_null() {
-        return COPYFILE2_PROGRESS_CONTINUE;
-    }
-    let context = &*(callback_context as *const CopyFile2Context<'_>);
-    if (context.should_cancel)() {
-        *context.cancel = 1;
-        COPYFILE2_PROGRESS_CANCEL
-    } else {
-        COPYFILE2_PROGRESS_CONTINUE
-    }
-}
-
-/// Use the Windows native copy engine when the hard-link snapshot is not
-/// available. CopyFile2 keeps alternate data streams (including Zone.Identifier
-/// / MOTW) and can use ReFS block cloning or storage offload. The destination
-/// remains create-new and is removed on every failed native attempt before the
-/// cancellable byte-copy fallback runs.
-#[cfg(windows)]
-fn try_copy_file2_snapshot<C>(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-    should_cancel: &C,
-) -> Result<bool, String>
-where
-    C: Fn() -> bool,
-{
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CopyFile2, COPYFILE2_EXTENDED_PARAMETERS, COPY_FILE_FAIL_IF_EXISTS,
-    };
-
-    if should_cancel() {
-        return Err("Archive operation was cancelled during input snapshot.".to_string());
-    }
-    let source_wide: Vec<u16> = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination_wide: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut cancel: windows_sys::core::BOOL = 0;
-    let context = CopyFile2Context {
-        should_cancel,
-        cancel: &mut cancel,
-    };
-    let parameters = COPYFILE2_EXTENDED_PARAMETERS {
-        dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
-        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS,
-        pfCancel: &mut cancel,
-        pProgressRoutine: Some(copy_file2_progress),
-        pvCallbackContext: (&context as *const CopyFile2Context<'_>) as *mut std::ffi::c_void,
-    };
-    // SAFETY: both wide paths are NUL-terminated and alive for the call. `parameters` is fully
-    // initialized, with dwSize set to its own size. `cancel` and `context` are locals that outlive
-    // the call, and the progress routine runs only during it.
-    let result = unsafe { CopyFile2(source_wide.as_ptr(), destination_wide.as_ptr(), &parameters) };
-    if result == 0 {
-        return Ok(true);
-    }
-    if cancel != 0 || should_cancel() {
-        let _ = crate::fs_secure::remove_file_for_cleanup(destination);
-        return Err("Archive operation was cancelled during input snapshot.".to_string());
-    }
-    // CopyFile2 is an optimization, not a new failure mode. A filesystem may
-    // reject offload/block-clone or an older Windows kernel may not implement
-    // the API; clean any partial target and let the existing byte-copy path
-    // preserve the private stage ACL and cancellation semantics.
-    let _ = crate::fs_secure::remove_file_for_cleanup(destination);
-    Ok(false)
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SnapshotStrategy {
-    WindowsHardlink,
-    CopyFile2,
-    CowClone,
-    ByteCopy,
-    Mixed,
-}
-
-impl SnapshotStrategy {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::WindowsHardlink => "windows-hardlink-lock",
-            Self::CopyFile2 => "windows-copyfile2",
-            Self::CowClone => "cow-clone",
-            Self::ByteCopy => "cancellable-byte-copy",
-            Self::Mixed => "mixed-snapshot-strategies",
-        }
-    }
-
-    fn merge(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else {
-            Self::Mixed
-        }
-    }
-}
-
-fn copy_archive_snapshot_file<C>(
-    source: &mut std::fs::File,
-    source_path: &std::path::Path,
-    destination: &std::path::Path,
-    should_cancel: &C,
-) -> Result<SnapshotStrategy, String>
-where
-    C: Fn() -> bool,
-{
-    if should_cancel() {
-        return Err("Archive operation was cancelled during input snapshot.".to_string());
-    }
-    #[cfg(windows)]
-    {
-        if try_copy_file2_snapshot(source_path, destination, should_cancel)? {
-            return Ok(SnapshotStrategy::CopyFile2);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match try_clone_snapshot_file(source, destination) {
-            Ok(true) => {
-                // `clonefile`/`fclonefileat` preserves the *source* archive's
-                // mode bits, which can be more permissive than the private
-                // snapshot's 0o600. Force it back down so the clone fast path
-                // never weakens the private-snapshot guarantee the byte-copy
-                // path provides via `create_new` + `mode(0o600)`.
-                use std::os::unix::fs::PermissionsExt as _;
-                let finalize = (|| {
-                    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|error| error.to_string())?;
-                    // APFS clone creation is atomic, but fsync the snapshot inode
-                    // before 7-Zip reads it so this path matches Linux CoW + copy.
-                    let synced = std::fs::OpenOptions::new()
-                        .read(true)
-                        .open(destination)
-                        .map_err(|error| error.to_string())?;
-                    super::commit::sync_file_best_effort(&synced)?;
-                    Ok(())
-                })();
-                if let Err(error) = finalize {
-                    let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(match cleanup {
-                        Ok(()) => error,
-                        Err(cleanup_error)
-                            if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            error
-                        }
-                        Err(cleanup_error) => {
-                            format!(
-                                "{error}; partial snapshot cleanup also failed: {cleanup_error}"
-                            )
-                        }
-                    });
-                }
-                return Ok(SnapshotStrategy::CowClone);
-            }
-            Ok(false) => {}
-            Err(error) => return Err(error),
-        }
-        ensure_snapshot_byte_copy_space(source, destination)?;
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    ensure_snapshot_byte_copy_space(source, destination)?;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
-        // Keep the private snapshot stable while it is populated. More
-        // importantly, creating it here lets it inherit the private stage DACL
-        // instead of CopyFileEx copying the source archive's security descriptor.
-        options.share_mode(FILE_SHARE_READ);
-    }
-
-    let mut destination_file = options
-        .open(destination)
-        .map_err(|error| error.to_string())?;
-
-    #[cfg(target_os = "linux")]
-    {
-        match try_clone_snapshot_file(source, &destination_file) {
-            Ok(true) => {
-                let result = super::commit::sync_file_best_effort(&destination_file);
-                drop(destination_file);
-                if let Err(error) = result {
-                    let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(match cleanup {
-                        Ok(()) => error,
-                        Err(cleanup_error)
-                            if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            error
-                        }
-                        Err(cleanup_error) => {
-                            format!(
-                                "{error}; partial snapshot cleanup also failed: {cleanup_error}"
-                            )
-                        }
-                    });
-                }
-                return Ok(SnapshotStrategy::CowClone);
-            }
-            Ok(false) => {
-                if let Err(error) = ensure_snapshot_byte_copy_space(source, destination) {
-                    drop(destination_file);
-                    let _ = crate::fs_secure::remove_file_for_cleanup(destination);
-                    return Err(error);
-                }
-            }
-            Err(error) => {
-                drop(destination_file);
-                let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-                return Err(match cleanup {
-                    Ok(()) => error,
-                    Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-                        error
-                    }
-                    Err(cleanup_error) => {
-                        format!("{error}; partial snapshot cleanup also failed: {cleanup_error}")
-                    }
-                });
-            }
-        }
-    }
-
-    // Chunked copy keeps Cancel responsive on Windows, network shares, and
-    // filesystems where CoW cloning is unavailable.
-    let result = (|| {
-        use std::io::{Read as _, Write as _};
-
-        let mut buffer = vec![0u8; 1024 * 1024];
-        loop {
-            if should_cancel() {
-                return Err("Archive operation was cancelled during input snapshot.".to_string());
-            }
-            let read = source
-                .read(&mut buffer)
-                .map_err(|error| error.to_string())?;
-            if read == 0 {
-                break;
-            }
-            destination_file
-                .write_all(&buffer[..read])
-                .map_err(|error| error.to_string())?;
-        }
-        if should_cancel() {
-            return Err("Archive operation was cancelled during input snapshot.".to_string());
-        }
-        super::commit::sync_file_best_effort(&destination_file)
-    })();
-    drop(destination_file);
-
-    if let Err(error) = result {
-        let cleanup = crate::fs_secure::remove_file_for_cleanup(destination);
-        return Err(match cleanup {
-            Ok(()) => error,
-            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,
-            Err(cleanup_error) => {
-                format!("{error}; partial snapshot cleanup also failed: {cleanup_error}")
-            }
-        });
-    }
-    #[cfg(windows)]
-    copy_windows_zone_identifier(source_path, destination)?;
-    #[cfg(not(windows))]
-    let _ = source_path;
-    Ok(SnapshotStrategy::ByteCopy)
-}
-
-#[cfg(windows)]
-pub(crate) fn copy_windows_zone_identifier(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> Result<(), String> {
-    use std::io::{Read as _, Write as _};
-
-    const MAX_ZONE_BYTES: u64 = 64 * 1024;
-    fn stream_path(path: &std::path::Path) -> std::path::PathBuf {
-        let mut value = path.as_os_str().to_os_string();
-        value.push(":Zone.Identifier");
-        value.into()
-    }
-
-    fn zone_text_is_valid(text: &str) -> bool {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        trimmed.starts_with("[ZoneTransfer]")
-    }
-
-    fn decode_zone_identifier(contents: &[u8]) -> Option<Vec<u8>> {
-        if !contents.contains(&0) && zone_text_is_valid(std::str::from_utf8(contents).ok()?) {
-            return Some(contents.to_vec());
-        }
-        let utf16 = if contents.starts_with(&[0xFF, 0xFE]) {
-            let mut units = Vec::with_capacity(contents.len() / 2);
-            for chunk in contents[2..].as_chunks::<2>().0 {
-                units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            String::from_utf16(&units).ok()?
-        } else if contents.len() >= 2 && contents.len().is_multiple_of(2) && contents.contains(&0) {
-            let mut units = Vec::with_capacity(contents.len() / 2);
-            for chunk in contents.as_chunks::<2>().0 {
-                units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            String::from_utf16(&units).ok()?
-        } else {
-            return None;
-        };
-        if !zone_text_is_valid(&utf16) {
-            return None;
-        }
-        Some(utf16.into_bytes())
-    }
-
-    let mut source_stream = match std::fs::File::open(stream_path(source)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            eprintln!("Could not read archive Mark-of-the-Web: {error}");
-            return Ok(());
-        }
-    };
-    let length = match source_stream.metadata() {
-        Ok(metadata) => metadata.len(),
-        Err(error) => {
-            eprintln!("Could not inspect archive Mark-of-the-Web: {error}");
-            return Ok(());
-        }
-    };
-    if length > MAX_ZONE_BYTES {
-        eprintln!("Archive Mark-of-the-Web is unexpectedly large; skipping copy.");
-        return Ok(());
-    }
-    let mut contents = Vec::with_capacity(length as usize);
-    if let Err(error) = source_stream.read_to_end(&mut contents) {
-        eprintln!("Could not read archive Mark-of-the-Web: {error}");
-        return Ok(());
-    }
-    let Some(payload) = decode_zone_identifier(&contents) else {
-        eprintln!("Archive Mark-of-the-Web has an invalid format; skipping copy.");
-        return Ok(());
-    };
-    const ERROR_INVALID_FUNCTION: i32 = 1;
-    const ERROR_NOT_SUPPORTED: i32 = 50;
-    const ERROR_INVALID_PARAMETER: i32 = 87;
-    const ERROR_INVALID_NAME: i32 = 123;
-    let mut destination_stream = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(stream_path(destination))
-    {
-        Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(
-                    ERROR_INVALID_FUNCTION
-                        | ERROR_NOT_SUPPORTED
-                        | ERROR_INVALID_PARAMETER
-                        | ERROR_INVALID_NAME
-                )
-            ) =>
-        {
-            eprintln!(
-                "Skipping Mark-of-the-Web for {}: the destination volume does not support alternate data streams ({error}).",
-                destination.display()
-            );
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(format!(
-                "Could not preserve archive Mark-of-the-Web: {error}"
-            ))
-        }
-    };
-    destination_stream
-        .write_all(&payload)
-        .and_then(|()| destination_stream.sync_all())
-        .map_err(|error| format!("Could not preserve archive Mark-of-the-Web: {error}"))
-}
-
-fn ensure_snapshot_byte_copy_space(
-    source: &std::fs::File,
-    destination: &std::path::Path,
-) -> Result<(), String> {
-    const MIN_SNAPSHOT_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
-    let required = source.metadata().map_err(|error| error.to_string())?.len();
-    let free_space = super::available_space_for_path(destination)?;
-    let reserve = (free_space / 10).max(MIN_SNAPSHOT_DISK_RESERVE_BYTES);
-    if required > free_space.saturating_sub(reserve) {
-        return Err(format!(
-            "Not enough free space to copy the archive snapshot ({} MiB required, {} MiB available).",
-            required / (1024 * 1024),
-            free_space / (1024 * 1024)
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn assert_archive_identity_unchanged(
-    archive: &std::path::Path,
-    expected: &ArchiveFileIdentity,
-) -> Result<(), String> {
-    let current = archive_identity_from_snapshot_handle(archive)
-        .or_else(|| archive_file_identity(archive).ok())
-        .ok_or_else(|| "Could not read archive identity after member preflight.".to_string())?;
-    if &current != expected {
-        return Err(
-            "Archive changed after its member-safety preflight; extraction was cancelled."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn archive_input_family(
-    path: &std::path::Path,
-) -> Result<Vec<std::path::PathBuf>, String> {
-    const MAX_ARCHIVE_VOLUMES: u32 = 10_000;
-    type FoldedSiblingIndex = std::collections::HashMap<String, Vec<std::path::PathBuf>>;
-
-    fn checked_volume(path: &std::path::Path) -> Result<bool, String> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata)
-                if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_file() =>
-            {
-                Err(format!(
-                    "Archive volume is not a regular file: {}",
-                    path.display()
-                ))
-            }
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(format!(
-                "Could not inspect archive volume {}: {error}",
-                path.display()
-            )),
-        }
-    }
-
-    fn resolve_volume(
-        expected: &std::path::Path,
-        family_prefix: &str,
-        folded_siblings: &mut Option<FoldedSiblingIndex>,
-    ) -> Result<Option<std::path::PathBuf>, String> {
-        if folded_siblings.is_none() {
-            let parent = expected
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let mut index = FoldedSiblingIndex::new();
-            let mut indexed = 0usize;
-            for entry in std::fs::read_dir(parent).map_err(|error| {
-                format!(
-                    "Could not inspect archive volume directory {}: {error}",
-                    parent.display()
-                )
-            })? {
-                let entry = entry.map_err(|error| {
-                    format!(
-                        "Could not inspect an archive volume sibling in {}: {error}",
-                        parent.display()
-                    )
-                })?;
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let folded = name.to_ascii_lowercase();
-                if !folded.starts_with(family_prefix) {
-                    continue;
-                }
-                indexed += 1;
-                if indexed > (MAX_ARCHIVE_VOLUMES as usize * 2 + 2) {
-                    return Err(format!(
-                        "Archive volume family has too many case-insensitive sibling candidates (limit {}).",
-                        MAX_ARCHIVE_VOLUMES as usize * 2 + 2
-                    ));
-                }
-                index.entry(folded).or_default().push(entry.path());
-            }
-            *folded_siblings = Some(index);
-        }
-
-        let expected_name = expected
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| "Archive volume has an invalid file name.".to_string())?
-            .to_ascii_lowercase();
-        let Some(matches) = folded_siblings
-            .as_ref()
-            .and_then(|index| index.get(&expected_name))
-        else {
-            return Ok(None);
-        };
-        if matches.len() != 1 {
-            return Err(format!(
-                "Archive volume name is ambiguous when matched case-insensitively: {}",
-                expected.display()
-            ));
-        }
-        let resolved = &matches[0];
-        if checked_volume(resolved)? {
-            Ok(Some(resolved.clone()))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn collect_numbered(
-        parent: &std::path::Path,
-        family_prefix: &str,
-        folded_siblings: &mut Option<FoldedSiblingIndex>,
-        mut candidate_for: impl FnMut(u32) -> std::path::PathBuf,
-    ) -> Result<Vec<std::path::PathBuf>, String> {
-        let mut family = Vec::new();
-        for index in 1..=MAX_ARCHIVE_VOLUMES {
-            let candidate = parent.join(candidate_for(index));
-            let Some(candidate) = resolve_volume(&candidate, family_prefix, folded_siblings)?
-            else {
-                for later in index.saturating_add(1)..=MAX_ARCHIVE_VOLUMES.saturating_add(1) {
-                    let later_candidate = parent.join(candidate_for(later));
-                    if resolve_volume(&later_candidate, family_prefix, folded_siblings)?.is_some() {
-                        return Err(format!(
-                            "Archive volume family has a numbering gap before {}.",
-                            later_candidate.display()
-                        ));
-                    }
-                }
-                return Ok(family);
-            };
-            family.push(candidate);
-        }
-        let overflow = parent.join(candidate_for(MAX_ARCHIVE_VOLUMES + 1));
-        if resolve_volume(&overflow, family_prefix, folded_siblings)?.is_some() {
-            return Err(format!(
-                "Archive has more than {MAX_ARCHIVE_VOLUMES} volumes."
-            ));
-        }
-        Ok(family)
-    }
-
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "Archive input has an invalid file name.".to_string())?;
-    let lower = name.to_ascii_lowercase();
-    let bytes = name.as_bytes();
-    let numeric_suffix = bytes.len() > 4
-        && bytes[bytes.len() - 4] == b'.'
-        && bytes[bytes.len() - 3..].iter().all(u8::is_ascii_digit);
-    // A bare `name.123`-shaped file is only a 7-Zip split-volume member when
-    // its base ends in a recognized archive extension (`archive.7z.001`) or a
-    // sibling `.002` volume actually exists next to it. Without one of those,
-    // an ordinary numbered file like `photo.123` or `backup.100` was rejected
-    // outright with "Select the first (.001) archive volume", even though it
-    // is not part of any split archive at all.
-    let split_base = numeric_suffix
-        .then(|| &name[..name.len() - 4])
-        .filter(|base| {
-            const KNOWN_ARCHIVE_SUFFIXES: &[&str] = &[".7z", ".zip", ".tar", ".gz", ".bz2", ".xz"];
-            let base_lower = base.to_ascii_lowercase();
-            if KNOWN_ARCHIVE_SUFFIXES
-                .iter()
-                .any(|suffix| base_lower.ends_with(suffix))
-            {
-                return true;
-            }
-            parent.join(format!("{base}.002")).is_file()
-        });
-    if let Some(base) = split_base {
-        if !lower.ends_with(".001") {
-            return Err("Select the first (.001) archive volume for extraction.".to_string());
-        }
-        let family_prefix = format!("{}.", base.to_ascii_lowercase());
-        let mut folded_siblings = None;
-        return collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-            std::path::PathBuf::from(format!("{base}.{index:03}"))
-        });
-    }
-
-    if lower.ends_with(".rar") {
-        let rar_start = name.len() - 4;
-        if let Some(part_start) = lower[..rar_start].rfind(".part") {
-            let digits_start = part_start + ".part".len();
-            let digits = &lower[digits_start..rar_start];
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                if digits.parse::<u32>().ok() != Some(1) {
-                    return Err(
-                        "Select the first (.part1.rar) RAR volume for extraction.".to_string()
-                    );
-                }
-                let prefix = &name[..digits_start];
-                let suffix = &name[rar_start..];
-                let width = digits.len();
-                let family_prefix = prefix.to_ascii_lowercase();
-                let mut folded_siblings = None;
-                return collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-                    std::path::PathBuf::from(format!("{prefix}{index:0width$}{suffix}"))
-                });
-            }
-        }
-
-        // Legacy multi-volume RAR uses archive.rar followed by archive.r00,
-        // archive.r01, ...; a missing .r00 means this is a single-volume RAR.
-        let base = &name[..rar_start];
-        let first_legacy = parent.join(format!("{base}.r00"));
-        let family_prefix = format!("{}.", base.to_ascii_lowercase());
-        let mut folded_siblings = None;
-        if resolve_volume(&first_legacy, &family_prefix, &mut folded_siblings)?.is_some() {
-            let mut family = vec![path.to_path_buf()];
-            // Old RAR naming advances from .r00 through .r99, then .s00,
-            // continuing through .z99.
-            for index in 0..900u32 {
-                let letter = char::from(b'r' + (index / 100) as u8);
-                let candidate = parent.join(format!("{base}.{letter}{:02}", index % 100));
-                let Some(candidate) =
-                    resolve_volume(&candidate, &family_prefix, &mut folded_siblings)?
-                else {
-                    for later in index.saturating_add(1)..900u32 {
-                        let later_letter = char::from(b'r' + (later / 100) as u8);
-                        let later_candidate =
-                            parent.join(format!("{base}.{later_letter}{:02}", later % 100));
-                        if resolve_volume(&later_candidate, &family_prefix, &mut folded_siblings)?
-                            .is_some()
-                        {
-                            return Err(format!(
-                                "Archive volume family has a numbering gap before {}.",
-                                later_candidate.display()
-                            ));
-                        }
-                    }
-                    break;
-                };
-                family.push(candidate);
-            }
-            return Ok(family);
-        }
-    }
-
-    // Reject selecting a non-first legacy RAR volume directly.
-    if let Some(extension) = lower.rsplit_once('.').map(|(_, extension)| extension) {
-        if extension.len() == 3
-            && extension
-                .as_bytes()
-                .first()
-                .is_some_and(|letter| (b'r'..=b'z').contains(letter))
-            && extension[1..].bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Err("Select the first (.rar) legacy RAR volume for extraction.".to_string());
-        }
-    }
-
-    if lower.ends_with(".zip") {
-        let zip_start = name.len() - 4;
-        let base = &name[..zip_start];
-        let first_split = parent.join(format!("{base}.z01"));
-        let family_prefix = format!("{}.", base.to_ascii_lowercase());
-        let mut folded_siblings = None;
-        if resolve_volume(&first_split, &family_prefix, &mut folded_siblings)?.is_some() {
-            let mut family =
-                collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-                    std::path::PathBuf::from(format!("{base}.z{index:02}"))
-                })?;
-            family.push(path.to_path_buf());
-            return Ok(family);
-        }
-    }
-
-    if let Some(extension) = lower.rsplit_once('.').map(|(_, extension)| extension) {
-        if extension.len() >= 3
-            && extension.starts_with('z')
-            && extension[1..].bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Err("Select the final (.zip) split ZIP volume for extraction.".to_string());
-        }
-    }
-
-    Ok(vec![path.to_path_buf()])
-}
-
 #[derive(Debug)]
 pub(super) struct StagedArchiveInput {
     pub(super) path: std::path::PathBuf,
     pub(super) stage_identity: super::journal::FileIdentity,
     pub(super) total_len: u64,
-    pub(super) snapshot_strategy: SnapshotStrategy,
+    pub(super) snapshot_strategy: copy::SnapshotStrategy,
 }
 
 #[cfg(test)]
@@ -1114,6 +77,27 @@ pub(super) fn stage_extract_input(
     stage_extract_input_with_cancel(archive, cache_dir, expected_identity, || false)
 }
 
+/// Label for the snapshot phase when the archive is copied byte by byte.
+pub(crate) const SAFE_COPY_PROGRESS_LABEL: &str = "Preparing a safe copy of the archive...";
+
+/// Bytes a preflight reads: every volume of a split family, else the file itself.
+pub(crate) fn archive_input_family_bytes(archive: &std::path::Path) -> u64 {
+    let family_total = volumes::archive_input_family(archive)
+        .ok()
+        .and_then(|family| {
+            family.iter().try_fold(0u64, |total, volume| {
+                let len = std::fs::metadata(volume).ok()?.len();
+                total.checked_add(len)
+            })
+        });
+    family_total.unwrap_or_else(|| {
+        std::fs::metadata(archive)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn stage_extract_input_with_cancel<C>(
     archive: &std::path::Path,
     cache_dir: Option<&std::path::Path>,
@@ -1123,23 +107,234 @@ pub(super) fn stage_extract_input_with_cancel<C>(
 where
     C: Fn() -> bool,
 {
+    stage_extract_input_with_progress(
+        archive,
+        cache_dir,
+        expected_identity,
+        should_cancel,
+        |_: u8| {},
+    )
+}
+
+/// Message for a cancel observed during the snapshot.
+const SNAPSHOT_CANCELLED: &str = "Archive operation was cancelled during input snapshot.";
+
+/// One archive family, fixed before the first attempt. Every attempt checks each
+/// volume against the identity taken here.
+struct FamilyInput<'a> {
+    archive: &'a std::path::Path,
+    sources: &'a [(std::path::PathBuf, identity::ArchiveFileIdentity)],
+    initial_token: &'a str,
+    total_len: u64,
+    /// File name for a single-volume archive whose name disagrees with its
+    /// content. The snapshot takes the detected name, so 7-Zip opens it quietly.
+    snapshot_name: Option<String>,
+}
+
+impl FamilyInput<'_> {
+    /// Name for the copy of volume `index`. Only a single-volume family can be
+    /// renamed. A split set keeps its own names, and split sets are never mismatched.
+    fn destination_name(
+        &self,
+        index: usize,
+        source: &std::path::Path,
+    ) -> Option<std::ffi::OsString> {
+        match &self.snapshot_name {
+            Some(name) if self.sources.len() == 1 && index == 0 => {
+                Some(std::ffi::OsString::from(name))
+            }
+            _ => source.file_name().map(std::ffi::OsString::from),
+        }
+    }
+}
+
+/// Free bytes on the volume that holds `path`. Tests answer from `space_hook`.
+fn snapshot_free_space(path: &std::path::Path) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        if let Some(probe) = space_hook::free_space(path) {
+            return probe;
+        }
+    }
+    crate::process::available_space_for_path(path)
+}
+
+/// Clone, hard-link and native-copy fast paths. Tests turn them off so the
+/// byte-copy space decision runs on every filesystem.
+fn fast_snapshot_paths_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if !space_hook::fast_paths_enabled() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the cache folder is on the archive's volume, so a retry there
+/// would see the same free space. Unknown volumes count as not shared.
+fn cache_shares_volume(archive: &std::path::Path, cache: &std::path::Path) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(same) = space_hook::same_volume() {
+            return same;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (std::fs::metadata(archive), std::fs::metadata(cache)) {
+            (Ok(source), Ok(cache)) => source.dev() == cache.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No cheap volume identity here, so the retry runs and a second
+        // refusal is accepted.
+        let _ = (archive, cache);
+        false
+    }
+}
+
+/// The refusal text. `first` is the folder tried first; `second` is the cache
+/// when it was tried too. The needed figure rounds up, so it is never "0 MiB".
+pub(super) fn no_room_message(
+    first: (&std::path::Path, u64),
+    second: Option<(&std::path::Path, u64)>,
+    needed: u64,
+) -> String {
+    const MIB: u64 = 1024 * 1024;
+    let needed_mib = needed.div_ceil(MIB).max(1);
+    let (first_folder, first_free) = first;
+    match second {
+        None => format!(
+            "Not enough free space to prepare this archive. {} has {} MiB free, and {needed_mib} MiB is needed.",
+            first_folder.display(),
+            first_free / MIB
+        ),
+        Some((second_folder, second_free)) => format!(
+            "Not enough free space to prepare this archive. {} has {} MiB free, {} has {} MiB free, and {needed_mib} MiB is needed.",
+            first_folder.display(),
+            first_free / MIB,
+            second_folder.display(),
+            second_free / MIB
+        ),
+    }
+}
+
+/// Removes a stage and its registration. Same steps as the staging rollback.
+fn cleanup_stage(
+    stage: &super::staging::CreatedStageDir,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    // Hard-link handles from a failed attempt must not keep the source locked.
+    release_snapshot_handles(&stage.path);
+    super::journal::remove_directory_if_matches(&stage.path, &stage.identity)?;
+    if let Some(cache) = cache_dir {
+        super::unregister_pending_stage(cache, &stage.path)?;
+    }
+    Ok(())
+}
+
+/// Rolls back a stage and returns the error to report. A rollback failure is
+/// appended, the same as every other preparation failure.
+fn discard_stage(
+    stage: &super::staging::CreatedStageDir,
+    cache_dir: Option<&std::path::Path>,
+    message: String,
+) -> super::staging::PreparationPlanError {
+    match cleanup_stage(stage, cache_dir) {
+        Ok(()) => super::staging::PreparationPlanError::from(message),
+        Err(cleanup_error) => super::staging::preparation_cleanup_failed(message, cleanup_error),
+    }
+}
+
+fn create_cache_stage(
+    archive: &std::path::Path,
+    cache: &std::path::Path,
+) -> Result<super::staging::CreatedStageDir, super::staging::PreparationPlanError> {
+    #[cfg(test)]
+    {
+        if space_hook::cache_stage_refused() {
+            return Err(super::staging::PreparationPlanError::clean(
+                "Could not create staging directory: test refusal.",
+            ));
+        }
+    }
+    let anchor = cache.join(archive.file_name().unwrap_or_default());
+    super::create_private_stage_dir(&anchor, "input", Some(cache))
+}
+
+/// Stage the archive input for ordinary callers that report text errors.
+#[cfg(test)]
+pub(super) fn stage_extract_input_with_progress<C, P>(
+    archive: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+    expected_identity: Option<&str>,
+    should_cancel: C,
+    on_progress: P,
+) -> Result<StagedArchiveInput, String>
+where
+    C: Fn() -> bool,
+    P: Fn(u8),
+{
+    stage_extract_input_with_progress_typed(
+        archive,
+        cache_dir,
+        expected_identity,
+        should_cancel,
+        on_progress,
+    )
+    .map_err(|error| error.into_parts().0)
+}
+
+/// Stage the archive input and keep the preparation ownership disposition.
+/// `on_progress` receives 0 to 100 only while the snapshot falls back to a byte
+/// copy; clone and hard-link paths report nothing.
+///
+/// The snapshot goes beside the archive when it fits there. When that copy has
+/// no room, it is retried once in the app cache, after the first stage is
+/// removed. Every other failure, and a second refusal, is final.
+pub(super) fn stage_extract_input_with_progress_typed<C, P>(
+    archive: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+    expected_identity: Option<&str>,
+    should_cancel: C,
+    on_progress: P,
+) -> Result<StagedArchiveInput, super::staging::PreparationPlanError>
+where
+    C: Fn() -> bool,
+    P: Fn(u8),
+{
+    let user_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
     let archive = crate::path_safety::resolve_regular_file_input(archive)?;
-    let initial_token = archive_identity_token(&archive)?;
+    // One handle gives both the content used for the name and the identity
+    // the copy checks, so a swap between the two cannot go unnoticed.
+    let opened = crate::archive_detect::open_archive_for_detection(&archive)?;
+    let initial_token = opened.token.clone();
     if expected_identity.is_some_and(|expected| expected != initial_token) {
         return Err(
             "Archive changed after it was browsed; review the new contents before extracting."
-                .to_string(),
+                .to_string()
+                .into(),
         );
     }
+    let snapshot_name = user_name
+        .as_deref()
+        .and_then(|name| crate::archive_detect::mismatch_snapshot_name(name, &opened));
     if let Some(cache) = cache_dir {
         std::fs::create_dir_all(cache)
             .map_err(|error| format!("Could not create archive snapshot cache: {error}"))?;
     }
-    let sources = archive_input_family(&archive)?;
+    let sources = volumes::archive_input_family(&archive)?;
     let mut inputs = Vec::with_capacity(sources.len());
     let mut total_len = 0u64;
     for source in sources {
-        let identity = archive_file_identity(&source)?;
+        let identity = identity::archive_file_identity(&source)?;
         total_len = total_len
             .checked_add(identity.len)
             .ok_or_else(|| "Archive volume family size overflowed.".to_string())?;
@@ -1149,144 +344,339 @@ where
     // source filesystem, enabling APFS/Btrfs/XFS CoW and avoiding a mandatory
     // full copy onto the system/app-cache disk. Read-only source locations fall
     // back to app cache.
-    let created_stage = match super::create_private_stage_dir(&archive, "input", cache_dir) {
-        Ok(stage) => stage,
+    let (primary, primary_in_cache) = match super::create_private_stage_dir(
+        &archive, "input", cache_dir,
+    ) {
+        Ok(stage) => (stage, false),
         Err(source_error) => {
-            if super::staging::preparation_error_requires_recovery(&source_error) {
+            if source_error.requires_recovery() {
                 return Err(source_error);
             }
             let Some(cache) = cache_dir else {
                 return Err(source_error);
             };
-            let cache_anchor = cache.join(archive.file_name().unwrap_or_default());
-            super::create_private_stage_dir(&cache_anchor, "input", cache_dir).map_err(
-                |cache_error| {
+            let stage = create_cache_stage(&archive, cache).map_err(|cache_error| {
+                cache_error.with_context(|cache_message| {
                     format!(
-                        "Could not create archive snapshot beside the input ({source_error}) or in app cache ({cache_error})."
+                        "Could not create archive snapshot beside the input ({}) or in app cache ({cache_message}).",
+                        source_error.message()
                     )
-                },
-            )?
+                })
+            })?;
+            (stage, true)
         }
     };
-    let stage = created_stage.path;
-    let stage_identity = created_stage.identity;
-    let cleanup_identity = stage_identity.clone();
+    let family = FamilyInput {
+        archive: &archive,
+        sources: &inputs,
+        initial_token: &initial_token,
+        total_len,
+        snapshot_name,
+    };
+    let first = match snapshot_into_stage(&primary, &family, &should_cancel, &on_progress) {
+        Ok(staged) => return Ok(staged),
+        Err(error) => error,
+    };
+    let (source_free, source_needed) = match first {
+        copy::SnapshotCopyError::NoRoom { free, needed } => (free, needed),
+        copy::SnapshotCopyError::Other(message) => {
+            return Err(discard_stage(&primary, cache_dir, message));
+        }
+    };
+    let primary_folder = primary
+        .path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let source_only = no_room_message((primary_folder.as_path(), source_free), None, source_needed);
+    let cache = match cache_dir {
+        Some(cache) if !primary_in_cache && !cache_shares_volume(&archive, cache) => cache,
+        _ => return Err(discard_stage(&primary, cache_dir, source_only)),
+    };
+    if should_cancel() {
+        return Err(discard_stage(
+            &primary,
+            cache_dir,
+            SNAPSHOT_CANCELLED.to_string(),
+        ));
+    }
+    // The first stage goes before the retry, so no snapshot sits beside the
+    // source and in the cache at once. A cleanup failure stays final.
+    if let Err(cleanup_error) = cleanup_stage(&primary, cache_dir) {
+        return Err(super::staging::preparation_cleanup_failed(
+            source_only,
+            cleanup_error,
+        ));
+    }
+    let cache_stage = match create_cache_stage(&archive, cache) {
+        Ok(stage) => stage,
+        Err(cache_error) => {
+            return Err(cache_error.with_context(|cache_message| {
+                format!("{source_only} The app cache could not be used: {cache_message}")
+            }));
+        }
+    };
+    match snapshot_into_stage(&cache_stage, &family, &should_cancel, &on_progress) {
+        Ok(staged) => Ok(staged),
+        Err(copy::SnapshotCopyError::NoRoom {
+            free: cache_free,
+            needed: cache_needed,
+        }) => {
+            let message = no_room_message(
+                (primary_folder.as_path(), source_free),
+                Some((cache, cache_free)),
+                source_needed.max(cache_needed),
+            );
+            Err(discard_stage(&cache_stage, Some(cache), message))
+        }
+        Err(copy::SnapshotCopyError::Other(message)) => {
+            Err(discard_stage(&cache_stage, Some(cache), message))
+        }
+    }
+}
+
+/// Puts the volume back into a copy failure. No-room stays typed, and
+/// cancellation keeps its exact text so callers can match it.
+fn name_copy_error(
+    source: &std::path::Path,
+    error: copy::SnapshotCopyError,
+) -> copy::SnapshotCopyError {
+    match error {
+        copy::SnapshotCopyError::Other(message) if message.as_str() != SNAPSHOT_CANCELLED => {
+            copy::SnapshotCopyError::Other(format!(
+                "Could not snapshot archive input {}: {message}",
+                source.display()
+            ))
+        }
+        other => other,
+    }
+}
+
+/// One attempt: copy every volume of the family into `stage`. On success the
+/// stage holds the whole family. On failure the caller rolls the stage back;
+/// local hard-link handles drop when this returns.
+fn snapshot_into_stage<C, P>(
+    stage: &super::staging::CreatedStageDir,
+    family: &FamilyInput<'_>,
+    should_cancel: &C,
+    on_progress: &P,
+) -> Result<StagedArchiveInput, copy::SnapshotCopyError>
+where
+    C: Fn() -> bool,
+    P: Fn(u8),
+{
+    let mut copy_progress = copy::SnapshotCopyProgress::default();
+    let mut bytes_before_volume = 0u64;
+    let mut snapshot_strategy: Option<copy::SnapshotStrategy> = None;
     #[cfg(windows)]
     let mut hardlink_handles = Vec::new();
     #[cfg(windows)]
     let mut used_hardlink = false;
     #[cfg(not(windows))]
     let used_hardlink = false;
-    let mut snapshot_strategy: Option<SnapshotStrategy> = None;
-    let result = (|| {
-        for (source, expected) in inputs {
-            if should_cancel() {
-                return Err("Archive operation was cancelled during input snapshot.".to_string());
-            }
-            let destination = stage.join(
-                source
-                    .file_name()
-                    .ok_or_else(|| "Archive volume has no file name.".to_string())?,
-            );
-            let mut source_file =
-                crate::path_safety::open_regular_file_nofollow_for_snapshot(&source).map_err(
-                    |error| format!("Could not open archive input {}: {error}", source.display()),
-                )?;
-            let opened_identity = archive_file_identity_from_open_file(&source, &source_file)?;
-            if opened_identity != expected {
-                return Err(
-                    "Archive changed before its private snapshot could be created; extraction was cancelled."
-                        .to_string(),
-                );
-            }
-            #[cfg(windows)]
-            let hardlinked = try_hardlink_snapshot_file(&source, &destination)?;
-            #[cfg(not(windows))]
-            let hardlinked = false;
-            let strategy = if hardlinked {
-                SnapshotStrategy::WindowsHardlink
-            } else {
-                copy_archive_snapshot_file(&mut source_file, &source, &destination, &should_cancel)
-                    .map_err(|error| {
-                        format!(
-                            "Could not snapshot archive input {}: {error}",
-                            source.display()
-                        )
-                    })?
-            };
-            snapshot_strategy = Some(match snapshot_strategy {
-                Some(previous) => previous.merge(strategy),
-                None => strategy,
-            });
-            let copied_identity = archive_file_identity_from_open_file(&source, &source_file)?;
-            if copied_identity != expected {
-                return Err(
-                    "Archive changed while its private snapshot was being created; extraction was cancelled."
-                        .to_string(),
-                );
-            }
-            if !hardlinked {
-                assert_archive_identity_unchanged(&source, &expected)?;
-            }
-            #[cfg(windows)]
-            if hardlinked {
-                used_hardlink = true;
-                hardlink_handles.push((destination.clone(), std::sync::Arc::new(source_file)));
-            }
+    for (source, expected) in family.sources {
+        if should_cancel() {
+            return Err(copy::SnapshotCopyError::Other(
+                SNAPSHOT_CANCELLED.to_string(),
+            ));
         }
-        if !used_hardlink && archive_identity_token(&archive)? != initial_token {
-            return Err(
-                "Archive changed while its private snapshot was being created; extraction was cancelled."
+        let index = family
+            .sources
+            .iter()
+            .position(|(path, _)| path == source)
+            .unwrap_or(0);
+        let destination = stage.path.join(
+            family
+                .destination_name(index, source)
+                .ok_or_else(|| "Archive volume has no file name.".to_string())?,
+        );
+        let mut source_file = crate::path_safety::open_regular_file_nofollow_for_snapshot(source)
+            .map_err(|error| {
+            format!("Could not open archive input {}: {error}", source.display())
+        })?;
+        let opened_identity = identity::archive_file_identity_from_open_file(source, &source_file)?;
+        if opened_identity != *expected {
+            return Err(copy::SnapshotCopyError::Other(
+                "Archive changed before its private snapshot could be created; extraction was cancelled."
                     .to_string(),
-            );
+            ));
         }
         #[cfg(windows)]
-        if !hardlink_handles.is_empty() {
-            if let Ok(mut handles) = windows_snapshot_handles().lock() {
-                handles.insert(stage.clone(), hardlink_handles);
-            } else {
-                return Err("Windows snapshot handle registry is unavailable.".to_string());
-            }
+        let hardlinked = fast_snapshot_paths_enabled()
+            && copy::try_hardlink_snapshot_file(source, &destination)?;
+        #[cfg(not(windows))]
+        let hardlinked = false;
+        let strategy = if hardlinked {
+            copy::SnapshotStrategy::WindowsHardlink
+        } else {
+            copy::copy_archive_snapshot_file(
+                &mut source_file,
+                source,
+                &destination,
+                family.total_len.saturating_sub(bytes_before_volume),
+                should_cancel,
+                &mut |copied_in_volume| {
+                    let done = bytes_before_volume.saturating_add(copied_in_volume);
+                    if let Some(percent) = copy_progress.percent_to_report(done, family.total_len) {
+                        on_progress(percent);
+                    }
+                },
+            )
+            .map_err(|error| name_copy_error(source, error))?
+        };
+        bytes_before_volume = bytes_before_volume.saturating_add(expected.len);
+        snapshot_strategy = Some(match snapshot_strategy {
+            Some(previous) => previous.merge(strategy),
+            None => strategy,
+        });
+        let copied_identity = identity::archive_file_identity_from_open_file(source, &source_file)?;
+        if copied_identity != *expected {
+            return Err(copy::SnapshotCopyError::Other(
+                "Archive changed while its private snapshot was being created; extraction was cancelled."
+                    .to_string(),
+            ));
         }
-        Ok(StagedArchiveInput {
-            path: stage.join(
-                archive
-                    .file_name()
-                    .ok_or_else(|| "Archive input has no file name.".to_string())?,
-            ),
-            stage_identity,
-            total_len,
-            snapshot_strategy: snapshot_strategy.unwrap_or(SnapshotStrategy::ByteCopy),
+        if !hardlinked {
+            volumes::assert_archive_identity_unchanged(source, expected)?;
+        }
+        #[cfg(windows)]
+        if hardlinked {
+            used_hardlink = true;
+            hardlink_handles.push((destination.clone(), std::sync::Arc::new(source_file)));
+        }
+    }
+    if !used_hardlink && identity::archive_identity_token(family.archive)? != family.initial_token {
+        return Err(copy::SnapshotCopyError::Other(
+            "Archive changed while its private snapshot was being created; extraction was cancelled."
+                .to_string(),
+        ));
+    }
+    #[cfg(windows)]
+    if !hardlink_handles.is_empty() {
+        if let Ok(mut handles) = windows_snapshot_handles().lock() {
+            handles.insert(stage.path.clone(), hardlink_handles);
+        } else {
+            return Err(copy::SnapshotCopyError::Other(
+                "Windows snapshot handle registry is unavailable.".to_string(),
+            ));
+        }
+    }
+    let file_name = family
+        .destination_name(0, family.archive)
+        .ok_or_else(|| "Archive input has no file name.".to_string())?;
+    Ok(StagedArchiveInput {
+        path: stage.path.join(file_name),
+        stage_identity: stage.identity.clone(),
+        total_len: family.total_len,
+        snapshot_strategy: snapshot_strategy.unwrap_or(copy::SnapshotStrategy::ByteCopy),
+    })
+}
+
+/// Test seam for the snapshot space decision. Each test thread installs its own
+/// answers, and the seam is never compiled into a production build.
+#[cfg(test)]
+pub(crate) mod space_hook {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) type FreeProbe = Box<dyn Fn(&Path) -> Result<u64, String>>;
+
+    pub(crate) struct Overrides {
+        pub(crate) free: FreeProbe,
+        pub(crate) same_volume: bool,
+        pub(crate) byte_copy_only: bool,
+        pub(crate) refuse_cache_stage: bool,
+    }
+
+    thread_local! {
+        static OVERRIDES: RefCell<Option<Overrides>> = const { RefCell::new(None) };
+        static PROBES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn install(overrides: Overrides) -> Guard {
+        OVERRIDES.with(|slot| *slot.borrow_mut() = Some(overrides));
+        PROBES.with(|probes| probes.borrow_mut().clear());
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDES.with(|slot| drop(slot.borrow_mut().take()));
+            PROBES.with(|probes| probes.borrow_mut().clear());
+        }
+    }
+
+    pub(crate) fn probes() -> Vec<PathBuf> {
+        PROBES.with(|probes| probes.borrow().clone())
+    }
+
+    pub(crate) fn free_space(path: &Path) -> Option<Result<u64, String>> {
+        OVERRIDES.with(|slot| {
+            let slot = slot.borrow();
+            let overrides = slot.as_ref()?;
+            PROBES.with(|probes| probes.borrow_mut().push(path.to_path_buf()));
+            Some((overrides.free)(path))
         })
-    })();
-    match result {
-        Ok(staged) => Ok(staged),
-        Err(operation_error) => {
-            // The handle registry is populated just before the staged-input
-            // value is returned. If constructing that value ever fails, this
-            // path runs before a CleanupPlan/SnapshotHandleGuard exists; do
-            // not leave the source archive write/delete-locked while the
-            // private stage is rolled back.
-            #[cfg(windows)]
-            release_snapshot_handles(&stage);
-            let cleanup_result =
-                super::journal::remove_directory_if_matches(&stage, &cleanup_identity).and_then(
-                    |()| {
-                        if let Some(cache) = cache_dir {
-                            super::unregister_pending_stage(cache, &stage)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                );
-            match cleanup_result {
-                Ok(()) => Err(operation_error),
-                Err(cleanup_error) => Err(super::staging::preparation_cleanup_failed(
-                    operation_error,
-                    cleanup_error,
-                )),
-            }
-        }
+    }
+
+    pub(crate) fn same_volume() -> Option<bool> {
+        OVERRIDES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|overrides| overrides.same_volume)
+        })
+    }
+
+    pub(crate) fn cache_stage_refused() -> bool {
+        OVERRIDES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|overrides| overrides.refuse_cache_stage)
+        })
+    }
+
+    pub(crate) fn fast_paths_enabled() -> bool {
+        OVERRIDES.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_none_or(|overrides| !overrides.byte_copy_only)
+        })
+    }
+}
+
+#[cfg(test)]
+mod preflight_bytes_tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zinnia-preflight-bytes-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn single_archive_bytes_use_the_file_length() {
+        let dir = scratch_dir("single");
+        let archive = dir.join("single.zip");
+        std::fs::write(&archive, [0u8; 3]).expect("write archive");
+        assert_eq!(archive_input_family_bytes(&archive), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_archive_bytes_sum_every_numbered_volume() {
+        let dir = scratch_dir("split");
+        let first = dir.join("split.7z.001");
+        std::fs::write(&first, [0u8; 10]).expect("write first volume");
+        std::fs::write(dir.join("split.7z.002"), [0u8; 5]).expect("write second volume");
+        assert_eq!(archive_input_family_bytes(&first), 15);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1378,7 +768,7 @@ mod windows_snapshot_tests {
         // hard-link support is a valid deployment, so skip the hard-link-only
         // assertions there instead of making the test environment-dependent.
         let probe = root.join("hardlink-probe.7z");
-        if !try_hardlink_snapshot_file(&source, &probe).expect("hard-link probe") {
+        if !copy::try_hardlink_snapshot_file(&source, &probe).expect("hard-link probe") {
             eprintln!("skipping Windows hard-link snapshot test: hard links unavailable");
             return None;
         }
@@ -1387,7 +777,7 @@ mod windows_snapshot_tests {
         let staged = super::stage_extract_input(&source, None, None).expect("snapshot archive");
         assert_eq!(
             staged.snapshot_strategy,
-            SnapshotStrategy::WindowsHardlink,
+            copy::SnapshotStrategy::WindowsHardlink,
             "hard-link support probe succeeded but staging selected another strategy"
         );
         let stage = staged.path.parent().expect("snapshot stage");
@@ -1401,11 +791,11 @@ mod windows_snapshot_tests {
             return;
         };
 
-        let registered = archive_identity_from_snapshot_handle(&staged.path)
+        let registered = super::archive_identity_from_snapshot_handle(&staged.path)
             .expect("hard-link snapshot identity must be registered");
         let opened = crate::path_safety::open_regular_file_nofollow_for_snapshot(&staged.path)
             .expect("open staged hard-link");
-        let direct = archive_file_identity_from_open_file(&staged.path, &opened)
+        let direct = super::identity::archive_file_identity_from_open_file(&staged.path, &opened)
             .expect("read staged hard-link identity");
         assert_eq!(registered, direct);
     }
@@ -1436,7 +826,7 @@ mod windows_snapshot_tests {
 
         release_snapshot_handles(stage);
         assert!(
-            archive_identity_from_snapshot_handle(&staged.path).is_none(),
+            super::archive_identity_from_snapshot_handle(&staged.path).is_none(),
             "released stage must be removed from the handle registry"
         );
         std::fs::write(&source, b"mutated after release").expect("write after release");
@@ -1478,20 +868,25 @@ mod windows_snapshot_tests {
         // share. Remove it, then exercise the copy path used after that false
         // hard-link result.
         std::fs::create_dir(&destination).expect("hard-link fallback blocker");
-        assert!(
-            !try_hardlink_snapshot_file(&source, &destination).expect("hard-link fallback probe")
-        );
+        assert!(!copy::try_hardlink_snapshot_file(&source, &destination)
+            .expect("hard-link fallback probe"));
         std::fs::remove_dir(&destination).expect("remove hard-link fallback blocker");
 
         let mut source_file = crate::path_safety::open_regular_file_nofollow_for_snapshot(&source)
             .expect("open source for copy fallback");
-        let strategy =
-            copy_archive_snapshot_file(&mut source_file, &source, &destination, &|| false)
-                .expect("copy fallback");
+        let strategy = copy::copy_archive_snapshot_file(
+            &mut source_file,
+            &source,
+            &destination,
+            15,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("copy fallback");
         assert!(
             matches!(
                 strategy,
-                SnapshotStrategy::CopyFile2 | SnapshotStrategy::ByteCopy
+                copy::SnapshotStrategy::CopyFile2 | copy::SnapshotStrategy::ByteCopy
             ),
             "copy fallback selected unexpected strategy: {strategy:?}"
         );
@@ -1543,7 +938,7 @@ mod windows_snapshot_tests {
         zone_file.sync_all().expect("sync source Zone.Identifier");
         drop(zone_file);
 
-        copy_windows_zone_identifier(&source, &destination).expect("copy Zone.Identifier");
+        motw::copy_windows_zone_identifier(&source, &destination).expect("copy Zone.Identifier");
         assert_eq!(
             std::fs::read(zone_identifier_path(&destination))
                 .expect("manual byte-copy Zone.Identifier"),
@@ -1555,5 +950,271 @@ mod windows_snapshot_tests {
             !root.exists(),
             "manual Zone.Identifier test cleanup must remove the test root"
         );
+    }
+}
+
+#[cfg(test)]
+mod detected_snapshot_tests {
+    use super::stage_extract_input;
+
+    #[test]
+    fn snapshot_takes_the_detected_name_for_a_mismatched_archive() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinnia-detected-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let bytes = [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0, 0, 0, 0];
+        let archive = dir.join("really.zip");
+        std::fs::write(&archive, bytes).expect("fixture");
+
+        let staged = stage_extract_input(&archive, None, None).expect("snapshot");
+        let staged_name = staged
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let copied = std::fs::read(&staged.path).expect("snapshot bytes");
+        // Windows keeps the source open while its hard-link snapshot is in use.
+        super::release_snapshot_handles(staged.path.parent().expect("stage"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert_eq!(staged_name.as_deref(), Some("really.7z"));
+        assert_eq!(copied, bytes);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod locked_archive_tests {
+    use super::copy::SnapshotStrategy;
+    use super::{stage_extract_input, stage_extract_input_with_cancel, SNAPSHOT_CANCELLED};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = loop {
+                let suffix = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "zinnia-locked-archive-{tag}-{}-{suffix}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => break candidate,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create locked archive test directory: {error}"),
+                }
+            };
+            Self { root }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            clear_flags_tree(&self.root);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn c_path(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path without NUL")
+    }
+
+    fn set_flags(path: &Path, flags: libc::c_uint) {
+        // SAFETY: c_path is a live NUL-terminated string and chflags retains nothing.
+        let result = unsafe { libc::chflags(c_path(path).as_ptr(), flags) };
+        assert_eq!(
+            result,
+            0,
+            "chflags {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn flags_of(path: &Path) -> libc::c_uint {
+        rustix::fs::stat(path).expect("stat file flags").st_flags
+    }
+
+    fn clear_flags_tree(path: &Path) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                clear_flags_tree(&entry.path());
+            }
+        }
+        // SAFETY: c_path is live. Best effort, test cleanup only.
+        let _ = unsafe { libc::chflags(c_path(path).as_ptr(), 0) };
+    }
+
+    fn zinnia_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".zinnia-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// An APFS clone of a private snapshot inherits the user's `uchg`/`uappnd`
+    /// flags. Only those two flags are cleared, on the clone's descriptor, so
+    /// the private mode lands and the stage stays removable. The user archive
+    /// keeps its bytes, mode and flags.
+    #[test]
+    fn locked_archive_snapshot_clears_only_the_two_lock_flags() {
+        for (tag, lock_flag) in [
+            ("immutable", libc::UF_IMMUTABLE),
+            ("append", libc::UF_APPEND),
+        ] {
+            let scratch = Scratch::new(tag);
+            let archive = scratch.path("archive.7z");
+            let bytes = b"locked archive payload";
+            std::fs::write(&archive, bytes).expect("archive");
+            let source_flags = lock_flag | libc::UF_HIDDEN;
+            set_flags(&archive, source_flags);
+            let source_mode = mode_of(&archive);
+
+            let staged = stage_extract_input(&archive, None, None)
+                .unwrap_or_else(|error| panic!("{tag} archive must snapshot: {error}"));
+            let stage = staged.path.parent().expect("stage").to_path_buf();
+            if staged.snapshot_strategy != SnapshotStrategy::CowClone {
+                eprintln!(
+                    "skipping {tag} lock test: clone unavailable ({:?})",
+                    staged.snapshot_strategy
+                );
+                let _ = std::fs::remove_dir_all(&stage);
+                continue;
+            }
+
+            let clone_flags = flags_of(&staged.path);
+            assert_eq!(
+                clone_flags & (libc::UF_IMMUTABLE | libc::UF_APPEND),
+                0,
+                "{tag}: the clone must drop the two user lock flags"
+            );
+            assert_eq!(
+                clone_flags,
+                libc::UF_HIDDEN,
+                "{tag}: only the two user lock flags may be cleared"
+            );
+            assert_eq!(mode_of(&staged.path), 0o600, "{tag}: private clone mode");
+            assert_eq!(
+                std::fs::read(&staged.path).expect("clone bytes"),
+                bytes,
+                "{tag}: clone contents"
+            );
+            assert_eq!(
+                flags_of(&archive),
+                source_flags,
+                "{tag}: the user archive flags must not change"
+            );
+            assert_eq!(
+                mode_of(&archive),
+                source_mode,
+                "{tag}: the user archive mode must not change"
+            );
+            assert_eq!(
+                std::fs::read(&archive).expect("source bytes"),
+                bytes,
+                "{tag}: the user archive contents must not change"
+            );
+            std::fs::remove_dir_all(&stage).expect("remove private snapshot stage");
+        }
+    }
+
+    /// A cancel after the first volume of a split family rolls back a stage
+    /// that already holds a user-locked clone. The rollback must remove it and
+    /// leave both user volumes untouched.
+    #[test]
+    fn locked_archive_snapshot_failure_cleanup_leaves_no_stage() {
+        let scratch = Scratch::new("cleanup");
+        let first = scratch.path("archive.7z.001");
+        let second = scratch.path("archive.7z.002");
+        let first_bytes = b"first volume payload";
+        let second_bytes = b"second volume payload";
+        std::fs::write(&first, first_bytes).expect("first volume");
+        std::fs::write(&second, second_bytes).expect("second volume");
+        let source_flags = libc::UF_IMMUTABLE | libc::UF_HIDDEN;
+        set_flags(&first, source_flags);
+        let source_mode = mode_of(&first);
+
+        let root = scratch.root.clone();
+        let cancel = move || {
+            std::fs::read_dir(&root)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().starts_with(".zinnia-")
+                            && entry.path().join("archive.7z.001").exists()
+                    })
+                })
+                .unwrap_or(false)
+        };
+
+        let error = stage_extract_input_with_cancel(&first, None, None, cancel)
+            .expect_err("cancelling after the first clone must fail the snapshot");
+        assert_eq!(error, SNAPSHOT_CANCELLED);
+        assert!(
+            zinnia_entries(&scratch.root).is_empty(),
+            "rollback must remove the private clone stage"
+        );
+        assert_eq!(std::fs::read(&first).expect("first bytes"), first_bytes);
+        assert_eq!(std::fs::read(&second).expect("second bytes"), second_bytes);
+        assert_eq!(
+            flags_of(&first),
+            source_flags,
+            "the user volume flags must not change"
+        );
+        assert_eq!(
+            mode_of(&first),
+            source_mode,
+            "the user volume mode must not change"
+        );
+    }
+
+    /// Generic cleanup must keep refusing a file the user locked. Only the
+    /// private snapshot clone clears `UF_IMMUTABLE`/`UF_APPEND`.
+    #[test]
+    fn generic_cleanup_still_refuses_a_locked_regular_file() {
+        let scratch = Scratch::new("generic-cleanup");
+        let file = scratch.path("locked.bin");
+        std::fs::write(&file, b"locked").expect("file");
+        set_flags(&file, libc::UF_IMMUTABLE);
+
+        let error = crate::fs_secure::remove_file_for_cleanup(&file)
+            .expect_err("generic cleanup must not clear user flags");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        set_flags(&file, 0);
+        crate::fs_secure::remove_file_for_cleanup(&file).expect("unlocked cleanup");
+        assert!(!file.exists());
     }
 }

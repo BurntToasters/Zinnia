@@ -11,41 +11,42 @@
   **Desktop development with C++** includes **C++ CMake tools for Windows** (updates can drop
   optional components; an old VS 2022 `cmake` on PATH stops working when 2022 is removed).
 - **Windows SDK** (`makeappx.exe`) for Win11 sparse context-menu packages
-- Node.js `^22.22.2 || ^24.15.0 || >=26` (`engines.node` in package.json)
+- Node.js `^24.22.1 || >=26.13.0` (`engines.node` in package.json)
 - Rust (rustup) + Visual Studio Build Tools (clang: x64 and arm64)
 
 ## macOS
 
-- macOS 26 or later
+- Build host: macOS 26 or later (Xcode / SDK used to compile the app)
+- Zinnia itself requires macOS 15.0 or later at runtime (`minimumSystemVersion` in
+  `src-tauri/tauri.conf.json`; see README)
 - Xcode Command Line Tools
-- Node.js `^22.22.2 || ^24.15.0 || >=26` (`engines.node` in package.json)
+- Node.js `^24.22.1 || >=26.13.0` (`engines.node` in package.json)
 - Rust (rustup)
 
 ## Linux
 
-- Build public AppImage and DEB artifacts on Ubuntu 24.04. It is the oldest
+- Build the public AppImage on Ubuntu 24.04. It is the oldest
   supported glibc baseline, so an AppImage built there remains compatible with
   the documented Ubuntu 24.04+ support floor. Do not build AppImages on Debian
   13, Fedora 43, or an unpinned newer host.
-- Build and test RPM artifacts on Fedora 43. Test the DEB/AppImage on Debian
-  13 and the RPM on Fedora 43; these distributions are runtime targets, not
-  interchangeable AppImage build baselines.
-- Node.js `^22.22.2 || ^24.15.0 || >=26` (`engines.node` in package.json)
+- Test the AppImage on Debian 13 and Fedora 43 too. They are runtime targets, not
+  AppImage build baselines.
+- Node.js `^24.22.1 || >=26.13.0` (`engines.node` in package.json)
 - Rust (rustup)
 - Build essentials (gcc, g++, make)
-- AppImage, rpm, deb tooling if building those bundles
+- AppImage tooling if building that bundle
 - Flatpak + flatpak-builder if building Flatpak
 
 ## Rust toolchain policy
 
-Zinnia builds with Rust `1.98.1`, pinned in `rust-toolchain.toml` and used by
-CI, Flatpak, and release builds. Install that exact toolchain before building:
+Zinnia builds with the Rust toolchain pinned in `rust-toolchain.toml`, used by
+CI, Flatpak, and release builds. Install that pinned toolchain before building:
 
 ```sh
 npm run rust:update
 ```
 
-The Rust target setup commands also add targets to `1.98.1`.
+The Rust target setup commands also add targets to the pinned toolchain.
 
 ## License notice audit
 
@@ -127,9 +128,9 @@ again.
 
 If `npm run release:prepare` was run separately and completed successfully, use
 the matching `release:win:resume`, `release:mac:resume`, or
-`release:linux:x64:resume` command. `release:linux` is the x64 release alias;
-run `release:linux:arm64` only on native ARM64 hardware or an explicitly
-configured emulator. Resume still runs branch/upstream preflight
+`release:linux:x64:resume` command. `release:linux` is the x64 release alias.
+Linux ARM64 is wired but not supported, so `release:linux:arm64` is not part of
+a release. Resume still runs branch/upstream preflight
 and refuses sessions from a different commit, version, lockfile, platform,
 architecture, Node/Rust toolchain, or sessions older than 24 hours. Do not run
 `release:prepare` manually and then use the non-resume entry point, because the
@@ -161,21 +162,25 @@ been cryptographically matched to its artifact with the public key in
 The `b`, `r`, and `release:*` scripts intentionally reset and clean their Git
 worktrees. Run them only on disposable, isolated build VMs. Before publishing,
 verify that the draft contains the expected Windows x64/ARM64 NSIS installers,
-universal macOS DMG/ZIP, Linux x64 AppImage/DEB/RPM/Flatpak, updater
-manifests/signatures, SHA-256 lists, and GPG detached signatures. Include Linux
-ARM64 AppImage/DEB/RPM only when intentionally running `release:linux:arm64`;
-the normal public release currently ships Linux x64 only. Flatpak remains
-x64-only (`flatpak:bundle` / `release:linux:x64`); `release:linux:arm64` does
-not build a Flatpak.
+universal macOS DMG/ZIP, Linux x64 AppImage/Flatpak, updater
+manifests/signatures, SHA-256 lists, and GPG detached signatures.
+
+Linux releases are x64 only. Linux ARM64 is wired (build and release scripts,
+the 7-Zip sidecar, optional updater targets, and CI checks) for a possible
+future addition. It is not supported: no Linux ARM64 build is made or released,
+and none is planned.
 
 AppImage desktop entries reuse the Debian data layout, including
 `bundle.linux.deb.desktopTemplate` (`linux/desktop-template.hbs`). Keep that
-template (and compound TAR MIME associations) correct for AppImage as well as
-DEB/RPM.
+template (and compound TAR MIME associations) correct for AppImage.
+
+DEB and RPM ended with v0.7.0. Their bundle settings, artifact names, signing
+rules and updater targets stay in the code, but no script builds them. For a local
+package, run `npx tauri build --bundles deb` or `--bundles rpm`. Do not publish it.
 
 CI `tauri build --no-bundle` is compile smoke only. Before publishing, run the
-Linux package matrix in `docs/QA-CONTEXT-MENUS.md` on build VMs (AppImage/DEB/
-RPM/Flatpak launchers, MIME handlers, and desktop actions).
+Linux package matrix in `docs/QA-CONTEXT-MENUS.md` on build VMs (AppImage and
+Flatpak launchers, MIME handlers, and desktop actions).
 
 The Tauri plugins are already declared in `package.json` and
 `src-tauri/Cargo.toml`; do not re-add them during normal setup.

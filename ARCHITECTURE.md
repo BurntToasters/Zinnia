@@ -14,24 +14,24 @@ frontend (src/, TS)  ──invoke()──▶  Rust commands (src-tauri/src/)  �
 `main.rs` is glue only (state registration, builder, command registry). Logic is
 split into focused modules:
 
-| Module                    | Responsibility                                                                                                    |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `validation.rs`           | Allow-list validation of 7z args: the security boundary                                                           |
-| `process/`                | Process lifecycle: journal/recovery/staging/commit, `run_7z`/`probe_7z`/`cancel_7z`, 7z version attestation       |
-| `progress.rs`             | Parse 7z stdout into structured `{percent, filesDone, currentFile}`                                               |
-| `archive_detect.rs`       | Magic-byte / TAR detection, extension-vs-header validation                                                        |
-| `settings_store.rs`       | Atomic settings load/save (preserves reserved `_` keys)                                                           |
-| `logging.rs`              | Rolling local diagnostics log                                                                                     |
-| `launch/`                 | CLI/file-association routing, extract windows, pending-path queues, quick-extract warm-idle / tray                |
-| `platform/`               | Platform/OS-integration queries, defaults commands, xdg-mime / macOS UTI                                          |
-| `output.rs`               | Byte-bounded, UTF-8-safe output buffering                                                                         |
-| `window_fx.rs`            | Basic-mode native glass (macOS vibrancy, Windows Mica/Acrylic); Linux stays opaque                                |
-| `path_safety.rs`          | Symlink / reparse rejection; Unix `O_NOFOLLOW` opens for promote                                                  |
-| `fs_secure.rs`            | Private (0700 / current-user ACL) and inheriting stage directory creation, nofollow opens, durable directory sync |
-| `tempdir.rs`              | Managed temp directories under one app-owned base; stale-dir sweeps; removal refused outside that base            |
-| `app_menu.rs`             | Native macOS menu bar; queues menu actions until the main window can receive them                                 |
-| `macos_services.rs`       | macOS Finder Services provider (Extract / Compress with Zinnia); reads paths from the pasteboard (macOS only)     |
-| `finder_sync_requests.rs` | macOS: drains requests the sandboxed Finder Sync extension writes to the App Group container (macOS only)         |
+| Module                    | Responsibility                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `validation.rs`           | Allow-list validation of 7z args (`validation/{switches,members,zip_policy}.rs`): the security boundary       |
+| `process/`                | Process lifecycle: journal/recovery/staging/commit, `run_7z`/`probe_7z`/`cancel_7z`, 7z version attestation   |
+| `progress.rs`             | Parse 7z stdout into structured `{percent, filesDone, currentFile}`                                           |
+| `archive_detect.rs`       | Magic-byte / TAR detection, extension-vs-header validation                                                    |
+| `settings_store.rs`       | Atomic settings load/save (carries `_setupWizardVersion` across saves; other legacy `_` keys dropped)         |
+| `logging.rs`              | Rolling local diagnostics log                                                                                 |
+| `launch/`                 | CLI/file-association routing, extract windows, pending-path queues, quick-extract warm-idle / tray            |
+| `platform/`               | Platform/OS-integration queries, defaults commands, xdg-mime / macOS UTI                                      |
+| `output.rs`               | Byte-bounded, UTF-8-safe output buffering                                                                     |
+| `window_fx.rs`            | Basic-mode native glass (macOS vibrancy, Windows Mica/Acrylic); Linux stays opaque                            |
+| `path_safety.rs`          | Symlink / reparse rejection; Unix `O_NOFOLLOW` opens for promote                                              |
+| `fs_secure.rs`            | Private stage dirs, nofollow opens, durable sync; platform helpers in `fs_secure/{unix,windows}.rs`           |
+| `tempdir.rs`              | Managed temp directories under one app-owned base; stale-dir sweeps; removal refused outside that base        |
+| `app_menu.rs`             | Native macOS menu bar; queues menu actions until the main window can receive them                             |
+| `macos_services.rs`       | macOS Finder Services provider (Extract / Compress with Zinnia); reads paths from the pasteboard (macOS only) |
+| `finder_sync_requests.rs` | macOS: drains requests the sandboxed Finder Sync extension writes to the App Group container (macOS only)     |
 
 `run_7z` validates args, owns one sidecar operation globally, emits throttled
 raw (`7z-progress`) plus structured (`7z-progress-structured`) progress events,
@@ -45,6 +45,35 @@ Cancellation is a lifecycle state, not just a kill signal: the operation slot
 remains busy until the child has exited and staging has been promoted or rolled
 back. The extract-only window asks the backend to cancel and waits for that
 cleanup before it can be destroyed.
+
+Large listings and merges are bounded in three places. The extraction
+member-safety check (`process/staging/slt.rs`, `SltManifestParser`) parses
+`7z l -slt` output chunk by chunk instead of buffering it. Browse and Convert
+listings pass through `ListingLineFilter` (`output.rs`), which drops nine fields
+the frontend never reads before the 64 MiB output cap applies. Extraction into
+an existing folder (`process/commit/extract_merge.rs`) journals direct renames
+in batches of up to `MOVE_IDENTITY_BATCH_RECORDS` (256): one identity-log fsync
+and one journal update per batch, with each rename still checked. The move-plan
+and identity-log sidecars are capped at 512 MiB and 1 GiB (`process/journal.rs`),
+and recovery accepts an unjournaled tail of up to one batch.
+
+### Run notices
+
+A run that succeeds can still report something the user should see. The backend
+sends these in `RunResult.notices`. Each notice is a `RunNotice` with a `kind`, a
+`count`, up to five example names, and, for `existing-skipped` only, the number
+of items that were published. The frontend maps each known kind to plain words in
+`src/utils.ts` and ignores kinds it does not know, so a new kind needs no wire
+change.
+
+| Kind                     | Sent when                                                                    |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `unsafe-links-skipped`   | Extraction skipped links that point outside the extract folder               |
+| `linked-folders-skipped` | Compress left out Windows junctions inside an input folder                   |
+| `inputs-skipped`         | Compress left out items it could not read; the archive is marked incomplete  |
+| `existing-skipped`       | Skip left existing items in place                                            |
+| `existing-replaced`      | Replace moved existing files aside and published the new copies             |
+| `replaced-backup-kept`   | An old copy from Replace could not be deleted after the commit               |
 
 ### Window glass and Basic chrome
 
@@ -65,33 +94,74 @@ resident (tray + idle timer; macOS Dock accessory policy) so the next file open
 is faster. Generation counters and main-thread re-checks prevent idle quit from
 racing a newly opened extract window.
 
+### Quick-extract destination recovery
+
+After a failed quick extraction, `Choose another folder` opens the native folder
+picker through `choose_extract_destination` (`launch/extract_window.rs`). The
+command rejects any caller whose window label is not `extract-*` before the
+dialog opens. Only the extract-window capability (`src-tauri/capabilities/extract.json`)
+grants `allow-choose-extract-destination`; the main window's default capability
+does not. The chosen folder receives the archive's destination folder name, as
+the first destination did, and the retry runs there.
+
 ## Frontend (`src/`)
 
 No framework. State is a single mutable object in `state.ts`; modules
 communicate via direct calls and a few custom DOM events.
 
-### Module layout (target)
+### Module layout
 
-| Path                   | Responsibility                                                                           |
-| ---------------------- | ---------------------------------------------------------------------------------------- |
-| `archive/`             | 7z arg building, ops (`runAction` / batch extract), browse/selective UI, command preview |
-| `basic/`               | Basic workspace UI, Basic↔Power sync, recent archives, progress chrome                   |
-| `ui/`                  | Shared Power/Basic chrome: hooks, logging, workspace mode, status/progress, inputs       |
-| `main.ts`              | Thin entry; boot orchestration lives in `app-init.ts` / `power-events.ts`                |
-| `power-helpers.ts`     | Shared Power helpers (password toggles, editable-target, reset-for-first-run)            |
-| `power-shortcuts.ts`   | Keyboard shortcuts modal                                                                 |
-| `power-logs.ts`        | Diagnostics log export / open / clear                                                    |
-| `selective-extract.ts` | Pure tree/selection model for the picker                                                 |
-| `extract-window.ts`    | Dedicated extract progress window                                                        |
-| `os-integration.ts`    | Settings → OS Integration tab                                                            |
+| Path                   | Responsibility                                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `archive/`             | 7z arg building, ops, browse UI; selective extract in `selective-run.ts`, `selective-tree-ui.ts`, `browse-selective-helpers.ts` |
+| `basic/`               | Basic workspace UI, Basic↔Power sync, recent archives, progress chrome                                                          |
+| `ui/`                  | Shared Power/Basic chrome: hooks, logging, workspace mode, status/progress, inputs                                              |
+| `power-events/`        | Main-window DOM wiring split by concern (`session`, `settings`, `presets`, …); `power-events.ts` re-exports `wireEvents`        |
+| `extract-window/`      | Extract progress window logic; `extract-window.ts` is the thin entry                                                            |
+| `main.ts`              | Thin entry; boot orchestration lives in `app-init.ts`                                                                           |
+| `power-helpers.ts`     | Shared Power helpers (password toggles, editable-target, reset-for-first-run)                                                   |
+| `power-shortcuts.ts`   | Keyboard shortcuts modal                                                                                                        |
+| `power-logs.ts`        | Diagnostics log export / open / clear                                                                                           |
+| `selective-extract.ts` | Pure tree/selection model for the picker                                                                                        |
+| `os-integration.ts`    | Settings → OS Integration tab                                                                                                   |
+| `notifications.ts`     | System notifications. `notify` asks for permission first; `notifyIfGranted` sends only when permission already exists (new in 0.7.0) |
+| `app-menu.ts`          | Runs the native menu actions (Settings, Open Archive…, Shortcuts, Licenses, Support, Check for updates) with the same modal guards as the keys |
+| `files.ts`             | File and folder pickers, including `openArchiveFromPicker` for Open Archive…                                                    |
+| `incoming-paths.ts`    | Paths from the OS (Finder, Explorer, command line). Fills the inputs, or starts one batch when every path is an archive in one folder |
+| `extract-policy.ts`    | The "If a file already exists" choice (Keep both, Skip, Replace) and the one overwrite switch each choice sends to 7-Zip        |
+| `extract-destination.ts` | Destination checks and the confirmations for existing folders, single batches and Replace                                     |
+| `shortcuts.ts`         | Shortcut list. `Mod` is shown as Cmd on macOS and Ctrl elsewhere                                                                |
+| `power-events/keyboard.ts` | Global keys, including Cmd+O on macOS and Ctrl+O elsewhere                                                                 |
+| `styles/`              | `main-mid.css` and `basic-chrome.css` are `@import` aggregators over split part files                                           |
 
-### Backend layout (target)
+### Backend layout
 
 | Path        | Responsibility                                                         |
 | ----------- | ---------------------------------------------------------------------- |
 | `process/`  | Journal, recovery, staging, commit/promote, `run_7z` / cancel / probe  |
 | `platform/` | OS integration status, defaults commands, xdg-mime / macOS UTI helpers |
 | `launch/`   | Open-path routing, extract window lifecycle, pending paths             |
+
+Archive open routing (`launch/open_routing.rs`) decides from the file name and
+the archive signature. A path opens as an archive only when its name is a known
+archive name and the backend accepts it, so a `.docx`, `.xlsx`, `.jar` or
+`.epub` goes to Compress. A lone archive with no command follows the
+`archiveOpenAction` setting: `extract` (default) opens the quick extract window,
+and `browse` opens the main window in Browse. Several archives handed off by the
+OS in extract mode are started as batches; each archive goes to its own folder.
+
+Within `process/`, large modules are split at stable seams (behavior unchanged):
+
+| Root file / dir       | Submodules                                               |
+| --------------------- | -------------------------------------------------------- |
+| `commands.rs`         | `commands/{argv,run,spawn}.rs`                           |
+| `commit/mod.rs`       | `{publish,archive_promote,staged_tree,extract_merge}.rs` |
+| `journal.rs`          | `journal/{identity,cleanup_journal,pending}.rs`          |
+| `archive_snapshot.rs` | `archive_snapshot/{copy,identity,motw,volumes}.rs`       |
+| `staging.rs`          | `staging/{slt,plan}.rs`                                  |
+
+Compress input preflight (`compress_preflight.rs`) runs inside the backend; there is no
+`probe_compress_inputs` IPC command.
 
 Public Tauri command paths stay `process::run_7z`, `platform::…`, `launch::…` via
 re-exports from each crate module root.
@@ -124,40 +194,48 @@ re-exports from each crate module root.
 
 Supported formats are declared once in `archive-formats.json` at the repo root.
 Each format lists its extensions, MIME type, magic-byte family, and which
-layers include it on which platform. About 30 copies of these lists live in
-TypeScript, Rust, C++ (Win11 shell), Swift (Finder Sync), NSIS, the Tauri
-configs, and the Linux desktop/metainfo files, each with a different meaning
-(recognize, route, strip a folder suffix, create, register an OS association).
-`npm run check:archive-formats` (part of `npm run lint`) parses every copy and
-fails on any drift from the manifest. Intentional differences between layers
-are recorded in the manifest's `asymmetries` array.
+layers include it on which platform. The manifest has 17 formats and 18 layers.
+Its checker, `npm run check:archive-formats`, reads 33 source lists in TypeScript,
+Rust, C++ (Win11 shell), Swift (Finder Sync), NSIS, the Tauri configs, and the
+Linux desktop/metainfo files, on three platforms. Each list has a different
+meaning (recognize, route, strip a folder suffix, create, register an OS
+association). `npm run check:archive-formats` (part of `npm run lint`) parses every
+copy and fails on any drift from the manifest. Intentional differences between
+layers are recorded in the manifest's `asymmetries` array.
 
 `.rar` is recognized and routed on every platform: the bundled `7zz` (macOS,
 Linux) and `7z.exe` + `7z.dll` (Windows) both extract RAR. Zinnia never creates
 RAR archives.
 
+Base `src-tauri/tauri.conf.json` `bundle.fileAssociations` lists the same twelve
+extensions as `tauri.windows.conf.json`, `tauri.macos.conf.json`, and
+`tauri.linux.conf.json`: `.7z`, `.zip`, `.tar`, `.gz`, `.tgz`, `.bz2`, `.tbz2`,
+`.xz`, `.txz`, `.zst`, `.tzst` and `.rar`. Compound `.tar.*` names are not
+registered, and `.001` split volumes have no file association.
+
 When adding a format, add it to `archive-formats.json` first, then run the
 checker and update each copy it names.
 
-### Remaining size hotspots
+### Removed or fail-closed legacy surfaces
 
-Do not refactor these during release stabilization. For later work, keep existing
-APIs and safety invariants while extracting along these seams:
-
-- `src-tauri/src/process/commit.rs`: archive backup/promotion vs staged-tree
-  validation and move-plan recovery; preserve rollback ordering and no-replace
-  behavior.
-- `src-tauri/src/fs_secure.rs`: platform-specific handle-relative create,
-  quarantine, and ACL helpers behind the current shared APIs.
-- `src-tauri/src/process/commands.rs`: process execution and stream handling vs
-  command preparation and archive-operation orchestration.
-- `src-tauri/src/process/journal.rs`: file identity/fingerprinting vs journal
-  persistence, state transitions, and orphan-stage cleanup; preserve record
-  format and recovery ordering.
-- `src-tauri/src/process/archive_snapshot.rs`: platform identity and snapshot
-  copy strategies behind the current snapshot/token API.
-- `src/styles/main-mid.css` and `src/power-events.ts` (`wireEvents`): peel
-  cohesive style sections and event wiring with behavior unchanged.
+- Settings save no longer writes or restores a `json.bak` sidecar; atomic rename
+  replaces the file in place.
+- Cleanup journals whose `format_version` is missing or below 1 are refused
+  fail-closed (the on-disk journal is preserved). The app shows a recovery
+  banner; finishing recovery on 0.6.2 or acknowledging the banner clears the
+  marker.
+- Cleanup journal format 2 is written only by an extraction that uses Replace.
+  Format 1 is written by everything else. A reader refuses any journal whose
+  format is higher than it knows, so a journal from a newer Zinnia is never
+  guessed at.
+- Format-version 1 cleanup journals must carry explicit `archive_phase`,
+  `extract_phase`, and (for extractions) `extract_stage_placement`. Recovery
+  refuses journals that omit those fields instead of inferring legacy heuristics.
+- Child-process termination waits (7-Zip exit, pipe drain, password stdin
+  transport) run on blocking pool threads via `spawn_blocking`, not on the async
+  runtime worker that serves Tauri commands.
+- The pending-stage registry (`pending-stages.json`) only accepts
+  identity-bearing records; legacy plain path strings are ignored.
 
 Critical coverage gates in `scripts/test-all.js` cover `archive/`, `basic/`,
 `power-helpers.ts`, `power-shortcuts.ts`, and other high-risk modules.

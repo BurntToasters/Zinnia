@@ -41,6 +41,32 @@ use crate::{
     Config,
 };
 
+/// Upper bound for one update download. The body is buffered in memory and
+/// only verified after it is complete, so an endless or oversized stream from
+/// a misbehaving host must be refused before it exhausts memory. Signed
+/// installers are far below this.
+pub(crate) const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Refuse a download that declares, or has accumulated, more than
+/// [`MAX_UPDATE_DOWNLOAD_BYTES`]. `buffered` is what is already held,
+/// `incoming` is the next chunk, and `declared` is `Content-Length` when sent.
+/// Both are checked because the header is optional and not trustworthy.
+pub(crate) fn ensure_download_within_limit(
+    buffered: usize,
+    incoming: usize,
+    declared: Option<u64>,
+) -> Result<()> {
+    let too_large = declared.is_some_and(|length| length > MAX_UPDATE_DOWNLOAD_BYTES)
+        || (buffered as u64).saturating_add(incoming as u64) > MAX_UPDATE_DOWNLOAD_BYTES;
+    if too_large {
+        return Err(Error::Network(format!(
+            "Update download exceeds the {} MiB safety limit.",
+            MAX_UPDATE_DOWNLOAD_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 const UPDATER_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
 
 #[derive(Copy, Clone)]
@@ -439,6 +465,10 @@ impl Updater {
             }
 
             let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT);
+            request = request.https_only(https_only_enforced(
+                cfg!(debug_assertions),
+                self.config.dangerous_insecure_transport_protocol,
+            ));
             if self.config.dangerous_accept_invalid_certs {
                 request = request.danger_accept_invalid_certs(true);
             }
@@ -522,10 +552,11 @@ impl Updater {
             None => release.version > self.current_version,
         };
 
-        let installer = installer_for_bundle_type(bundle_type());
-        let (download_url, signature) = self.get_urls(&release, &installer)?;
-
+        // Resolve download URLs only when an update is offered, so a manifest
+        // without this platform does not fail a check that needs no update.
         let update = if should_update {
+            let installer = installer_for_bundle_type(bundle_type());
+            let (download_url, signature) = self.get_urls(&release, &installer)?;
             Some(Update {
                 run_on_main_thread: self.run_on_main_thread.clone(),
                 config: self.config.clone(),
@@ -651,6 +682,10 @@ impl Update {
         }
 
         let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT);
+        request = request.https_only(https_only_enforced(
+            cfg!(debug_assertions),
+            self.config.dangerous_insecure_transport_protocol,
+        ));
         if self.config.dangerous_accept_invalid_certs {
             request = request.danger_accept_invalid_certs(true);
         }
@@ -689,11 +724,14 @@ impl Update {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok());
 
+        ensure_download_within_limit(0, 0, content_length)?;
+
         let mut buffer = Vec::new();
 
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            ensure_download_within_limit(buffer.len(), chunk.len(), content_length)?;
             on_chunk(chunk.len(), content_length);
             buffer.extend(chunk);
         }
@@ -969,76 +1007,35 @@ impl Update {
     }
 
     fn install_appimage(&self, bytes: &[u8]) -> Result<()> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let extract_path_metadata = self.extract_path.metadata()?;
+        use std::io::Write;
 
-        let tmp_dir_locations = vec![
-            Box::new(|| Some(std::env::temp_dir())) as Box<dyn FnOnce() -> Option<PathBuf>>,
-            Box::new(dirs::cache_dir),
-            Box::new(|| Some(self.extract_path.parent().unwrap().to_path_buf())),
-        ];
+        self.extract_path.metadata()?;
 
-        for tmp_dir_location in tmp_dir_locations {
-            if let Some(tmp_dir_location) = tmp_dir_location() {
-                let tmp_dir = tempfile::Builder::new()
-                    .prefix("tauri_current_app")
-                    .tempdir_in(tmp_dir_location)?;
-                let tmp_dir_metadata = tmp_dir.path().metadata()?;
-
-                if extract_path_metadata.dev() == tmp_dir_metadata.dev() {
-                    let mut perms = tmp_dir_metadata.permissions();
-                    perms.set_mode(0o700);
-                    std::fs::set_permissions(tmp_dir.path(), perms)?;
-
-                    let tmp_app_image = &tmp_dir.path().join("current_app.AppImage");
-
-                    let permissions = std::fs::metadata(&self.extract_path)?.permissions();
-
-                    // create a backup of our current app image
-                    std::fs::rename(&self.extract_path, tmp_app_image)?;
-
-                    #[cfg(feature = "zip")]
-                    if infer::archive::is_gz(bytes) {
-                        log::debug!("extracting AppImage");
-                        // extract the buffer to the tmp_dir
-                        // we extract our signed archive into our final directory without any temp file
-                        let archive = Cursor::new(bytes);
-                        let decoder = flate2::read::GzDecoder::new(archive);
-                        let mut archive = tar::Archive::new(decoder);
-                        for mut entry in archive.entries()?.flatten() {
-                            if let Ok(path) = entry.path() {
-                                if path.extension() == Some(OsStr::new("AppImage")) {
-                                    // if something went wrong during the extraction, we should restore previous app
-                                    if let Err(err) = entry.unpack(&self.extract_path) {
-                                        std::fs::rename(tmp_app_image, &self.extract_path)?;
-                                        return Err(err.into());
-                                    }
-                                    // early finish we have everything we need here
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        // if we have not returned early we should restore the backup
-                        std::fs::rename(tmp_app_image, &self.extract_path)?;
-                        return Err(Error::BinaryNotFoundInArchive);
+        #[cfg(feature = "zip")]
+        if infer::archive::is_gz(bytes) {
+            log::debug!("extracting AppImage");
+            let archive = Cursor::new(bytes);
+            let decoder = flate2::read::GzDecoder::new(archive);
+            let mut archive = tar::Archive::new(decoder);
+            for mut entry in archive.entries()?.flatten() {
+                if let Ok(path) = entry.path() {
+                    if path.extension() == Some(OsStr::new("AppImage")) {
+                        return crate::install_safety::replace_file_atomically(
+                            &self.extract_path,
+                            |file| std::io::copy(&mut entry, file).map(|_| ()),
+                        )
+                        .map_err(Error::from);
                     }
-
-                    log::debug!("rewriting AppImage");
-                    return match std::fs::write(&self.extract_path, bytes)
-                        .and_then(|_| std::fs::set_permissions(&self.extract_path, permissions))
-                    {
-                        Err(err) => {
-                            // if something went wrong during the extraction, we should restore previous app
-                            std::fs::rename(tmp_app_image, &self.extract_path)?;
-                            Err(err.into())
-                        }
-                        Ok(_) => Ok(()),
-                    };
                 }
             }
+            return Err(Error::BinaryNotFoundInArchive);
         }
 
-        Err(Error::TempDirNotOnSameMountPoint)
+        log::debug!("rewriting AppImage");
+        crate::install_safety::replace_file_atomically(&self.extract_path, |file| {
+            file.write_all(bytes)
+        })
+        .map_err(Error::from)
     }
 
     fn install_deb(&self, bytes: &[u8]) -> Result<()> {
@@ -1119,6 +1116,10 @@ impl Update {
                 if status.success() {
                     log::debug!("installed {pkg_path:?} with pkexec");
                     return Ok(());
+                }
+                // The user dismissed the prompt; do not stack more prompts.
+                if crate::install_safety::pkexec_authorization_cancelled(status.code()) {
+                    return Err(Error::AuthenticationFailed);
                 }
             }
         }
@@ -1291,8 +1292,9 @@ impl Update {
     /// └── ...
     fn install_inner(&self, bytes: &[u8]) -> Result<()> {
         use crate::install_safety::{
-            is_cross_device, macos_app_bundle_complete, macos_update_backup_path,
-            move_dir_replacing, MACOS_PRIVILEGED_INSTALL_SCRIPT,
+            install_macos_app_contents, is_cross_device, macos_app_bundle_complete,
+            macos_legacy_update_backup_path, macos_update_backup_path, recover_macos_app_backups,
+            MACOS_PRIVILEGED_INSTALL_SCRIPT,
         };
 
         let app_parent = self
@@ -1300,6 +1302,8 @@ impl Update {
             .parent()
             .ok_or(Error::FailedToDetermineExtractPath)?;
         let backup_path = macos_update_backup_path(&self.extract_path)
+            .ok_or(Error::FailedToDetermineExtractPath)?;
+        let legacy_backup_path = macos_legacy_update_backup_path(&self.extract_path)
             .ok_or(Error::FailedToDetermineExtractPath)?;
 
         let tmp_extract_dir = match tempfile::Builder::new()
@@ -1323,57 +1327,59 @@ impl Update {
             return Err(Error::BinaryNotFoundInArchive);
         }
 
-        if !macos_app_bundle_complete(&self.extract_path) && macos_app_bundle_complete(&backup_path)
+        // The signature covers only the archive, so refuse a payload that
+        // declares an old version even when the manifest offered it.
+        let payload = std::fs::read_to_string(tmp_extract_dir.path().join("Contents/Info.plist"))
+            .ok()
+            .and_then(|xml| crate::install_safety::macos_plist_short_version(&xml));
+        let payload_build =
+            std::fs::read_to_string(tmp_extract_dir.path().join("Contents/Info.plist"))
+                .ok()
+                .and_then(|xml| crate::install_safety::macos_plist_build_version(&xml));
+        let installed_build =
+            std::fs::read_to_string(self.extract_path.join("Contents/Info.plist"))
+                .ok()
+                .and_then(|xml| crate::install_safety::macos_plist_build_version(&xml));
+        let build_refused = crate::install_safety::payload_build_is_newer(
+            payload_build.as_deref(),
+            installed_build.as_deref(),
+        ) == Some(false);
+        if !payload_version_is_acceptable(payload.as_deref(), &self.current_version)
+            || build_refused
         {
-            if self.extract_path.exists() {
-                let _ = std::fs::remove_dir_all(&self.extract_path);
-            }
-            if let Err(err) = std::fs::rename(&backup_path, &self.extract_path) {
-                if err.kind() != std::io::ErrorKind::PermissionDenied {
-                    return Err(err.into());
-                }
-            }
-        } else if macos_app_bundle_complete(&self.extract_path) && backup_path.exists() {
-            let _ = std::fs::remove_dir_all(&backup_path);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "update payload version {} (build {}) is not newer than installed version {} (build {})",
+                    payload.unwrap_or_else(|| "unknown".into()),
+                    payload_build.unwrap_or_else(|| "unknown".into()),
+                    self.current_version,
+                    installed_build.unwrap_or_else(|| "unknown".into())
+                ),
+            )));
         }
 
-        let unprivileged = (|| -> std::io::Result<()> {
-            std::fs::rename(&self.extract_path, &backup_path)?;
-            match move_dir_replacing(tmp_extract_dir.path(), &self.extract_path) {
-                Ok(()) => {
-                    if !macos_app_bundle_complete(&self.extract_path) {
-                        if self.extract_path.exists() {
-                            let _ = std::fs::remove_dir_all(&self.extract_path);
-                        }
-                        std::fs::rename(&backup_path, &self.extract_path)?;
-                        return Err(std::io::Error::other(
-                            "new app bundle is missing Contents after install",
-                        ));
-                    }
-                    let _ = std::fs::remove_dir_all(&backup_path);
-                    Ok(())
-                }
-                Err(err) => {
-                    if self.extract_path.exists() {
-                        let _ = std::fs::remove_dir_all(&self.extract_path);
-                    }
-                    let _ = std::fs::rename(&backup_path, &self.extract_path);
-                    Err(err)
-                }
-            }
-        })();
+        let recovery =
+            recover_macos_app_backups(&self.extract_path, &backup_path, &legacy_backup_path)?;
+
+        // A backup that could not be restored still exists, so the unprivileged
+        // install would fail on it. The privileged script completes the recovery.
+        let unprivileged =
+            if crate::install_safety::restore_error_needs_admin(recovery.restore_denied.as_ref()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                install_macos_app_contents(tmp_extract_dir.path(), &self.extract_path, &backup_path)
+            };
 
         match unprivileged {
-            Ok(()) => {
-                let _ = tmp_extract_dir.keep();
-            }
+            Ok(()) => {}
             Err(err)
                 if err.kind() == std::io::ErrorKind::PermissionDenied || is_cross_device(&err) =>
             {
                 log::debug!("app installation needs admin privileges");
                 let src = self.extract_path.to_string_lossy().into_owned();
                 let new = tmp_extract_dir.path().to_string_lossy().into_owned();
-                let backup = backup_path.to_string_lossy().into_owned();
+                let backup = recovery.install_backup.to_string_lossy().into_owned();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let res = (self.run_on_main_thread)(Box::new(move || {
                     let mut script = osakit::Script::new_from_source(
@@ -1420,17 +1426,30 @@ impl Update {
                         "Failed to move the new app into place",
                     )));
                 }
-                let _ = tmp_extract_dir.keep();
             }
             Err(err) => return Err(err.into()),
         }
 
-        let _ = std::process::Command::new("touch")
+        let _ = std::process::Command::new("/usr/bin/touch")
             .arg(&self.extract_path)
             .status();
 
         Ok(())
     }
+}
+
+/// Accepts a payload unless it declares a semver version that is not strictly
+/// newer than the installed one. Unparsable values are accepted, because the
+/// archive signature is the primary gate.
+#[cfg(target_os = "macos")]
+fn payload_version_is_acceptable(payload: Option<&str>, current: &str) -> bool {
+    let Some(payload) = payload.and_then(|value| Version::parse(value).ok()) else {
+        return true;
+    };
+    let Ok(current) = Version::parse(current) else {
+        return true;
+    };
+    payload > current
 }
 
 #[cfg(target_os = "macos")]
@@ -1516,6 +1535,12 @@ fn extract_macos_app_archive(bytes: &[u8], dest_root: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Redirects and downloads must stay on https in release builds. Debug builds
+/// and an explicit insecure opt-in keep plain http working.
+fn https_only_enforced(debug_build: bool, insecure_allowed: bool) -> bool {
+    !debug_build && !insecure_allowed
 }
 
 /// Gets the base target string used by the updater. If bundle type is available it
@@ -1767,6 +1792,65 @@ fn escape_msi_property_arg(arg: impl AsRef<OsStr>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{ensure_download_within_limit, MAX_UPDATE_DOWNLOAD_BYTES};
+
+    #[test]
+    fn download_limit_rejects_a_declared_oversize_body_before_reading() {
+        let error = ensure_download_within_limit(0, 0, Some(MAX_UPDATE_DOWNLOAD_BYTES + 1))
+            .expect_err("declared size over the limit");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn download_limit_rejects_a_stream_that_outgrows_a_missing_or_false_length() {
+        for declared in [None, Some(10)] {
+            let error =
+                ensure_download_within_limit((MAX_UPDATE_DOWNLOAD_BYTES - 5) as usize, 6, declared)
+                    .expect_err("accumulated size over the limit");
+            assert!(error.to_string().contains("exceeds"), "{error}");
+        }
+    }
+
+    #[test]
+    fn download_limit_accepts_sizes_up_to_and_including_the_limit() {
+        ensure_download_within_limit(0, 0, Some(MAX_UPDATE_DOWNLOAD_BYTES)).expect("exact limit");
+        ensure_download_within_limit((MAX_UPDATE_DOWNLOAD_BYTES - 5) as usize, 5, None)
+            .expect("exactly at the limit");
+        ensure_download_within_limit(1024, 1024, Some(2048)).expect("ordinary download");
+        ensure_download_within_limit(0, 4096, None).expect("unknown length, small body");
+    }
+
+    #[test]
+    fn https_only_is_enforced_for_release_builds_without_opt_out() {
+        use super::https_only_enforced;
+        assert!(https_only_enforced(false, false));
+        assert!(!https_only_enforced(true, false));
+        assert!(!https_only_enforced(false, true));
+        assert!(!https_only_enforced(true, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn payload_version_must_be_strictly_newer_when_declared() {
+        use super::payload_version_is_acceptable;
+        assert!(payload_version_is_acceptable(None, "0.7.0"));
+        assert!(payload_version_is_acceptable(Some("0.7.1"), "0.7.0"));
+        assert!(!payload_version_is_acceptable(Some("0.7.0"), "0.7.0"));
+        assert!(!payload_version_is_acceptable(Some("0.6.9"), "0.7.0"));
+        assert!(!payload_version_is_acceptable(
+            Some("0.7.0-beta.2"),
+            "0.7.0"
+        ));
+        assert!(payload_version_is_acceptable(Some("0.7.1-beta.1"), "0.7.0"));
+        assert!(payload_version_is_acceptable(
+            Some("not-a-version"),
+            "0.7.0"
+        ));
+        assert!(payload_version_is_acceptable(
+            Some("0.7.1"),
+            "not-a-version"
+        ));
+    }
 
     #[test]
     #[cfg(windows)]

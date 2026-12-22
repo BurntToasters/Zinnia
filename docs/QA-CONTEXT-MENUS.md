@@ -6,19 +6,35 @@ Record the package hash, OS build, CPU architecture, install/upgrade/uninstall
 result, archive association result, and one successful compress/extract cycle
 for every applicable row:
 
-| Platform     | Architecture                       | Required artifact/integration                                             |
-| ------------ | ---------------------------------- | ------------------------------------------------------------------------- |
-| macOS 26+    | Apple silicon                      | Universal DMG and ZIP; Gatekeeper, notarization, Finder Services, updater |
-| macOS 26+    | Intel, while supported by macOS 26 | Universal DMG and ZIP; launch, Finder Services, updater                   |
-| Windows 11   | x64                                | Signed NSIS, modern and classic Explorer menus, updater                   |
-| Windows 11   | ARM64                              | Signed ARM64 NSIS, native shell DLL, modern and classic menus, updater    |
-| Windows 10   | x64                                | Signed NSIS, classic Explorer verbs, updater                              |
-| Ubuntu 24.04 | x64                                | AppImage, DEB, sideload Flatpak; Wayland and X11                          |
-| Debian 13    | x64                                | Ubuntu-built AppImage and DEB                                             |
-| Fedora 43    | x64                                | RPM and AppImage                                                          |
+| Platform     | Architecture                      | Required artifact/integration                                              |
+| ------------ | --------------------------------- | -------------------------------------------------------------------------- |
+| macOS 15     | Apple silicon and supported Intel | Universal DMG/ZIP; minimum floor, launch, Gatekeeper, Finder Sync/Services, updater, archive cycle |
+| macOS 26     | Apple silicon and supported Intel | Universal DMG/ZIP; launch, Gatekeeper, Finder Sync/Services, updater, archive cycle |
+| macOS 27     | Apple silicon and supported Intel | Universal DMG/ZIP; launch, Gatekeeper, Finder Sync/Services, updater, archive cycle |
+| Windows 11   | x64                               | Signed NSIS, modern and classic Explorer menus, updater                    |
+| Windows 11   | ARM64                             | Signed ARM64 NSIS, native shell DLL, modern and classic menus, updater     |
+| Windows 10   | x64                               | Signed NSIS, classic Explorer verbs, updater                               |
+| Ubuntu 24.04 | x64                               | AppImage, sideload Flatpak; Wayland and X11                                |
+| Debian 13    | x64                               | Ubuntu-built AppImage                                                      |
+| Fedora 43    | x64                               | Ubuntu-built AppImage                                                      |
 
 The release scripts remain platform-local. This matrix is the packaged OS
 integration gate that compile smoke tests cannot replace.
+
+Zinnia declares macOS 15.0 as its minimum. Run every macOS row separately and
+keep an evidence record per OS and architecture with:
+
+- `sw_vers -productVersion`, `sw_vers -buildVersion`, `uname -m`, the exact
+  artifact name, and `shasum -a 256` output.
+- `spctl --assess --type execute --verbose=4` and `codesign -dvvv` results for
+  the installed app, Finder Sync extension, and bundled `7z`; retain the
+  `pluginkit` / `pbs` results from the checklists below.
+- The release packager's `scripts/zip-macos.js` output for that universal
+  artifact. It checks both architecture slices of the app executable, Finder
+  Sync executable, and bundled `7z` against the declared 15.0 minimum.
+
+A green package check does not replace launch and Finder integration runs on
+clean macOS 15, 26, and 27 systems.
 
 **CI scope:** GitHub Actions runs quality gates, unit/coverage tests, and
 unsigned `--no-bundle` smoke builds only. It does **not** produce signed NSIS,
@@ -70,6 +86,11 @@ below before publishing.
    Zinnia** must appear under Services even when Finder Sync is unavailable.
    Services now declares `run.rosie.zinnia.split-volume` for the `001`
    filename extension. Open With still does not claim every `.001` file.
+9. Zstandard archives (`.zst`, `.tzst`) have their own file types in
+   `Info.plist` (`com.facebook.zstandard-archive` and
+   `com.facebook.zstandard-tar-archive`). On a clean VM, check that Finder's
+   Get Info offers Zinnia for a `.zst` file. A Mac that has never seen
+   Zstandard may not keep the default-app change; record the result either way.
 
 ### Tahoe: OS-dead vs Zinnia-misconfigured
 
@@ -89,7 +110,7 @@ Zinnia**. A dirty developer Mac's Launch Services database is not evidence.
 Items & Extensions → **Zinnia Finder**. Settings **Enabled** means election, not
 "menus are visible."
 
-> **Release gate:** On a clean macOS 26+ machine, install the signed and
+> **Release gate:** On clean macOS 15, 26, and 27 machines, install the signed and
 > notarized universal artifact; verify Finder Sync primary-menu items, Finder Services,
 > archive Open With, a signed updater check, and `spctl --assess` before publishing.
 
@@ -106,10 +127,11 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
    Get-AuthenticodeSignature "…\Zinnia\shell-<current-version>\zinnia_shell.dll"   # Status = Valid
    ```
 2. If registration failed, check `$INSTDIR\zinnia-context-menu-register.log`.
-3. Right-click a `.zip`, `.7z`, `.rar`, and `.tgz` (primary menu, not “Show
-   more options”). Also test the first `.001` file from a split-volume archive.
-   Confirm `.rar` opens with the packaged full runtime (`7z.exe` beside
-   `7z.dll`) and `.tgz` publishes the inner TAR contents in one operation.
+3. Right-click a `.zip`, `.7z`, `.rar`, `.tgz`, `.zst` and `.tzst` (primary menu,
+   not “Show more options”). Also test the first `.001` file from a split-volume
+   archive. Confirm `.rar` opens with the packaged full runtime (`7z.exe` beside
+   `7z.dll`), `.tgz` publishes the inner TAR contents in one operation, and
+   `.zst` extracts (a `.zst` file can be opened, but not created).
 4. Expect top-level **Extract with Zinnia** and **Zinnia** ▸ Extract / Compress
    (not “Zinnia Context Menu”, and not nested duplicate Zinnia arrows). Both
    entries should show the Zinnia logo (not an empty icon slot).
@@ -137,13 +159,38 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
     Settings show green **Zinnia** / Default (not perpetual yellow “Choose in
     Windows Settings”).
 
-> **Release gate:** Steps 5-13 are required before publishing a signed Windows
+14. Association ownership across an update. On a machine where ZIP files open
+    with the Windows default handler, run
+    `reg export HKCU\Software\Classes\.zip before.reg` (the key may not exist
+    yet; note that). Install 0.6.6, then update to the current build with the
+    in-app updater, not by running the installer by hand. Uninstall from Apps.
+    Run `reg export HKCU\Software\Classes\.zip after.reg` and compare the two
+    files. Expect them to match, or the key to be gone when it did not exist
+    before. The default value must not be `zip`, and no `zip_backup` value may
+    remain. Then double-click a ZIP file: it must open with the Windows default
+    handler, with no "Open with" prompt and no error. Repeat the comparison for
+    `.7z` and `.tzst`. A default that another application owned before the
+    install must be unchanged after the uninstall.
+15. Uninstall under an AllSigned machine policy. Set the Group Policy "Turn on
+    Script Execution" to "Allow only signed scripts" (a machine policy, so
+    `-ExecutionPolicy Bypass` cannot override it), then confirm with
+    `Get-ExecutionPolicy -List` that `MachinePolicy` is `AllSigned`. Use an
+    install where `Get-AppxPackage -Name run.rosie.zinnia.contextmenu` and
+    `run.rosie.zinnia.extractmenu` find nothing (a classic-fallback install, or
+    after `Remove-AppxPackage`). Uninstall from Apps. Expect the uninstall to
+    finish with no "could not unregister the Win11 context-menu packages"
+    prompt, and the installer details list shows a warning about the failed
+    script. Then install again with the packages
+    registered, keep the same policy and uninstall: expect the uninstall to stop
+    with that prompt, because a package remains.
+
+> **Release gate:** Steps 5-15 are required before publishing a signed Windows
 > build. CI unsigned shell compile smoke does **not** satisfy this gate.
 >
 > Optional (not a release): run
 > `REQUIRE_UPDATER_LIVE=1 npm run validate:updater:live` on a networked machine
-> to require both complete standard live channel matrices. Linux ARM64 remains
-> optional unless added with `REQUIRED_UPDATER_TARGETS`. Default CI fixture
+> to require both complete standard live channel matrices. Linux ARM64 is
+> wired but not supported, so it is not in the required set. Default CI fixture
 > validation remains the pre-publish check.
 
 ### Failure modes
@@ -156,6 +203,9 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
 | MSIX missing `AllowExternalContent` | Register log shows `0x80073D2E`                                     |
 | Explorer still has shell DLL loaded | Register log shows deferred `0x80073D02` retry                       |
 | Reinstall / upgrade                 | Versioned shell directory + AppX retry/defer; no file-write prompt |
+| Signed reinstall over a classic-fallback install (`SKIP_WIN_CODESIGN=1` or stub MSIX first) | Register log shows OK; `reg query HKCU\Software\Classes\SystemFileAssociations\<ext>\shell\ZinniaExtract` finds nothing for `.zip`, `.7z`, `.rar`, `.tgz` and `.001`; `reg query HKCU\Software\Classes\*\shell\ZinniaCompress` finds nothing; Show more options lists no classic Extract or Compress next to the package entries |
+| Quick extract into a read-only folder, then **Choose another folder** | Picker opens; the chosen folder receives `<chosen folder>\<archive name>` (the leaf the first destination used, for example `hello` for `hello.7z`); cancelling the picker keeps the previous destination and leaves **Choose another folder** visible |
+| Archive with an empty `Zone.Identifier` stream (`[IO.File]::WriteAllBytes('<archive>:Zone.Identifier', [byte[]]@())`) | Extract and compress succeed with no invalid-format error; the output has no `Zone.Identifier` stream |
 
 ## Classic Windows verbs
 
@@ -164,29 +214,64 @@ script, or `Add-AppxPackage` error). Do not leave these installed alongside a
 successful modern-menu registration - package verbs also appear under “Show
 more options,” and stacking causes duplicate Extract/Compress entries.
 
-When the fallback path is active (HKCU):
+When the fallback path is active (HKCU), the verbs sit on the classes that
+Windows reads for each file type:
 
-- Archives: **Open with Zinnia** (ProgId) and **Extract with Zinnia**
-- Files/folders: **Compress with Zinnia** / **Compress folder with Zinnia**
-- Folder background: **Compress with Zinnia** (`%V`)
+- **Open with Zinnia** is the `open` verb of the bare extension class, for
+  example `HKCU\Software\Classes\zip\shell\open`. It is not on a
+  `run.rosie.zinnia.<ext>` key. Each archive type that has a file association
+  gets this verb, including `.zst` and `.tzst`. Compound `.tar.*` names and
+  `.001` have no such verb.
+- **Extract with Zinnia** is `HKCU\Software\Classes\SystemFileAssociations\<ext>\shell\ZinniaExtract`.
+- **Compress with Zinnia** / **Compress folder with Zinnia** are
+  `HKCU\Software\Classes\*\shell\ZinniaCompress` and
+  `HKCU\Software\Classes\Directory\shell\ZinniaCompress`.
+- Folder background: **Compress with Zinnia** (`%V`) is
+  `HKCU\Software\Classes\Directory\Background\shell\ZinniaCompress`.
+
+Install and update delete the `run.rosie.zinnia.<ext>` keys that earlier betas
+wrote. Uninstall removes those keys too, and never deletes a bare extension
+class, because other apps use it.
 
 When modern packages register successfully, keep ProgId **Open with Zinnia**
 only; Extract/Compress come from the sparse packages.
 
+## Default Apps
+
+The NSIS install registers Zinnia for Windows Default Apps for the current user:
+
+- `HKCU\Software\Zinnia\Capabilities` holds the application name. Its
+  `FileAssociations` values map each archive extension, such as `.zip`, to the
+  bare extension class that holds the Open with Zinnia verb, such as `zip`. The
+  list includes `.zst` and `.tzst`.
+- `HKCU\Software\RegisteredApplications` has a `Zinnia` value that points to
+  that Capabilities key.
+
+Check with `reg query HKCU\Software\Zinnia\Capabilities /s` and
+`reg query HKCU\Software\RegisteredApplications /v Zinnia`. Uninstall removes
+both. In Zinnia, **Open Default Apps** opens `ms-settings:defaultapps?registeredAppUser=Zinnia`.
+A Windows build that rejects that parameter opens the plain Default apps page.
+Default app detection accepts whatever localized label `reg query` prints for the
+default value, so it works on a non-English Windows.
+
 ## Linux desktop integration
 
-Build the AppImage and DEB on Ubuntu 24.04. Test the AppImage on Ubuntu 24.04,
-the DEB on Ubuntu 24.04 and Debian 13, and the RPM on Fedora 43. Exercise both
-Wayland and X11 where the desktop environment supports them.
+Build the AppImage on Ubuntu 24.04. Test it on Ubuntu 24.04, Debian 13 and Fedora
+43. Exercise both Wayland and X11 where the desktop environment supports them.
 
-1. Install the matching DEB/RPM or launch the AppImage. For Flatpak, install
-   the locally produced bundle (Zinnia is intentionally sideload-only).
+1. Launch the AppImage. In OS integration, **Make Zinnia default** must be off
+   and point to the desktop's own settings. Then add the AppImage to the app menu
+   with the desktop's AppImage tool. For Flatpak, install the locally produced
+   bundle (Zinnia is intentionally sideload-only), turn on the setting that keeps
+   quick extract ready, and confirm that closing the window ends the app cleanly.
 2. Confirm the launcher entry, icon, archive MIME association, and desktop
    actions **Open**, **Extract**, and **Compress** appear in the file manager.
-3. Exercise each action with ZIP, 7z, RAR, and TGZ archives, a normal file, a
-   folder, and an encrypted archive. Confirm TGZ publishes the inner TAR
-   contents in one operation, the destination is correct, and no action prompts
-   for network access.
+3. Exercise each action with ZIP, 7z, RAR, TGZ, and Zstandard (`.zst` and
+   `.tzst`) archives, a normal file, a folder, and an encrypted archive. Confirm
+   TGZ publishes the inner TAR contents in one operation, the destination is
+   correct, and no action prompts for network access. The desktop file lists
+   `application/zstd` and `application/x-zstd-compressed-tar`, so the file
+   manager should offer Zinnia for both.
 4. On Flatpak, confirm the selected archive and destination work through the
    intentional home-filesystem permission, then inspect
    `flatpak info --show-permissions run.rosie.zinnia` for only the documented filesystem, display,
@@ -198,5 +283,5 @@ Wayland and X11 where the desktop environment supports them.
 
 > **Release gate:** Complete the package-specific matrix above before publishing
 > a stable Linux artifact. One distro is not a substitute for the others. GitHub
-> CI unsigned `--no-bundle` smoke does **not** satisfy this gate; AppImage/DEB/
-> RPM/Flatpak MIME handlers and desktop actions must be exercised on build VMs.
+> CI unsigned `--no-bundle` smoke does **not** satisfy this gate; AppImage and
+> Flatpak MIME handlers and desktop actions must be exercised on build VMs.

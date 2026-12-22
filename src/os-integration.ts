@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $ } from "./utils";
+import { log } from "./ui/log";
 import { showToast } from "./toast";
 
-export interface OsIntegrationStatus {
+interface OsIntegrationStatus {
   platform: string;
   packaged: boolean;
   fileAssociationsKnown: boolean;
@@ -30,7 +31,7 @@ export interface OsIntegrationStatus {
   archiveDefaults?: ArchiveDefaultStatus[];
 }
 
-export interface ArchiveDefaultStatus {
+interface ArchiveDefaultStatus {
   key: string;
   label: string;
   extension: string;
@@ -131,8 +132,8 @@ function defaultActionLabel(status: OsIntegrationStatus): string {
   if (status.defaultArchiverActionLabel)
     return status.defaultArchiverActionLabel;
   return status.platform === "windows"
-    ? "Open Default Apps"
-    : "Make Zinnia Default";
+    ? "Open default apps"
+    : "Make Zinnia default";
 }
 
 function defaultArchiverActionAvailable(status: OsIntegrationStatus): boolean {
@@ -148,7 +149,7 @@ function systemResetAvailable(status: OsIntegrationStatus): boolean {
 
 function systemResetHelp(status: OsIntegrationStatus): string {
   if (!status.packaged && status.platform !== "windows") {
-    return "Install a packaged build before changing archive defaults.";
+    return "Install Zinnia before changing archive defaults.";
   }
   if (status.platform === "macos") {
     return "macOS has no universal system archiver for every archive type. Use Finder's Get Info / Open With controls.";
@@ -264,19 +265,19 @@ export function renderOsIntegrationStatus(status: OsIntegrationStatus): void {
     setText(
       "os-finder-sync-help",
       status.finderSyncHelp ??
-        "Primary Finder right-click Extract / Compress via Finder Sync (Login Items & Extensions).",
+        "Adds Extract and Compress to the Finder right-click menu. Turn it on in System Settings.",
     );
     const syncBtn = document.getElementById(
       "open-finder-sync-settings",
     ) as HTMLButtonElement | null;
     if (syncBtn) {
       syncBtn.textContent =
-        syncKnown && syncEnabled ? "Open Extensions…" : "Enable…";
+        syncKnown && syncEnabled ? "Open extensions…" : "Enable…";
       syncBtn.disabled = false;
       syncBtn.title =
         syncKnown && syncEnabled
           ? "Open Login Items & Extensions"
-          : "Enable Zinnia Finder Sync for primary Finder context menus";
+          : "Turn on the Finder right-click menu";
     }
   }
 
@@ -294,14 +295,14 @@ export function renderOsIntegrationStatus(status: OsIntegrationStatus): void {
     setText(
       "os-finder-services-help",
       status.finderServicesHelp ??
-        "Extract / Compress with Zinnia under Keyboard Shortcuts → Services (not Login Items & Extensions).",
+        "Adds Extract and Compress with Zinnia to the Services menu in Finder.",
     );
     const finderBtn = document.getElementById(
       "open-finder-services-settings",
     ) as HTMLButtonElement | null;
     if (finderBtn) {
       finderBtn.textContent =
-        finderKnown && finderEnabled ? "Open Services…" : "Enable…";
+        finderKnown && finderEnabled ? "Open services…" : "Enable…";
       finderBtn.disabled = false;
       finderBtn.title =
         finderKnown && finderEnabled
@@ -330,7 +331,7 @@ export function renderOsIntegrationStatus(status: OsIntegrationStatus): void {
     setText(
       "os-win11-menu-help",
       status.win11ModernMenuHelp ??
-        "Sparse identity package for the primary right-click menu (Zinnia stays a normal NSIS install).",
+        "Adds Zinnia to the Windows 11 right-click menu.",
     );
   }
 
@@ -338,20 +339,20 @@ export function renderOsIntegrationStatus(status: OsIntegrationStatus): void {
   if (help) {
     if (!status.packaged) {
       help.textContent =
-        "Install a packaged build to register archive file types and OS menu actions.";
+        "Install Zinnia to open archives with it and add right-click menu actions.";
     } else if (status.platform === "macos") {
       help.textContent =
         status.defaultArchiverHelp ??
-        "Use Finder's Open With or Get Info for defaults. Packaged builds also add Services: Extract / Compress with Zinnia.";
+        "Use Finder's Get Info to choose the app that opens archives.";
     } else if (status.platform === "windows") {
       help.textContent =
         status.win11ModernMenuHelp ??
         status.defaultArchiverHelp ??
-        "Zinnia installs as a normal NSIS app. Win11 modern menu uses a sparse identity package; classic Extract/Compress registry verbs are only a fallback when that package is unavailable. Open with Zinnia stays on the file-association ProgId.";
+        "Zinnia is a normal app. Choose it for archive types in Windows Default Apps.";
     } else if (status.platform === "linux") {
       help.textContent =
         status.defaultArchiverHelp ??
-        "Linux package installs can vary by desktop environment. Verify the Zinnia desktop entry registered archive MIME types after install.";
+        "Support varies by desktop environment. If archives do not open in Zinnia, set the default app in your file manager.";
     } else {
       help.textContent =
         "Use your OS default-app settings to map archive files to Zinnia.";
@@ -369,7 +370,7 @@ export function renderOsIntegrationStatus(status: OsIntegrationStatus): void {
     "reset-os-integration-defaults",
   ) as HTMLButtonElement | null;
   if (resetBtn) {
-    resetBtn.textContent = "Reset Preferred Archiver to System Archiver";
+    resetBtn.textContent = "Restore the system default app";
     resetBtn.disabled = !systemResetAvailable(status);
     resetBtn.title = systemResetHelp(status);
   }
@@ -399,7 +400,7 @@ export async function refreshDefaultArchiverActionButton(
     configureDefaultArchiverActionButton(button, status);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`Failed to refresh default archiver action: ${msg}`);
+    log(`Failed to refresh default archiver action: ${msg}`, "error");
   }
 }
 
@@ -449,7 +450,7 @@ export async function refreshOsIntegrationStatus(): Promise<void> {
       renderOsIntegrationStatus(status);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`Failed to refresh OS integration status: ${msg}`);
+      log(`Failed to refresh OS integration status: ${msg}`, "error");
       renderOsIntegrationRefreshFailure();
     } finally {
       if (refresh) refresh.disabled = false;
@@ -459,7 +460,7 @@ export async function refreshOsIntegrationStatus(): Promise<void> {
   return osIntegrationRefreshInFlight;
 }
 
-export async function openOsIntegrationSettings(): Promise<void> {
+async function openOsIntegrationSettings(): Promise<void> {
   try {
     await invoke("open_os_integration_settings");
   } catch (err) {
@@ -474,7 +475,12 @@ export async function openFinderSyncSettings(): Promise<void> {
     latestStatus.finderSyncEnabled !== true;
   try {
     if (needsEnable) {
-      await invoke("enable_finder_sync");
+      try {
+        await invoke("enable_finder_sync");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`Finder Sync pluginkit enable did not succeed: ${msg}`, "error");
+      }
       await refreshOsIntegrationStatus();
       if (latestStatus?.finderSyncEnabled) {
         showToast(FINDER_SYNC_ENABLED_MESSAGE, "success", 0);
@@ -532,6 +538,8 @@ export async function setZinniaDefaultArchiver(
   ) as HTMLButtonElement | null,
 ): Promise<void> {
   const previousLabel = button?.textContent ?? "";
+  const wasDisabled = button?.disabled ?? false;
+  let allFormatsSet = false;
   if (button) {
     button.disabled = true;
     button.textContent = "Working…";
@@ -543,7 +551,13 @@ export async function setZinniaDefaultArchiver(
     );
     renderArchiveDefaults(result.results);
     await refreshOsIntegrationStatus();
-    if (result.results.some((entry) => !entry.isDefault)) {
+    allFormatsSet =
+      (result.platform === "macos" || result.platform === "linux") &&
+      result.results.length > 0 &&
+      result.results.every((entry) => entry.isDefault);
+    if (allFormatsSet) {
+      showToast("Zinnia is now your default archive app.", "success");
+    } else if (result.results.some((entry) => !entry.isDefault)) {
       showToast(result.message, result.changed ? "info" : "error", 0);
     }
   } catch (err) {
@@ -551,10 +565,17 @@ export async function setZinniaDefaultArchiver(
     showToast(msg, "error", 0);
   } finally {
     if (button) {
-      button.disabled = false;
-      button.textContent = latestStatus
-        ? defaultActionLabel(latestStatus)
-        : previousLabel;
+      if (latestStatus) {
+        configureDefaultArchiverActionButton(button, latestStatus);
+      } else {
+        button.disabled = wasDisabled;
+        button.textContent = previousLabel;
+      }
+      // Set after the status reconfigure above, which would reset the label.
+      if (allFormatsSet && button.id === "setup-os-open") {
+        button.textContent = "Zinnia is the default";
+        button.disabled = true;
+      }
     }
   }
 }

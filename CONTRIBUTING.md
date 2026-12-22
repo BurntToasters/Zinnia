@@ -51,11 +51,28 @@ which points git at the tracked [`.githooks`](.githooks) directory.
 
 ## CI and merge expectations
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on PRs to `main` and
-`beta`, then runs again on pushes to those branches to prove the exact
-post-merge tip. Feature-branch pushes with an open PR are not run twice. The
-workflow includes Windows/macOS Rust checks, every supported platform/CPU
-compile smoke, and `npm audit`/`cargo audit` security checks.
+To save hosted Actions minutes, CI runs only for `main` and `beta`. No other
+branch triggers CI on its own.
+
+| Workflow | Runs when |
+| --- | --- |
+| [`ci.yml`](.github/workflows/ci.yml) | Pushes to `main` or `beta`, and pull requests that target `main` or `beta` |
+| [`release-policy.yml`](.github/workflows/release-policy.yml) | Pull requests that target `main` |
+| [`7z-watch.yml`](.github/workflows/7z-watch.yml) | Weekly on `main` (one 15-minute Linux job), or by hand |
+| [`archive-io-benchmark.yml`](.github/workflows/archive-io-benchmark.yml) | By hand only (**Actions > Archive I/O benchmark > Run workflow**) |
+
+Pushing a feature branch (for example `next-0.7.0`) runs nothing. To run CI
+for a feature branch, open a pull request into `main` or `beta`. Keep new
+workflows on these branches. Do not add `push` triggers for other branches,
+`branches: ["**"]`, or new schedules unless the minutes are budgeted. The
+archive benchmark uses six runners, including two macOS runners billed at 10x,
+so run it only when you need a performance comparison.
+
+`ci.yml` runs on PRs to `main` and `beta`, then runs again on pushes to those
+branches to prove the exact post-merge tip. Feature-branch pushes with an open
+PR are not run twice. The workflow includes Windows/macOS Rust checks, every
+supported platform/CPU compile smoke, and `npm audit`/`cargo audit` security
+checks.
 
 The `main` and `beta` branches intentionally have no branch protection. The
 `beta` branch may be deleted and recreated. Pull request review and hosted CI
@@ -86,10 +103,17 @@ the publish/verify ordering. Follow `docs/RELEASE-STABLE.md`.
 
 - Match the surrounding code's style; no framework: vanilla TS + DOM.
 - Use ASCII punctuation only in repo text: no Unicode em dash (U+2014). Use `-`, `,`, or `:` instead (see `.cursor/rules/no-em-dash.mdc`).
-- Add tests with each change. Pure logic is unit-tested directly; DOM-dependent
-  code uses the jsdom fixture in [`src/tests/setup-dom.ts`](src/tests/setup-dom.ts).
-- New 7z switches/commands need both a Vitest arg-builder test and a Rust
-  `validate_run_7z_args` test.
+- Testing order for each change:
+  1. Write a failure inventory first, in `docs/validation/<piece>.failure-modes.md`.
+     List each way the change could fail or regress, and the test that covers it.
+  2. Prefer GUI E2E specs in [`e2e/specs/`](e2e/specs/) as the main proof. Each
+     spec should write a repeatable JSON evidence artifact.
+  3. Use Vitest or Rust unit tests only where E2E cannot reach the code. Write
+     them before the code they test, and never after it. DOM-dependent Vitest
+     tests use the jsdom fixture in [`src/tests/setup-dom.ts`](src/tests/setup-dom.ts).
+- New 7z switches or commands need E2E coverage and a Rust
+  `validate_run_7z_args` check. If E2E cannot reach the validation, follow the
+  testing order above.
 - Archive format coverage lives in [`zips/`](zips/). Regenerating writable
   fixtures: `npm run prepare:7z && npm run test:archives:generate`. Do not
   overwrite `hello.rar` unless you pass `--write-rar` (7-Zip cannot create RAR).
@@ -101,7 +125,10 @@ the publish/verify ordering. Follow `docs/RELEASE-STABLE.md`.
   `test:all -- --require-clean-proof --skip-e2e`; their proof explicitly records
   `e2e: "skipped"`. Normal `test:all` and CI still require GUI E2E.
   `ZINNIA_E2E_REBUILD=1` forces a rebuild of the
-  debug app.
+  debug app. Local iteration: `npm run test:e2e -- --only=<spec>` (or
+  `ZINNIA_E2E_ONLY`); filtered runs write `status: "partial"` and are not CI
+  proof. On macOS, local runs use background mode (the app never takes focus);
+  `ZINNIA_E2E_FOREGROUND=1` restores the foreground window.
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map.
 
 ### Windows GUI E2E

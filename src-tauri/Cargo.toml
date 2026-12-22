@@ -1,7 +1,7 @@
 [package]
 name = "zinnia"
-version = "0.6.6"
-description = "Cross-platform 7z GUI built with Tauri."
+version = "0.7.0"
+description = "Fast, focused archive app for macOS, Windows and Linux"
 license = "MPL-2.0"
 authors = ["BurntToasters <code@rosie.run>"]
 edition = "2021"
@@ -19,9 +19,9 @@ tauri-plugin-process = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-wdio = { version = "1", optional = true }
 tauri-plugin-wdio-webdriver = { version = "1", optional = true }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["rt", "time"] }
 shared_child = "1.1"
-getrandom = "0.3"
+getrandom = { version = "0.3", features = ["std"] }
 sha2 = "0.10"
 # Tauri 2 already uses 0.6. Keeping one version avoids duplicate Objective-C
 # class symbols in the final macOS bundle.
@@ -44,6 +44,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
 ] }
@@ -61,7 +62,8 @@ e2e = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 
 # Patched: macOS transactional install, confined tar, Linux helper PATH, Windows ShellExecute,
 # download timeout as connect/stall limit instead of a total-transfer cap,
-# minisign-verify 0.3 from upstream 2.13.3 (rejects non-canonical signatures).
+# minisign-verify 0.3 from upstream 2.13.3 (rejects non-canonical signatures),
+# zip 9 for Windows ZIP-wrapped installers (RUSTSEC-2026-0367/0368/0369/0429 in zip 4).
 # wdio-webdriver: webview2-com 0.39 / windows 0.62 to match wry 0.57 (tauri 2.12).
 [patch.crates-io]
 tauri-plugin-updater = { path = "vendor/tauri-plugin-updater" }
@@ -72,3 +74,4 @@ panic = "abort"
 codegen-units = 16
 lto = "thin"
 strip = true
+overflow-checks = true

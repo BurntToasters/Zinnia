@@ -30,13 +30,22 @@ async function requestGracefulAppShutdown() {
   // WDIO's embedded provider terminates only the top-level app process. On
   // Windows that can orphan WebView2 children long enough to lock the isolated
   // profile. Ask Tauri to exit first, after this WebDriver command responds.
-  await activeBrowser.execute(() => {
-    window.setTimeout(() => {
-      void window.__TAURI__.core
-        .invoke("plugin:process|exit", { code: 0 })
-        .catch(() => {});
-    }, 50);
-  });
+  try {
+    await activeBrowser.execute(() => {
+      window.setTimeout(() => {
+        void window.__TAURI__.core
+          .invoke("plugin:process|exit", { code: 0 })
+          .catch(() => {});
+      }, 50);
+    });
+  } catch (error) {
+    // A slow app can exit before it answers this request. That is the exit we
+    // asked for. The check above still fails for an app that was gone already.
+    if (!/ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET/.test(String(error))) {
+      throw error;
+    }
+    activeBrowser.sessionId = undefined;
+  }
 }
 
 export const config = {

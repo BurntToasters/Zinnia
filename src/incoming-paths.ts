@@ -1,26 +1,89 @@
+import { invoke } from "@tauri-apps/api/core";
 import { state } from "./state";
 import {
   devLog,
   log,
   renderInputs,
   setMode,
+  setStatus,
   getMode,
   getWorkspaceMode,
   setBrowsePasswordFieldVisible,
 } from "./ui";
-import { browseArchive } from "./archive";
-import { MAX_ARCHIVE_PATHS, validateArchivePaths } from "./archive-rules";
-import { setBasicView } from "./basic";
+import { browseArchive, runAction } from "./archive";
+import {
+  MAX_ARCHIVE_PATHS,
+  validateArchivePaths,
+  type ArchivePathValidation,
+} from "./archive-rules";
+import { handleBasicExtractAction, setBasicView } from "./basic";
 import { showToast } from "./toast";
+import { isBlockingModalOpen } from "./power-helpers";
+import {
+  resolveExtractDestinationAutofill,
+  shouldAutofillExtractDestination,
+  splitPathParts,
+} from "./extract-path";
+import { isArchiveForRouting, pluralize } from "./utils";
 
-export async function allPathsAreArchives(
+/** Destination fields the extract run reads: Power and Basic. */
+const EXTRACT_DESTINATION_FIELD_IDS = ["extract-path", "basic-extract-path"];
+
+export interface IncomingPathOptions {
+  /**
+   * Start the extraction by itself once the inputs are set. Only the OS
+   * handoff (Finder/Explorer, the pending-paths queue, launch arguments) sets
+   * this. The rules for when a batch starts are in `canAutoStartBatch`.
+   */
+  autoStart?: boolean;
+}
+
+type AutoStartPlan = {
+  inputs: string[];
+  destination: string;
+  workspace: ReturnType<typeof getWorkspaceMode>;
+  destinationFields: { id: string; value: string }[];
+};
+
+/**
+ * Inputs and destination of the last batch this module started by itself. A
+ * following batch that carries the same inputs replaces them instead of
+ * extracting the same archives again. Set when the run starts, so a batch that
+ * was listed but abandoned while waiting does not count.
+ */
+let lastAutoStart: AutoStartPlan | null = null;
+
+const BACKEND_IDLE_POLL_MS = 250;
+const WAITING_FOR_BACKEND_STATUS =
+  "Waiting for the current extraction to finish…";
+const DIALOG_BLOCKED_START_TOAST =
+  "The archives are listed but were not extracted because a dialog was open. Choose Extract to start.";
+
+let markBackendWaitBegun: () => void = () => {};
+
+/**
+ * Settles the first time an OS batch has to wait for another window's job. The
+ * window startup waits on this instead of the whole queue, so startup is not
+ * held for the job; the queue keeps waiting and starts its batch later.
+ */
+export const backendWaitStarted = new Promise<void>((resolve) => {
+  markBackendWaitBegun = resolve;
+});
+
+async function allPathsMatch(
   paths: string[],
+  requireArchiveName: boolean,
 ): Promise<boolean | null> {
   if (paths.length === 0) return false;
   try {
-    const results = await validateArchivePaths(paths);
+    const results: ArchivePathValidation[] = await validateArchivePaths(paths);
     return (
-      results.length === paths.length && results.every((result) => result.valid)
+      results.length === paths.length &&
+      results.every((result) =>
+        requireArchiveName
+          ? isArchiveForRouting(result.path, result.valid)
+          : result.valid,
+      )
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -28,6 +91,16 @@ export async function allPathsAreArchives(
     // Fail closed: unknown must not route archives into Compress.
     return null;
   }
+}
+
+/**
+ * Auto-detect routing: the backend accepts every path and each file name is an
+ * archive name, so ZIP-based documents (.docx, .xlsx, ...) are not archives.
+ */
+export async function allPathsAreArchives(
+  paths: string[],
+): Promise<boolean | null> {
+  return allPathsMatch(paths, true);
 }
 
 /**
@@ -55,10 +128,30 @@ function mergeIncomingPaths(paths: string[]): {
   return { accepted, rejected };
 }
 
-function logIncomingPathLimit(source: string, rejected: number): void {
+/** Same toast copy the drop path uses, plus a log line for diagnostics. */
+function reportIncomingPathLimit(source: string, rejected: number): void {
   if (rejected === 0) return;
+  showToast(
+    `Added the first ${MAX_ARCHIVE_PATHS.toLocaleString()} unique items; ${rejected} more ${rejected === 1 ? "item was" : "items were"} not added.`,
+    "error",
+    5000,
+  );
   log(
-    `Received paths from ${source}, but kept only the first ${MAX_ARCHIVE_PATHS} unique inputs; ${rejected} excess path(s) were not added.`,
+    `Received paths from ${source}, but kept only the first ${MAX_ARCHIVE_PATHS.toLocaleString()} unique inputs; ${rejected} excess ${rejected === 1 ? "path was" : "paths were"} not added.`,
+  );
+}
+
+/**
+ * Tells the user that files arriving during a job or Basic preparation are
+ * added once it finishes. A hand-off that only waits on another hand-off is
+ * not an operation and shows nothing.
+ */
+export function notifyIncomingPathsQueuedIfBusy(): void {
+  if (!state.running && !state.operationPreparing) return;
+  showToast(
+    "Files will be added when the current operation finishes.",
+    "info",
+    5000,
   );
 }
 
@@ -131,24 +224,284 @@ export async function applyIncomingPaths(
   paths: string[],
   mode: string,
   source: string,
+  options: IncomingPathOptions = {},
 ): Promise<void> {
   if (!paths.length) return;
 
   // Serialize against Power drops and other handoffs, and against active jobs /
   // Basic preparation. Keeping this promise pending also preserves file-open FIFO.
+  notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
+  let plan: AutoStartPlan | null = null;
   try {
-    await applyIncomingPathsUnlocked(paths, mode, source);
+    plan = await applyIncomingPathsUnlocked(
+      paths,
+      mode,
+      source,
+      options.autoStart === true,
+    );
   } finally {
     releaseIncomingPathLock();
   }
+  if (plan) await startWhenBackendIdle(plan, source);
 }
 
+/** Whether the backend runs a job. Rejects when the backend cannot answer. */
+export async function probeBackendRunning(): Promise<boolean> {
+  return invoke<boolean>("is_7z_running");
+}
+
+/** A rejected poll counts as idle: the run itself reports the real problem. */
+async function backendIsIdle(): Promise<boolean> {
+  try {
+    return !(await probeBackendRunning());
+  } catch {
+    return true;
+  }
+}
+
+function autoStartPlanStillHolds(
+  plan: AutoStartPlan,
+  watch: AutoStartWatch,
+): boolean {
+  return (
+    activeAutoStartPlan === plan &&
+    !watch.invalidated &&
+    !state.running &&
+    !state.operationPreparing &&
+    getMode() === "extract" &&
+    getWorkspaceMode() === plan.workspace &&
+    sameInputs(state.inputs, plan.inputs) &&
+    plannedDestinationFieldsStillHold(plan)
+  );
+}
+
+type AutoStartWatch = {
+  invalidated: boolean;
+  stop: () => void;
+};
+
+/** Only the newest pending plan may dispatch; older waits keep their own watch. */
+let activeAutoStartPlan: AutoStartPlan | null = null;
+
+/**
+ * Invalidate a waiting plan on an explicit user action even when the value is
+ * restored before the next poll. Programmatic autofill assigns field values
+ * without events, so only real input/change events and mode/workspace attribute
+ * changes reach this watch.
+ */
+function startAutoStartWatch(): AutoStartWatch {
+  const watch: AutoStartWatch = {
+    invalidated: false,
+    stop: () => {},
+  };
+  const invalidate = () => {
+    watch.invalidated = true;
+  };
+  const onDestinationEvent = (event: Event) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement &&
+      EXTRACT_DESTINATION_FIELD_IDS.includes(target.id)
+    ) {
+      invalidate();
+    }
+  };
+  document.addEventListener("input", onDestinationEvent, true);
+  document.addEventListener("change", onDestinationEvent, true);
+  let observer: MutationObserver | null = null;
+  const app = document.getElementById("app");
+  if (app) {
+    observer = new MutationObserver(invalidate);
+    observer.observe(app, {
+      attributes: true,
+      attributeFilter: ["data-mode", "data-workspace-mode"],
+    });
+  }
+  watch.stop = () => {
+    document.removeEventListener("input", onDestinationEvent, true);
+    document.removeEventListener("change", onDestinationEvent, true);
+    observer?.disconnect();
+  };
+  return watch;
+}
+
+/**
+ * The fields still hold the values the plan was formed with. A picker assigns
+ * `.value` directly, so a snapshot comparison catches it without an event.
+ */
+function plannedDestinationFieldsStillHold(plan: AutoStartPlan): boolean {
+  for (const snapshot of plan.destinationFields) {
+    const field = document.getElementById(
+      snapshot.id,
+    ) as HTMLInputElement | null;
+    if (field?.value !== snapshot.value) return false;
+  }
+  // A field that appeared after planning must not carry a different value.
+  for (const id of EXTRACT_DESTINATION_FIELD_IDS) {
+    if (plan.destinationFields.some((snapshot) => snapshot.id === id)) continue;
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field && field.value !== plan.destination) return false;
+  }
+  return true;
+}
+
+/**
+ * Another window's job holds the backend, and this window cannot see it in its
+ * own state, so the run would be refused. Wait until the backend is idle, then
+ * check and start in one synchronous step: no await between the last check and
+ * the start, so no other handoff can change the inputs in between. The promise
+ * stays pending during the wait, which keeps the OS queue from handing over the
+ * next batch before this one has started. It does not wait for the run, so the
+ * queue is not held behind a password or destination prompt. The run sets
+ * `running` before its first await.
+ */
+async function startWhenBackendIdle(
+  plan: AutoStartPlan,
+  source: string,
+): Promise<void> {
+  let waiting = false;
+  const watch = startAutoStartWatch();
+  activeAutoStartPlan = plan;
+  try {
+    for (;;) {
+      const idle = await backendIsIdle();
+      if (!autoStartPlanStillHolds(plan, watch)) return;
+      if (idle) break;
+      if (!waiting) {
+        waiting = true;
+        setStatus(WAITING_FOR_BACKEND_STATUS);
+        // The status line is hidden in Basic, so the wait is also announced here.
+        showToast(WAITING_FOR_BACKEND_STATUS, "info", 5000);
+        markBackendWaitBegun();
+      }
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, BACKEND_IDLE_POLL_MS),
+      );
+    }
+    if (isBlockingModalOpen()) {
+      // Only a start dropped for the dialog is announced; changed inputs stay silent.
+      if (autoStartPlanStillHolds(plan, watch)) {
+        showToast(DIALOG_BLOCKED_START_TOAST, "info", 5000);
+      }
+      return;
+    }
+    // Recheck the exact plan after the last awaited probe, with no await before
+    // the start, so a destination edit cannot slip into this interval.
+    if (!autoStartPlanStillHolds(plan, watch)) return;
+    clearWaitingStatus(waiting);
+    waiting = false;
+    lastAutoStart = plan;
+    void startAutoExtract().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`Could not start the extraction from ${source}: ${msg}`, "error");
+    });
+  } finally {
+    watch.stop();
+    if (activeAutoStartPlan === plan) activeAutoStartPlan = null;
+    clearWaitingStatus(waiting);
+  }
+}
+
+/** A running job or Basic preparation owns the status line; leave it alone. */
+function clearWaitingStatus(waiting: boolean): void {
+  if (waiting && !state.running && !state.operationPreparing) {
+    setStatus("Idle");
+  }
+}
+
+/**
+ * Start the extract run through the same entry the Extract button uses: the
+ * Basic extract action in Basic (progress and completion show there), and the
+ * Power run otherwise. Both set `running` or the Basic preparation synchronously.
+ */
+async function startAutoExtract(): Promise<void> {
+  if (getWorkspaceMode() === "basic") {
+    await handleBasicExtractAction();
+    return;
+  }
+  await runAction();
+}
+
+function sameInputs(
+  a: readonly string[],
+  b: readonly string[] | null,
+): boolean {
+  return (
+    b !== null && a.length === b.length && a.every((path, i) => path === b[i])
+  );
+}
+
+/** Every path has the same parent folder (compared exactly). */
+function sameParentFolder(paths: readonly string[]): boolean {
+  const [first, ...rest] = paths.map((path) => splitPathParts(path).parent);
+  return Boolean(first) && rest.every((parent) => parent === first);
+}
+
+/** The destination the extract run would derive for these archives. */
+function derivedExtractDestination(inputs: readonly string[]): string {
+  return resolveExtractDestinationAutofill("", null, inputs[0], inputs) ?? "";
+}
+
+/**
+ * True when the destination fields still hold the derived value (empty, or the
+ * value autofill wrote). A destination the user typed is never overwritten.
+ */
+function extractDestinationIsAutomatic(): boolean {
+  return EXTRACT_DESTINATION_FIELD_IDS.every((id) => {
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (!field) return true;
+    return (
+      shouldAutofillExtractDestination(
+        field.value,
+        state.lastAutoExtractDestination,
+      ) || field.value === lastAutoStart?.destination
+    );
+  });
+}
+
+function setExtractDestinationFields(destination: string): void {
+  for (const id of EXTRACT_DESTINATION_FIELD_IDS) {
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field) field.value = destination;
+  }
+  state.lastAutoExtractDestination = destination;
+}
+
+/**
+ * An OS batch starts by itself only when all of these hold: it is an
+ * extract handoff, every path is an archive by name and by backend, all are in
+ * one folder, no blocking modal is open, the destination is the derived one,
+ * and the inputs were replaced (not appended to the user's own list). The
+ * limit check runs after the merge, in `applyIncomingPathsUnlocked`.
+ */
+function canAutoStartBatch(
+  paths: readonly string[],
+  mode: string,
+  archivesAccepted: boolean,
+  replacesInputs: boolean,
+): boolean {
+  return (
+    mode === "extract" &&
+    archivesAccepted &&
+    replacesInputs &&
+    paths.every((path) => isArchiveForRouting(path, true)) &&
+    sameParentFolder(paths) &&
+    !isBlockingModalOpen() &&
+    extractDestinationIsAutomatic()
+  );
+}
+
+/**
+ * Applies the handoff to the inputs and the UI. Returns the batch the caller
+ * must start, after the lock is released and the backend is idle.
+ */
 async function applyIncomingPathsUnlocked(
   paths: string[],
   mode: string,
   source: string,
-): Promise<void> {
+  autoStart: boolean,
+): Promise<AutoStartPlan | null> {
   if (mode === "compress") {
     // Append only within an existing compress session; otherwise drop leftovers
     // from extract/browse before merging the new handoff.
@@ -158,12 +511,12 @@ async function applyIncomingPathsUnlocked(
     setMode("add");
     const { rejected } = mergeIncomingPaths(paths);
     renderInputs();
-    devLog(`Received ${paths.length} path(s) from ${source}.`);
-    logIncomingPathLimit(source, rejected);
+    devLog(`Received ${pluralize(paths.length, "path")} from ${source}.`);
+    reportIncomingPathLimit(source, rejected);
     if (getWorkspaceMode() === "basic") {
       setBasicView("compress");
     }
-    return;
+    return null;
   }
 
   let allArchives: boolean | null;
@@ -171,8 +524,13 @@ async function applyIncomingPathsUnlocked(
   // preparation may start while that await is pending, so re-check and retry
   // before touching shared input. Wait only on job/prep; we already hold
   // incomingPathsApplying and must not deadlock on ourselves.
+  // An explicit extract request keeps the backend's answer alone: the user
+  // asked for extraction, so a name is not a reason to refuse it.
   for (;;) {
-    allArchives = await allPathsAreArchives(paths);
+    allArchives =
+      mode === "extract"
+        ? await allPathsMatch(paths, false)
+        : await allPathsAreArchives(paths);
     if (!isIncomingPathMutationBlocked()) break;
     await waitUntilJobOrPrepAllowsMutation();
   }
@@ -182,11 +540,11 @@ async function applyIncomingPathsUnlocked(
       "error",
     );
     showToast(
-      "Could not detect archive types for the dropped files. Try again.",
+      "Could not detect archive types for the selected files. Try again.",
       "error",
       5000,
     );
-    return;
+    return null;
   }
   const shouldAutoBrowse =
     mode !== "extract" && paths.length === 1 && allArchives;
@@ -194,13 +552,24 @@ async function applyIncomingPathsUnlocked(
     mode === "extract" ||
     (mode !== "extract" && paths.length > 1 && allArchives);
   const shouldAutoCompress = !shouldAutoExtract && !shouldAutoBrowse;
+  // An OS batch with auto-start replaces the list when there is nothing of the
+  // user's to keep: empty, the previous auto-started batch, or not in Extract.
+  const replacesInputs =
+    autoStart &&
+    mode === "extract" &&
+    (state.inputs.length === 0 ||
+      getMode() !== "extract" ||
+      sameInputs(state.inputs, lastAutoStart?.inputs ?? null));
+  const startRun =
+    autoStart && canAutoStartBatch(paths, mode, allArchives, replacesInputs);
   if (shouldAutoExtract) {
     // Explicit extract handoffs may arrive as multiple Explorer/Finder batches.
     // Append only when the UI is already in extract; otherwise clear leftovers
     // from compress/browse so they are not mixed into the extract session.
     // Auto-detected extract (multi-archive drop without explicit mode) always
     // starts a fresh extract input list.
-    const keepExistingInputs = mode === "extract" && getMode() === "extract";
+    const keepExistingInputs =
+      mode === "extract" && getMode() === "extract" && !replacesInputs;
     if (!keepExistingInputs) {
       state.inputs.length = 0;
     }
@@ -221,9 +590,26 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     setBrowsePasswordFieldVisible(false);
   }
+  // The limit is an aggregate rule: a capped batch is filled, never started.
+  let plan: AutoStartPlan | null = null;
+  if (startRun && rejected === 0) {
+    const destination = derivedExtractDestination(state.inputs);
+    if (destination) {
+      setExtractDestinationFields(destination);
+      plan = {
+        inputs: [...state.inputs],
+        destination,
+        workspace: getWorkspaceMode(),
+        destinationFields: EXTRACT_DESTINATION_FIELD_IDS.flatMap((id) => {
+          const field = document.getElementById(id) as HTMLInputElement | null;
+          return field ? [{ id, value: field.value }] : [];
+        }),
+      };
+    }
+  }
   renderInputs();
-  devLog(`Received ${paths.length} path(s) from ${source}.`);
-  logIncomingPathLimit(source, rejected);
+  devLog(`Received ${pluralize(paths.length, "path")} from ${source}.`);
+  reportIncomingPathLimit(source, rejected);
 
   if (getWorkspaceMode() === "basic") {
     if (shouldAutoExtract || shouldAutoBrowse) {
@@ -236,4 +622,5 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     void browseArchive();
   }
+  return plan;
 }

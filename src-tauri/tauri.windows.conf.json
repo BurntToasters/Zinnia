@@ -1,11 +1,11 @@
 {
   "bundle": {
     "resources": {
-      "windows/shell/out/zinnia_shell.dll": "shell-0.6.6/zinnia_shell.dll",
-      "windows/shell/out/zinnia_extract_shell.dll": "shell-0.6.6/zinnia_extract_shell.dll",
-      "windows/shell/out/ZinniaContextMenu.msix": "shell-0.6.6/ZinniaContextMenu.msix",
-      "windows/shell/out/ZinniaExtractContextMenu.msix": "shell-0.6.6/ZinniaExtractContextMenu.msix",
-      "../scripts/register-windows-context-menu.ps1": "shell-0.6.6/register-windows-context-menu.ps1",
+      "windows/shell/out/zinnia_shell.dll": "shell-0.7.0/zinnia_shell.dll",
+      "windows/shell/out/zinnia_extract_shell.dll": "shell-0.7.0/zinnia_extract_shell.dll",
+      "windows/shell/out/ZinniaContextMenu.msix": "shell-0.7.0/ZinniaContextMenu.msix",
+      "windows/shell/out/ZinniaExtractContextMenu.msix": "shell-0.7.0/ZinniaExtractContextMenu.msix",
+      "../scripts/register-windows-context-menu.ps1": "shell-0.7.0/register-windows-context-menu.ps1",
       "binaries/7z.dll": "7z.dll"
     },
     "fileAssociations": [
@@ -78,6 +78,20 @@
         ],
         "mimeType": "application/x-xz-compressed-tar",
         "description": "XZ Compressed TAR Archive"
+      },
+      {
+        "ext": [
+          "zst"
+        ],
+        "mimeType": "application/zstd",
+        "description": "Zstandard Archive"
+      },
+      {
+        "ext": [
+          "tzst"
+        ],
+        "mimeType": "application/x-zstd-compressed-tar",
+        "description": "Zstandard Compressed TAR Archive"
       }
     ],
     "windows": {

@@ -59,6 +59,9 @@ describe("split volumes and in-place update", () => {
       `expected several volumes, got ${volumes.join(", ")}`,
     );
     fs.rmSync(source, { force: true });
+    const unrelated = path.join(ROOT, "split.7z.2024");
+    fs.writeFileSync(unrelated, "unrelated numeric suffix\n");
+    const unrelatedSha = sha256File(unrelated);
 
     const dest = path.join(ROOT, "split-out");
     await startPowerExtract(path.join(ROOT, volumes[0]), dest);
@@ -73,12 +76,26 @@ describe("split volumes and in-place update", () => {
       sourceSha,
       "split extraction is not byte-identical",
     );
+    assert.equal(
+      fs.existsSync(unrelated),
+      true,
+      "an unrelated .2024 file was removed with the split archive",
+    );
+    assert.equal(
+      sha256File(unrelated),
+      unrelatedSha,
+      "an unrelated .2024 file was modified by split extraction",
+    );
     assert.deepEqual(findLeftovers(ROOT), []);
     writeEvidence(EVIDENCE_DIR, "split-volumes", {
       scenario: "split-volumes",
       volumes,
       sourceSha256: sourceSha,
       extractedSha256: sha256File(extracted),
+      unrelatedName: path.basename(unrelated),
+      unrelatedSha256Before: unrelatedSha,
+      unrelatedSha256After: sha256File(unrelated),
+      unrelatedPreserved: sha256File(unrelated) === unrelatedSha,
     });
   });
 

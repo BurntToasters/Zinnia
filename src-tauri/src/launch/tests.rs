@@ -4,14 +4,17 @@ use super::extract_window::{
     bump_extract_warm_idle_generation, extract_session_init_script, warm_idle_timer_still_owns,
     EXTRACT_WARM_IDLE_ACTIVE, EXTRACT_WARM_IDLE_GENERATION,
 };
-use super::open_path::{derive_extract_destination_path, normalize_destination_path};
+use super::open_path::{
+    derive_extract_destination_path, normalize_destination_path, repair_windows_trailing_quote,
+};
 use super::open_routing::{
     enqueue_pending_batch, looks_like_archive_path, parse_open_request_args,
     parse_open_request_args_ex, parse_shell_handoff_contents, record_shell_handoff_error,
-    resolve_open_args_against_cwd, should_queue_extract_to_main, should_use_extract_window,
-    take_shell_handoff_error,
+    resolve_open_args_against_cwd, resolve_open_mode, should_queue_extract_to_main,
+    should_use_extract_window, take_shell_handoff_error,
 };
 use super::OpenPathsPayload;
+use crate::settings_store::OpenArchiveAction;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -139,14 +142,26 @@ fn normalize_destination_path_joins_missing_leaf_under_canonical_parent() {
 #[test]
 fn should_use_extract_window_honors_explicit_extract_mode() {
     let paths = vec!["/tmp/not-an-archive.txt".to_string()];
-    assert!(should_use_extract_window(&paths, "extract-explicit"));
+    assert!(should_use_extract_window(
+        &paths,
+        "extract-explicit",
+        OpenArchiveAction::Extract
+    ));
 }
 
 #[test]
 fn should_use_extract_window_accepts_compound_tar() {
     let paths = vec!["/downloads/bundle.tar.gz".to_string()];
-    assert!(should_use_extract_window(&paths, "extract-explicit"));
-    assert!(should_use_extract_window(&paths, ""));
+    assert!(should_use_extract_window(
+        &paths,
+        "extract-explicit",
+        OpenArchiveAction::Extract
+    ));
+    assert!(should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Extract
+    ));
 }
 
 #[test]
@@ -156,7 +171,11 @@ fn should_use_extract_window_accepts_single_archive_path() {
     write_zip(&file_path);
 
     let path = file_path.to_string_lossy().to_string();
-    assert!(should_use_extract_window(&[path], ""));
+    assert!(should_use_extract_window(
+        &[path],
+        "",
+        OpenArchiveAction::Extract
+    ));
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -168,7 +187,11 @@ fn should_use_extract_window_rejects_non_archive_path() {
     std::fs::write(&file_path, b"this is plain text").expect("probe file should be written");
 
     let path = file_path.to_string_lossy().to_string();
-    assert!(!should_use_extract_window(&[path], ""));
+    assert!(!should_use_extract_window(
+        &[path],
+        "",
+        OpenArchiveAction::Extract
+    ));
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -185,7 +208,208 @@ fn should_use_extract_window_rejects_multiple_paths_without_explicit_mode() {
         one.to_string_lossy().to_string(),
         two.to_string_lossy().to_string(),
     ];
-    assert!(!should_use_extract_window(&paths, ""));
+    assert!(!should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Extract
+    ));
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn should_use_extract_window_browse_sends_lone_archive_to_main() {
+    let base = temp_base("browse-mode");
+    let file_path = base.join("archive.zip");
+    write_zip(&file_path);
+    let paths = vec![file_path.to_string_lossy().to_string()];
+
+    assert!(!should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Browse
+    ));
+    assert!(should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Extract
+    ));
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn should_use_extract_window_browse_keeps_explicit_extract_and_compress() {
+    let paths = vec!["/downloads/bundle.tar.gz".to_string()];
+    assert!(should_use_extract_window(
+        &paths,
+        "extract-explicit",
+        OpenArchiveAction::Browse
+    ));
+    assert!(!should_use_extract_window(
+        &paths,
+        "compress",
+        OpenArchiveAction::Browse
+    ));
+}
+
+#[test]
+fn should_use_extract_window_browse_does_not_change_several_archives() {
+    let paths = vec![
+        "/downloads/one.zip".to_string(),
+        "/downloads/two.zip".to_string(),
+    ];
+    assert!(!should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Browse
+    ));
+    assert!(!should_use_extract_window(
+        &paths,
+        "",
+        OpenArchiveAction::Extract
+    ));
+}
+
+#[test]
+fn resolve_open_mode_browse_keeps_lone_archive_empty() {
+    let paths = vec!["/downloads/bundle.tar.gz".to_string()];
+    assert_eq!(
+        resolve_open_mode(&paths, String::new(), OpenArchiveAction::Browse),
+        ""
+    );
+    assert_eq!(
+        resolve_open_mode(&paths, String::new(), OpenArchiveAction::Extract),
+        "extract"
+    );
+}
+
+#[test]
+fn resolve_open_mode_browse_keeps_several_archives_on_extract() {
+    let paths = vec![
+        "/downloads/one.zip".to_string(),
+        "/downloads/two.zip".to_string(),
+    ];
+    assert_eq!(
+        resolve_open_mode(&paths, String::new(), OpenArchiveAction::Browse),
+        "extract"
+    );
+}
+
+#[test]
+fn resolve_open_mode_browse_keeps_explicit_and_compress_commands() {
+    let archive = vec!["/downloads/one.zip".to_string()];
+    assert_eq!(
+        resolve_open_mode(
+            &archive,
+            "extract-explicit".to_string(),
+            OpenArchiveAction::Browse
+        ),
+        "extract"
+    );
+    assert_eq!(
+        resolve_open_mode(&archive, "compress".to_string(), OpenArchiveAction::Browse),
+        "compress"
+    );
+}
+
+#[test]
+fn parse_open_request_args_browse_leaves_lone_archive_for_main_window() {
+    let base = temp_base("browse-args");
+    let archive = base.join("input.zip");
+    write_zip(&archive);
+    let arg = archive.to_string_lossy().to_string();
+
+    let (paths, mode) = parse_open_request_args(vec![arg.clone()], OpenArchiveAction::Browse);
+    assert_eq!(paths, vec![arg.clone()]);
+    assert_eq!(mode, "");
+
+    let (_, mode) = parse_open_request_args(
+        vec!["--extract".to_string(), arg],
+        OpenArchiveAction::Browse,
+    );
+    assert_eq!(mode, "extract");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn cold_start_one_archive_with_browse_keeps_the_empty_mode() {
+    // A Windows or Linux double-click with Zinnia closed passes the bare path.
+    let base = temp_base("cold-browse");
+    let archive = base.join("plain.7z");
+    write_zip(&archive);
+    let arg = archive.to_string_lossy().to_string();
+
+    let (paths, mode) = parse_open_request_args(vec![arg.clone()], OpenArchiveAction::Browse);
+    assert_eq!(paths, vec![arg]);
+    assert_eq!(mode, "");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn cold_start_one_archive_with_default_setting_still_uses_quick_extract() {
+    let base = temp_base("cold-default");
+    let archive = base.join("plain.7z");
+    write_zip(&archive);
+    let arg = archive.to_string_lossy().to_string();
+
+    let (_, mode) = parse_open_request_args(vec![arg], OpenArchiveAction::Extract);
+    assert_eq!(mode, "extract");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn cold_start_extract_flag_keeps_quick_extract_under_browse() {
+    let base = temp_base("cold-explicit");
+    let archive = base.join("plain.7z");
+    write_zip(&archive);
+    let arg = archive.to_string_lossy().to_string();
+
+    let (paths, mode) = parse_open_request_args(
+        vec!["--extract".to_string(), arg.clone()],
+        OpenArchiveAction::Browse,
+    );
+    assert_eq!(paths, vec![arg]);
+    assert_eq!(mode, "extract");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn cold_start_two_archives_under_browse_stay_on_extract() {
+    let base = temp_base("cold-two");
+    let one = base.join("one.zip");
+    let two = base.join("two.zip");
+    write_zip(&one);
+    write_zip(&two);
+
+    let (_, mode) = parse_open_request_args(
+        vec![
+            one.to_string_lossy().to_string(),
+            two.to_string_lossy().to_string(),
+        ],
+        OpenArchiveAction::Browse,
+    );
+    assert_eq!(mode, "extract");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn cold_start_compress_flag_is_unchanged_under_browse() {
+    let base = temp_base("cold-compress");
+    let archive = base.join("plain.7z");
+    write_zip(&archive);
+    let arg = archive.to_string_lossy().to_string();
+
+    let (_, mode) = parse_open_request_args(
+        vec!["--compress".to_string(), arg],
+        OpenArchiveAction::Browse,
+    );
+    assert_eq!(mode, "compress");
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -207,7 +431,7 @@ fn parse_open_request_args_handles_file_urls() {
     let file_url = Url::from_file_path(&file_path)
         .expect("file URL should be generated")
         .to_string();
-    let (paths, mode) = parse_open_request_args(vec![file_url]);
+    let (paths, mode) = parse_open_request_args(vec![file_url], OpenArchiveAction::Extract);
 
     assert_eq!(paths.len(), 1);
     assert_eq!(paths[0], file_path.to_string_lossy().to_string());
@@ -222,7 +446,10 @@ fn parse_open_request_args_preserves_whitespace_in_file_names() {
     let file_path = base.join(" archive.zip");
     write_zip(&file_path);
 
-    let (paths, mode) = parse_open_request_args(vec![file_path.to_string_lossy().to_string()]);
+    let (paths, mode) = parse_open_request_args(
+        vec![file_path.to_string_lossy().to_string()],
+        OpenArchiveAction::Extract,
+    );
 
     assert_eq!(paths, vec![file_path.to_string_lossy().to_string()]);
     assert_eq!(mode, "extract");
@@ -236,10 +463,13 @@ fn parse_open_request_args_ignores_macos_process_serial_number_flag() {
     let file_path = base.join("archive.zip");
     write_zip(&file_path);
 
-    let (paths, mode) = parse_open_request_args(vec![
-        "-psn_0_12345".to_string(),
-        file_path.to_string_lossy().to_string(),
-    ]);
+    let (paths, mode) = parse_open_request_args(
+        vec![
+            "-psn_0_12345".to_string(),
+            file_path.to_string_lossy().to_string(),
+        ],
+        OpenArchiveAction::Extract,
+    );
 
     assert_eq!(paths, vec![file_path.to_string_lossy().to_string()]);
     assert_eq!(mode, "extract");
@@ -256,7 +486,7 @@ fn parse_open_request_args_keeps_file_paths_with_dotdot_in_name() {
     let file_url = Url::from_file_path(&file_path)
         .expect("file URL should be generated")
         .to_string();
-    let (paths, mode) = parse_open_request_args(vec![file_url]);
+    let (paths, mode) = parse_open_request_args(vec![file_url], OpenArchiveAction::Extract);
 
     assert_eq!(paths, vec![file_path.to_string_lossy().to_string()]);
     assert_eq!(mode, "extract");
@@ -272,10 +502,13 @@ fn parse_open_request_args_sets_extract_mode_for_multiple_archives() {
     write_zip(&one);
     write_zip(&two);
 
-    let (paths, mode) = parse_open_request_args(vec![
-        one.to_string_lossy().to_string(),
-        two.to_string_lossy().to_string(),
-    ]);
+    let (paths, mode) = parse_open_request_args(
+        vec![
+            one.to_string_lossy().to_string(),
+            two.to_string_lossy().to_string(),
+        ],
+        OpenArchiveAction::Extract,
+    );
 
     assert_eq!(
         paths,
@@ -295,14 +528,21 @@ fn parse_open_request_args_keeps_compress_mode_for_archive_input() {
     let archive = base.join("input.zip");
     write_zip(&archive);
 
-    let (paths, mode) = parse_open_request_args(vec![
-        "--compress".to_string(),
-        archive.to_string_lossy().to_string(),
-    ]);
+    let (paths, mode) = parse_open_request_args(
+        vec![
+            "--compress".to_string(),
+            archive.to_string_lossy().to_string(),
+        ],
+        OpenArchiveAction::Extract,
+    );
 
     assert_eq!(paths, vec![archive.to_string_lossy().to_string()]);
     assert_eq!(mode, "compress");
-    assert!(!should_use_extract_window(&paths, &mode));
+    assert!(!should_use_extract_window(
+        &paths,
+        &mode,
+        OpenArchiveAction::Extract
+    ));
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -311,14 +551,18 @@ fn parse_open_request_args_keeps_compress_mode_for_archive_input() {
 fn parse_open_request_args_keeps_compress_mode_for_folder_input() {
     let base = temp_base("compress-folder");
 
-    let (paths, mode) = parse_open_request_args(vec![
-        "--compress".to_string(),
-        base.to_string_lossy().to_string(),
-    ]);
+    let (paths, mode) = parse_open_request_args(
+        vec!["--compress".to_string(), base.to_string_lossy().to_string()],
+        OpenArchiveAction::Extract,
+    );
 
     assert_eq!(paths, vec![base.to_string_lossy().to_string()]);
     assert_eq!(mode, "compress");
-    assert!(!should_use_extract_window(&paths, &mode));
+    assert!(!should_use_extract_window(
+        &paths,
+        &mode,
+        OpenArchiveAction::Extract
+    ));
 
     let _ = std::fs::remove_dir_all(base);
 }
@@ -330,7 +574,7 @@ fn parse_open_request_args_can_defer_shell_handoff_consume() {
         "--zinnia-shell-handoff".to_string(),
         "/tmp/zinnia-shell-handoff-{deadbeef}.tmp".to_string(),
     ];
-    let (paths, mode) = parse_open_request_args_ex(argv.clone(), false);
+    let (paths, mode) = parse_open_request_args_ex(argv.clone(), false, OpenArchiveAction::Extract);
     assert!(
         paths.is_empty(),
         "deferred consume must not load handoff paths"
@@ -338,7 +582,7 @@ fn parse_open_request_args_can_defer_shell_handoff_consume() {
     assert_eq!(mode, "extract");
 
     // Consuming a missing handoff must not panic; paths stay empty.
-    let (consumed_paths, consumed_mode) = parse_open_request_args(argv);
+    let (consumed_paths, consumed_mode) = parse_open_request_args(argv, OpenArchiveAction::Extract);
     assert!(consumed_paths.is_empty());
     assert_eq!(consumed_mode, "extract");
 }
@@ -457,6 +701,43 @@ fn pending_path_queue_accepts_duplicate_only_requests_at_capacity() {
     assert_eq!(queue[0].paths.len(), 4_096);
 }
 
+#[test]
+fn windows_drive_root_quote_becomes_a_backslash() {
+    // Explorer passes "C:\" for a drive root; argv parsing leaves "C:\"" as
+    // the argument. The flag is passed explicitly so this runs on every host.
+    assert_eq!(repair_windows_trailing_quote("C:\"", true), "C:\\");
+    // A folder name with a space: argv parsing leaves the quote after the name.
+    assert_eq!(
+        repair_windows_trailing_quote("D:\\Archive Folder\"", true),
+        "D:\\Archive Folder\\"
+    );
+}
+
+#[test]
+fn trailing_quote_is_kept_off_windows() {
+    assert_eq!(repair_windows_trailing_quote("C:\"", false), "C:\"");
+    assert_eq!(
+        repair_windows_trailing_quote("/tmp/odd\"", false),
+        "/tmp/odd\""
+    );
+}
+
+#[test]
+fn arguments_without_a_trailing_quote_are_unchanged() {
+    for arg in ["C:\\", "C:\\folder", "\"quoted\"middle", "a\"b", ""] {
+        assert_eq!(repair_windows_trailing_quote(arg, true), arg);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn open_path_arg_repairs_a_drive_root_on_windows() {
+    assert_eq!(
+        super::open_path::normalize_open_path_arg("C:\"").as_deref(),
+        Some("C:\\")
+    );
+}
+
 fn temp_base(tag: &str) -> std::path::PathBuf {
     let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!(
@@ -484,6 +765,16 @@ fn looks_like_archive_path_rejects_bare_numeric_suffix() {
     assert!(looks_like_archive_path("/downloads/archive.tgz"));
     assert!(looks_like_archive_path("/downloads/archive.tbz2"));
     assert!(looks_like_archive_path("/downloads/archive.txz"));
+}
+
+#[test]
+fn looks_like_archive_path_accepts_zstd_names_in_any_case() {
+    assert!(looks_like_archive_path("/downloads/archive.zst"));
+    assert!(looks_like_archive_path("/downloads/archive.tzst"));
+    assert!(looks_like_archive_path("/downloads/archive.tar.zst"));
+    assert!(looks_like_archive_path("/downloads/ARCHIVE.TAR.ZST"));
+    assert!(looks_like_archive_path("/downloads/archive.zst.001"));
+    assert!(looks_like_archive_path("/downloads/archive.tar.zst.001"));
 }
 
 #[test]

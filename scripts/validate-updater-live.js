@@ -60,6 +60,8 @@ function parseTargets(value) {
   );
 }
 
+// The DEB and RPM entries stay here so that feeds published before 0.7.0 are still
+// checked. They are optional: new releases do not have them.
 const TARGETS = [
   "windows-x86_64",
   "windows-aarch64",
@@ -104,8 +106,6 @@ const STANDARD_BETA_TARGETS = [
   "darwin-beta-x86_64-app",
   "linux-beta-x86_64",
   "linux-beta-x86_64-appimage",
-  "linux-beta-x86_64-deb",
-  "linux-beta-x86_64-rpm",
 ];
 
 const requestedExpectedVersion =
@@ -244,8 +244,14 @@ export function collectManifestArtifactRefs(bodies) {
         );
       }
       const previous = artifacts.get(name);
-      if (previous && previous.url !== entry.url) {
-        throw new Error(`updater-live: conflicting URLs for ${name}`);
+      if (previous) {
+        if (previous.url !== entry.url) {
+          throw new Error(`updater-live: conflicting URLs for ${name}`);
+        }
+        if (previous.signature !== entry.signature) {
+          throw new Error(`updater-live: conflicting signatures for ${name}`);
+        }
+        continue;
       }
       artifacts.set(name, { url: entry.url, signature: entry.signature });
     }

@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => {
       }),
       populateSettingsModal: vi.fn(),
       syncSettingsSecurityControlsForFormat: vi.fn(),
+      syncSettingsMethodForSelectedFormat: vi.fn(),
     },
     ui: {
       log: vi.fn(),
@@ -125,6 +126,8 @@ const mocks = vi.hoisted(() => {
       handleBasicDragDrop: vi.fn(),
       syncBasicBeforeRun: vi.fn(),
       syncBasicWorkspaceFromPower: vi.fn(),
+      getBasicView: vi.fn(() => "home"),
+      handleBasicExtractAction: vi.fn().mockResolvedValue(undefined),
     },
   };
 });
@@ -140,27 +143,33 @@ vi.mock("../settings", () => ({
   populateSettingsModal: mocks.settings.populateSettingsModal,
   syncSettingsSecurityControlsForFormat:
     mocks.settings.syncSettingsSecurityControlsForFormat,
+  syncSettingsMethodForSelectedFormat:
+    mocks.settings.syncSettingsMethodForSelectedFormat,
 }));
 
-vi.mock("../ui", () => ({
-  log: mocks.ui.log,
-  devLog: mocks.ui.devLog,
-  toggleActivity: mocks.ui.toggleActivity,
-  renderInputs: mocks.ui.renderInputs,
-  setMode: mocks.ui.setMode,
-  setActivityPanelVisible: mocks.ui.setActivityPanelVisible,
-  setWorkspaceMode: mocks.ui.setWorkspaceMode,
-  getWorkspaceMode: mocks.ui.getWorkspaceMode,
-  setUiDensity: mocks.ui.setUiDensity,
-  getMode: mocks.ui.getMode,
-  setBrowsePasswordFieldVisible: mocks.ui.setBrowsePasswordFieldVisible,
-  persistSettingsImmediately: mocks.ui.persistSettingsImmediately,
-  flushPendingSettingsPersistence: mocks.ui.flushPendingSettingsPersistence,
-  triggerIconRefresh: mocks.ui.triggerIconRefresh,
-  registerIconRefreshHook: mocks.ui.registerIconRefreshHook,
-  resizeWorkspaceWindow: mocks.ui.resizeWorkspaceWindow,
-  syncWorkspaceWindowFx: mocks.ui.syncWorkspaceWindowFx,
-}));
+vi.mock("../ui", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ui")>();
+  return {
+    ...actual,
+    log: mocks.ui.log,
+    devLog: mocks.ui.devLog,
+    toggleActivity: mocks.ui.toggleActivity,
+    renderInputs: mocks.ui.renderInputs,
+    setMode: mocks.ui.setMode,
+    setActivityPanelVisible: mocks.ui.setActivityPanelVisible,
+    setWorkspaceMode: mocks.ui.setWorkspaceMode,
+    getWorkspaceMode: mocks.ui.getWorkspaceMode,
+    setUiDensity: mocks.ui.setUiDensity,
+    getMode: mocks.ui.getMode,
+    setBrowsePasswordFieldVisible: mocks.ui.setBrowsePasswordFieldVisible,
+    persistSettingsImmediately: mocks.ui.persistSettingsImmediately,
+    flushPendingSettingsPersistence: mocks.ui.flushPendingSettingsPersistence,
+    triggerIconRefresh: mocks.ui.triggerIconRefresh,
+    registerIconRefreshHook: mocks.ui.registerIconRefreshHook,
+    resizeWorkspaceWindow: mocks.ui.resizeWorkspaceWindow,
+    syncWorkspaceWindowFx: mocks.ui.syncWorkspaceWindowFx,
+  };
+});
 vi.mock("../window-fx", () => ({
   syncWorkspaceWindowFx: mocks.ui.syncWorkspaceWindowFx,
 }));
@@ -238,7 +247,8 @@ vi.mock("../os-integration", () => ({
   wireOsIntegrationEvents: mocks.osIntegration.wireOsIntegrationEvents,
 }));
 
-vi.mock("../extract-path", () => ({
+vi.mock("../extract-path", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../extract-path")>()),
   deriveOutputArchivePath: mocks.extractPath.deriveOutputArchivePath,
   resolveOutputArchiveAutofill: mocks.extractPath.resolveOutputArchiveAutofill,
 }));
@@ -249,6 +259,8 @@ vi.mock("../basic", () => ({
   handleBasicDragDrop: mocks.basicUi.handleBasicDragDrop,
   syncBasicBeforeRun: mocks.basicUi.syncBasicBeforeRun,
   syncBasicWorkspaceFromPower: mocks.basicUi.syncBasicWorkspaceFromPower,
+  getBasicView: mocks.basicUi.getBasicView,
+  handleBasicExtractAction: mocks.basicUi.handleBasicExtractAction,
 }));
 
 const invokeMock = vi.mocked(invoke);
@@ -304,6 +316,8 @@ function ensureMainDomElements(): void {
   ensureElement("progress", "div");
   ensureElement("version-label", "div");
   ensureElement("platform-label", "div");
+  ensureElement("cancel-benchmark", "button").hidden = true;
+  ensureElement("update-ready-indicator", "button").hidden = true;
 
   if (!document.querySelector(".grid")) {
     const grid = document.createElement("div");
@@ -455,6 +469,7 @@ function ensureMainDomElements(): void {
   ensureElement("close-shortcuts", "button");
   ensureElement("close-shortcuts-footer", "button");
   ensureElement("setup-wizard-overlay", "div");
+  ensureElement("convert-overlay", "div");
 
   (document.getElementById("settings-overlay") as HTMLElement).hidden = true;
   (document.getElementById("licenses-overlay") as HTMLElement).hidden = true;
@@ -465,6 +480,7 @@ function ensureMainDomElements(): void {
   (document.getElementById("input-modal-overlay") as HTMLElement).hidden = true;
   (document.getElementById("setup-wizard-overlay") as HTMLElement).hidden =
     true;
+  (document.getElementById("convert-overlay") as HTMLElement).hidden = true;
 }
 
 function setInvokeRouter(
@@ -626,6 +642,8 @@ beforeEach(async () => {
 
   mocks.basicUi.initBasicWorkspace.mockReset();
   mocks.basicUi.setBasicView.mockReset();
+  mocks.basicUi.handleBasicExtractAction.mockReset();
+  mocks.basicUi.handleBasicExtractAction.mockResolvedValue(undefined);
   mocks.basicUi.handleBasicDragDrop.mockReset();
   mocks.basicUi.syncBasicBeforeRun.mockReset();
   mocks.basicUi.syncBasicWorkspaceFromPower.mockReset();
@@ -644,6 +662,7 @@ beforeEach(async () => {
   dragDropHandler = null;
   getCurrentWebviewWindowMock.mockReset();
   getCurrentWebviewWindowMock.mockReturnValue({
+    onResized: vi.fn().mockResolvedValue(() => {}),
     onDragDropEvent: vi.fn().mockImplementation(async (handler) => {
       dragDropHandler = handler;
       return () => {};
@@ -728,7 +747,6 @@ describe("main bootstrap", () => {
     expect(state.currentSettings.autoCheckUpdates).toBe(false);
     expect(state.currentSettings.basicWindowEffects).toBe(false);
     expect(state.currentSettings.setupComplete).toBe(true);
-    expect(state.settingsExtras._setupComplete).toBe(true);
     expect(state.settingsExtras._setupWizardVersion).toBe(3);
     expect(mocks.updater.autoCheckUpdates).not.toHaveBeenCalled();
   });
@@ -818,6 +836,7 @@ describe("main bootstrap", () => {
   it("handles keyboard shortcuts for browse, run, and escape overlays", async () => {
     await loadMainModule();
 
+    mocks.runtime.workspaceMode = "power";
     mocks.runtime.mode = "browse";
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }),
@@ -827,6 +846,39 @@ describe("main bootstrap", () => {
     expect(mocks.basicUi.syncBasicBeforeRun).toHaveBeenCalled();
     expect(mocks.archive.browseArchive).toHaveBeenCalled();
 
+    mocks.runtime.workspaceMode = "basic";
+    mocks.basicUi.getBasicView.mockReturnValue("compress");
+    const basicRunButton = ensureElement("basic-run-compress", "button");
+    const basicRunClicked = vi.fn();
+    basicRunButton.addEventListener("click", basicRunClicked);
+    mocks.basicUi.syncBasicBeforeRun.mockClear();
+    mocks.archive.browseArchive.mockClear();
+    mocks.archive.runAction.mockClear();
+    mocks.runtime.mode = "add";
+    const clicksBeforeCompress = basicRunClicked.mock.calls.length;
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }),
+    );
+    await flushAsync();
+
+    expect(basicRunClicked.mock.calls.length).toBeGreaterThan(
+      clicksBeforeCompress,
+    );
+    expect(mocks.basicUi.syncBasicBeforeRun).not.toHaveBeenCalled();
+    expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    expect(mocks.archive.browseArchive).not.toHaveBeenCalled();
+
+    mocks.basicUi.getBasicView.mockReturnValue("home");
+    const clicksBeforeHome = basicRunClicked.mock.calls.length;
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }),
+    );
+    await flushAsync();
+
+    expect(basicRunClicked.mock.calls.length).toBe(clicksBeforeHome);
+    expect(mocks.archive.runAction).not.toHaveBeenCalled();
+
+    mocks.runtime.workspaceMode = "power";
     mocks.runtime.mode = "add";
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", metaKey: true }),
@@ -959,10 +1011,10 @@ describe("main bootstrap", () => {
     expect(state.inputs).toHaveLength(4_096);
     expect(state.inputs.at(-1)).toBe("/tmp/drop-4095.txt");
     expect(document.querySelector(".toast")?.textContent).toContain(
-      "1 more were not added",
+      "1 more item was not added",
     );
     expect(mocks.ui.log).toHaveBeenCalledWith(
-      expect.stringContaining("1 more were not added"),
+      expect.stringContaining("1 more item was not added"),
       "error",
     );
   });
@@ -1233,10 +1285,6 @@ describe("main bootstrap", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("reset_settings");
 
     // 2. User confirms reset
-    const { relaunch } = await import("@tauri-apps/plugin-process");
-    const relaunchMock = vi.mocked(relaunch);
-    relaunchMock.mockReset();
-    relaunchMock.mockResolvedValue(undefined);
 
     askMock.mockResolvedValueOnce(true);
     (document.getElementById("reset-settings") as HTMLButtonElement).click();
@@ -1247,15 +1295,11 @@ describe("main bootstrap", () => {
     expect(invokeMock).toHaveBeenCalledWith("reset_settings");
     expect(invokeMock).toHaveBeenCalledWith("clear_logs");
     expect(localStorage.getItem("zinnia.basic.recentArchives")).toBeNull();
-    expect(relaunchMock).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith("relaunch_app");
   });
 
   it("relaunches after reset even when localStorage cannot clear basic recents", async () => {
     await loadMainModule();
-    const { relaunch } = await import("@tauri-apps/plugin-process");
-    const relaunchMock = vi.mocked(relaunch);
-    relaunchMock.mockReset();
-    relaunchMock.mockResolvedValue(undefined);
     const removeItem = vi
       .spyOn(Storage.prototype, "removeItem")
       .mockImplementationOnce(() => {
@@ -1267,7 +1311,7 @@ describe("main bootstrap", () => {
     await flushAsync();
 
     expect(invokeMock).toHaveBeenCalledWith("reset_settings");
-    expect(relaunchMock).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith("relaunch_app");
     removeItem.mockRestore();
   });
 
@@ -1373,7 +1417,13 @@ describe("main bootstrap", () => {
     const recoveryMessage =
       "Extraction stage is missing before its sibling publish was durably committed; the destination and recovery journal were preserved.";
     setInvokeRouter((command) => {
-      if (command === "get_startup_recovery_status") return recoveryMessage;
+      if (command === "get_startup_recovery_status") {
+        return {
+          kind: "ambiguous",
+          message: recoveryMessage,
+          canAcknowledge: true,
+        };
+      }
       if (command === "acknowledge_preserved_transaction") {
         throw new Error("marker is locked");
       }
@@ -1550,7 +1600,7 @@ describe("main bootstrap", () => {
     expect(state.inputs).toHaveLength(4_096);
     expect(state.inputs).not.toContain("/tmp/overflow.7z");
     expect(mocks.ui.log).toHaveBeenCalledWith(
-      expect.stringContaining("1 excess path(s) were not added"),
+      expect.stringContaining("1 excess path was not added"),
     );
   });
 
@@ -1678,6 +1728,312 @@ describe("main bootstrap", () => {
     expect(mocks.basicUi.setBasicView).toHaveBeenCalledWith("compress");
   });
 
+  describe("OS handoff auto-start", () => {
+    const zipOk = (paths: string[]) =>
+      paths.map((path) => ({ path, valid: true }));
+
+    async function freshHandoff() {
+      const { applyIncomingPaths } = await import("../incoming-paths");
+      const { state } = await import("../state");
+      state.inputs = [];
+      state.running = false;
+      state.operationPreparing = false;
+      state.incomingPathsApplying = false;
+      mocks.runtime.mode = "add";
+      mocks.runtime.workspaceMode = "power";
+      const extractPath = document.getElementById(
+        "extract-path",
+      ) as HTMLInputElement;
+      extractPath.value = "";
+      return { applyIncomingPaths, state, extractPath };
+    }
+
+    it("auto-starts a batch of archives in one folder into the common parent", async () => {
+      const { applyIncomingPaths, state, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.7z"],
+        "extract",
+        "Finder",
+        { autoStart: true },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.7z"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(extractPath.value).toBe("/tmp/pack");
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("auto-starts one archive into its derived sibling folder", async () => {
+      const { applyIncomingPaths, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(["/tmp/pack/plain.7z"], "extract", "Explorer", {
+        autoStart: true,
+      });
+
+      expect(extractPath.value).toBe("/tmp/pack/plain");
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("auto-starts Basic through the Basic extract action", async () => {
+      const { applyIncomingPaths } = await freshHandoff();
+      mocks.runtime.workspaceMode = "basic";
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(mocks.basicUi.handleBasicExtractAction).toHaveBeenCalledTimes(1);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("fills Extract without starting when the handoff has no auto-start option", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "e2e",
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start archives in different folders", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/a/x.zip", "/tmp/b/y.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/a/x.zip", "/tmp/b/y.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start a batch that holds a non-archive", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/memo.docx"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/memo.docx"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not refuse a .docx that explicit extract mode hands over", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(["/tmp/pack/memo.docx"], "extract", "Explorer");
+
+      expect(state.inputs).toEqual(["/tmp/pack/memo.docx"]);
+      expect(mocks.ui.setMode).toHaveBeenCalledWith("extract");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start over the path limit", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      const many = Array.from(
+        { length: 4_097 },
+        (_, index) => `/tmp/big/archive-${index}.zip`,
+      );
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(many, "extract", "Finder", { autoStart: true });
+
+      expect(state.inputs).toHaveLength(4_096);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not auto-start while a modal is open", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      const modal = document.createElement("div");
+      modal.className = "modal-overlay";
+      modal.id = "routing-test-modal";
+      document.body.appendChild(modal);
+      try {
+        await applyIncomingPaths(
+          ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+          "extract",
+          "Finder",
+          {
+            autoStart: true,
+          },
+        );
+      } finally {
+        modal.remove();
+      }
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("does not overwrite a destination the user typed", async () => {
+      const { applyIncomingPaths, state, extractPath } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      extractPath.value = "/custom/out";
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+      expect(extractPath.value).toBe("/custom/out");
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("appends to the user's own extract list without auto-start", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      mocks.runtime.mode = "extract";
+      state.inputs = ["/tmp/own/mine.7z"];
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual([
+        "/tmp/own/mine.7z",
+        "/tmp/pack/a.zip",
+        "/tmp/pack/b.zip",
+      ]);
+      expect(mocks.archive.runAction).not.toHaveBeenCalled();
+    });
+
+    it("replaces the previous auto-started batch and starts the next one", async () => {
+      const { applyIncomingPaths, state } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+      await applyIncomingPaths(
+        ["/tmp/pack/c.zip", "/tmp/pack/d.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(state.inputs).toEqual(["/tmp/pack/c.zip", "/tmp/pack/d.zip"]);
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not hold the OS queue while the started run is still going", async () => {
+      const { applyIncomingPaths } = await freshHandoff();
+      mocks.archiveRules.validateArchivePaths.mockImplementation(
+        async (paths) => zipOk(paths as string[]),
+      );
+      mocks.archive.runAction.mockReturnValueOnce(new Promise(() => {}));
+
+      await applyIncomingPaths(
+        ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+        "extract",
+        "Finder",
+        {
+          autoStart: true,
+        },
+      );
+
+      expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for Basic preparation to finish before it starts", async () => {
+      vi.useFakeTimers();
+      try {
+        const { applyIncomingPaths, state } = await freshHandoff();
+        mocks.archiveRules.validateArchivePaths.mockImplementation(
+          async (paths) => zipOk(paths as string[]),
+        );
+        state.operationPreparing = true;
+
+        const pending = applyIncomingPaths(
+          ["/tmp/pack/a.zip", "/tmp/pack/b.zip"],
+          "extract",
+          "Finder",
+          { autoStart: true },
+        );
+        await vi.advanceTimersByTimeAsync(250);
+        expect(state.inputs).toEqual([]);
+        expect(mocks.archive.runAction).not.toHaveBeenCalled();
+
+        state.operationPreparing = false;
+        await vi.advanceTimersByTimeAsync(150);
+        await pending;
+
+        expect(state.inputs).toEqual(["/tmp/pack/a.zip", "/tmp/pack/b.zip"]);
+        expect(mocks.archive.runAction).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("adds platform-flatpak early and skips setup updates on Flatpak", async () => {
     document.body.className = "";
     mocks.setupWizard.shouldShowSetupWizard.mockReturnValue(true);
@@ -1761,6 +2117,7 @@ describe("main bootstrap", () => {
     const closeMock = vi.fn().mockResolvedValue(undefined);
 
     getCurrentWebviewWindowMock.mockReturnValue({
+      onResized: vi.fn().mockResolvedValue(() => {}),
       minimize: minimizeMock,
       maximize: maximizeMock,
       isMaximized: isMaximizedMock,
@@ -1802,6 +2159,7 @@ describe("main bootstrap", () => {
     const isMaximizedMock = vi.fn().mockResolvedValue(false);
 
     getCurrentWebviewWindowMock.mockReturnValue({
+      onResized: vi.fn().mockResolvedValue(() => {}),
       minimize: vi.fn().mockResolvedValue(undefined),
       maximize: maximizeMock,
       isMaximized: isMaximizedMock,

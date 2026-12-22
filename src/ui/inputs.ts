@@ -67,21 +67,26 @@ function startInputValidation(paths: string[]): void {
   }
 
   syncValidationMapForInputs(paths);
+  const pending = [...new Set(paths)].filter(
+    (path) => state.inputValidationByPath.get(path)?.state === "unknown",
+  );
+  if (pending.length === 0) return;
   const requestId = ++state.inputValidationRequestId;
 
-  void validateArchivePaths(paths)
+  void validateArchivePaths(pending)
     .then((results) => {
       if (requestId !== state.inputValidationRequestId) return;
-      const next = new Map<string, InputValidationInfo>();
+      const next = new Map(state.inputValidationByPath);
+      const resolved = new Set<string>();
       for (const result of results) {
         const key = result.path;
         if (!key) continue;
-        next.set(key, mapArchiveValidationResult(result));
+        resolved.add(key);
+        if (next.has(key)) next.set(key, mapArchiveValidationResult(result));
       }
-      for (const path of paths) {
-        const key = path;
-        if (!key || next.has(key)) continue;
-        next.set(key, {
+      for (const path of pending) {
+        if (resolved.has(path) || !next.has(path)) continue;
+        next.set(path, {
           state: "invalid",
           reason: "Validation unavailable.",
           reasonShort: "Validation unavailable.",
@@ -94,7 +99,7 @@ function startInputValidation(paths: string[]): void {
       if (requestId !== state.inputValidationRequestId) return;
       const msg = err instanceof Error ? err.message : String(err);
       devLog(`Background archive validation failed: ${msg}`);
-      for (const path of paths) {
+      for (const path of pending) {
         const key = path;
         if (!key) continue;
         const current = state.inputValidationByPath.get(key);
@@ -136,12 +141,58 @@ export function resetPasswordFieldControl(
   if (isIconOnly) {
     const icon = toggle.querySelector<HTMLElement>("[data-lucide]");
     icon?.setAttribute("data-lucide", "eye");
-    toggle.setAttribute("aria-label", "Show password");
     triggerIconRefresh();
   } else {
     toggle.textContent = "Show";
   }
+  toggle.setAttribute("aria-label", "Show password");
   toggle.setAttribute("aria-pressed", "false");
+}
+
+const browseSecretForgetListeners: Array<() => void> = [];
+
+export function onBrowseSecretsForget(listener: () => void): void {
+  browseSecretForgetListeners.push(listener);
+}
+
+export function forgetBrowseSecrets(): void {
+  for (const listener of browseSecretForgetListeners) listener();
+}
+
+const browseListingInvalidateListeners: Array<() => void> = [];
+
+/** Runs on an input-signature change so a stale listing can be cleared. */
+export function onBrowseListingInvalidate(listener: () => void): void {
+  browseListingInvalidateListeners.push(listener);
+}
+
+function notifyBrowseListingInvalidate(): void {
+  for (const listener of browseListingInvalidateListeners) listener();
+}
+
+export type BrowsePasswordPresentation = "locked" | "listed" | "unlocked";
+
+const BASIC_BROWSE_PASSWORD_PLACEHOLDER = "Enter password to list contents";
+const BASIC_BROWSE_PASSWORD_LISTED_PLACEHOLDER = "Needed to test or extract";
+
+let basicBrowsePasswordPresentation: BrowsePasswordPresentation | null = null;
+
+function applyBasicBrowsePasswordPresentation(
+  presentation: BrowsePasswordPresentation,
+): void {
+  const field = document.getElementById("basic-browse-password-field");
+  if (field) field.hidden = presentation === "unlocked";
+  const input = document.getElementById(
+    "basic-browse-password",
+  ) as HTMLInputElement | null;
+  if (input) {
+    input.placeholder =
+      presentation === "listed"
+        ? BASIC_BROWSE_PASSWORD_LISTED_PLACEHOLDER
+        : BASIC_BROWSE_PASSWORD_PLACEHOLDER;
+  }
+  const unlock = document.getElementById("basic-browse-unlock");
+  if (unlock) unlock.hidden = presentation === "listed";
 }
 
 /** Clears Basic then Power browse password fields and resets Show/Hide toggles. */
@@ -151,21 +202,40 @@ export function clearBrowsePasswordFields(): void {
     "basic-toggle-browse-password",
   );
   resetPasswordFieldControl("browse-password", "toggle-browse-password");
+  forgetBrowseSecrets();
 }
 
-export function setBrowsePasswordFieldVisible(visible: boolean) {
+export function setBrowsePasswordFieldVisible(
+  visible: boolean | BrowsePasswordPresentation,
+) {
   const field = document.getElementById(
     "browse-password-field",
   ) as HTMLElement | null;
-  if (field) {
-    field.hidden = !visible;
-  }
-  if (!visible) {
+
+  if (visible === false) {
+    basicBrowsePasswordPresentation = null;
+    if (field) field.hidden = true;
     // Clear Basic before Power so a later sync-to-Power cannot restore the secret.
     clearBrowsePasswordFields();
     const basicField = document.getElementById("basic-browse-password-field");
     if (basicField) basicField.hidden = true;
+    return;
   }
+
+  if (field) field.hidden = false;
+
+  if (visible === true) {
+    // A plain boolean keeps the active presentation. Status-driven reveals pass
+    // true after a listing, and must not reopen an unlocked field or downgrade
+    // the listed hint back to the locked prompt.
+    const presentation = basicBrowsePasswordPresentation ?? "locked";
+    basicBrowsePasswordPresentation = presentation;
+    applyBasicBrowsePasswordPresentation(presentation);
+    return;
+  }
+
+  basicBrowsePasswordPresentation = visible;
+  applyBasicBrowsePasswordPresentation(visible);
 }
 
 function clearBrowsePickerSessionState() {
@@ -188,6 +258,7 @@ function clearBrowsePickerSessionState() {
     if (modal) releaseFocusTrap(modal);
     overlay.hidden = true;
   }
+  forgetBrowseSecrets();
 }
 
 export function setMode(
@@ -223,6 +294,20 @@ export function setMode(
   }
 }
 
+/** After remove re-renders the list, keep focus on the next or previous Remove. */
+function focusPowerInputRemove(index: number): void {
+  const buttons = dom.inputList.querySelectorAll<HTMLButtonElement>(
+    "[data-input-remove]",
+  );
+  const target = buttons[index] ?? buttons[buttons.length - 1];
+  if (target) {
+    target.focus();
+    return;
+  }
+  // The Power empty state is not a picker; Add files is the next action.
+  document.getElementById("add-files")?.focus();
+}
+
 export function renderInputs() {
   const mode = getMode();
   // JSON preserves item boundaries; joining with a newline aliases distinct
@@ -231,6 +316,8 @@ export function renderInputs() {
   const signatureChanged = signature !== state.lastInputsSignature;
   if (signatureChanged) {
     clearBrowsePickerSessionState();
+    clearBrowsePasswordFields();
+    notifyBrowseListingInvalidate();
     state.lastInputsSignature = signature;
   }
 
@@ -242,6 +329,7 @@ export function renderInputs() {
       state.inputValidationByPath.clear();
     }
   } else if (signatureChanged || modeChangedForValidation) {
+    if (modeChangedForValidation) state.inputValidationByPath.clear();
     const normalized = state.inputs.filter((path) => path.length > 0);
     startInputValidation(normalized);
   } else {
@@ -257,6 +345,7 @@ export function renderInputs() {
         extractPathInput.value,
         state.lastAutoExtractDestination,
         state.inputs[0] ?? null,
+        state.inputs,
       );
       if (nextExtractPath) {
         extractPathInput.value = nextExtractPath;
@@ -333,7 +422,7 @@ export function renderInputs() {
           ? "\u2713 Valid"
           : validation.state === "invalid"
             ? "\u2717 Invalid"
-            : "\u22ef Checking";
+            : "\u2026 Checking";
       content.appendChild(badge);
 
       if (validation.state === "invalid") {
@@ -373,6 +462,7 @@ export function renderInputs() {
         setBrowsePasswordFieldVisible(false);
       }
       renderInputs();
+      focusPowerInputRemove(index);
     });
     item.appendChild(content);
     item.appendChild(remove);

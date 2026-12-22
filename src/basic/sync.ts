@@ -3,6 +3,7 @@ import { state } from "../state";
 import {
   getWorkspaceMode,
   getMode,
+  setMode,
   renderInputs,
   clearBrowsePasswordFields,
   setBrowsePasswordFieldVisible,
@@ -14,8 +15,11 @@ import {
   onCompressionOptionChange,
 } from "../presets";
 import {
+  deriveOutputArchivePath,
+  outputPathForFormatChange,
   resolveOutputArchiveAutofill,
   resolveExtractDestinationAutofill,
+  looksLikeWindowsPath,
 } from "../extract-path";
 import { getCompressionSecuritySupport } from "../compression-security";
 import { hideBasicCompletion, hideBasicProgress } from "./progress";
@@ -26,6 +30,31 @@ export { basename } from "../path-display";
 export type BasicView = "home" | "compress" | "extract" | "browse";
 
 let currentBasicView: BasicView = "home";
+let compressInputsKey: string | null = null;
+let autoOutputPath: string | null = null;
+let extractInputsKey: string | null = null;
+let autoExtractDestination: string | null = null;
+
+type DestinationRowIds = {
+  output: string;
+  folder: string;
+  name: string;
+  change: string;
+};
+
+const SAVE_TO_IDS: DestinationRowIds = {
+  output: "basic-save-to-path",
+  folder: "basic-save-to-folder",
+  name: "basic-save-to-name",
+  change: "basic-change-save-location",
+};
+
+const EXTRACT_TO_IDS: DestinationRowIds = {
+  output: "basic-extract-to-path",
+  folder: "basic-extract-to-folder",
+  name: "basic-extract-to-name",
+  change: "basic-change-extract-folder",
+};
 
 export function extension(path: string): string {
   const name = basename(path);
@@ -44,6 +73,7 @@ export function setBasicView(view: BasicView): void {
   ) {
     return;
   }
+  const previousView = currentBasicView;
   currentBasicView = view;
   const views = document.querySelectorAll<HTMLElement>(
     "#basic-workspace .basic-view",
@@ -63,6 +93,21 @@ export function setBasicView(view: BasicView): void {
       el.setAttribute("aria-selected", String(isActive));
       el.tabIndex = isActive ? 0 : -1;
     });
+  }
+
+  // Going Home hides the toolbar (and the Back control in it). Move focus to
+  // the visible Home target instead of leaving it on a hidden element.
+  if (view === "home" && previousView !== "home") {
+    const active = document.activeElement;
+    const focusInBasic =
+      active instanceof HTMLElement && active.closest("#basic-workspace");
+    const focusLost =
+      !(active instanceof HTMLElement) ||
+      active === document.body ||
+      !active.isConnected;
+    if (focusInBasic || focusLost) {
+      document.getElementById("basic-dropzone")?.focus();
+    }
   }
 
   if (view === "compress") {
@@ -170,13 +215,42 @@ export function syncBasicExtractToPower(): void {
   }
 }
 
+function fillBasicSecretFromPower(
+  basic: HTMLInputElement,
+  powerValue: string,
+): void {
+  if (powerValue !== "" || basic.value === "") {
+    basic.value = powerValue;
+  }
+}
+
+export function syncBasicPasswordToPower(): void {
+  const basicPassword = document.getElementById(
+    "basic-password",
+  ) as HTMLInputElement | null;
+  if (basicPassword) {
+    $<HTMLInputElement>("password").value = basicPassword.value;
+  }
+}
+
+export function syncBasicExtractPasswordToPower(): void {
+  const basicExtractPassword = document.getElementById(
+    "basic-extract-password",
+  ) as HTMLInputElement | null;
+  if (basicExtractPassword) {
+    $<HTMLInputElement>("extract-password").value = basicExtractPassword.value;
+  }
+}
+
+export function syncBasicSecretsToPower(): void {
+  syncBasicPasswordToPower();
+  syncBasicExtractPasswordToPower();
+}
+
 export function syncPowerToBasicCompress(): void {
   const basicFormat = document.getElementById(
     "basic-format",
   ) as HTMLSelectElement | null;
-  const basicOutputPath = document.getElementById(
-    "basic-output-path",
-  ) as HTMLInputElement | null;
   const basicArchiveName = document.getElementById(
     "basic-archive-name",
   ) as HTMLInputElement | null;
@@ -190,17 +264,22 @@ export function syncPowerToBasicCompress(): void {
     "basic-split-size",
   ) as HTMLSelectElement | null;
 
-  if (basicFormat) {
-    basicFormat.value = $<HTMLSelectElement>("format").value;
-  }
-  if (basicOutputPath) {
-    basicOutputPath.value = $<HTMLInputElement>("output-path").value;
-  }
   if (basicArchiveName) {
     basicArchiveName.value = $<HTMLInputElement>("archive-name").value;
   }
+  if (basicFormat) {
+    const powerFormat = $<HTMLSelectElement>("format").value;
+    const formatChanged = basicFormat.value !== powerFormat;
+    basicFormat.value = powerFormat;
+    if (formatChanged && basicFormat.value) {
+      syncBasicOutputForFormat(basicFormat.value);
+    }
+  }
   if (basicPassword) {
-    basicPassword.value = $<HTMLInputElement>("password").value;
+    fillBasicSecretFromPower(
+      basicPassword,
+      $<HTMLInputElement>("password").value,
+    );
   }
   if (basicEncryptHeaders) {
     basicEncryptHeaders.checked =
@@ -255,18 +334,23 @@ export function setBasicBrowsePasswordVisible(visible: boolean): void {
   setBrowsePasswordFieldVisible(visible);
 }
 
+export function revealBasicBrowsePasswordIfNeeded(): void {
+  if (getWorkspaceMode() !== "basic" || currentBasicView !== "browse") return;
+  const powerField = document.getElementById("browse-password-field");
+  if (powerField && !powerField.hidden) {
+    setBasicBrowsePasswordVisible(true);
+  }
+}
+
 export function syncPowerToBasicExtract(): void {
-  const basicExtractPath = document.getElementById(
-    "basic-extract-path",
-  ) as HTMLInputElement | null;
   const basicExtractPassword = document.getElementById(
     "basic-extract-password",
   ) as HTMLInputElement | null;
-  if (basicExtractPath) {
-    basicExtractPath.value = $<HTMLInputElement>("extract-path").value;
-  }
   if (basicExtractPassword) {
-    basicExtractPassword.value = $<HTMLInputElement>("extract-password").value;
+    fillBasicSecretFromPower(
+      basicExtractPassword,
+      $<HTMLInputElement>("extract-password").value,
+    );
   }
 }
 
@@ -288,6 +372,28 @@ export function syncBasicWorkspaceFromPower(): void {
   syncPowerToBasicBrowsePassword();
   updateBasicPasswordField();
   updateBasicSplitCustomVisibility();
+  rederiveBasicDestinations();
+}
+
+const BASIC_VIEW_MODES = {
+  compress: "add",
+  extract: "extract",
+  browse: "browse",
+} as const;
+
+/**
+ * Show the Basic view the user left. The mode follows the view, because Power
+ * may have changed it since. Home has no mode, so it keeps the current one.
+ */
+export function resumeBasicView(): void {
+  const needsArchive =
+    currentBasicView === "extract" || currentBasicView === "browse";
+  const view =
+    needsArchive && state.inputs.length === 0 ? "home" : currentBasicView;
+  if (view !== "home" && !state.running && !state.operationPreparing) {
+    setMode(BASIC_VIEW_MODES[view], { persist: false });
+  }
+  setBasicView(view);
 }
 
 export function updateBasicExtractInfo(): void {
@@ -302,20 +408,7 @@ export function updateBasicExtractInfo(): void {
   if (nameEl) nameEl.textContent = name;
   if (metaEl) metaEl.textContent = ext;
 
-  const extractPathInput = document.getElementById(
-    "basic-extract-path",
-  ) as HTMLInputElement | null;
-  if (extractPathInput && !extractPathInput.value) {
-    const autofill = resolveExtractDestinationAutofill(
-      extractPathInput.value,
-      state.lastAutoExtractDestination,
-      archivePath,
-    );
-    if (autofill) {
-      extractPathInput.value = autofill;
-      state.lastAutoExtractDestination = autofill;
-    }
-  }
+  syncBasicExtractDestination();
 }
 
 export function updateBasicBrowseInfo(): void {
@@ -338,8 +431,23 @@ export function refreshBasicArchiveInfo(): void {
   else if (currentBasicView === "browse") updateBasicBrowseInfo();
 }
 
+/** After a remove re-renders the list, keep keyboard focus on a Remove button. */
+function focusBasicInputRemove(index: number): void {
+  const list = document.getElementById("basic-input-list");
+  const buttons = list?.querySelectorAll<HTMLButtonElement>(
+    ".basic-file-item__remove",
+  );
+  const target = buttons?.[index] ?? buttons?.[buttons.length - 1];
+  if (target) {
+    target.focus();
+    return;
+  }
+  document.getElementById("basic-empty-input-picker")?.focus();
+}
+
 export function renderBasicInputs(): void {
   if (getWorkspaceMode() !== "basic") return;
+  rederiveBasicDestinations();
 
   const list = document.getElementById("basic-input-list");
   if (!list) return;
@@ -396,14 +504,31 @@ export function renderBasicInputs(): void {
       }
       state.inputs.splice(index, 1);
       renderInputs();
+      focusBasicInputRemove(index);
     });
 
     item.appendChild(pathEl);
     item.appendChild(removeBtn);
     list.appendChild(item);
   }
+}
 
-  syncBasicOutputAutofill();
+function inputsKey(): string {
+  return JSON.stringify(state.inputs);
+}
+
+function isExplicitPath(value: string, autoValue: string | null): boolean {
+  return value !== "" && value !== autoValue;
+}
+
+export function setAutoOutputPath(path: string | null): void {
+  autoOutputPath = path;
+  state.lastAutoOutputPath = path;
+}
+
+function setAutoExtractDestination(path: string | null): void {
+  autoExtractDestination = path;
+  state.lastAutoExtractDestination = path;
 }
 
 export function syncBasicOutputAutofill(): void {
@@ -416,21 +541,176 @@ export function syncBasicOutputAutofill(): void {
   const basicFormat = document.getElementById(
     "basic-format",
   ) as HTMLSelectElement | null;
-  if (!basicOutputPath || !basicFormat) return;
-
-  const format = basicFormat.value;
-  const customName = basicArchiveName?.value ?? undefined;
-  const next = resolveOutputArchiveAutofill(
-    basicOutputPath.value,
-    state.lastAutoOutputPath,
-    state.inputs,
-    format,
-    customName,
-  );
-  if (next) {
-    basicOutputPath.value = next;
-    state.lastAutoOutputPath = next;
+  if (basicOutputPath && basicFormat && !state.running) {
+    const key = inputsKey();
+    const inputsChanged = key !== compressInputsKey;
+    compressInputsKey = key;
+    if (
+      inputsChanged ||
+      !isExplicitPath(basicOutputPath.value, autoOutputPath)
+    ) {
+      const next =
+        resolveOutputArchiveAutofill(
+          "",
+          null,
+          state.inputs,
+          basicFormat.value,
+          basicArchiveName?.value ?? undefined,
+        ) ?? "";
+      basicOutputPath.value = next;
+      setAutoOutputPath(next === "" ? null : next);
+    }
   }
+  renderBasicDestinations();
+}
+
+function syncBasicExtractDestination(): void {
+  const basicExtractPath = document.getElementById(
+    "basic-extract-path",
+  ) as HTMLInputElement | null;
+  if (basicExtractPath && !state.running) {
+    const key = inputsKey();
+    const inputsChanged = key !== extractInputsKey;
+    extractInputsKey = key;
+    if (
+      inputsChanged ||
+      !isExplicitPath(basicExtractPath.value, autoExtractDestination)
+    ) {
+      const next =
+        resolveExtractDestinationAutofill(
+          "",
+          null,
+          state.inputs[0],
+          state.inputs,
+        ) ?? "";
+      // A run copies the Basic destination into Power, which keeps it. Once
+      // the derived value goes away here it must go there too, or it reads as
+      // a destination the user typed and stops the next OS auto-start. A copied
+      // custom destination is moved the same way when the inputs change, but a
+      // Power value that differs from Basic was typed there and stays.
+      const previousBasicDestination = basicExtractPath.value;
+      const powerExtractPath = document.getElementById(
+        "extract-path",
+      ) as HTMLInputElement | null;
+      if (
+        powerExtractPath &&
+        ((autoExtractDestination &&
+          powerExtractPath.value === autoExtractDestination) ||
+          (inputsChanged &&
+            previousBasicDestination !== "" &&
+            powerExtractPath.value === previousBasicDestination))
+      ) {
+        powerExtractPath.value = next;
+      }
+      basicExtractPath.value = next;
+      setAutoExtractDestination(next === "" ? null : next);
+    }
+  }
+  renderBasicDestinations();
+}
+
+export function rederiveBasicDestinations(): void {
+  syncBasicOutputAutofill();
+  syncBasicExtractDestination();
+}
+
+export function syncBasicOutputForFormat(format: string): void {
+  const basicOutput = document.getElementById(
+    "basic-output-path",
+  ) as HTMLInputElement | null;
+  const basicName = document.getElementById(
+    "basic-archive-name",
+  ) as HTMLInputElement | null;
+  if (basicOutput) {
+    const current = basicOutput.value;
+    const next = outputPathForFormatChange(
+      current,
+      autoOutputPath,
+      format,
+      basicName?.value ?? "",
+      (customName) => deriveOutputArchivePath(state.inputs, format, customName),
+    );
+    if (next && next !== current) {
+      const wasAutofilled = !current || current === autoOutputPath;
+      basicOutput.value = next;
+      if (wasAutofilled) setAutoOutputPath(next);
+    }
+  }
+  renderBasicDestinations();
+}
+
+export function chooseBasicOutputPath(path: string): void {
+  const basicOutputPath = document.getElementById(
+    "basic-output-path",
+  ) as HTMLInputElement | null;
+  if (basicOutputPath) basicOutputPath.value = path;
+  setAutoOutputPath(null);
+  renderBasicDestinations();
+}
+
+export function chooseBasicExtractDestination(path: string): void {
+  const basicExtractPath = document.getElementById(
+    "basic-extract-path",
+  ) as HTMLInputElement | null;
+  if (basicExtractPath) basicExtractPath.value = path;
+  setAutoExtractDestination(null);
+  renderBasicDestinations();
+}
+
+function renderDestinationRow(
+  ids: DestinationRowIds,
+  value: string,
+  placeholder: string,
+  canChange: boolean,
+): void {
+  const output = document.getElementById(ids.output);
+  const folder = document.getElementById(ids.folder);
+  const name = document.getElementById(ids.name);
+  const change = document.getElementById(
+    ids.change,
+  ) as HTMLButtonElement | null;
+  if (output) {
+    output.classList.toggle("is-placeholder", value === "");
+    if (value === "") output.removeAttribute("title");
+    else output.title = value;
+  }
+  // `\` only separates Windows-shaped paths; on POSIX it is a file name character.
+  const sep = Math.max(
+    value.lastIndexOf("/"),
+    looksLikeWindowsPath(value) ? value.lastIndexOf("\\") : -1,
+  );
+  if (folder)
+    folder.textContent = value !== "" && sep > 0 ? value.slice(0, sep) : "";
+  if (name) {
+    name.textContent =
+      value === "" ? placeholder : sep >= 0 ? value.slice(sep) : value;
+  }
+  if (change) change.disabled = !canChange;
+}
+
+export function renderBasicDestinations(): void {
+  const locked = state.running || state.operationPreparing;
+  const hasInputs = state.inputs.length > 0;
+  const basicOutputPath = document.getElementById(
+    "basic-output-path",
+  ) as HTMLInputElement | null;
+  const basicExtractPath = document.getElementById(
+    "basic-extract-path",
+  ) as HTMLInputElement | null;
+  renderDestinationRow(
+    SAVE_TO_IDS,
+    basicOutputPath?.value ?? "",
+    hasInputs ? "Choose where to save" : "Add files first",
+    hasInputs && !locked,
+  );
+  renderDestinationRow(
+    EXTRACT_TO_IDS,
+    basicExtractPath?.value ?? "",
+    hasInputs ? "Choose a folder" : "Choose an archive first",
+    hasInputs && !locked,
+  );
+  const note = document.getElementById("basic-extract-to-note");
+  if (note) note.hidden = state.inputs.length < 2;
 }
 
 export function updateBasicPasswordField(): void {
@@ -473,30 +753,71 @@ export function updateBasicPasswordField(): void {
   }
 }
 
-export function syncBasicBeforeRun(): void {
-  if (getWorkspaceMode() !== "basic") return;
-  // Basic does not expose these Power-only controls. Clear them before every
-  // Basic run so a prior Power session cannot leak state into the args.
+const noop = (): void => undefined;
+
+/** Restore for the Power-only fields of the Basic run in progress, if any. */
+let pendingPowerOnlyRestore: (() => void) | null = null;
+
+/**
+ * Clears the Power-only run fields and returns a function that puts the values
+ * back. Writes use `.value` and `.checked`, so no input or change events run
+ * and nothing is saved as a Power setting.
+ */
+function clearPowerOnlyRunFields(): () => void {
   const updateMode = document.getElementById(
     "update-mode",
   ) as HTMLInputElement | null;
-  if (updateMode) updateMode.checked = false;
   const storeTimestamps = document.getElementById(
     "store-timestamps",
   ) as HTMLInputElement | null;
-  if (storeTimestamps) storeTimestamps.checked = false;
-  const pathMode = document.getElementById(
-    "path-mode",
-  ) as HTMLInputElement | null;
-  if (pathMode) pathMode.value = "relative";
   const extraArgs = document.getElementById(
     "extra-args",
   ) as HTMLInputElement | null;
-  if (extraArgs) extraArgs.value = "";
   const extractExtraArgs = document.getElementById(
     "extract-extra-args",
   ) as HTMLInputElement | null;
+
+  const updateModeWas = updateMode?.checked ?? false;
+  const storeTimestampsWas = storeTimestamps?.checked ?? false;
+  const extraArgsWas = extraArgs?.value ?? "";
+  const extractExtraArgsWas = extractExtraArgs?.value ?? "";
+
+  if (updateMode) updateMode.checked = false;
+  if (storeTimestamps) storeTimestamps.checked = false;
+  if (extraArgs) extraArgs.value = "";
   if (extractExtraArgs) extractExtraArgs.value = "";
+
+  return () => {
+    if (updateMode) updateMode.checked = updateModeWas;
+    if (storeTimestamps) storeTimestamps.checked = storeTimestampsWas;
+    if (extraArgs) extraArgs.value = extraArgsWas;
+    if (extractExtraArgs) extractExtraArgs.value = extractExtraArgsWas;
+  };
+}
+
+/**
+ * Prepares Power state for a Basic run and returns the restore that the caller
+ * runs in `finally`, once the run has settled. Basic does not expose the
+ * Power-only run fields, so they are cleared for the run and put back after.
+ * Only the outermost call snapshots and clears; a nested call returns a no-op
+ * restore so it never captures values that are already cleared.
+ */
+export function syncBasicBeforeRun(): () => void {
+  if (getWorkspaceMode() !== "basic") return noop;
+
+  let restore: () => void = noop;
+  if (pendingPowerOnlyRestore === null) {
+    const restoreValues = clearPowerOnlyRunFields();
+    let restored = false;
+    restore = () => {
+      if (restored) return;
+      restored = true;
+      restoreValues();
+      pendingPowerOnlyRestore = null;
+    };
+    pendingPowerOnlyRestore = restore;
+  }
+
   const mode = getMode();
   if (mode === "add") {
     syncBasicToPower();
@@ -505,4 +826,5 @@ export function syncBasicBeforeRun(): void {
   } else if (mode === "browse") {
     syncBasicBrowsePasswordToPower();
   }
+  return restore;
 }

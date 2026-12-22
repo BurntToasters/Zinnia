@@ -63,6 +63,28 @@ pub fn e2e_session_active() -> bool {
     }
 }
 
+/// Local background E2E runs avoid activating the app.
+/// scripts/test-e2e.js sets `ZINNIA_E2E_BACKGROUND=1` unless CI or
+/// `ZINNIA_E2E_FOREGROUND=1` is set.
+#[cfg(feature = "e2e")]
+pub fn e2e_background() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+        && e2e_session_active()
+        && std::env::var("ZINNIA_E2E_BACKGROUND").as_deref() == Ok("1")
+}
+
+/// False only in background E2E runs. Gates every focus request.
+pub(crate) fn window_may_take_focus() -> bool {
+    #[cfg(feature = "e2e")]
+    {
+        !e2e_background()
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        true
+    }
+}
+
 /// WebView2 `ExecuteScript` completion is dropped on transparent/hidden HWNDs.
 #[cfg(all(feature = "e2e", windows))]
 pub(crate) const E2E_WEBVIEW2_BROWSER_ARGS: &str =
@@ -82,6 +104,17 @@ where
         {
             builder = builder.additional_browser_args(E2E_WEBVIEW2_BROWSER_ARGS);
         }
+    }
+    if e2e_background() {
+        #[cfg(windows)]
+        {
+            builder = builder.focusable(false);
+        }
+        // Stay below other apps, never focused, and keep timers running while occluded.
+        builder = builder
+            .focused(false)
+            .always_on_bottom(true)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
     }
     builder
 }
@@ -106,28 +139,25 @@ pub use debug_console_window::{
 // Public API re-exports (stable `launch::…` paths for main.rs / process / macos_services).
 pub(crate) use extract_window::bump_extract_warm_idle_generation;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[allow(unused_imports)]
 pub use extract_window::first_extract_window;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use extract_window::leave_extract_warm;
 #[cfg(target_os = "macos")]
 pub(crate) use extract_window::open_main_from_extract_warm;
-#[allow(unused_imports)]
 pub use extract_window::{
-    cancel_owner_and_wait, clear_extract_window_bindings, close_extract_window, ensure_main_window,
-    enter_extract_warm_idle, get_extract_paths, has_extract_windows, inspect_extract_destination,
-    leave_extract_warm, mark_main_window_ready, restore_foreground_activation,
+    cancel_owner_and_wait, choose_extract_destination, clear_extract_window_bindings,
+    close_extract_window, enter_extract_warm_idle, get_extract_paths, has_extract_windows,
+    inspect_extract_destination, mark_main_window_ready, restore_foreground_activation,
     should_keep_extract_warm, show_main_window, spawn_extract_window,
 };
-#[allow(unused_imports)]
 pub use open_path::{
-    assert_extract_bound_archive, assert_extract_bound_destination,
-    derive_extract_destination_path, drain_pending_paths, get_initial_mode, get_initial_paths,
-    open_path, register_extract_open_path, remember_openable_directory,
+    assert_extract_bound_archive, assert_extract_bound_destination, drain_pending_paths,
+    get_initial_mode, get_initial_paths, open_path, register_extract_open_path,
+    remember_openable_directory,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[allow(unused_imports)]
 pub use open_routing::emit_open_urls;
 pub(crate) use open_routing::resolve_open_args_against_cwd;
-#[allow(unused_imports)]
 pub use open_routing::{
     collect_cli_context, emit_open_paths, get_shell_handoff_error,
     resolve_cli_context_with_handoffs,
@@ -145,8 +175,9 @@ pub use debug_console_window::{
 };
 #[doc(hidden)]
 pub use extract_window::{
-    __cmd__close_extract_window, __cmd__get_extract_paths, __cmd__inspect_extract_destination,
-    __cmd__mark_main_window_ready, __tauri_command_name_close_extract_window,
+    __cmd__choose_extract_destination, __cmd__close_extract_window, __cmd__get_extract_paths,
+    __cmd__inspect_extract_destination, __cmd__mark_main_window_ready,
+    __tauri_command_name_choose_extract_destination, __tauri_command_name_close_extract_window,
     __tauri_command_name_get_extract_paths, __tauri_command_name_inspect_extract_destination,
     __tauri_command_name_mark_main_window_ready,
 };

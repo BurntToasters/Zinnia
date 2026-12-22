@@ -1,18 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { relaunchApp } from "./relaunch";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
   isPermissionGranted,
-  requestPermission,
   sendNotification,
 } from "@tauri-apps/plugin-notification";
+import { notify } from "./notifications";
 import { log, devLog, setStatus } from "./ui";
 import { state } from "./state";
 import { debugLog, isDebugEnabled } from "./debug-mode";
 import { showToast } from "./toast";
 import { compareVersions } from "./version-compare";
+import { onWorkspaceModeChange } from "./ui/workspace";
 
 let pendingUpdate: Update | null = null;
 let pendingVersion: string | null = null;
@@ -22,10 +23,45 @@ let inFlightCheckIsInteractive = false;
 let updateGeneration = 0;
 /** True while native `update.install()` is live. Timeout must not unlock. */
 let installInFlight = false;
+/** False for a parked background update until the user asks to install it. */
+let pendingDownloaded = false;
+/** Blocks a second download of the parked update. */
+let pendingDownloadInFlight = false;
+/** Blocks a second restart prompt, which would race the first install. */
+let promptInFlight = false;
 const UPDATE_CHECK_TIMEOUT_MS = 30_000;
 const UPDATE_DOWNLOAD_STALL_TIMEOUT_MS = 120_000;
 const UPDATE_INSTALL_WATCHDOG_MS = 180_000;
 const UPDATE_RESERVATION_HEARTBEAT_MS = 60_000;
+const STATUS_UPDATE_INDICATOR_ID = "update-ready-indicator";
+const BASIC_UPDATE_INDICATOR_ID = "basic-update-indicator";
+let indicatorVersion: string | null = null;
+
+type UpdateStage = "check" | "download" | "install";
+
+class UpdateStageError extends Error {
+  readonly stage: "download" | "install";
+
+  constructor(stage: "download" | "install", cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "UpdateStageError";
+    this.stage = stage;
+  }
+}
+
+function failureStage(err: unknown, fallback: UpdateStage): UpdateStage {
+  return err instanceof UpdateStageError ? err.stage : fallback;
+}
+
+function failureLabel(stage: UpdateStage): string {
+  if (stage === "download") return "Update download failed.";
+  if (stage === "install") return "Update install failed.";
+  return "Failed to check for updates.";
+}
+
+function isBasicWorkspaceActive(): boolean {
+  return document.getElementById("app")?.dataset.workspaceMode !== "power";
+}
 
 async function touchUpdateReservation(): Promise<void> {
   try {
@@ -36,11 +72,55 @@ async function touchUpdateReservation(): Promise<void> {
   }
 }
 
+/**
+ * Persistent status-bar button. Status text alone is overwritten too easily.
+ * The Basic banner copy mirrors it, but only while Basic is the workspace.
+ */
+function renderUpdateReadyIndicator(
+  version: string | null,
+  downloaded: boolean,
+): void {
+  indicatorVersion = version;
+  const text =
+    version === null
+      ? ""
+      : downloaded
+        ? `Update ${version} ready. Restart to install`
+        : `Update ${version} available. Click to install`;
+  const status = document.getElementById(STATUS_UPDATE_INDICATOR_ID);
+  if (status) {
+    status.hidden = version === null;
+    status.textContent = text;
+    status.title = text;
+  }
+  const basic = document.getElementById(BASIC_UPDATE_INDICATOR_ID);
+  if (basic) {
+    basic.hidden = version === null || !isBasicWorkspaceActive();
+    basic.textContent = text;
+    basic.title = text;
+  }
+}
+
+function refreshBasicUpdateIndicatorVisibility(): void {
+  const basic = document.getElementById(BASIC_UPDATE_INDICATOR_ID);
+  if (!basic) return;
+  basic.hidden = indicatorVersion === null || !isBasicWorkspaceActive();
+}
+
+onWorkspaceModeChange(refreshBasicUpdateIndicatorVisibility);
+
+/** Status after a failed entry point. A parked update is still on offer. */
+function statusAfterFailure(): string {
+  return pendingUpdate && !pendingDownloaded ? "Update available" : "Idle";
+}
+
 function clearPendingUpdate(closeResource: boolean): void {
   const update = pendingUpdate;
   pendingUpdate = null;
   pendingVersion = null;
   pendingTarget = undefined;
+  pendingDownloaded = false;
+  renderUpdateReadyIndicator(null, false);
   if (closeResource && update) {
     const close = (update as Update & { close?: () => Promise<void> }).close;
     if (close) {
@@ -55,7 +135,8 @@ function clearPendingUpdate(closeResource: boolean): void {
 export function discardPendingUpdate(): void {
   if (installInFlight) return;
   updateGeneration += 1;
-  clearPendingUpdate(true);
+  // A running download closes its own update once it settles.
+  clearPendingUpdate(!pendingDownloadInFlight);
 }
 
 async function archiveOperationIsRunning(
@@ -126,21 +207,17 @@ async function checkUpdateFeed(
   }
 }
 
-export async function notify(title: string, body: string) {
-  let granted = await isPermissionGranted();
-  if (!granted) {
-    const permission = await requestPermission();
-    granted = permission === "granted";
-  }
-  if (granted) {
-    sendNotification({ title, body });
-  }
-}
+export { notify };
 
-async function notifyIfAlreadyGranted(title: string, body: string) {
+/** Resolves true only when the notification was handed to the platform. */
+async function notifyIfAlreadyGranted(
+  title: string,
+  body: string,
+): Promise<boolean> {
   try {
     if (await isPermissionGranted()) {
       sendNotification({ title, body });
+      return true;
     }
   } catch (err) {
     // Notifications are an optional update hint. A platform permission query
@@ -150,9 +227,52 @@ async function notifyIfAlreadyGranted(title: string, body: string) {
       `Unable to send update notification: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  return false;
+}
+
+const LAST_ANNOUNCED_UPDATE_KEY = "zinnia.lastAnnouncedUpdate";
+
+/** The version last announced by notification, or null when unknown. */
+function lastAnnouncedUpdate(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_ANNOUNCED_UPDATE_KEY);
+  } catch {
+    // Storage can be unavailable. Treat that as "nothing announced yet".
+    return null;
+  }
+}
+
+function rememberAnnouncedUpdate(version: string): void {
+  try {
+    window.localStorage.setItem(LAST_ANNOUNCED_UPDATE_KEY, version);
+  } catch {
+    // Without storage the version may be announced again on the next launch.
+  }
 }
 
 async function promptInstallAndRestart(
+  version: string,
+  update: Update,
+  generation: number,
+) {
+  // Only the open prompt owns the pending update, so a stray entry leaves it alone.
+  if (promptInFlight) {
+    if (update !== pendingUpdate) await update.close().catch(() => {});
+    return;
+  }
+  promptInFlight = true;
+  try {
+    await runInstallPrompt(version, update, generation);
+  } catch (err) {
+    throw err instanceof UpdateStageError
+      ? err
+      : new UpdateStageError("install", err);
+  } finally {
+    promptInFlight = false;
+  }
+}
+
+async function runInstallPrompt(
   version: string,
   update: Update,
   generation: number,
@@ -163,6 +283,8 @@ async function promptInstallAndRestart(
   }
   pendingUpdate = update;
   pendingVersion = version;
+  pendingDownloaded = true;
+  renderUpdateReadyIndicator(version, true);
   setStatus("Update ready");
   if (await archiveOperationIsRunning()) {
     if (generation !== updateGeneration) return;
@@ -204,9 +326,7 @@ async function promptInstallAndRestart(
     }
     setStatus("Installing update");
     installInFlight = true;
-    let watchdogFired = false;
     const watchdog = setTimeout(() => {
-      watchdogFired = true;
       // Native install (pkexec / AppleScript auth) cannot be cancelled. Keep the
       // archive-operation reservation and only surface a still-installing state.
       setStatus("Still installing update");
@@ -222,35 +342,151 @@ async function promptInstallAndRestart(
       void touchUpdateReservation();
     }, UPDATE_RESERVATION_HEARTBEAT_MS);
     try {
-      await update.install();
+      try {
+        await update.install();
+      } catch (error) {
+        try {
+          await releaseUpdateReservation();
+        } catch {
+          // Already logged; still surface the install failure.
+        }
+        throw new UpdateStageError("install", error);
+      }
+      // The new version is on disk from here on, so no failure below is an install failure.
       clearPendingUpdate(false);
       // Drop archive-operation reservation before requesting process restart.
       // Native exit handling deliberately blocks Quit while the reservation is
-      // held, so successful release is required before requesting relaunch.
-      await releaseUpdateReservation();
-      await relaunch();
-    } catch (error) {
+      // held, so release is attempted first; a failed release must not block relaunch.
+      // releaseUpdateReservation logs its own failure; remember it for the toast.
+      let needsManualRestart = false;
       try {
         await releaseUpdateReservation();
       } catch {
-        // Already logged; still surface the install failure.
+        needsManualRestart = true;
       }
-      if (watchdogFired) {
-        setStatus("Idle");
+      try {
+        await relaunchApp();
+      } catch (relaunchError) {
+        needsManualRestart = true;
+        const messageText =
+          relaunchError instanceof Error
+            ? relaunchError.message
+            : String(relaunchError);
+        log(`Update installed but relaunch failed: ${messageText}`, "error");
       }
-      throw error;
+      // A deferred exit leaves the app open, so the user must be told once.
+      if (needsManualRestart) {
+        setStatus("Update installed");
+        showToast(
+          "Update installed. Quit and reopen Zinnia to finish.",
+          "info",
+          0,
+        );
+      }
     } finally {
       clearTimeout(watchdog);
       clearInterval(heartbeat);
       installInFlight = false;
     }
   } else {
-    await notify(
+    // Later must not prompt for notification permission.
+    await notifyIfAlreadyGranted(
       "Zinnia",
       "Update downloaded and ready to install from Check now.",
     );
     setStatus("Update ready");
   }
+}
+
+/**
+ * Background checks only announce a newer version. The installer is downloaded
+ * once the user asks, so it is not held in memory unasked.
+ */
+function holdAvailableUpdate(
+  version: string,
+  update: Update,
+  target: string | undefined,
+  generation: number,
+): boolean {
+  if (generation !== updateGeneration) {
+    void update.close().catch(() => {});
+    return false;
+  }
+  pendingUpdate = update;
+  pendingVersion = version;
+  pendingTarget = target;
+  pendingDownloaded = false;
+  renderUpdateReadyIndicator(version, false);
+  setStatus("Update available");
+  return true;
+}
+
+/** Downloads a parked update. Resolves false when it was discarded meanwhile. */
+async function downloadParkedUpdate(
+  update: Update,
+  version: string,
+  generation: number,
+): Promise<boolean> {
+  if (pendingDownloadInFlight) return false;
+  pendingDownloadInFlight = true;
+  setStatus("Downloading update");
+  try {
+    await update.download(undefined, {
+      timeout: UPDATE_DOWNLOAD_STALL_TIMEOUT_MS,
+    });
+  } catch (error) {
+    // Discard skipped the close while this download ran, so close it here.
+    if (generation !== updateGeneration) {
+      await update.close().catch(() => {});
+    }
+    throw new UpdateStageError("download", error);
+  } finally {
+    pendingDownloadInFlight = false;
+  }
+  if (generation !== updateGeneration) {
+    await update.close().catch(() => {});
+    return false;
+  }
+  pendingDownloaded = true;
+  renderUpdateReadyIndicator(version, true);
+  log(`Update ${version} downloaded and ready to install.`);
+  return true;
+}
+
+/** User asked to install: download the parked update if needed, then prompt. */
+async function installParkedUpdate(): Promise<void> {
+  if (promptInFlight || installInFlight) return;
+  const update = pendingUpdate;
+  const version = pendingVersion;
+  if (!update || !version) return;
+  const generation = updateGeneration;
+  if (!pendingDownloaded) {
+    if (!(await downloadParkedUpdate(update, version, generation))) return;
+  }
+  await promptInstallAndRestart(version, update, generation);
+}
+
+/** Indicator click. Failures keep the update parked so a later click retries. */
+async function installPendingUpdateFromIndicator(): Promise<void> {
+  try {
+    await installParkedUpdate();
+  } catch (err) {
+    const messageText = err instanceof Error ? err.message : String(err);
+    const stage = failureStage(err, "install");
+    log(`Updater error: ${messageText}`, "error");
+    setStatus(failureStatusText(stage));
+    showToast(`${failureLabel(stage)} ${messageText}`, "error", 0);
+  }
+}
+
+function failureStatusText(stage: UpdateStage): string {
+  return stage === "check" ? statusAfterFailure() : failureLabel(stage);
+}
+
+for (const id of [STATUS_UPDATE_INDICATOR_ID, BASIC_UPDATE_INDICATOR_ID]) {
+  document.getElementById(id)?.addEventListener("click", () => {
+    void installPendingUpdateFromIndicator();
+  });
 }
 
 async function runUpdateCheck(interactive: boolean): Promise<void> {
@@ -275,13 +511,7 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       generation = updateGeneration;
     }
     if (pendingUpdate && pendingVersion) {
-      if (interactive) {
-        await promptInstallAndRestart(
-          pendingVersion,
-          pendingUpdate,
-          generation,
-        );
-      }
+      if (interactive) await installParkedUpdate();
       return;
     }
     if (interactive) setStatus("Checking updates");
@@ -335,15 +565,31 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       );
     }
     if (!interactive) {
-      await notifyIfAlreadyGranted(
-        "Zinnia Update Available",
-        `Version ${candidate.version} is available. Downloading in the background...`,
-      );
+      if (
+        !holdAvailableUpdate(candidate.version, candidate, target, generation)
+      ) {
+        return;
+      }
+      checkedUpdate = null;
+      // The indicator above shows every time. The notification is sent once
+      // per version, because this check runs on every launch.
+      if (lastAnnouncedUpdate() !== candidate.version) {
+        const announced = await notifyIfAlreadyGranted(
+          "Zinnia update available",
+          `Version ${candidate.version} is available. Use the update button in Zinnia to install.`,
+        );
+        if (announced) rememberAnnouncedUpdate(candidate.version);
+      }
+      return;
     }
     setStatus("Downloading update");
-    await candidate.download(undefined, {
-      timeout: UPDATE_DOWNLOAD_STALL_TIMEOUT_MS,
-    });
+    try {
+      await candidate.download(undefined, {
+        timeout: UPDATE_DOWNLOAD_STALL_TIMEOUT_MS,
+      });
+    } catch (error) {
+      throw new UpdateStageError("download", error);
+    }
     if (generation !== updateGeneration) {
       await candidate.close().catch(() => {});
       return;
@@ -357,13 +603,14 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       await checkedUpdate.close().catch(() => {});
     }
     const messageText = err instanceof Error ? err.message : String(err);
+    const stage = failureStage(err, "check");
     log(
       `${interactive ? "Updater error" : "Update check failed"}: ${messageText}`,
     );
     if (isDebugEnabled()) debugLog(`Update check failed: ${messageText}`);
-    setStatus("Idle");
+    setStatus(failureStatusText(stage));
     if (interactive) {
-      showToast(`Failed to check for updates. ${messageText}`, "error", 0);
+      showToast(`${failureLabel(stage)} ${messageText}`, "error", 0);
     }
   }
 }

@@ -1,13 +1,24 @@
-import { open, save } from "@tauri-apps/plugin-dialog";
-import { $ } from "./utils";
+import { open, save, type DialogFilter } from "@tauri-apps/plugin-dialog";
+import { $, ARCHIVE_EXTENSIONS } from "./utils";
 import { state } from "./state";
 import {
+  clearBrowsePasswordFields,
   getMode,
+  getWorkspaceMode,
   log,
   renderInputs,
   setBrowsePasswordFieldVisible,
+  setMode,
   setStatus,
 } from "./ui";
+import { isBlockingModalOpen } from "./power-helpers";
+import { browseArchive } from "./archive";
+import {
+  pickBasicBrowseArchive,
+  runBasicBrowseArchive,
+  setBasicBrowsePasswordVisible,
+  setBasicView,
+} from "./basic";
 import {
   archiveExtensionForFormat,
   deriveOutputArchivePath,
@@ -19,6 +30,7 @@ import {
 } from "./incoming-paths";
 import { MAX_ARCHIVE_PATHS } from "./archive-rules";
 import { showToast } from "./toast";
+import { takeE2eDialogResult } from "./e2e-dialog";
 
 export type AddPathsOptions = {
   /**
@@ -46,6 +58,27 @@ function inputDialogSessionIsCurrent(session: InputDialogSession): boolean {
   );
 }
 
+const ARCHIVE_OPEN_EXTENSIONS = [
+  ...[...ARCHIVE_EXTENSIONS].map((ext) => ext.slice(1)),
+  "001",
+];
+
+/** Archive filters for opening existing archives, with an All files option. */
+function archiveOpenFilters(): DialogFilter[] {
+  return [
+    { name: "Archives", extensions: ARCHIVE_OPEN_EXTENSIONS },
+    { name: "All files", extensions: ["*"] },
+  ];
+}
+
+/** Compression inputs can be any file; only extract and browse pick archives. */
+function addFileDialogOptions(): { filters?: DialogFilter[] } {
+  const mode = getMode();
+  return mode === "extract" || mode === "browse"
+    ? { filters: archiveOpenFilters() }
+    : {};
+}
+
 export async function chooseOutput() {
   await chooseOutputIfCurrent(() => true);
 }
@@ -62,11 +95,19 @@ export async function chooseOutputIfCurrent(isCurrent: () => boolean) {
   const format = $<HTMLSelectElement>("format").value;
   try {
     const derived = deriveOutputArchivePath(state.inputs, format);
-    const output = await save({
-      title: "Choose output archive",
-      defaultPath:
-        derived ?? `zinnia.${archiveExtensionForFormat(format.toLowerCase())}`,
-    });
+    const queued = takeE2eDialogResult();
+    const queuedPath =
+      queued && typeof queued.result === "string" ? queued.result : null;
+    const extension = archiveExtensionForFormat(format.toLowerCase());
+    const output =
+      queuedPath ??
+      (await save({
+        title: "Choose output archive",
+        defaultPath: derived ?? `zinnia.${extension}`,
+        filters: [
+          { name: `${format.toUpperCase()} archive`, extensions: [extension] },
+        ],
+      }));
     if (
       output &&
       isCurrent() &&
@@ -99,10 +140,17 @@ export async function chooseExtractIfCurrent(isCurrent: () => boolean) {
   }
   const session = captureInputDialogSession();
   try {
-    const output = await open({
-      title: "Choose destination folder",
-      directory: true,
-    });
+    const queued = takeE2eDialogResult();
+    const queuedPath =
+      queued && typeof queued.result === "string" ? queued.result : null;
+    let output: string | null = queuedPath;
+    if (!output) {
+      const selected = await open({
+        title: "Choose destination folder",
+        directory: true,
+      });
+      output = typeof selected === "string" ? selected : null;
+    }
     if (
       output &&
       typeof output === "string" &&
@@ -119,6 +167,88 @@ export async function chooseExtractIfCurrent(isCurrent: () => boolean) {
   } finally {
     if (!underPrep) releaseIncomingPathLock();
   }
+}
+
+/** True while the Open Archive picker this module opened is still on screen. */
+let archivePickerOpen = false;
+
+/**
+ * Every Open Archive entry point (Cmd/Ctrl+O, File > Open Archive…) shares this
+ * guard, so no key or menu action can start a second picker or run during
+ * work. The setup wizard counts as a blocking modal.
+ */
+function openArchiveBlocked(): boolean {
+  return (
+    archivePickerOpen ||
+    isBlockingModalOpen() ||
+    state.running ||
+    state.operationPreparing ||
+    state.incomingPathsApplying
+  );
+}
+
+function firstSelectedPath(
+  selection: string | string[] | null | undefined,
+): string | null {
+  if (Array.isArray(selection)) return selection[0] ?? null;
+  return typeof selection === "string" ? selection : null;
+}
+
+/** The Power picker, held under the applying lock so an OS handoff waits. */
+async function pickPowerArchive(): Promise<string | null> {
+  await acquireIncomingPathLock();
+  try {
+    const queued = takeE2eDialogResult();
+    if (queued) return firstSelectedPath(queued.result);
+    const selected = await open({
+      title: "Open archive",
+      multiple: false,
+      filters: archiveOpenFilters(),
+    });
+    return firstSelectedPath(selected);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Could not open the archive dialog: ${msg}`, "error");
+    setStatus("Could not open the file dialog", 3000);
+    return null;
+  } finally {
+    releaseIncomingPathLock();
+  }
+}
+
+/**
+ * Cmd/Ctrl+O and File > Open Archive…: asks for one archive and opens it in
+ * Browse of the current workspace. A cancelled picker changes nothing. The
+ * chosen file goes through the same Browse checks as the Browse button, so a
+ * file that is not an archive is reported there and never routed to Compress.
+ */
+export async function openArchiveFromPicker(): Promise<void> {
+  if (openArchiveBlocked()) return;
+  const basic = getWorkspaceMode() === "basic";
+  let path: string | null;
+  archivePickerOpen = true;
+  try {
+    path = basic ? await pickBasicBrowseArchive() : await pickPowerArchive();
+  } finally {
+    archivePickerOpen = false;
+  }
+  if (!path) return;
+
+  // Switch to Browse only now that a file was chosen.
+  setMode("browse");
+  if (basic) {
+    clearBrowsePasswordFields();
+    setBasicBrowsePasswordVisible(false);
+    state.inputs.splice(0, state.inputs.length, path);
+    renderInputs();
+    setBasicView("browse");
+    await runBasicBrowseArchive();
+    return;
+  }
+  setBrowsePasswordFieldVisible(false);
+  state.inputs.splice(0, state.inputs.length, path);
+  renderInputs();
+  await browseArchive();
 }
 
 function mergeAddedPaths(paths: string[]): {
@@ -158,7 +288,7 @@ function afterInputsMerged(
   renderInputs();
   if (rejected > 0) {
     showToast(
-      `Added the first ${MAX_ARCHIVE_PATHS} unique items; ${rejected} more were not added.`,
+      `Added the first ${MAX_ARCHIVE_PATHS.toLocaleString()} unique items; ${rejected} more ${rejected === 1 ? "item was" : "items were"} not added.`,
       "error",
       5000,
     );
@@ -184,10 +314,14 @@ export async function addFilesIfCurrent(
   const session = captureInputDialogSession();
 
   try {
-    const selection = await open({
-      title: "Add files",
-      multiple: true,
-    });
+    const queued = takeE2eDialogResult();
+    const selection = queued
+      ? queued.result
+      : await open({
+          title: "Add files",
+          multiple: true,
+          ...addFileDialogOptions(),
+        });
     if (!selection || !isCurrent() || !inputDialogSessionIsCurrent(session)) {
       return;
     }
@@ -223,10 +357,17 @@ export async function addFolderIfCurrent(
   const session = captureInputDialogSession();
 
   try {
-    const selection = await open({
-      title: "Add folder",
-      directory: true,
-    });
+    const queued = takeE2eDialogResult();
+    let selection: string | null = null;
+    if (queued && typeof queued.result === "string") {
+      selection = queued.result;
+    } else if (!queued) {
+      const picked = await open({
+        title: "Add folder",
+        directory: true,
+      });
+      selection = typeof picked === "string" ? picked : null;
+    }
     if (
       !selection ||
       typeof selection !== "string" ||

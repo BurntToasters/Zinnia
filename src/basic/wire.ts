@@ -1,5 +1,6 @@
-import { open } from "@tauri-apps/plugin-dialog";
-import { $ } from "../utils";
+import { open, type DialogFilter } from "@tauri-apps/plugin-dialog";
+import { $, isImeComposing } from "../utils";
+import { MAX_ARCHIVE_PATHS } from "../archive-rules";
 import { state } from "../state";
 import {
   setMode,
@@ -15,18 +16,27 @@ import {
   addFilesIfCurrent,
   addFolderIfCurrent,
 } from "../files";
-import { deriveOutputArchivePath } from "../extract-path";
+import {
+  deriveOutputArchivePath,
+  ARCHIVE_NAME_SEPARATOR_MESSAGE,
+  archiveNameHasSeparator,
+  outputPathForArchiveName,
+} from "../extract-path";
 import {
   setBasicView,
   syncBasicToPower,
-  syncBasicOutputAutofill,
   updateBasicPasswordField,
   updateBasicSplitCustomVisibility,
   setBasicBrowsePasswordVisible,
   renderBasicInputs,
   refreshBasicArchiveInfo,
-  syncBasicExtractToPower,
   syncPowerToBasicExtract,
+  syncBasicPasswordToPower,
+  revealBasicBrowsePasswordIfNeeded,
+  chooseBasicOutputPath,
+  renderBasicDestinations,
+  syncBasicOutputForFormat,
+  setAutoOutputPath,
 } from "./sync";
 import {
   hideBasicCompletion,
@@ -82,12 +92,44 @@ const BASIC_ARCHIVE_EXTENSIONS = [
   "tbz2",
   "xz",
   "txz",
+  "zst",
+  "tzst",
   "rar",
   "001",
 ];
 
-function basicArchiveDialogExtensions(): string[] {
-  return [...BASIC_ARCHIVE_EXTENSIONS];
+/**
+ * Open-archive filters, matching Power's list in files.ts: archives first
+ * (including the split first volume), then an All files option. Built fresh
+ * per call so a dialog cannot mutate the next one's filters.
+ */
+function basicArchiveOpenFilters(): DialogFilter[] {
+  return [
+    { name: "Archives", extensions: [...BASIC_ARCHIVE_EXTENSIONS] },
+    { name: "All files", extensions: ["*"] },
+  ];
+}
+
+/**
+ * Asks for one archive for Basic Browse. Holds Basic preparation while the
+ * dialog is open. Resolves to the chosen path, or null when cancelled, blocked
+ * or the dialog failed. The Browse card and Open Archive both use it.
+ */
+export async function pickBasicBrowseArchive(): Promise<string | null> {
+  const preparation = beginBasicPreparation();
+  if (!preparation) return null;
+  let selection: string | string[] | null = null;
+  try {
+    selection = await openBasicDialog({
+      title: "Open archive",
+      multiple: false,
+      filters: basicArchiveOpenFilters(),
+    });
+    if (!selection || !isBasicPreparationCurrent(preparation)) return null;
+  } finally {
+    finishBasicPreparation(preparation);
+  }
+  return typeof selection === "string" ? selection : (selection[0] ?? null);
 }
 
 export function initBasicWorkspace(): void {
@@ -118,6 +160,7 @@ export function initBasicWorkspace(): void {
     };
     dropzone.addEventListener("click", () => void activateDropzone());
     dropzone.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         void activateDropzone();
@@ -145,12 +188,7 @@ export function initBasicWorkspace(): void {
         selection = await openBasicDialog({
           title: "Open archive",
           multiple: true,
-          filters: [
-            {
-              name: "Archives",
-              extensions: basicArchiveDialogExtensions(),
-            },
-          ],
+          filters: basicArchiveOpenFilters(),
         });
         if (!selection || !isBasicPreparationCurrent(preparation)) return;
       } finally {
@@ -161,7 +199,7 @@ export function initBasicWorkspace(): void {
         const overLimit = replaceBasicInputs(paths);
         if (overLimit > 0) {
           showToast(
-            `Selected the first 4,096 items; ${overLimit} more were not added.`,
+            `Selected the first ${MAX_ARCHIVE_PATHS.toLocaleString()} items; ${overLimit} more ${overLimit === 1 ? "item was" : "items were"} not added.`,
             "error",
             5000,
           );
@@ -193,12 +231,7 @@ export function initBasicWorkspace(): void {
         selection = await openBasicDialog({
           title: "Open archive",
           multiple: false,
-          filters: [
-            {
-              name: "Archives",
-              extensions: basicArchiveDialogExtensions(),
-            },
-          ],
+          filters: basicArchiveOpenFilters(),
         });
         if (!selection || !isBasicPreparationCurrent(preparation)) return;
       } finally {
@@ -206,9 +239,6 @@ export function initBasicWorkspace(): void {
       }
       const path = typeof selection === "string" ? selection : selection[0];
       if (path) {
-        // Hand the visible destination to Power first so its autofill keeps a
-        // typed choice and replaces only the previous archive's default.
-        syncBasicExtractToPower();
         state.inputs = [path];
         renderInputs();
         syncPowerToBasicExtract();
@@ -216,6 +246,7 @@ export function initBasicWorkspace(): void {
     };
     extractArchiveInfo.addEventListener("click", chooseExtractArchive);
     extractArchiveInfo.addEventListener("keydown", (event) => {
+      if (isImeComposing(event)) return;
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       void chooseExtractArchive();
@@ -227,25 +258,7 @@ export function initBasicWorkspace(): void {
   );
   if (browseArchiveInfo) {
     const chooseBrowseArchive = async () => {
-      const preparation = beginBasicPreparation();
-      if (!preparation) return;
-      let selection: string | string[] | null = null;
-      try {
-        selection = await openBasicDialog({
-          title: "Open archive",
-          multiple: false,
-          filters: [
-            {
-              name: "Archives",
-              extensions: basicArchiveDialogExtensions(),
-            },
-          ],
-        });
-        if (!selection || !isBasicPreparationCurrent(preparation)) return;
-      } finally {
-        finishBasicPreparation(preparation);
-      }
-      const path = typeof selection === "string" ? selection : selection[0];
+      const path = await pickBasicBrowseArchive();
       if (path) {
         clearBrowsePasswordFields();
         setBasicBrowsePasswordVisible(false);
@@ -256,6 +269,7 @@ export function initBasicWorkspace(): void {
     };
     browseArchiveInfo.addEventListener("click", chooseBrowseArchive);
     browseArchiveInfo.addEventListener("keydown", (event) => {
+      if (isImeComposing(event)) return;
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       void chooseBrowseArchive();
@@ -307,8 +321,14 @@ export function initBasicWorkspace(): void {
       renderBasicInputs();
       refreshBasicArchiveInfo();
     },
-    onSetRunning: (active) => updateBasicRunningState(active),
-    onSetStatus: (text, errorDetail) => updateBasicStatus(text, errorDetail),
+    onSetRunning: (active) => {
+      updateBasicRunningState(active);
+      renderBasicDestinations();
+    },
+    onSetStatus: (text, errorDetail) => {
+      updateBasicStatus(text, errorDetail);
+      revealBasicBrowsePasswordIfNeeded();
+    },
   });
   void refreshRecentArchives();
 }
@@ -323,6 +343,27 @@ async function activateBasicAddFiles(): Promise<void> {
   } finally {
     finishBasicPreparation(preparation);
   }
+}
+
+async function changeBasicSaveLocation(): Promise<void> {
+  const preparation = beginBasicPreparation();
+  if (!preparation) return;
+  const basicOutput = document.getElementById(
+    "basic-output-path",
+  ) as HTMLInputElement | null;
+  const before = basicOutput?.value ?? "";
+  let accepted = false;
+  try {
+    syncBasicToPower();
+    await chooseOutputIfCurrent(() => isBasicPreparationCurrent(preparation));
+    accepted = isBasicPreparationCurrent(preparation);
+  } finally {
+    finishBasicPreparation(preparation);
+  }
+  if (!accepted) return;
+  const outputVal = $<HTMLInputElement>("output-path").value;
+  if (outputVal && outputVal !== before) chooseBasicOutputPath(outputVal);
+  renderBasicDestinations();
 }
 
 export function wireBasicCompressEvents(): void {
@@ -382,25 +423,16 @@ export function wireBasicCompressEvents(): void {
 
   const chooseOutputBtn = document.getElementById("basic-choose-output");
   if (chooseOutputBtn) {
-    chooseOutputBtn.addEventListener("click", async () => {
-      const preparation = beginBasicPreparation();
-      if (!preparation) return;
-      let accepted = false;
-      try {
-        syncBasicToPower();
-        await chooseOutputIfCurrent(() =>
-          isBasicPreparationCurrent(preparation),
-        );
-        accepted = isBasicPreparationCurrent(preparation);
-      } finally {
-        finishBasicPreparation(preparation);
-      }
-      if (!accepted) return;
-      const outputVal = $<HTMLInputElement>("output-path").value;
-      const basicOutput = document.getElementById(
-        "basic-output-path",
-      ) as HTMLInputElement | null;
-      if (basicOutput && outputVal) basicOutput.value = outputVal;
+    chooseOutputBtn.addEventListener("click", () => {
+      void changeBasicSaveLocation();
+    });
+  }
+  const changeSaveLocationBtn = document.getElementById(
+    "basic-change-save-location",
+  );
+  if (changeSaveLocationBtn) {
+    changeSaveLocationBtn.addEventListener("click", () => {
+      void changeBasicSaveLocation();
     });
   }
 
@@ -426,8 +458,9 @@ export function wireBasicCompressEvents(): void {
       // password resident in a hidden field even though the visible Basic
       // field was cleared right after.
       updateBasicPasswordField();
+      // Output first, so the mirror to Power carries the new extension.
+      syncBasicOutputForFormat(formatSelect.value);
       syncBasicToPower();
-      syncBasicOutputAutofill();
     });
   }
 
@@ -459,22 +492,59 @@ export function wireBasicCompressEvents(): void {
     });
   }
 
+  const basicPasswordInput = document.getElementById(
+    "basic-password",
+  ) as HTMLInputElement | null;
+  if (basicPasswordInput) {
+    basicPasswordInput.addEventListener("input", () => {
+      syncBasicPasswordToPower();
+    });
+  }
+
+  const outputPathInput = document.getElementById(
+    "basic-output-path",
+  ) as HTMLInputElement | null;
+  if (outputPathInput) {
+    // Mirror what the user types so Power sees the same destination after a
+    // round trip. Autofill and programmatic writes do not fire `input`, so they
+    // keep their existing handling.
+    outputPathInput.addEventListener("input", () => {
+      $<HTMLInputElement>("output-path").value = outputPathInput.value;
+      renderBasicDestinations();
+    });
+  }
+
   const archiveNameInput = document.getElementById(
     "basic-archive-name",
   ) as HTMLInputElement | null;
   if (archiveNameInput) {
     archiveNameInput.addEventListener("input", () => {
+      // The typed name replaces only the file name; a Browse folder is kept.
+      if (archiveNameHasSeparator(archiveNameInput.value)) {
+        if (!archiveNameInput.hasAttribute("aria-invalid")) {
+          showToast(ARCHIVE_NAME_SEPARATOR_MESSAGE, "error", 5000);
+        }
+        archiveNameInput.setAttribute("aria-invalid", "true");
+        return;
+      }
+      archiveNameInput.removeAttribute("aria-invalid");
       const format =
         (document.getElementById("basic-format") as HTMLSelectElement | null)
           ?.value ?? "7z";
-      const customName = archiveNameInput.value || undefined;
-      const next = deriveOutputArchivePath(state.inputs, format, customName);
       const basicOutput = document.getElementById(
         "basic-output-path",
       ) as HTMLInputElement | null;
-      if (next && basicOutput) {
+      if (!basicOutput) return;
+      const next = outputPathForArchiveName(
+        basicOutput.value,
+        format,
+        archiveNameInput.value,
+        (customName) =>
+          deriveOutputArchivePath(state.inputs, format, customName),
+      );
+      if (next) {
         basicOutput.value = next;
-        state.lastAutoOutputPath = next;
+        setAutoOutputPath(next);
       }
     });
   }
@@ -515,7 +585,7 @@ export function wireBasicCompressEvents(): void {
   const compressAgainBtn = document.getElementById("basic-compress-again");
   if (compressAgainBtn) {
     compressAgainBtn.addEventListener("click", () => {
-      const isFailure = compressAgainBtn.textContent?.trim() === "Close";
+      const isFailure = compressAgainBtn.dataset.completionAction === "dismiss";
       if (isFailure) {
         hideBasicCompletion("compress");
       } else {

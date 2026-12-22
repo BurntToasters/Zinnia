@@ -108,6 +108,8 @@ describe("Tauri capability policy", () => {
   it("grants only the dialog, updater, process, notification, and shell APIs Zinnia uses", () => {
     const { permissions } = readCapability("default");
 
+    // Relaunch goes through relaunch_app; the plugin restart permission stays unused.
+    expect(permissions).not.toContain("process:allow-restart");
     expect(permissions).toEqual(
       expect.arrayContaining([
         "dialog:allow-message",
@@ -118,7 +120,6 @@ describe("Tauri capability policy", () => {
         "updater:allow-check",
         "updater:allow-download",
         "updater:allow-install",
-        "process:allow-restart",
         "notification:allow-is-permission-granted",
         "notification:allow-request-permission",
         "notification:allow-notify",
@@ -273,6 +274,50 @@ describe("Tauri capability policy", () => {
     );
     expect(permissions).not.toContain("core:default");
     expect(permissions).not.toContain("dialog:allow-confirm");
+  });
+
+  it("grants choose_extract_destination to extract windows only", () => {
+    const buildRs = fs.readFileSync(
+      path.resolve(process.cwd(), "src-tauri", "build.rs"),
+      "utf8",
+    );
+    const mainRs = fs.readFileSync(
+      path.resolve(process.cwd(), "src-tauri", "src", "main.rs"),
+      "utf8",
+    );
+    expect(buildRs).toContain('"choose_extract_destination"');
+    expect(mainRs).toContain("launch::choose_extract_destination");
+
+    expect(readCapability("extract").permissions).toContain(
+      "allow-choose-extract-destination",
+    );
+    expect(readCapability("default").permissions).not.toContain(
+      "allow-choose-extract-destination",
+    );
+    expect(readCapability("debug-console").permissions).not.toContain(
+      "allow-choose-extract-destination",
+    );
+  });
+
+  it("grants the extract window only the notification calls it needs", () => {
+    const { permissions } = readCapability("extract");
+    const notification = permissions
+      .filter((permission) => permission.startsWith("notification:"))
+      .sort();
+    expect(notification).toEqual([
+      "notification:allow-is-permission-granted",
+      "notification:allow-notify",
+    ]);
+    expect(permissions).not.toContain("notification:allow-request-permission");
+  });
+
+  it("keeps requestPermission out of the extract window code", () => {
+    const runCore = fs.readFileSync(
+      path.resolve(process.cwd(), "src", "extract-window", "run-core.ts"),
+      "utf8",
+    );
+    expect(runCore).not.toMatch(/\brequestPermission\b/);
+    expect(runCore).toContain("notifyIfGranted");
   });
 
   it("keeps the debug console window to listen plus an allowlisted signal relay", () => {

@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +24,7 @@ import {
   writeFailureArtifacts,
   withTimeout,
 } from "./archive-io-policy.mjs";
+import { readPinnedRustToolchain } from "./rust-toolchain.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BENCHMARK_MODULE = join(
@@ -291,7 +293,9 @@ async function runBaselineCheckout({
   ) {
     return null;
   }
-  const worktree = mkdtempSync(join(tmpdir(), "zinnia-archive-io-base-"));
+  const worktree = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "zinnia-archive-io-base-")),
+  );
   const baselineOutput = join(worktree, ".archive-io-baseline");
   let added = false;
   let pinnedBaselineRevision = null;
@@ -328,7 +332,8 @@ async function runBaselineCheckout({
       ZINNIA_BENCH_REQUIRE_CANDIDATE: "0",
       ZINNIA_BENCH_REQUIRE_ZINNIA: "0",
       ZINNIA_BENCH_RUN_TIMEOUT_MS: String(baselineRunTimeoutMs),
-      RUSTUP_TOOLCHAIN: process.env.RUST_VERSION || "1.98.1",
+      RUSTUP_TOOLCHAIN:
+        process.env.RUST_VERSION || readPinnedRustToolchain(REPO_ROOT),
     };
     const childArgs = [
       "scripts/run-archive-io-benchmark.mjs",

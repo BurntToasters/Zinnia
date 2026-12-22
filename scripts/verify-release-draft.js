@@ -56,16 +56,10 @@ export function requiredDraftInstallerNames({
     "Zinnia-macOS.dmg",
     "Zinnia-macOS.zip",
     "Zinnia-Linux-x64.AppImage",
-    "Zinnia-Linux-x64.deb",
-    "Zinnia-Linux-x64.rpm",
     "Zinnia-Linux-x64.flatpak",
   ];
   if (requireLinuxAarch64) {
-    names.push(
-      "Zinnia-Linux-arm64.AppImage",
-      "Zinnia-Linux-arm64.deb",
-      "Zinnia-Linux-arm64.rpm",
-    );
+    names.push("Zinnia-Linux-arm64.AppImage");
   }
   return names;
 }
@@ -110,11 +104,9 @@ export function requiredDraftBetaManifestNames({
     "darwin-beta-aarch64-app",
     "linux-beta-x86_64",
     "linux-beta-x86_64-appimage",
-    "linux-beta-x86_64-deb",
-    "linux-beta-x86_64-rpm",
   ];
   if (requireLinuxAarch64) {
-    for (const suffix of ["", "-appimage", "-deb", "-rpm"]) {
+    for (const suffix of ["", "-appimage"]) {
       keys.push(`linux-beta-aarch64${suffix}`);
     }
   }

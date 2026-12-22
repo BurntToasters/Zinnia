@@ -17,12 +17,24 @@
     <link rel="stylesheet" href="/main.css" />
   </head>
   <body>
+    <script>
+      (function () {
+        const ua = navigator.userAgent;
+        const platform = /Macintosh|Mac OS X/.test(ua)
+          ? "macos"
+          : /Windows/.test(ua)
+            ? "windows"
+            : "linux";
+        document.body.classList.add("platform-" + platform);
+      })();
+    </script>
     <a href="#main-content" class="skip-link">Skip to main content</a>
     <h1 class="visually-hidden">Zinnia</h1>
     <div
       id="startup-recovery-banner"
       class="startup-recovery-banner"
       role="alert"
+      data-tauri-drag-region="deep"
       hidden
     >
       <span id="startup-recovery-banner-text"></span>
@@ -43,6 +55,12 @@
         Dismiss
       </button>
     </div>
+    <span
+      class="sr-only"
+      id="progress-announcer"
+      role="status"
+      aria-live="polite"
+    ></span>
     <div
       id="app"
       class="app"
@@ -170,8 +188,7 @@
             id="open-settings"
             title="Settings"
             aria-label="Settings"
-            aria-expanded="false"
-            aria-controls="settings-overlay"
+            aria-haspopup="dialog"
             aria-keyshortcuts="Meta+Comma Control+Comma"
           >
             <i data-lucide="settings" class="lucide-icon"></i>
@@ -237,7 +254,7 @@
                 tabindex="-1"
               >
                 <i data-lucide="monitor" class="lucide-icon"></i>
-                <span>OS Integration</span>
+                <span>OS integration</span>
               </button>
               <button
                 class="settings-tab"
@@ -283,8 +300,7 @@
                             <span class="switch__track"></span>
                           </label>
                           <span class="setting-desc"
-                            >Check and download updates when the app
-                            opens.</span
+                            >Check for updates when the app opens.</span
                           >
                         </div>
                       </div>
@@ -309,7 +325,7 @@
                         >Update channel</span
                       >
                       <span class="setting-desc"
-                        >Auto follows this build; or pick Stable / Beta.</span
+                        >Auto uses the channel this version came from.</span
                       >
                     </div>
                     <select
@@ -439,15 +455,35 @@
 
                   <div class="setting-item">
                     <div class="setting-info">
+                      <span class="setting-title" id="title-open-archive-action"
+                        >When I open an archive</span
+                      >
+                      <span class="setting-desc"
+                        >Extract it opens the quick extract window. Show its
+                        contents opens the main window in Browse.</span
+                      >
+                    </div>
+                    <select
+                      id="s-open-archive-action"
+                      class="setting-select"
+                      aria-labelledby="title-open-archive-action"
+                    >
+                      <option value="extract" selected>Extract it</option>
+                      <option value="browse">Show its contents</option>
+                    </select>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
                       <span
                         class="setting-title"
                         id="title-quick-extract-keep-warm"
                         >Keep ready after quick extract</span
                       >
                       <span class="setting-desc"
-                        >Stay in the background after Open with Zinnia so the
-                        next archive opens faster. Shows a tray icon until idle
-                        timeout.</span
+                        >Stay in the background after opening an archive so the
+                        next one opens faster. Shows a tray icon, then quits
+                        when idle.</span
                       >
                     </div>
                     <label class="switch">
@@ -499,12 +535,39 @@
                       aria-labelledby="title-extract-auto-close"
                     >
                       <option value="-1">Never</option>
-                      <option value="0">Immediately (0s)</option>
+                      <option value="0">Immediately</option>
                       <option value="1.5">1.5 seconds</option>
                       <option value="3">3 seconds</option>
                       <option value="5">5 seconds</option>
                       <option value="10">10 seconds</option>
                     </select>
+                  </div>
+
+                  <div class="setting-item">
+                    <div class="setting-info">
+                      <span class="setting-title" id="title-extract-notify"
+                        >Notify when extraction finishes</span
+                      >
+                      <span class="setting-desc"
+                        >Show a system notification when a quick extraction
+                        succeeds.</span
+                      >
+                      <span
+                        class="setting-desc"
+                        id="s-extract-notify-blocked"
+                        role="status"
+                        hidden
+                        >Notifications are blocked in the system settings.</span
+                      >
+                    </div>
+                    <label class="switch">
+                      <input
+                        type="checkbox"
+                        id="s-extract-notify"
+                        aria-labelledby="title-extract-notify"
+                      />
+                      <span class="switch__track"></span>
+                    </label>
                   </div>
                 </section>
 
@@ -516,8 +579,11 @@
                         >Local logging</span
                       >
                       <span class="setting-desc"
-                        >Privacy-preserving activity logs on this device
-                        only.</span
+                        >Writes operations, paths and errors to a log file on
+                        this device.</span
+                      >
+                      <span class="setting-desc"
+                        >Export or clear logs in the row below.</span
                       >
                     </div>
                     <label class="switch">
@@ -586,6 +652,13 @@
                       <button class="btn btn--sm" id="run-benchmark">
                         Run
                       </button>
+                      <button
+                        class="btn btn--ghost btn--sm"
+                        id="cancel-benchmark"
+                        hidden
+                      >
+                        Cancel
+                      </button>
                     </div>
                   </div>
                 </section>
@@ -634,7 +707,7 @@
                         id="reset-settings"
                       >
                         <i data-lucide="rotate-ccw" class="lucide-icon"></i>
-                        Reset & Restart
+                        Reset and restart
                       </button>
                     </div>
                   </div>
@@ -654,16 +727,23 @@
                   <p class="settings-hint">
                     Applied when creating new archives.
                   </p>
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    id="settings-use-session-values"
+                  >
+                    Use current session values
+                  </button>
                   <div class="grid-split">
                     <div class="field">
                       <label for="s-format">Format</label>
                       <select id="s-format">
                         <option value="7z">7z</option>
-                        <option value="zip">zip</option>
-                        <option value="tar">tar</option>
-                        <option value="gzip">gzip</option>
-                        <option value="bzip2">bzip2</option>
-                        <option value="xz">xz</option>
+                        <option value="zip">ZIP</option>
+                        <option value="tar">TAR</option>
+                        <option value="gzip">GZIP</option>
+                        <option value="bzip2">BZIP2</option>
+                        <option value="xz">XZ</option>
                       </select>
                     </div>
                     <div class="field">
@@ -684,10 +764,7 @@
                       <select id="s-method">
                         <option value="lzma2">LZMA2</option>
                         <option value="lzma">LZMA</option>
-                        <option value="ppmd">PPMd</option>
-                        <option value="bzip2">BZip2</option>
                         <option value="deflate">Deflate</option>
-                        <option value="zstd">Zstandard</option>
                       </select>
                     </div>
                     <div class="field">
@@ -735,33 +812,11 @@
                         value="8"
                       />
                     </div>
-                    <!-- Compatibility state for settings saved before 0.6.0-beta.4.
-                         Zinnia now creates only safely relocatable archives. -->
-                    <input id="s-path-mode" type="hidden" value="relative" />
                   </div>
                 </section>
 
                 <section class="settings-section">
                   <h3 class="settings-section__title">Options</h3>
-                  <div class="setting-item">
-                    <div class="setting-info">
-                      <span class="setting-title" id="title-sfx"
-                        >Self-extracting archives</span
-                      >
-                      <span class="setting-desc"
-                        >Not bundled in this build.</span
-                      >
-                    </div>
-                    <label class="switch">
-                      <input
-                        type="checkbox"
-                        id="s-sfx"
-                        aria-labelledby="title-sfx"
-                        disabled
-                      />
-                      <span class="switch__track"></span>
-                    </label>
-                  </div>
                   <div class="setting-item">
                     <div class="setting-info">
                       <span class="setting-title" id="title-encrypt-headers"
@@ -773,26 +828,6 @@
                         type="checkbox"
                         id="s-encrypt-headers"
                         aria-labelledby="title-encrypt-headers"
-                      />
-                      <span class="switch__track"></span>
-                    </label>
-                  </div>
-                  <div class="setting-item">
-                    <div class="setting-info">
-                      <span class="setting-title" id="title-delete-after"
-                        >Delete after compression</span
-                      >
-                      <span class="setting-desc"
-                        >Unavailable: delete sources manually after testing the
-                        archive.</span
-                      >
-                    </div>
-                    <label class="switch">
-                      <input
-                        type="checkbox"
-                        id="s-delete-after"
-                        aria-labelledby="title-delete-after"
-                        disabled
                       />
                       <span class="switch__track"></span>
                     </label>
@@ -828,7 +863,7 @@
                     <div class="os-status-card">
                       <span class="settings-label">Archive file types</span>
                       <span
-                        class="status-pill status-pill--warn"
+                        class="status-pill status-pill--unknown"
                         id="os-file-assoc-status"
                         >Checking…</span
                       >
@@ -836,7 +871,7 @@
                     <div class="os-status-card">
                       <span class="settings-label">Open/extract actions</span>
                       <span
-                        class="status-pill status-pill--warn"
+                        class="status-pill status-pill--unknown"
                         id="os-context-status"
                         >Checking…</span
                       >
@@ -846,13 +881,13 @@
                     <div class="setting-info">
                       <span class="setting-title">Finder context menu</span>
                       <span class="setting-desc" id="os-finder-sync-help"
-                        >Primary Finder right-click Extract / Compress via
-                        Finder Sync (Login Items &amp; Extensions).</span
+                        >Adds Extract and Compress to the Finder right-click
+                        menu. Turn it on in System Settings.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
                       <span
-                        class="status-pill status-pill--warn"
+                        class="status-pill status-pill--unknown"
                         id="os-finder-sync-status"
                         >Checking…</span
                       >
@@ -866,15 +901,15 @@
                   </div>
                   <div class="setting-item" id="os-finder-services-row" hidden>
                     <div class="setting-info">
-                      <span class="setting-title">Finder Services</span>
+                      <span class="setting-title">Finder services</span>
                       <span class="setting-desc" id="os-finder-services-help"
-                        >Extract / Compress with Zinnia under Keyboard Shortcuts
-                        → Services (not Login Items &amp; Extensions).</span
+                        >Adds Extract and Compress with Zinnia to the Services
+                        menu in Finder.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
                       <span
-                        class="status-pill status-pill--warn"
+                        class="status-pill status-pill--unknown"
                         id="os-finder-services-status"
                         >Checking…</span
                       >
@@ -888,15 +923,14 @@
                   </div>
                   <div class="setting-item" id="os-win11-menu-row" hidden>
                     <div class="setting-info">
-                      <span class="setting-title">Win11 modern menu</span>
+                      <span class="setting-title">Windows 11 modern menu</span>
                       <span class="setting-desc" id="os-win11-menu-help"
-                        >Sparse identity package for the primary right-click
-                        menu (Zinnia stays a normal NSIS install).</span
+                        >Adds Zinnia to the Windows 11 right-click menu.</span
                       >
                     </div>
                     <div class="os-finder-services-actions">
                       <span
-                        class="status-pill status-pill--warn"
+                        class="status-pill status-pill--unknown"
                         id="os-win11-menu-status"
                         >Checking…</span
                       >
@@ -907,13 +941,13 @@
                       class="btn btn--sm"
                       id="open-os-integration-settings"
                     >
-                      Open OS settings
+                      Open system settings
                     </button>
                     <button
                       class="btn btn--ghost btn--sm"
                       id="reset-os-integration-defaults"
                     >
-                      Reset Preferred Archiver to System Archiver
+                      Restore the system default app
                     </button>
                     <button
                       class="btn btn--ghost btn--sm"
@@ -925,13 +959,11 @@
                   <div
                     class="os-default-list"
                     id="os-archive-default-list"
-                    aria-live="polite"
                   ></div>
                   <div class="settings-note">
                     Zinnia only changes default archive apps when you choose it
-                    here. Supported formats: ZIP, 7z, TAR, Gzip/TGZ, Bzip2/TBZ2,
-                    XZ/TXZ, and RAR. Compound TAR streams open and extract in
-                    one operation on every supported platform.
+                    here. Supported formats: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2,
+                    XZ/TXZ, ZST/TZST, and RAR.
                   </div>
                 </section>
               </div>
@@ -956,11 +988,14 @@
                       class="about-icon"
                       draggable="false"
                       role="button"
-                      tabindex="0"
+                      tabindex="-1"
+                      aria-label="Zinnia logo"
                     />
                     <div>
                       <h3 class="about-name">Zinnia</h3>
-                      <span class="about-tagline">A fast, focused 7z GUI</span>
+                      <span class="about-tagline"
+                        >A fast, focused archive app</span
+                      >
                       <span class="about-credit"
                         >Made with
                         <i
@@ -971,7 +1006,7 @@
                         <a
                           href="https://rosie.run"
                           target="_blank"
-                          rel="noopener"
+                          rel="noopener noreferrer"
                           >rosie.run</a
                         ></span
                       >
@@ -980,15 +1015,11 @@
                   <div class="about-rows">
                     <div class="settings-row">
                       <span class="settings-label">Version</span>
-                      <span class="settings-value" id="s-version-label"
-                        >v0.1.0</span
-                      >
+                      <span class="settings-value" id="s-version-label"></span>
                     </div>
                     <div class="settings-row">
                       <span class="settings-label">Platform</span>
-                      <span class="settings-value" id="s-platform-label"
-                        >Platform</span
-                      >
+                      <span class="settings-value" id="s-platform-label"></span>
                     </div>
                     <div class="settings-row">
                       <span class="settings-label">License</span>
@@ -1000,7 +1031,7 @@
                     class="btn btn--sm about-licenses-btn"
                     id="about-show-licenses"
                   >
-                    View Open-Source Licenses
+                    View open-source licenses
                   </button>
                 </section>
 
@@ -1014,7 +1045,7 @@
                         <a
                           href="https://www.7-zip.org/"
                           target="_blank"
-                          rel="noopener"
+                          rel="noopener noreferrer"
                           >7-Zip</a
                         >
                         binaries by Igor Pavlov. 7-Zip is licensed under the GNU
@@ -1047,7 +1078,7 @@
           aria-labelledby="licenses-title"
         >
           <div class="modal__header">
-            <h2 id="licenses-title">Open-Source Licenses</h2>
+            <h2 id="licenses-title">Open-source licenses</h2>
             <button
               class="btn btn--ghost btn--sm"
               id="close-licenses"
@@ -1057,9 +1088,7 @@
             </button>
           </div>
           <div class="modal__body">
-            <div id="licenses-list" class="licenses-list" aria-live="polite">
-              Loading…
-            </div>
+            <div id="licenses-list" class="licenses-list">Loading…</div>
           </div>
         </div>
       </div>
@@ -1072,11 +1101,11 @@
           aria-labelledby="selective-title"
         >
           <div class="modal__header">
-            <h2 id="selective-title">Extract Selected Entries</h2>
+            <h2 id="selective-title">Extract selected</h2>
             <button
               class="btn btn--ghost btn--sm"
               id="close-selective"
-              aria-label="Close Extract Selected Entries dialog"
+              aria-label="Close Extract selected dialog"
             >
               &times;
             </button>
@@ -1087,7 +1116,11 @@
               <input
                 type="text"
                 id="selective-search"
-                placeholder="Filter by path..."
+                placeholder="Filter by path…"
+                spellcheck="false"
+                autocorrect="off"
+                autocapitalize="off"
+                autocomplete="off"
               />
             </div>
             <div class="selective-toolbar">
@@ -1109,21 +1142,25 @@
               </div>
             </div>
             <div class="field">
-              <label for="selective-dest">Extract to</label>
+              <label for="selective-dest">Destination folder</label>
               <div class="input-row">
                 <input
                   type="text"
                   id="selective-dest"
                   placeholder="Select destination folder"
+                  spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  autocomplete="off"
                 />
                 <button class="btn btn--sm" id="selective-browse-dest">
-                  Browse
+                  Choose…
                 </button>
               </div>
             </div>
             <div class="selective-list" id="selective-list"></div>
             <div class="selective-hint">
-              No selection falls back to full extraction.
+              With no selection, Zinnia asks before it extracts every file.
             </div>
           </div>
           <div class="modal__footer">
@@ -1137,6 +1174,120 @@
         </div>
       </div>
 
+      <div class="modal-overlay" id="convert-overlay" hidden>
+        <div
+          class="modal modal--convert"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="convert-title"
+          aria-describedby="convert-source"
+        >
+          <div class="modal__header">
+            <h2 id="convert-title">Convert archive</h2>
+            <button
+              class="btn btn--ghost btn--sm"
+              id="convert-close"
+              aria-label="Close convert archive dialog"
+            >
+              &times;
+            </button>
+          </div>
+          <div class="modal__body">
+            <p class="convert-dialog__source" id="convert-source"></p>
+            <div class="field">
+              <label for="convert-format">Convert to</label>
+              <select id="convert-format">
+                <option value="7z" selected>7z</option>
+                <option value="zip">ZIP</option>
+                <option value="tar">TAR</option>
+                <option value="gzip">GZIP</option>
+                <option value="bzip2">BZIP2</option>
+                <option value="xz">XZ</option>
+              </select>
+            </div>
+            <div class="field" id="convert-password-field">
+              <label for="convert-password">Archive password</label>
+              <div class="input-row">
+                <input
+                  type="password"
+                  id="convert-password"
+                  placeholder="Leave blank for none"
+                  spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  autocomplete="new-password"
+                />
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  id="convert-toggle-password"
+                  aria-label="Show password"
+                  aria-pressed="false"
+                >
+                  Show
+                </button>
+              </div>
+            </div>
+            <div class="field" id="convert-encrypt-field">
+              <label class="toggle"
+                ><input type="checkbox" id="convert-encrypt-headers" />Encrypt
+                file names</label
+              >
+            </div>
+            <div class="grid-split">
+              <div class="field">
+                <label for="convert-split-size">Split into volumes</label>
+                <select id="convert-split-size">
+                  <option value="" selected>Off (single file)</option>
+                  <option value="100m">100 MB</option>
+                  <option value="700m">700 MB (CD)</option>
+                  <option value="1g">1 GB</option>
+                  <option value="4g">4 GB (FAT32)</option>
+                  <option value="custom">Custom…</option>
+                </select>
+              </div>
+              <div class="field" id="convert-split-custom-field" hidden>
+                <label for="convert-split-custom">Custom size</label>
+                <input
+                  type="text"
+                  id="convert-split-custom"
+                  placeholder="e.g. 250m, 2g"
+                  spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+            <div class="field">
+              <label class="toggle"
+                ><input type="checkbox" id="convert-store-timestamps" />Store
+                created &amp; accessed times</label
+              >
+            </div>
+            <p
+              class="convert-dialog__output"
+              id="convert-output-name"
+              aria-live="polite"
+            ></p>
+            <p
+              class="convert-dialog__error"
+              id="convert-error"
+              role="alert"
+              hidden
+            ></p>
+          </div>
+          <div class="modal__footer">
+            <button class="btn btn--ghost btn--sm" id="convert-cancel">
+              Cancel
+            </button>
+            <button class="btn btn--primary btn--sm" id="convert-submit">
+              Convert
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="modal-overlay" id="command-preview-overlay" hidden>
         <div
           class="modal modal--wide"
@@ -1145,7 +1296,7 @@
           aria-labelledby="command-preview-title"
         >
           <div class="modal__header">
-            <h2 id="command-preview-title">Command Preview</h2>
+            <h2 id="command-preview-title">Command preview</h2>
             <button
               class="btn btn--ghost btn--sm"
               id="close-command-preview"
@@ -1155,11 +1306,7 @@
             </button>
           </div>
           <div class="modal__body">
-            <pre
-              id="command-preview-text"
-              class="command-preview-code"
-              aria-live="polite"
-            ></pre>
+            <pre id="command-preview-text" class="command-preview-code"></pre>
           </div>
           <div class="modal__footer">
             <button class="btn btn--sm" id="copy-command-preview">Copy</button>
@@ -1191,28 +1338,7 @@
             </button>
           </div>
           <div class="modal__body">
-            <dl class="shortcut-list">
-              <div class="shortcut-list__row">
-                <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd></dt>
-                <dd>Run the current operation</dd>
-              </div>
-              <div class="shortcut-list__row">
-                <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>,</kbd></dt>
-                <dd>Open Settings</dd>
-              </div>
-              <div class="shortcut-list__row">
-                <dt><kbd>Esc</kbd></dt>
-                <dd>Close the open dialog</dd>
-              </div>
-              <div class="shortcut-list__row">
-                <dt><kbd>?</kbd></dt>
-                <dd>Show this help</dd>
-              </div>
-              <div class="shortcut-list__row">
-                <dt><kbd>←</kbd> <kbd>→</kbd> in settings tabs</dt>
-                <dd>Move between settings tabs</dd>
-              </div>
-            </dl>
+            <dl class="shortcut-list" id="shortcut-list"></dl>
           </div>
           <div class="modal__footer">
             <button class="btn btn--ghost btn--sm" id="close-shortcuts-footer">
@@ -1242,13 +1368,22 @@
           <div class="modal__body">
             <label class="field">
               <span id="input-modal-label">Value</span>
-              <input type="text" id="input-modal-field" autocomplete="off" />
+              <input
+                type="text"
+                id="input-modal-field"
+                spellcheck="false"
+                autocorrect="off"
+                autocapitalize="off"
+                autocomplete="off"
+              />
             </label>
           </div>
           <div class="modal__footer">
-            <button class="btn btn--sm" id="input-modal-confirm">OK</button>
             <button class="btn btn--ghost btn--sm" id="input-modal-cancel">
               Cancel
+            </button>
+            <button class="btn btn--primary btn--sm" id="input-modal-confirm">
+              OK
             </button>
           </div>
         </div>
@@ -1388,8 +1523,8 @@
               Updates
             </h2>
             <p class="setup-wizard-step__desc">
-              Control automatic update checks and channel. Auto follows this
-              build&apos;s channel.
+              Choose whether Zinnia checks for updates, and which channel it
+              uses. Auto uses the channel this version came from.
             </p>
             <div class="setup-wizard-updates">
               <label class="setup-wizard-checkbox">
@@ -1421,23 +1556,22 @@
               id="setup-wizard-title-4"
               tabindex="-1"
             >
-              OS integration
+              Make Zinnia your archive app
             </h2>
             <p class="setup-wizard-step__desc">
-              Make Zinnia your archive app when your platform supports it.
-              Zinnia can open archives directly and expose quick open/extract
-              actions after install.
+              Open archives with a double-click and use Extract and Compress
+              from the right-click menu.
             </p>
             <div class="setup-wizard-os-box">
               <span
-                >Supported types: ZIP, 7z, TAR, Gzip/TGZ, Bzip2/TBZ2, XZ/TXZ,
-                and RAR</span
+                >Supported types: ZIP, 7z, TAR, GZIP/TGZ, BZIP2/TBZ2, XZ/TXZ,
+                ZST/TZST, and RAR</span
               >
             </div>
             <div class="setup-wizard-step__actions">
               <button class="btn btn--ghost" id="setup-os-back">Back</button>
               <button class="btn btn--ghost" id="setup-os-open">
-                Make Zinnia Default
+                Make Zinnia default
               </button>
               <button class="btn btn--primary" id="setup-os-next">
                 Finish setup
@@ -1449,11 +1583,19 @@
 
       <main id="main-content">
         <div id="basic-workspace" class="basic-workspace">
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm update-ready-indicator basic-update-banner"
+            id="basic-update-indicator"
+            hidden
+          >
+            Update ready
+          </button>
           <div class="basic-toolbar" id="basic-toolbar" hidden>
             <button
               class="basic-toolbar__back"
               id="basic-tab-home"
-              title="Go home"
+              title="Back"
               type="button"
             >
               <i data-lucide="arrow-left" class="lucide-icon"></i>
@@ -1514,7 +1656,7 @@
                 alt=""
                 aria-hidden="true"
               />
-              <h2 class="basic-home__title">Drop a file here</h2>
+              <h2 class="basic-home__title">Drop files here</h2>
               <p class="basic-home__subtitle">
                 Open an archive, or make a new one: Zinnia handles the rest.
               </p>
@@ -1532,7 +1674,9 @@
                 </span>
               </span>
               <span class="basic-dropzone__text">
-                <strong id="basic-dropzone-title">Drop files here</strong>
+                <strong id="basic-dropzone-title"
+                  >Drag files or archives here</strong
+                >
                 <span id="basic-dropzone-subtitle">or click to choose</span>
               </span>
             </div>
@@ -1564,7 +1708,7 @@
             <div class="basic-view-scroll-content">
               <div class="basic-view-header">
                 <div>
-                  <h2 class="basic-section-title">Make an archive</h2>
+                  <h2 class="basic-section-title">Compress</h2>
                   <p class="basic-section-subtitle">
                     Pick what to include, choose where to save, then go.
                   </p>
@@ -1597,6 +1741,32 @@
                   </button>
                 </div>
               </div>
+              <div class="basic-destination" id="basic-save-to-row">
+                <span class="basic-destination__label" id="basic-save-to-label"
+                  >Save to</span
+                >
+                <output
+                  class="basic-destination__path"
+                  id="basic-save-to-path"
+                  aria-labelledby="basic-save-to-label"
+                  ><span
+                    class="basic-destination__folder"
+                    id="basic-save-to-folder"
+                  ></span
+                  ><span
+                    class="basic-destination__name"
+                    id="basic-save-to-name"
+                  ></span
+                ></output>
+                <button
+                  class="basic-btn basic-btn--sm basic-btn--secondary basic-destination__change"
+                  id="basic-change-save-location"
+                  type="button"
+                  aria-label="Change save location"
+                >
+                  Change
+                </button>
+              </div>
               <hr class="basic-divider" id="basic-name-location-divider" />
               <div class="basic-section" id="basic-name-location-section">
                 <div class="basic-section-head">
@@ -1611,23 +1781,31 @@
                     type="text"
                     id="basic-archive-name"
                     placeholder="Use source name"
+                    spellcheck="false"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    autocomplete="off"
                   />
                 </div>
                 <div class="basic-field basic-field--path">
                   <label class="basic-field__label" for="basic-output-path"
-                    >Output path</label
+                    >Output archive</label
                   >
                   <div class="basic-input-row">
                     <input
                       type="text"
                       id="basic-output-path"
                       placeholder="Choose where to save the archive"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
+                      autocomplete="off"
                     />
                     <button
                       class="basic-btn basic-btn--sm basic-btn--secondary"
                       id="basic-choose-output"
                     >
-                      Choose folder
+                      Choose…
                     </button>
                   </div>
                 </div>
@@ -1682,29 +1860,33 @@
                     >
                     <select id="basic-format">
                       <option value="7z">7z</option>
-                      <option value="zip">zip</option>
-                      <option value="tar">tar</option>
-                      <option value="gzip">gzip</option>
-                      <option value="bzip2">bzip2</option>
-                      <option value="xz">xz</option>
+                      <option value="zip">ZIP</option>
+                      <option value="tar">TAR</option>
+                      <option value="gzip">GZIP</option>
+                      <option value="bzip2">BZIP2</option>
+                      <option value="xz">XZ</option>
                     </select>
                   </div>
                   <div class="basic-field">
                     <label class="basic-field__label" for="basic-password"
-                      >Password</label
+                      >Archive password</label
                     >
                     <div class="basic-input-row">
                       <input
                         type="password"
                         id="basic-password"
                         placeholder="Leave blank for none"
-                        autocomplete="off"
+                        spellcheck="false"
+                        autocorrect="off"
+                        autocapitalize="off"
+                        autocomplete="new-password"
                       />
                       <button
                         class="basic-password-toggle"
                         id="basic-toggle-password"
                         type="button"
-                        aria-label="Toggle password visibility"
+                        aria-label="Show password"
+                        aria-pressed="false"
                       >
                         Show
                       </button>
@@ -1716,7 +1898,7 @@
                   </label>
                   <div class="basic-field">
                     <label class="basic-field__label" for="basic-split-size"
-                      >Split volumes</label
+                      >Split into volumes</label
                     >
                     <select id="basic-split-size">
                       <option value="" selected>Off (single file)</option>
@@ -1735,6 +1917,9 @@
                       type="text"
                       id="basic-split-custom"
                       placeholder="e.g. 250m, 2g"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
                       autocomplete="off"
                     />
                   </div>
@@ -1760,7 +1945,7 @@
                   aria-valuemin="0"
                   aria-valuemax="100"
                   aria-valuenow="0"
-                  aria-labelledby="basic-compress-status"
+                  aria-label="Compression progress"
                 >
                   <div
                     class="basic-progress__bar-fill is-indeterminate"
@@ -1799,7 +1984,9 @@
                 <h3
                   class="basic-completion__title"
                   id="basic-compress-completion-title"
-                ></h3>
+                >
+                  Compression finished
+                </h3>
                 <p
                   class="basic-completion__message"
                   id="basic-compress-completion-msg"
@@ -1841,7 +2028,7 @@
             <div class="basic-view-scroll-content">
               <div class="basic-view-header">
                 <div>
-                  <h2 class="basic-section-title">Open an archive</h2>
+                  <h2 class="basic-section-title">Extract an archive</h2>
                   <p class="basic-section-subtitle">
                     Browse contents or extract everything.
                   </p>
@@ -1853,7 +2040,6 @@
                   id="basic-extract-archive-info"
                   role="button"
                   tabindex="0"
-                  aria-label="Choose archive to extract"
                 >
                   <span class="basic-archive-info__icon">
                     <i data-lucide="package" class="lucide-icon"></i>
@@ -1869,7 +2055,45 @@
                       id="basic-extract-archive-meta"
                     ></span>
                   </div>
+                  <span class="sr-only">Choose archive</span>
                 </div>
+              </div>
+              <div class="basic-destination-block" id="basic-extract-to-block">
+                <div class="basic-destination" id="basic-extract-to-row">
+                  <span
+                    class="basic-destination__label"
+                    id="basic-extract-to-label"
+                    >Extract to</span
+                  >
+                  <output
+                    class="basic-destination__path"
+                    id="basic-extract-to-path"
+                    aria-labelledby="basic-extract-to-label"
+                    ><span
+                      class="basic-destination__folder"
+                      id="basic-extract-to-folder"
+                    ></span
+                    ><span
+                      class="basic-destination__name"
+                      id="basic-extract-to-name"
+                    ></span
+                  ></output>
+                  <button
+                    class="basic-btn basic-btn--sm basic-btn--secondary basic-destination__change"
+                    id="basic-change-extract-folder"
+                    type="button"
+                    aria-label="Change extract folder"
+                  >
+                    Change
+                  </button>
+                </div>
+                <p
+                  class="basic-destination__note"
+                  id="basic-extract-to-note"
+                  hidden
+                >
+                  Each archive gets its own folder.
+                </p>
               </div>
               <hr
                 class="basic-divider"
@@ -1885,19 +2109,23 @@
                 </div>
                 <div class="basic-field" id="basic-extract-destination-field">
                   <label class="basic-field__label" for="basic-extract-path"
-                    >Extract to</label
+                    >Destination folder</label
                   >
                   <div class="basic-input-row">
                     <input
                       type="text"
                       id="basic-extract-path"
                       placeholder="Choose destination folder"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
+                      autocomplete="off"
                     />
                     <button
                       class="basic-btn basic-btn--sm basic-btn--secondary"
                       id="basic-choose-extract"
                     >
-                      Choose folder
+                      Choose…
                     </button>
                   </div>
                 </div>
@@ -1905,25 +2133,29 @@
                   class="basic-more-options"
                   id="basic-extract-password-field"
                 >
-                  <summary>Password</summary>
+                  <summary>Archive password</summary>
                   <div class="basic-field">
                     <label
                       class="basic-field__label"
                       for="basic-extract-password"
-                      >Password</label
+                      >Archive password</label
                     >
                     <div class="basic-input-row">
                       <input
                         type="password"
                         id="basic-extract-password"
                         placeholder="Enter archive password"
+                        spellcheck="false"
+                        autocorrect="off"
+                        autocapitalize="off"
                         autocomplete="off"
                       />
                       <button
                         class="basic-password-toggle"
                         id="basic-toggle-extract-password"
                         type="button"
-                        aria-label="Toggle password visibility"
+                        aria-label="Show password"
+                        aria-pressed="false"
                       >
                         Show
                       </button>
@@ -1959,7 +2191,7 @@
                   aria-valuemin="0"
                   aria-valuemax="100"
                   aria-valuenow="0"
-                  aria-labelledby="basic-extract-status"
+                  aria-label="Extraction progress"
                 >
                   <div
                     class="basic-progress__bar-fill is-indeterminate"
@@ -1998,7 +2230,9 @@
                 <h3
                   class="basic-completion__title"
                   id="basic-extract-completion-title"
-                ></h3>
+                >
+                  Extraction finished
+                </h3>
                 <p
                   class="basic-completion__message"
                   id="basic-extract-completion-msg"
@@ -2051,7 +2285,6 @@
                 id="basic-browse-archive-info"
                 role="button"
                 tabindex="0"
-                aria-label="Choose archive to browse"
               >
                 <span class="basic-archive-info__icon">
                   <i data-lucide="package" class="lucide-icon"></i>
@@ -2067,6 +2300,7 @@
                     id="basic-browse-archive-meta"
                   ></span>
                 </div>
+                <span class="sr-only">Choose archive</span>
               </div>
               <div
                 class="basic-browse-summary"
@@ -2075,7 +2309,19 @@
                 aria-live="polite"
                 aria-atomic="true"
               ></div>
-              <div class="basic-browse-table-wrap">
+              <div
+                class="basic-browse-summary"
+                id="basic-browse-status"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              ></div>
+              <div
+                class="basic-browse-table-wrap"
+                tabindex="0"
+                role="region"
+                aria-label="Archive contents"
+              >
                 <table>
                   <thead>
                     <tr>
@@ -2097,16 +2343,27 @@
                 <input
                   id="basic-browse-password"
                   type="password"
-                  autocomplete="off"
+                  placeholder="Enter password to list contents"
                   spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  autocomplete="off"
                 />
                 <button
                   type="button"
                   class="basic-password-toggle basic-password-toggle--icon"
                   id="basic-toggle-browse-password"
                   aria-label="Show password"
+                  aria-pressed="false"
                 >
                   <i data-lucide="eye" class="lucide-icon"></i>
+                </button>
+                <button
+                  type="button"
+                  class="basic-btn basic-btn--sm basic-btn--secondary"
+                  id="basic-browse-unlock"
+                >
+                  Unlock
                 </button>
               </div>
             </div>
@@ -2137,14 +2394,14 @@
         <div class="grid">
           <section class="panel">
             <div class="panel__header">
-              <h2>Archive Session</h2>
+              <h2>Archive session</h2>
               <div class="segmented" role="group" aria-label="Operation mode">
                 <button
                   class="segmented__btn is-active"
                   data-mode-btn="add"
                   aria-pressed="true"
                 >
-                  Add
+                  Compress
                 </button>
                 <button
                   class="segmented__btn"
@@ -2180,7 +2437,7 @@
                   data-quick-action-btn
                   data-quick-action="add-run-balanced"
                 >
-                  Run Balanced
+                  Run balanced
                 </button>
                 <button
                   class="btn btn--sm"
@@ -2188,7 +2445,7 @@
                   data-quick-action-btn
                   data-quick-action="add-run-ultra"
                 >
-                  Run Ultra
+                  Run ultra
                 </button>
                 <button
                   class="btn btn--sm"
@@ -2196,7 +2453,7 @@
                   data-quick-action-btn
                   data-quick-action="add-encrypt-run"
                 >
-                  Encrypt + Run
+                  Encrypt and run
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2204,7 +2461,7 @@
                   data-quick-action-btn
                   data-quick-action="add-preview"
                 >
-                  Preview Command
+                  Preview command
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2212,7 +2469,7 @@
                   data-quick-action-btn
                   data-quick-action="add-repeat"
                 >
-                  Repeat Last
+                  Repeat last
                 </button>
               </div>
               <div class="quick-actions__row" data-mode-visible="extract">
@@ -2222,7 +2479,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-now"
                 >
-                  Extract Now
+                  Extract now
                 </button>
                 <button
                   class="btn btn--sm"
@@ -2230,7 +2487,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-test-then-extract"
                 >
-                  Test + Extract
+                  Test, then extract
                 </button>
                 <button
                   class="btn btn--sm"
@@ -2238,7 +2495,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-selective"
                 >
-                  Extract Selected
+                  Extract selected
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2246,7 +2503,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-preview"
                 >
-                  Preview Command
+                  Preview command
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2254,7 +2511,7 @@
                   data-quick-action-btn
                   data-quick-action="extract-repeat"
                 >
-                  Repeat Last
+                  Repeat last
                 </button>
               </div>
               <div class="quick-actions__row" data-mode-visible="browse">
@@ -2264,7 +2521,7 @@
                   data-quick-action-btn
                   data-quick-action="browse-list"
                 >
-                  List
+                  List contents
                 </button>
                 <button
                   class="btn btn--sm"
@@ -2280,7 +2537,7 @@
                   data-quick-action-btn
                   data-quick-action="browse-selective"
                 >
-                  Selective Extract
+                  Extract selected
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2288,7 +2545,7 @@
                   data-quick-action-btn
                   data-quick-action="browse-switch-extract"
                 >
-                  Switch to Extract
+                  Switch to extract
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
@@ -2296,7 +2553,7 @@
                   data-quick-action-btn
                   data-quick-action="browse-repeat"
                 >
-                  Repeat Last
+                  Repeat last
                 </button>
               </div>
             </div>
@@ -2323,7 +2580,7 @@
                 <div
                   class="list"
                   id="input-list"
-                  role="list"
+                  role="group"
                   aria-label="File inputs: drop files here or use buttons above"
                 ></div>
               </section>
@@ -2374,11 +2631,11 @@
                     <label for="format">Format</label>
                     <select id="format">
                       <option value="7z">7z</option>
-                      <option value="zip">zip</option>
-                      <option value="tar">tar</option>
-                      <option value="gzip">gzip</option>
-                      <option value="bzip2">bzip2</option>
-                      <option value="xz">xz</option>
+                      <option value="zip">ZIP</option>
+                      <option value="tar">TAR</option>
+                      <option value="gzip">GZIP</option>
+                      <option value="bzip2">BZIP2</option>
+                      <option value="xz">XZ</option>
                     </select>
                   </div>
                   <div class="field">
@@ -2400,19 +2657,27 @@
                     type="text"
                     id="archive-name"
                     placeholder="Leave blank to use source name"
+                    spellcheck="false"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    autocomplete="off"
                   />
                 </div>
 
                 <div class="field">
-                  <label for="output-path">Archive destination</label>
+                  <label for="output-path">Output archive</label>
                   <div class="input-row">
                     <input
                       type="text"
                       id="output-path"
                       placeholder="Select output archive"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
+                      autocomplete="off"
                     />
                     <button class="btn btn--sm" id="choose-output">
-                      Browse
+                      Choose…
                     </button>
                   </div>
                 </div>
@@ -2421,7 +2686,7 @@
                   <button
                     class="btn btn--primary btn--shortcut"
                     id="run-action"
-                    title="Run operation (Ctrl/⌘+Enter)"
+                    title="Run operation (Ctrl+Enter)"
                     aria-keyshortcuts="Control+Enter Meta+Enter"
                   >
                     Run
@@ -2448,15 +2713,19 @@
                 </div>
 
                 <div class="field">
-                  <label for="extract-path">Extract to</label>
+                  <label for="extract-path">Destination folder</label>
                   <div class="input-row">
                     <input
                       type="text"
                       id="extract-path"
                       placeholder="Select destination folder"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
+                      autocomplete="off"
                     />
                     <button class="btn btn--sm" id="choose-extract">
-                      Browse
+                      Choose…
                     </button>
                   </div>
                 </div>
@@ -2471,13 +2740,16 @@
                           type="password"
                           id="extract-password"
                           placeholder="Only if needed"
+                          spellcheck="false"
+                          autocorrect="off"
+                          autocapitalize="off"
                           autocomplete="off"
                         />
                         <button
                           type="button"
                           class="btn btn--ghost btn--sm"
                           id="toggle-extract-password"
-                          aria-label="Toggle password visibility"
+                          aria-label="Show password"
                           aria-pressed="false"
                         >
                           Show
@@ -2485,11 +2757,25 @@
                       </div>
                     </div>
                     <div class="field">
+                      <label for="extract-existing-policy"
+                        >If a file already exists</label
+                      >
+                      <select id="extract-existing-policy">
+                        <option value="keep-both" selected>Keep both</option>
+                        <option value="skip">Skip</option>
+                        <option value="replace">Replace</option>
+                      </select>
+                    </div>
+                    <div class="field">
                       <label for="extract-extra-args">Extra arguments</label>
                       <input
                         type="text"
                         id="extract-extra-args"
                         placeholder="-y -bb1 -bsp1"
+                        spellcheck="false"
+                        autocorrect="off"
+                        autocapitalize="off"
+                        autocomplete="off"
                       />
                     </div>
                   </div>
@@ -2499,7 +2785,7 @@
                   <button
                     class="btn btn--primary btn--shortcut"
                     id="extract-run"
-                    title="Extract archives (Ctrl/⌘+Enter)"
+                    title="Extract archives (Ctrl+Enter)"
                     aria-keyshortcuts="Control+Enter Meta+Enter"
                   >
                     Extract
@@ -2535,13 +2821,16 @@
                       type="password"
                       id="browse-password"
                       placeholder="Only if needed"
+                      spellcheck="false"
+                      autocorrect="off"
+                      autocapitalize="off"
                       autocomplete="off"
                     />
                     <button
                       type="button"
                       class="btn btn--ghost btn--sm"
                       id="toggle-browse-password"
-                      aria-label="Toggle password visibility"
+                      aria-label="Show password"
                       aria-pressed="false"
                     >
                       Show
@@ -2557,7 +2846,12 @@
                     aria-live="polite"
                     aria-atomic="true"
                   ></div>
-                  <div class="browse-table-wrap">
+                  <div
+                    class="browse-table-wrap"
+                    tabindex="0"
+                    role="region"
+                    aria-label="Archive contents"
+                  >
                     <table class="browse-table">
                       <thead>
                         <tr>
@@ -2588,22 +2882,22 @@
                     id="browse-selective"
                     data-power-only
                   >
-                    Select items...
+                    Extract selected…
                   </button>
                   <button
                     class="btn btn--accent-outline"
                     id="browse-add-files"
                     data-power-only
                   >
-                    Add files...
+                    Add files…
                   </button>
                   <button
                     class="btn btn--accent-outline"
                     id="browse-convert"
                     data-power-only
-                    title="Extract and recompress this archive using the current compression format"
+                    title="Convert this archive to another format, with its own password and output name"
                   >
-                    Convert...
+                    Convert…
                   </button>
                   <button class="btn btn--ghost" id="browse-test">
                     Test integrity
@@ -2625,10 +2919,7 @@
                         <select id="method">
                           <option value="lzma2" selected>LZMA2</option>
                           <option value="lzma">LZMA</option>
-                          <option value="ppmd">PPMd</option>
-                          <option value="bzip2">BZip2</option>
                           <option value="deflate">Deflate</option>
-                          <option value="zstd">Zstandard</option>
                         </select>
                       </div>
                       <div class="field">
@@ -2676,9 +2967,6 @@
                           value="8"
                         />
                       </div>
-                      <!-- Absolute archive members cannot be extracted safely.
-                           Keep this state holder while migrating saved settings. -->
-                      <input id="path-mode" type="hidden" value="relative" />
                     </div>
                     <div class="grid-split">
                       <div class="field">
@@ -2698,6 +2986,9 @@
                           type="text"
                           id="split-custom"
                           placeholder="e.g. 250m, 2g"
+                          spellcheck="false"
+                          autocorrect="off"
+                          autocapitalize="off"
                           autocomplete="off"
                         />
                       </div>
@@ -2709,8 +3000,12 @@
                   <summary>Security and extras</summary>
                   <div class="session-details__body">
                     <div class="field">
-                      <label>Options</label>
-                      <div class="toggle-row">
+                      <label id="security-options-label">Options</label>
+                      <div
+                        class="toggle-row"
+                        role="group"
+                        aria-labelledby="security-options-label"
+                      >
                         <label
                           class="toggle"
                           title="Add or refresh files inside the existing archive at the output path instead of creating a new one"
@@ -2718,22 +3013,8 @@
                           existing archive</label
                         >
                         <label class="toggle"
-                          ><input type="checkbox" id="sfx" disabled />SFX
-                          unavailable</label
-                        >
-                        <label class="toggle"
                           ><input type="checkbox" id="encrypt-headers" />Encrypt
                           file names</label
-                        >
-                        <label
-                          class="toggle"
-                          title="Unavailable because source deletion cannot be rolled back safely"
-                          ><input
-                            type="checkbox"
-                            id="delete-after"
-                            disabled
-                          />Delete files manually after testing the
-                          archive</label
                         >
                         <label
                           class="toggle"
@@ -2744,19 +3025,22 @@
                       </div>
                     </div>
                     <div class="field">
-                      <label for="password">Password</label>
+                      <label for="password">Archive password</label>
                       <div class="input-row">
                         <input
                           type="password"
                           id="password"
                           placeholder="Leave blank for none"
-                          autocomplete="off"
+                          spellcheck="false"
+                          autocorrect="off"
+                          autocapitalize="off"
+                          autocomplete="new-password"
                         />
                         <button
                           type="button"
                           class="btn btn--ghost btn--sm"
                           id="toggle-password"
-                          aria-label="Toggle password visibility"
+                          aria-label="Show password"
                           aria-pressed="false"
                         >
                           Show
@@ -2769,6 +3053,10 @@
                         type="text"
                         id="extra-args"
                         placeholder="-mx=9 -mmt=on"
+                        spellcheck="false"
+                        autocorrect="off"
+                        autocapitalize="off"
+                        autocomplete="off"
                       />
                     </div>
                   </div>
@@ -2785,7 +3073,7 @@
               </button>
             </div>
             <div class="panel__body">
-              <div class="log" id="log" aria-live="polite" role="log"></div>
+              <div class="log" id="log" aria-live="off" role="log"></div>
             </div>
           </section>
         </div>
@@ -2798,7 +3086,7 @@
         aria-label="Debug console"
       >
         <div class="debug-console__header">
-          <h2 class="debug-console__title">Debug Console</h2>
+          <h2 class="debug-console__title">Debug console</h2>
           <div class="debug-console__actions">
             <button
               type="button"
@@ -2835,21 +3123,22 @@
           class="debug-console__log"
           id="debug-console-log"
           role="log"
-          aria-live="polite"
+          aria-live="off"
         ></pre>
       </aside>
 
       <footer class="statusbar">
         <span class="statusbar__item" id="status" aria-live="polite">Idle</span>
-        <span
-          class="statusbar__item"
-          id="progress"
+        <span class="statusbar__item" id="progress" hidden></span>
+        <button
+          type="button"
+          class="statusbar__item update-ready-indicator"
+          id="update-ready-indicator"
           hidden
-          aria-live="polite"
-        ></span>
+        ></button>
         <span class="statusbar__spacer"></span>
-        <span class="statusbar__item" id="version-label">v0.1.0</span>
-        <span class="statusbar__item" id="platform-label">Platform</span>
+        <span class="statusbar__item" id="version-label"></span>
+        <span class="statusbar__item" id="platform-label"></span>
       </footer>
     </div>
 

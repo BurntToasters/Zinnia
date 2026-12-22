@@ -12,12 +12,15 @@ import {
   triggerIconRefresh,
 } from "../ui";
 import { MAX_ARCHIVE_PATHS, validateArchivePaths } from "../archive-rules";
+import { isArchiveForRouting, pluralize } from "../utils";
 import {
   runAction,
   browseArchive,
   looksLikePasswordRequiredError,
   parseArchiveListing,
 } from "../archive";
+import { runActionAfterNativeSave } from "../archive/ops";
+import { browsedArchivePasswordFor } from "../archive/inspection";
 import {
   clearPasswordFields,
   ensureRuntimeReady,
@@ -27,6 +30,7 @@ import {
   archiveExtensionForFormat,
   isPreferredCompressParent,
   fallbackCompressParent,
+  looksLikeWindowsPath,
 } from "../extract-path";
 import {
   getBasicView,
@@ -34,6 +38,9 @@ import {
   setBasicBrowsePasswordVisible,
   syncBasicBeforeRun,
   syncBasicBrowsePasswordToPower,
+  chooseBasicExtractDestination,
+  chooseBasicOutputPath,
+  renderBasicDestinations,
 } from "./sync";
 import {
   showBasicProgress,
@@ -41,16 +48,21 @@ import {
   showBasicCompletion,
   updateBasicPreparingState,
 } from "./progress";
-import { setRecentArchiveHandler } from "./recent";
 import { showToast } from "../toast";
 import { waitUntilIncomingPathsApplyingClear } from "../incoming-paths";
+import { confirmWithE2eQueue, takeE2eDialogResult } from "../e2e-dialog";
+import { userFacingBackendError } from "../error-hints";
 
 async function confirmBasicDrop(
   text: string,
   options: Parameters<typeof confirm>[1],
 ): Promise<boolean | null> {
   try {
-    return await confirm(text, options);
+    // The title is passed so E2E builds can record which dialog was shown.
+    return await confirmWithE2eQueue(
+      () => confirm(text, options),
+      typeof options === "object" ? options.title : undefined,
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Could not open Basic confirmation dialog: ${msg}`, "error");
@@ -60,7 +72,11 @@ async function confirmBasicDrop(
 }
 
 function parentDirForPath(path: string): string {
-  const sep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  // `\` only separates Windows-shaped paths; on POSIX it is a file name character.
+  const sep = Math.max(
+    path.lastIndexOf("/"),
+    looksLikeWindowsPath(path) ? path.lastIndexOf("\\") : -1,
+  );
   if (sep < 0) return path;
   if (sep === 0) return "/";
   const parent = path.slice(0, sep);
@@ -75,6 +91,8 @@ export async function openPathWithFeedback(path: string): Promise<void> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Failed to open path: ${msg}`, "error");
+    const reason = userFacingBackendError(msg).trim() || "Unknown error.";
+    showToast(`Could not open the folder: ${reason}`, "error", 5000);
   }
 }
 
@@ -96,7 +114,8 @@ export async function partitionByArchive(
     const archives: string[] = [];
     const others: string[] = [];
     for (const p of paths) {
-      if (validByPath.get(p)) archives.push(p);
+      // Backend acceptance alone would count ZIP-based documents (.docx, ...).
+      if (isArchiveForRouting(p, validByPath.get(p) === true)) archives.push(p);
       else others.push(p);
     }
     return { archives, others };
@@ -133,7 +152,7 @@ function limitBasicInputPaths(paths: string[]): {
 function showBasicInputLimitToast(overLimit: number): void {
   if (overLimit === 0) return;
   showToast(
-    `Selected the first 4,096 items; ${overLimit} more were not added.`,
+    `Selected the first ${MAX_ARCHIVE_PATHS.toLocaleString()} items; ${overLimit} more ${overLimit === 1 ? "item was" : "items were"} not added.`,
     "error",
     5000,
   );
@@ -174,6 +193,7 @@ export function beginBasicPreparation(): BasicPreparation | null {
     view: getBasicView(),
   };
   updateBasicPreparingState(true);
+  renderBasicDestinations();
   return preparation;
 }
 
@@ -195,6 +215,7 @@ export function isBasicPreparationCurrent(
 export function finishBasicPreparation(preparation: BasicPreparation): void {
   if (preparation.generation !== basicPreparationGeneration) return;
   updateBasicPreparingState(false);
+  renderBasicDestinations();
 }
 
 async function handleBasicDropOnce(
@@ -221,11 +242,11 @@ async function handleBasicDropOnce(
   // Mixed drop: let the user choose extract-the-archives vs compress-everything.
   if (mixed) {
     const extractThem = await confirmBasicDrop(
-      `You dropped ${archives.length} archive(s) and ${others.length} other file(s). Extract the archives?`,
+      `You dropped ${pluralize(archives.length, "archive")} and ${pluralize(others.length, "other file")}. ${archives.length === 1 ? "Extract the archive?" : "Extract the archives?"}`,
       {
-        title: "Mixed selection",
-        okLabel: "Extract archives",
-        cancelLabel: "More options",
+        title: "Extract or compress?",
+        okLabel: archives.length === 1 ? "Extract archive" : "Extract archives",
+        cancelLabel: "Compress instead",
       },
     );
     if (!isBasicPreparationCurrent(preparation) || extractThem === null) return;
@@ -244,7 +265,7 @@ async function handleBasicDropOnce(
     const compressAll = await confirmBasicDrop(
       "Compress all dropped files into a new archive?",
       {
-        title: "Mixed selection",
+        title: "Compress everything?",
         okLabel: "Compress all",
         cancelLabel: "Cancel",
       },
@@ -293,7 +314,7 @@ export async function handleBasicDrop(paths: string[]): Promise<void> {
   const preparation = beginBasicPreparation();
   if (!preparation) {
     showToast(
-      "Zinnia is busy preparing another action. Drop the files again in a moment.",
+      "An operation is already running. Drop the files again in a moment.",
       "error",
       4000,
     );
@@ -314,8 +335,8 @@ async function handleBasicCompressActionOnce(
     showBasicCompletion(
       "compress",
       false,
-      "Operation failed",
-      "Add at least one input.",
+      "Check your choices",
+      "Add at least one file or folder.",
     );
     return;
   }
@@ -330,8 +351,8 @@ async function handleBasicCompressActionOnce(
     showBasicCompletion(
       "compress",
       false,
-      "Operation failed",
-      `${(formatEarly || "format").toUpperCase()} accepts exactly one input. Pick one file, or use 7z/ZIP/TAR.`,
+      "Check your choices",
+      `${(formatEarly || "format").toUpperCase()} can hold only one file. Pick one file, or use 7z, ZIP or TAR.`,
     );
     return;
   }
@@ -348,14 +369,14 @@ async function handleBasicCompressActionOnce(
   if (state.inputs[0]) {
     const parent = parentDirForPath(state.inputs[0]);
     if (parent && isPreferredCompressParent(parent)) {
-      const sep = state.inputs[0].includes("\\") ? "\\" : "/";
+      const sep = looksLikeWindowsPath(state.inputs[0]) ? "\\" : "/";
       defaultPath = parent.endsWith(sep)
         ? `${parent}Archive.${outputExtension}`
         : `${parent}${sep}Archive.${outputExtension}`;
     } else {
       const fallback = fallbackCompressParent(state.inputs[0]);
       if (fallback) {
-        const sep = fallback.includes("\\") ? "\\" : "/";
+        const sep = looksLikeWindowsPath(fallback) ? "\\" : "/";
         defaultPath = `${fallback}${sep}Archive.${outputExtension}`;
       }
     }
@@ -367,12 +388,20 @@ async function handleBasicCompressActionOnce(
     "basic-output-path",
   ) as HTMLInputElement | null;
   let output: string | null = basicOutputPath?.value ?? null;
+  // The native save dialog already asked about overwriting the chosen file.
+  let chosenByNativeSave = false;
   if (!output) {
+    const queued = takeE2eDialogResult();
+    const queuedPath =
+      queued && typeof queued.result === "string" ? queued.result : null;
     try {
-      output = await save({
-        title: "Choose output archive",
-        defaultPath,
-      });
+      output =
+        queuedPath ??
+        (await save({
+          title: "Choose output archive",
+          defaultPath,
+        }));
+      chosenByNativeSave = Boolean(output);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Could not open the save-archive dialog: ${msg}`, "error");
@@ -380,7 +409,7 @@ async function handleBasicCompressActionOnce(
         "compress",
         false,
         "Operation failed",
-        "Could not open the save dialog. Check the log and try again.",
+        "Could not open the save dialog. Try again, or switch to Power mode for details.",
       );
       return;
     }
@@ -394,9 +423,7 @@ async function handleBasicCompressActionOnce(
     return;
   }
 
-  if (basicOutputPath) {
-    basicOutputPath.value = output;
-  }
+  chooseBasicOutputPath(output);
 
   const basicArchiveName = document.getElementById(
     "basic-archive-name",
@@ -406,16 +433,24 @@ async function handleBasicCompressActionOnce(
   }
 
   setMode("add");
-  syncBasicBeforeRun();
-  showBasicProgress("compress");
-  hideBasicCompletion("compress");
-  // Re-validate immediately before unlocking prep and starting the job so a
-  // late input mutation cannot slip past the post-save check.
-  if (!isBasicPreparationCurrent(preparation)) return;
-  // Unlock prep, then enter runAction synchronously so setRunning(true) closes
-  // the gap before any OS-handoff waiter can resume.
-  finishBasicPreparation(preparation);
-  await runAction();
+  const restorePowerOnlyFields = syncBasicBeforeRun();
+  try {
+    // Re-validate immediately before unlocking prep and starting the job so a
+    // late input mutation cannot slip past the post-save check.
+    if (!isBasicPreparationCurrent(preparation)) return;
+    showBasicProgress("compress");
+    hideBasicCompletion("compress");
+    // Unlock prep, then enter runAction synchronously so setRunning(true)
+    // closes the gap before any OS-handoff waiter can resume.
+    finishBasicPreparation(preparation);
+    if (chosenByNativeSave) {
+      await runActionAfterNativeSave();
+    } else {
+      await runAction();
+    }
+  } finally {
+    restorePowerOnlyFields();
+  }
 }
 
 export async function handleBasicCompressAction(): Promise<void> {
@@ -428,44 +463,11 @@ export async function handleBasicCompressAction(): Promise<void> {
   }
 }
 
-export type PasswordCheckResult = "ok" | "wrong" | "error";
-
-/**
- * Test a candidate password against `archive`. Distinguishes a genuinely
- * wrong password from a transport/backend failure (busy backend, runtime
- * probe failure, IPC error): those must not be reported to the user as
- * "Incorrect password", which would loop forever on an unrelated problem.
- */
-export async function testArchivePassword(
-  archive: string,
-  password?: string,
-): Promise<PasswordCheckResult> {
-  if (!(await ensureRuntimeReady())) return "error";
-  try {
-    const args = ["t", "-spd"];
-    if (password) {
-      args.push(`-p${password}`);
-    }
-    args.push("--", archive);
-    const result = await invokeGuardedRun7z(args);
-    if (result.code > 1) {
-      return looksLikePasswordRequiredError(result.stdout, result.stderr)
-        ? "wrong"
-        : "error";
-    }
-    return "ok";
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    log(`Password check failed: ${msg}`, "error");
-    return "error";
-  }
-}
-
 /**
  * `true`/`false` when the archive's encryption state is known, `null` when
- * it could not be determined (backend/IPC failure). Callers must treat
- * `null` as "assume encrypted": silently skipping the password prompt on an
- * error would let an encrypted archive fail extraction with no explanation.
+ * it could not be determined (truncated listing, probe or IPC failure). For
+ * `null`, callers skip the upfront password prompt and rely on the password
+ * prompt that runs when 7-Zip reports that a password is required.
  */
 export async function isArchiveEncrypted(
   archivePath: string,
@@ -494,11 +496,7 @@ export async function isArchiveEncrypted(
     const args = ["l", "-slt", "-spd", "--", archivePath];
     const result = await invokeGuardedRun7z(args);
     if (result.code > 1) {
-      // Fail closed: only return false when the listing is clearly unencrypted.
-      // Unknown failures must not skip the password prompt.
-      return looksLikePasswordRequiredError(result.stdout, result.stderr)
-        ? true
-        : null;
+      return looksLikePasswordRequiredError(result.stdout, result.stderr);
     }
     if (result.stdout_truncated || result.stderr_truncated) {
       return null;
@@ -514,6 +512,7 @@ export async function isArchiveEncrypted(
 
 async function handleBasicExtractActionOnce(
   preparation: BasicPreparation,
+  typedBrowsePassword?: string,
 ): Promise<void> {
   const archive = state.inputs[0];
   if (!archive) {
@@ -526,55 +525,65 @@ async function handleBasicExtractActionOnce(
     return;
   }
 
-  // 1. Check if archive is encrypted. `null` means the check itself failed
-  // (busy backend, runtime probe failure, IPC error) rather than confirming
-  // the archive is plaintext; treat that the same as "encrypted" so a real
-  // password requirement is never silently skipped.
+  // 1. Check if archive is encrypted. `null` means the check could not decide
+  // (busy backend, truncated listing, IPC error). Do not prompt upfront then:
+  // the run prompts when 7-Zip reports that a password is required, so a
+  // plaintext archive is never blocked by a failed check.
+  const carriedPassword = browsedArchivePasswordFor(archive);
   const encryptionCheck = await isArchiveEncrypted(archive);
   if (!isBasicPreparationCurrent(preparation)) return;
-  const isEncrypted = encryptionCheck ?? true;
   if (encryptionCheck === null) {
+    let validations: Awaited<ReturnType<typeof validateArchivePaths>>;
+    try {
+      validations = await validateArchivePaths([archive]);
+    } catch (err) {
+      if (!isBasicPreparationCurrent(preparation)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`Archive path check failed: ${msg}`, "error");
+      showBasicCompletion(
+        "extract",
+        false,
+        "Operation failed",
+        userFacingBackendError(msg).trim() ||
+          "Could not check this archive. Try again.",
+      );
+      return;
+    }
+    const [validation] = validations;
+    if (!isBasicPreparationCurrent(preparation)) return;
+    if (!validation?.valid) {
+      showBasicCompletion(
+        "extract",
+        false,
+        "Check your choices",
+        userFacingBackendError(
+          validation?.reason?.trim() ??
+            "This archive path is not supported for extraction.",
+        ),
+      );
+      return;
+    }
     log(
-      "Could not determine whether this archive is encrypted; treating it as encrypted.",
+      "Could not determine whether this archive is encrypted; a password prompt appears only if one is needed.",
       "debug",
     );
   }
-  let password = "";
+  // Reuse the password that opened this archive in Browse, if it still matches.
+  let password = (await carriedPassword) ?? typedBrowsePassword ?? "";
+  if (!isBasicPreparationCurrent(preparation)) return;
 
-  if (isEncrypted) {
-    let correctPassword = false;
-    while (!correctPassword) {
+  if (encryptionCheck === true && !password) {
+    while (!password) {
       const input = await promptInput({
-        title: "Password Required",
+        title: "Password required",
         label: "This archive is encrypted. Enter password:",
         password: true,
       });
 
       if (!isBasicPreparationCurrent(preparation) || input === null) {
-        // User cancelled the prompt modal
         return;
       }
-
-      // Test the password. "error" means the check itself failed (busy
-      // backend, runtime probe, IPC) rather than confirming the password is
-      // wrong, so it must not loop the "Incorrect password" prompt forever.
-      const check = await testArchivePassword(archive, input);
-      if (!isBasicPreparationCurrent(preparation)) return;
-      if (check === "ok") {
-        password = input;
-        correctPassword = true;
-      } else if (check === "wrong") {
-        showToast("Incorrect password. Please try again.", "error", 5000);
-        if (!isBasicPreparationCurrent(preparation)) return;
-      } else {
-        showBasicCompletion(
-          "extract",
-          false,
-          "Operation failed",
-          "Could not verify the archive password. Check the log for details and try again.",
-        );
-        return;
-      }
+      password = input;
     }
   }
 
@@ -585,13 +594,24 @@ async function handleBasicExtractActionOnce(
     "basic-extract-path",
   ) as HTMLInputElement | null;
   let output: string | null = basicExtractPath?.value ?? null;
+  // The value autofill wrote is not a choice of the user's. Only a typed value
+  // or the folder picker marks the destination as chosen.
+  const derivedDestination =
+    Boolean(output) && output === state.lastAutoExtractDestination;
   if (!output) {
+    const queued = takeE2eDialogResult();
+    const queuedPath =
+      queued && typeof queued.result === "string" ? queued.result : null;
     try {
-      const selected = await open({
-        title: "Choose destination folder",
-        directory: true,
-      });
-      output = typeof selected === "string" ? selected : null;
+      if (queuedPath) {
+        output = queuedPath;
+      } else {
+        const selected = await open({
+          title: "Choose destination folder",
+          directory: true,
+        });
+        output = typeof selected === "string" ? selected : null;
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Could not open the destination-folder dialog: ${msg}`, "error");
@@ -599,7 +619,7 @@ async function handleBasicExtractActionOnce(
         "extract",
         false,
         "Operation failed",
-        "Could not open the folder dialog. Check the log and try again.",
+        "Could not open the folder dialog. Try again, or switch to Power mode for details.",
       );
       return;
     }
@@ -609,45 +629,57 @@ async function handleBasicExtractActionOnce(
     return;
   }
 
-  // 3. Populate the fields only for the immediate extraction run. The normal
-  // run cleanup clears both fields when the operation finishes.
-  const basicPasswordInput = document.getElementById(
-    "basic-extract-password",
-  ) as HTMLInputElement | null;
-  if (basicPasswordInput) {
-    basicPasswordInput.value = password;
-  }
-  const powerPasswordInput = document.getElementById(
-    "extract-password",
-  ) as HTMLInputElement | null;
-  if (powerPasswordInput) {
-    powerPasswordInput.value = password;
+  // 3. Populate the fields only for the immediate extraction run. A password
+  // typed into the field stays when nothing was prompted (unknown encryption
+  // state), and the run cleanup clears both fields once 7-Zip has started.
+  if (password) {
+    const basicPasswordInput = document.getElementById(
+      "basic-extract-password",
+    ) as HTMLInputElement | null;
+    if (basicPasswordInput) {
+      basicPasswordInput.value = password;
+    }
+    const powerPasswordInput = document.getElementById(
+      "extract-password",
+    ) as HTMLInputElement | null;
+    if (powerPasswordInput) {
+      powerPasswordInput.value = password;
+    }
   }
 
-  if (basicExtractPath) {
-    basicExtractPath.value = output;
-  }
+  if (!derivedDestination) chooseBasicExtractDestination(output);
 
   setMode("extract");
-  syncBasicBeforeRun();
-  showBasicProgress("extract");
-  hideBasicCompletion("extract");
-  // Re-validate immediately before unlocking prep and starting the job so a
-  // late input mutation cannot apply a verified password to another archive.
-  if (!isBasicPreparationCurrent(preparation)) return;
-  // Unlock prep, then enter runAction synchronously so setRunning(true) closes
-  // the gap before any OS-handoff waiter can resume.
-  finishBasicPreparation(preparation);
-  await runAction();
+  const restorePowerOnlyFields = syncBasicBeforeRun();
+  try {
+    // Re-validate immediately before unlocking prep and starting the job so a
+    // late input mutation cannot apply a verified password to another archive.
+    if (!isBasicPreparationCurrent(preparation)) return;
+    showBasicProgress("extract");
+    hideBasicCompletion("extract");
+    // Unlock prep, then enter runAction synchronously so setRunning(true)
+    // closes the gap before any OS-handoff waiter can resume.
+    finishBasicPreparation(preparation);
+    await runAction();
+  } finally {
+    restorePowerOnlyFields();
+  }
 }
 
-export async function handleBasicExtractAction(): Promise<void> {
+export async function handleBasicExtractAction(
+  typedBrowsePassword?: string,
+): Promise<void> {
   const preparation = beginBasicPreparation();
   if (!preparation) return;
   try {
-    await handleBasicExtractActionOnce(preparation);
-  } finally {
+    // runAction clears the password fields once 7-Zip has started. Clearing
+    // here would also erase the password on pre-run errors. Only an unexpected
+    // rejection clears them, since no run can be trusted to have done so.
+    await handleBasicExtractActionOnce(preparation, typedBrowsePassword);
+  } catch (err) {
     clearPasswordFields();
+    throw err;
+  } finally {
     finishBasicPreparation(preparation);
   }
 }
@@ -664,20 +696,20 @@ export function togglePasswordVisibility(inputId: string, btnId: string): void {
     if (isIconOnly) {
       const icon = btn.querySelector<HTMLElement>("[data-lucide]");
       icon?.setAttribute("data-lucide", "eye-off");
-      btn.setAttribute("aria-label", "Hide password");
     } else {
       btn.textContent = "Hide";
     }
+    btn.setAttribute("aria-label", "Hide password");
     btn.setAttribute("aria-pressed", "true");
   } else {
     input.type = "password";
     if (isIconOnly) {
       const icon = btn.querySelector<HTMLElement>("[data-lucide]");
       icon?.setAttribute("data-lucide", "eye");
-      btn.setAttribute("aria-label", "Show password");
     } else {
       btn.textContent = "Show";
     }
+    btn.setAttribute("aria-label", "Show password");
     btn.setAttribute("aria-pressed", "false");
   }
   if (isIconOnly) triggerIconRefresh();
@@ -718,7 +750,3 @@ export function handleBasicDragDrop(type: string, paths?: string[]): void {
 }
 
 export { parentDirForPath };
-
-setRecentArchiveHandler((path) => {
-  void handleBasicDrop([path]);
-});

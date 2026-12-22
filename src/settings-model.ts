@@ -2,18 +2,18 @@ import { parseThreads } from "./utils.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type ArchiveFormat = "7z" | "zip" | "tar" | "gzip" | "bzip2" | "xz";
-export type PathMode = "relative";
 export type LogVerbosity = "info" | "debug";
 export type UpdateChannel = "auto" | "stable" | "beta";
-export type WorkingMode = "add" | "extract" | "browse";
+type WorkingMode = "add" | "extract" | "browse";
 export type WorkspaceMode = "basic" | "power";
 export type UiDensity = "comfortable" | "compact";
-export type AutoCloseDelay = -1 | 0 | 1.5 | 3 | 5 | 10;
+export type ArchiveOpenAction = "extract" | "browse";
+type AutoCloseDelay = -1 | 0 | 1.5 | 3 | 5 | 10;
 
-export const POWER_WINDOW_WIDTH_MIN = 800;
-export const POWER_WINDOW_WIDTH_MAX = 4096;
-export const POWER_WINDOW_HEIGHT_MIN = 600;
-export const POWER_WINDOW_HEIGHT_MAX = 2160;
+const POWER_WINDOW_WIDTH_MIN = 800;
+const POWER_WINDOW_WIDTH_MAX = 4096;
+const POWER_WINDOW_HEIGHT_MIN = 600;
+const POWER_WINDOW_HEIGHT_MAX = 2160;
 
 export interface CustomPreset {
   name: string;
@@ -34,10 +34,7 @@ export interface UserSettings {
   wordSize: string;
   solid: string;
   threads: number;
-  pathMode: PathMode;
-  sfx: boolean;
   encryptHeaders: boolean;
-  deleteAfter: boolean;
   autoCheckUpdates: boolean;
   updateChannel: UpdateChannel;
   localLoggingEnabled: boolean;
@@ -55,6 +52,10 @@ export interface UserSettings {
   quickExtractKeepWarm: boolean;
   /** Idle minutes before warm-resident quick-extract exits (5/10/30/60). */
   quickExtractWarmIdleMinutes: number;
+  /** What one archive opened without a command does: quick extract or Browse. */
+  archiveOpenAction: ArchiveOpenAction;
+  /** Notify when a quick extraction succeeds. Asked for once, on turn-on. */
+  extractNotify: boolean;
   /**
    * macOS/Windows: translucent Basic window with OS-native blur.
    * Ignored on Linux (Basic stays opaque).
@@ -78,15 +79,13 @@ export const SETTING_DEFAULTS: UserSettings = {
   theme: "system",
   format: "7z",
   level: "5",
+  // Same values as the Balanced preset in presets.ts, so a first run shows it.
   method: "lzma2",
-  dict: "256m",
+  dict: "64m",
   wordSize: "64",
-  solid: "16g",
+  solid: "4g",
   threads: 8,
-  pathMode: "relative",
-  sfx: false,
   encryptHeaders: false,
-  deleteAfter: false,
   autoCheckUpdates: true,
   updateChannel: "auto",
   localLoggingEnabled: false,
@@ -102,6 +101,8 @@ export const SETTING_DEFAULTS: UserSettings = {
   // Opt in via Settings for faster subsequent file-association opens.
   quickExtractKeepWarm: false,
   quickExtractWarmIdleMinutes: 10,
+  archiveOpenAction: "extract",
+  extractNotify: false,
   basicWindowEffects: true,
   customPresets: [],
   powerWindowWidth: 1100,
@@ -152,7 +153,6 @@ const FORMATS = new Set<ArchiveFormat>([
   "bzip2",
   "xz",
 ]);
-const PATH_MODES = new Set<PathMode>(["relative"]);
 const LOG_VERBOSITY = new Set<LogVerbosity>(["info", "debug"]);
 const UPDATE_CHANNELS = new Set<UpdateChannel>(["auto", "stable", "beta"]);
 const WORKING_MODES = new Set<WorkingMode>(["add", "extract", "browse"]);
@@ -166,13 +166,36 @@ const VALID_METHODS = new Set([
   "",
   "lzma",
   "lzma2",
-  "ppmd",
-  "bzip2",
   "deflate",
   "deflate64",
   "copy",
-  "zstd",
 ]);
+const RETIRED_METHODS = new Set(["ppmd", "bzip2", "zstd"]);
+/**
+ * Methods the runtime can configure for each format. Must match `validMethods`
+ * in presets.ts. An empty list means the format has no method choice.
+ */
+export const COMPRESSION_METHODS_BY_FORMAT: Readonly<
+  Record<ArchiveFormat, readonly string[]>
+> = {
+  "7z": ["lzma2", "lzma"],
+  zip: ["deflate", "lzma"],
+  tar: [],
+  gzip: [],
+  bzip2: [],
+  xz: [],
+};
+
+/** Keep a method the format supports; otherwise use its first supported one. */
+function normalizeMethodForFormat(
+  format: ArchiveFormat,
+  method: string,
+): string {
+  const allowed = COMPRESSION_METHODS_BY_FORMAT[format];
+  if (allowed.length === 0) return "";
+  return allowed.includes(method) ? method : allowed[0];
+}
+
 const VALID_DICTS = new Set([
   "",
   "64k",
@@ -234,10 +257,7 @@ const USER_SETTING_KEYS = new Set<keyof UserSettings>([
   "wordSize",
   "solid",
   "threads",
-  "pathMode",
-  "sfx",
   "encryptHeaders",
-  "deleteAfter",
   "autoCheckUpdates",
   "updateChannel",
   "localLoggingEnabled",
@@ -251,6 +271,8 @@ const USER_SETTING_KEYS = new Set<keyof UserSettings>([
   "osIntegrationDismissed",
   "quickExtractKeepWarm",
   "quickExtractWarmIdleMinutes",
+  "archiveOpenAction",
+  "extractNotify",
   "basicWindowEffects",
   "customPresets",
   "powerWindowWidth",
@@ -260,6 +282,7 @@ const USER_SETTING_KEYS = new Set<keyof UserSettings>([
 ]);
 
 const WARM_IDLE_MINUTES = new Set([5, 10, 30, 60]);
+const ARCHIVE_OPEN_ACTIONS = new Set<ArchiveOpenAction>(["extract", "browse"]);
 
 function asWarmIdleMinutes(value: unknown, fallback: number): number {
   const n =
@@ -299,7 +322,7 @@ export function normalizeAutoCloseDelay(
   return asAutoCloseDelay(value, fallback);
 }
 
-const MAX_CUSTOM_PRESETS = 50;
+export const MAX_CUSTOM_PRESETS = 50;
 
 function optionalPresetField<T extends string>(
   value: unknown,
@@ -331,11 +354,14 @@ function asCustomPresets(
       VALID_LEVELS,
       SETTING_DEFAULTS.level,
     );
-    const method = optionalPresetField(
-      r.method,
-      VALID_METHODS,
-      SETTING_DEFAULTS.method,
-    );
+    const method =
+      typeof r.method === "string" && RETIRED_METHODS.has(r.method)
+        ? SETTING_DEFAULTS.method
+        : optionalPresetField(r.method, VALID_METHODS, SETTING_DEFAULTS.method);
+    const normalizedMethod =
+      format === null || method === null
+        ? null
+        : normalizeMethodForFormat(format, method);
     const dict = optionalPresetField(
       r.dict,
       VALID_DICTS,
@@ -356,7 +382,7 @@ function asCustomPresets(
     if (
       format === null ||
       level === null ||
-      method === null ||
+      normalizedMethod === null ||
       dict === null ||
       wordSize === null ||
       solid === null
@@ -368,7 +394,7 @@ function asCustomPresets(
       name,
       format,
       level,
-      method,
+      method: normalizedMethod,
       dict,
       wordSize,
       solid,
@@ -412,11 +438,15 @@ export function normalizeUserSettings(
     fallback.powerWindowWidth,
     fallback.powerWindowHeight,
   );
+  const format = asSetValue(settings.format, FORMATS, fallback.format);
   return {
     theme: asSetValue(settings.theme, THEMES, fallback.theme),
-    format: asSetValue(settings.format, FORMATS, fallback.format),
+    format,
     level: asSetValue(settings.level, VALID_LEVELS, fallback.level),
-    method: asSetValue(settings.method, VALID_METHODS, fallback.method),
+    method: normalizeMethodForFormat(
+      format,
+      asSetValue(settings.method, VALID_METHODS, fallback.method),
+    ),
     dict: asSetValue(settings.dict, VALID_DICTS, fallback.dict),
     wordSize: asSetValue(
       settings.wordSize,
@@ -428,10 +458,7 @@ export function normalizeUserSettings(
       String(settings.threads ?? fallback.threads),
       fallback.threads,
     ),
-    pathMode: asSetValue(settings.pathMode, PATH_MODES, fallback.pathMode),
-    sfx: asBoolean(settings.sfx, fallback.sfx),
     encryptHeaders: asBoolean(settings.encryptHeaders, fallback.encryptHeaders),
-    deleteAfter: asBoolean(settings.deleteAfter, fallback.deleteAfter),
     autoCheckUpdates: asBoolean(
       settings.autoCheckUpdates,
       fallback.autoCheckUpdates,
@@ -478,6 +505,12 @@ export function normalizeUserSettings(
       settings.quickExtractWarmIdleMinutes,
       fallback.quickExtractWarmIdleMinutes,
     ),
+    archiveOpenAction: asSetValue(
+      settings.archiveOpenAction,
+      ARCHIVE_OPEN_ACTIONS,
+      fallback.archiveOpenAction,
+    ),
+    extractNotify: asBoolean(settings.extractNotify, fallback.extractNotify),
     basicWindowEffects: asBoolean(
       settings.basicWindowEffects,
       fallback.basicWindowEffects,
@@ -496,17 +529,13 @@ export function normalizeUserSettings(
   };
 }
 
-export function parseSettingsJson(
-  raw: string,
-  fallback: UserSettings = SETTING_DEFAULTS,
-): UserSettings {
-  try {
-    const parsed = JSON.parse(raw);
-    return normalizeUserSettings(parsed, fallback);
-  } catch {
-    return { ...fallback };
-  }
-}
+/** Legacy user keys and extras dropped on load and omitted on save. */
+const DROPPED_SETTINGS_KEYS = new Set([
+  "pathMode",
+  "sfx",
+  "deleteAfter",
+  "_setupComplete",
+]);
 
 export function splitSettingsPayload(input: unknown): LoadSettingsResult {
   const obj = asRecord(input);
@@ -516,11 +545,16 @@ export function splitSettingsPayload(input: unknown): LoadSettingsResult {
   for (const [key, value] of Object.entries(obj)) {
     if (key === "__proto__" || key === "constructor" || key === "prototype")
       continue;
+    if (DROPPED_SETTINGS_KEYS.has(key)) continue;
     if (USER_SETTING_KEYS.has(key as keyof UserSettings)) {
       userOnly[key] = value;
     } else {
       extras[key] = value;
     }
+  }
+
+  if (obj._setupComplete === true && userOnly.setupComplete !== true) {
+    userOnly.setupComplete = true;
   }
 
   return {
@@ -558,5 +592,10 @@ export function mergeSettingsPayload(
   settings: UserSettings,
   extras: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  return { ...extras, ...settings };
+  const cleanedExtras: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(extras)) {
+    if (DROPPED_SETTINGS_KEYS.has(key)) continue;
+    cleanedExtras[key] = value;
+  }
+  return { ...cleanedExtras, ...settings };
 }

@@ -22,9 +22,9 @@ mod validation;
 mod window_fx;
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use launch::{
     collect_cli_context, emit_open_paths, enter_extract_warm_idle, has_extract_windows,
@@ -48,22 +48,81 @@ fn production_integrations_enabled() -> bool {
     }
 }
 
+/// Frontend event that asks the window owning a run to confirm before the run
+/// is cancelled. Its payload is "close" or "quit".
+const OPERATION_STOP_REQUEST_EVENT: &str = "operation-stop-request";
+
+/// The archive slot as seen by a close or quit request.
+struct SlotFacts {
+    owner: Option<String>,
+    /// An update install holds the slot. It is not a run the user started.
+    update_reserved: bool,
+    /// A 7-Zip child or its preparation that the user started is running.
+    user_run: bool,
+    /// Anything that closing or quitting must wait out.
+    busy: bool,
+}
+
+static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
+
+fn exit_forced() -> bool {
+    FORCE_EXIT.load(Ordering::SeqCst)
+}
+
+fn exit_forced_app(app: &tauri::AppHandle) {
+    FORCE_EXIT.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+fn should_prevent_exit(facts: &SlotFacts, forced: bool) -> bool {
+    !forced && facts.busy
+}
+
+fn should_defer_close(facts: &SlotFacts, label: &str, forced: bool) -> bool {
+    !forced && facts.owner.as_deref() == Some(label) && facts.busy
+}
+
+fn read_slot_facts(app: &tauri::AppHandle) -> SlotFacts {
+    let state = app.state::<RunningProcess>();
+    let mut process = match state.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    process.reap_orphaned_child();
+    process.expire_stale_update_reservation();
+    let update_reserved = process.blocks_quit_for_update_install();
+    let user_run = !update_reserved && (process.child.is_some() || process.preparing);
+    SlotFacts {
+        owner: process.owner_label.clone(),
+        update_reserved,
+        user_run,
+        busy: update_reserved || user_run || process.cancelling,
+    }
+}
+
+/// Asks the owning window to confirm. Returns false when that window is gone,
+/// so the caller falls back to cancelling without a prompt.
+fn ask_owner_to_confirm(app: &tauri::AppHandle, owner: &str, request: &str) -> bool {
+    if app.get_webview_window(owner).is_none() {
+        return false;
+    }
+    app.emit_to(
+        tauri::EventTarget::WebviewWindow {
+            label: owner.to_string(),
+        },
+        OPERATION_STOP_REQUEST_EVENT,
+        request,
+    )
+    .is_ok()
+}
+
 fn defer_close_while_operation_finishes(
     app: &tauri::AppHandle,
     label: &str,
     api: &tauri::CloseRequestApi,
 ) -> bool {
-    let state = app.state::<RunningProcess>();
-    let owns_busy_operation = state.0.lock().map_or(true, |mut process| {
-        process.reap_orphaned_child();
-        process.expire_stale_update_reservation();
-        process.owner_label.as_deref() == Some(label)
-            && (process.child.is_some()
-                || process.preparing
-                || process.cancelling
-                || process.blocks_quit_for_update_install())
-    });
-    if !owns_busy_operation {
+    let facts = read_slot_facts(app);
+    if !should_defer_close(&facts, label, exit_forced()) {
         if launch::is_extract_window_label(label) {
             launch::clear_extract_window_bindings(app, label);
         }
@@ -71,6 +130,11 @@ fn defer_close_while_operation_finishes(
     }
 
     api.prevent_close();
+    // A user run waits for the window's answer. The frontend's accept path
+    // closes the window after the run is stopped, so the next request passes.
+    if facts.user_run && ask_owner_to_confirm(app, label, "close") {
+        return true;
+    }
     let handle = app.clone();
     let window_label = label.to_string();
     tauri::async_runtime::spawn(async move {
@@ -103,16 +167,28 @@ fn force_exit_after_busy_teardown(app: tauri::AppHandle) {
                 process.child.clone()
             };
             if let Some(child) = child {
-                if let Err(error) = process::terminate_child(&child) {
-                    eprintln!("Could not stop archive process during forced exit: {error}");
-                    if let Err(retry_error) = process::terminate_child_with_timeout(
-                        &child,
-                        std::time::Duration::from_secs(5),
-                    ) {
+                let child_for_term = child.clone();
+                let terminate_failed = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = process::terminate_child(&child_for_term) {
                         eprintln!(
-                            "Retry stop during forced exit also failed: {retry_error}. A leftover 7-Zip process may hold staging locks until the next recovery pass."
+                            "Could not stop archive process during forced exit: {error}"
                         );
+                        if let Err(retry_error) = process::terminate_child_with_timeout(
+                            &child_for_term,
+                            std::time::Duration::from_secs(5),
+                        ) {
+                            eprintln!(
+                                "Retry stop during forced exit also failed: {retry_error}. A leftover 7-Zip process may hold staging locks until the next recovery pass."
+                            );
+                            return true;
+                        }
+                        return false;
                     }
+                    false
+                })
+                .await
+                .unwrap_or(true);
+                if terminate_failed {
                     {
                         let mut process = match state.0.lock() {
                             Ok(guard) => guard,
@@ -124,7 +200,7 @@ fn force_exit_after_busy_teardown(app: tauri::AppHandle) {
                         }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    app.exit(0);
+                    exit_forced_app(&app);
                     return;
                 }
             }
@@ -143,7 +219,7 @@ fn force_exit_after_busy_teardown(app: tauri::AppHandle) {
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        app.exit(0);
+        exit_forced_app(&app);
     });
 }
 
@@ -151,42 +227,34 @@ fn defer_exit_while_operation_finishes(
     app: &tauri::AppHandle,
     api: &tauri::ExitRequestApi,
 ) -> bool {
-    let state = app.state::<RunningProcess>();
-    let owner = match state.0.lock() {
-        Ok(mut process) => {
-            // An update reservation has no child to cancel. Do not mistake a
-            // user/system Quit during installation for the later updater
-            // relaunch. The frontend releases this reservation immediately
-            // before calling relaunch; until then, keep the process alive.
-            process.reap_orphaned_child();
-            process.expire_stale_update_reservation();
-            if process.blocks_quit_for_update_install() {
-                api.prevent_exit();
-                return true;
-            }
-            if process.child.is_some() || process.preparing || process.cancelling {
-                process.owner_label.clone()
-            } else {
-                return false;
-            }
+    let facts = read_slot_facts(app);
+    if !should_prevent_exit(&facts, exit_forced()) {
+        if app_menu::system_terminate_pending() {
+            // AppKit is waiting in NSTerminateLater. Hand termination back to
+            // the system instead of racing it with a Tauri exit.
+            api.prevent_exit();
+            app_menu::resolve_system_terminate(true);
+            return true;
         }
-        Err(poisoned) => {
-            let mut process = poisoned.into_inner();
-            process.reap_orphaned_child();
-            process.expire_stale_update_reservation();
-            if process.blocks_quit_for_update_install() {
-                api.prevent_exit();
-                return true;
-            }
-            if process.child.is_some() || process.preparing || process.cancelling {
-                process.owner_label.clone()
-            } else {
-                return false;
-            }
-        }
-    };
+        return false;
+    }
     api.prevent_exit();
-    let Some(owner) = owner else {
+    app_menu::bound_system_terminate_prompt(app);
+    // An update reservation has no child to cancel. Do not mistake a
+    // user/system Quit during installation for the later updater relaunch.
+    // The frontend releases this reservation immediately before calling
+    // relaunch; until then, keep the process alive.
+    if facts.update_reserved {
+        return true;
+    }
+    if facts.user_run {
+        if let Some(owner) = facts.owner.as_deref() {
+            if ask_owner_to_confirm(app, owner, "quit") {
+                return true;
+            }
+        }
+    }
+    let Some(owner) = facts.owner else {
         eprintln!("Busy archive slot has no owner; forcing teardown before exit.");
         force_exit_after_busy_teardown(app.clone());
         return true;
@@ -206,6 +274,9 @@ fn defer_exit_while_operation_finishes(
 }
 
 fn main() {
+    #[cfg(unix)]
+    fs_secure::raise_nofile_soft_limit();
+    platform::take_restart_marker();
     let (initial_paths, initial_mode) = collect_cli_context();
 
     let mut builder = tauri::Builder::default()
@@ -225,6 +296,11 @@ fn main() {
     {
         if production_integrations_enabled() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+                // The restarted process forwards its replayed argv here while
+                // this process is still on its way out.
+                if platform::restart_requested() {
+                    return;
+                }
                 // Relative paths belong to the sender's working directory.
                 let argv = launch::resolve_open_args_against_cwd(argv, &cwd);
                 // Invalidate extract warm-idle before the deferred main-thread
@@ -245,6 +321,12 @@ fn main() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
 
+    // Launch activation runs before setup, so the background flag must reach the builder.
+    #[cfg(all(feature = "e2e", target_os = "macos"))]
+    if launch::e2e_background() {
+        builder = builder.activate_ignoring_other_apps(false);
+    }
+
     let app = builder
         .manage(InitialPaths(Mutex::new(initial_paths.clone())))
         .manage(InitialMode(Mutex::new(initial_mode.clone())))
@@ -256,11 +338,18 @@ fn main() {
         .manage(LogFileLock(Mutex::new(())))
         .manage(RunningProcess::new())
         .setup(move |app| {
+            #[cfg(all(feature = "e2e", target_os = "macos"))]
+            if launch::e2e_background() {
+                // No Dock icon and no activation, so E2E launches never steal focus.
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
             // Primary instance only reaches setup. Resolve shell handoffs here
             // (and in emit_open_paths); collect_cli_context must not consume them
             // or warm-start Explorer selections are deleted by the secondary.
             let (initial_paths, initial_mode) = {
-                let resolved = launch::resolve_cli_context_with_handoffs();
+                let resolved = launch::resolve_cli_context_with_handoffs(
+                    settings_store::open_archive_action(app.handle()),
+                );
                 if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
                     *paths = resolved.0.clone();
                 }
@@ -281,17 +370,26 @@ fn main() {
                 // The queued request already created the appropriate Extract or
                 // Compress UI. Do not race it with the empty-launch fallback.
             } else if launch_extract_window {
-                spawn_extract_window(app.handle(), initial_paths.clone())
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                EXTRACT_ONLY_LAUNCH.store(true, Ordering::SeqCst);
-                // Extract-only never mounts main, so get_initial_paths would not
-                // consume these. Clear them now or a later warm main reopen would
-                // re-apply the same archive into the workspace.
-                if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
-                    paths.clear();
-                }
-                if let Ok(mut mode) = app.state::<InitialMode>().0.lock() {
-                    *mode = String::new();
+                match spawn_extract_window(app.handle(), initial_paths.clone()) {
+                    Ok(()) => {
+                        EXTRACT_ONLY_LAUNCH.store(true, Ordering::SeqCst);
+                        // Extract-only never mounts main, so get_initial_paths would not
+                        // consume these. Clear them now or a later warm main reopen would
+                        // re-apply the same archive into the workspace.
+                        if let Ok(mut paths) = app.state::<InitialPaths>().0.lock() {
+                            paths.clear();
+                        }
+                        if let Ok(mut mode) = app.state::<InitialMode>().0.lock() {
+                            *mode = String::new();
+                        }
+                    }
+                    Err(e) => {
+                        // Keep InitialPaths and InitialMode set: the main workspace
+                        // mounts and picks the archive up from them.
+                        eprintln!("Failed to open extract window at launch: {e}");
+                        show_main_window(app.handle())
+                            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    }
                 }
             } else if cfg!(target_os = "macos") && initial_paths.is_empty() {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -343,7 +441,8 @@ fn main() {
                 // pluginkit can take several seconds when Launch Services is
                 // unhealthy. Registration is best-effort, so keep it off the
                 // setup/main thread and show the first window without waiting.
-                if production_integrations_enabled() {
+                if production_integrations_enabled() && !platform::running_from_app_translocation()
+                {
                     std::thread::spawn(platform::register_macos_finder_sync);
                 }
             }
@@ -354,9 +453,13 @@ fn main() {
             let maintenance_handle = app.handle().clone();
             std::thread::spawn(move || {
                 let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Err(e) = process::recover_interrupted_transaction(&maintenance_handle) {
-                        eprintln!("Failed to recover an interrupted archive transaction: {e}");
-                        process::set_startup_recovery_error(Some(e));
+                    if let Err(failure) =
+                        process::recover_interrupted_transaction(&maintenance_handle)
+                    {
+                        eprintln!(
+                            "Failed to recover an interrupted archive transaction: {failure}"
+                        );
+                        process::set_startup_recovery_error(Some(failure));
                     } else {
                         process::set_startup_recovery_error(None);
                         if let Err(e) = process::cleanup_orphan_stages(&maintenance_handle) {
@@ -366,9 +469,9 @@ fn main() {
                 }));
                 if recovered.is_err() {
                     eprintln!("Startup recovery panicked; unblocking archive operations.");
-                    process::set_startup_recovery_error(Some(
-                        "Startup recovery failed unexpectedly.".to_string(),
-                    ));
+                    process::set_startup_recovery_error(Some(process::RecoveryFailure::error(
+                        "Startup recovery failed unexpectedly.",
+                    )));
                 }
                 // Unblock run_7z before temp cleanup; recovery is what must be serialized.
                 process::mark_startup_recovery_done();
@@ -384,7 +487,6 @@ fn main() {
             process::cancel_7z,
             process::is_7z_running,
             process::probe_7z,
-            process::probe_compress_inputs,
             process::archive_output_selection_token,
             process::get_startup_recovery_status,
             process::acknowledge_preserved_transaction,
@@ -406,6 +508,7 @@ fn main() {
             launch::get_extract_paths,
             launch::inspect_extract_destination,
             launch::close_extract_window,
+            launch::choose_extract_destination,
             launch::open_debug_console_window,
             launch::close_debug_console_window,
             launch::relay_debug_console_line,
@@ -416,6 +519,7 @@ fn main() {
             launch::mark_main_window_ready,
             platform::get_platform_info,
             platform::get_beta_updater_target,
+            platform::relaunch_app,
             platform::get_os_integration_status,
             platform::open_os_integration_settings,
             platform::open_finder_services_settings,
@@ -442,11 +546,17 @@ fn main() {
                 return;
             }
             // Stay resident after quick-extract so the next file association is warm.
-            if should_keep_extract_warm(app_handle) && enter_extract_warm_idle(app_handle) {
+            if !exit_forced()
+                && should_keep_extract_warm(app_handle)
+                && enter_extract_warm_idle(app_handle)
+            {
                 api.prevent_exit();
             }
         }
         tauri::RunEvent::Opened { urls } => {
+            // Finder may hand the file to us just as the warm-idle timer is
+            // exiting. Invalidate any armed timer before routing the open.
+            launch::bump_extract_warm_idle_generation();
             emit_open_urls(app_handle, urls);
         }
         tauri::RunEvent::Reopen {
@@ -464,7 +574,9 @@ fn main() {
                 if let Some(extract_window) = first_extract_window(app_handle) {
                     launch::restore_foreground_activation(app_handle);
                     let _ = extract_window.show();
-                    let _ = extract_window.set_focus();
+                    if launch::window_may_take_focus() {
+                        let _ = extract_window.set_focus();
+                    }
                 } else {
                     // Dock/Spotlight activate while warm-idle: open the full app.
                     EXTRACT_ONLY_LAUNCH.store(false, Ordering::SeqCst);
@@ -498,7 +610,7 @@ fn main() {
             if launch::is_extract_window_label(&label) {
                 launch::clear_extract_window_bindings(app_handle, &label);
             }
-            if should_keep_extract_warm(app_handle) {
+            if !exit_forced() && should_keep_extract_warm(app_handle) {
                 if let Some(main_window) = app_handle.get_webview_window("main") {
                     let _ = main_window.destroy();
                 }
@@ -514,7 +626,10 @@ fn main() {
             if defer_exit_while_operation_finishes(app_handle, api) {
                 return;
             }
-            if should_keep_extract_warm(app_handle) && enter_extract_warm_idle(app_handle) {
+            if !exit_forced()
+                && should_keep_extract_warm(app_handle)
+                && enter_extract_warm_idle(app_handle)
+            {
                 api.prevent_exit();
                 return;
             }
@@ -542,7 +657,7 @@ fn main() {
             if launch::is_extract_window_label(label) {
                 launch::clear_extract_window_bindings(app_handle, label);
             }
-            if should_keep_extract_warm(app_handle) {
+            if !exit_forced() && should_keep_extract_warm(app_handle) {
                 if let Some(main_window) = app_handle.get_webview_window("main") {
                     let _ = main_window.destroy();
                 }
@@ -550,4 +665,85 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod exit_gate_tests {
+    use super::{should_defer_close, should_prevent_exit, SlotFacts};
+
+    fn facts(owner: Option<&str>, update_reserved: bool, user_run: bool, busy: bool) -> SlotFacts {
+        SlotFacts {
+            owner: owner.map(str::to_string),
+            update_reserved,
+            user_run,
+            busy,
+        }
+    }
+
+    fn idle() -> SlotFacts {
+        facts(None, false, false, false)
+    }
+
+    fn running_child() -> SlotFacts {
+        facts(Some("main"), false, true, true)
+    }
+
+    fn update_held() -> SlotFacts {
+        facts(None, true, false, true)
+    }
+
+    fn cancelling_without_owner() -> SlotFacts {
+        facts(None, false, false, true)
+    }
+
+    #[test]
+    fn idle_slot_lets_exit_proceed() {
+        assert!(!should_prevent_exit(&idle(), false));
+    }
+
+    #[test]
+    fn running_child_defers_exit_until_forced() {
+        assert!(should_prevent_exit(&running_child(), false));
+    }
+
+    #[test]
+    fn update_reservation_defers_exit_when_not_forced() {
+        assert!(should_prevent_exit(&update_held(), false));
+    }
+
+    #[test]
+    fn busy_without_owner_defers_exit_when_not_forced() {
+        assert!(should_prevent_exit(&cancelling_without_owner(), false));
+    }
+
+    #[test]
+    fn forced_exit_proceeds_with_running_child() {
+        assert!(!should_prevent_exit(&running_child(), true));
+    }
+
+    #[test]
+    fn forced_exit_proceeds_with_cancelling_slot_and_no_owner() {
+        assert!(!should_prevent_exit(&cancelling_without_owner(), true));
+    }
+
+    #[test]
+    fn forced_exit_proceeds_with_update_reservation() {
+        assert!(!should_prevent_exit(&update_held(), true));
+    }
+
+    #[test]
+    fn owner_busy_close_defers_when_not_forced() {
+        assert!(should_defer_close(&running_child(), "main", false));
+    }
+
+    #[test]
+    fn forced_close_of_busy_owner_is_not_deferred() {
+        assert!(!should_defer_close(&running_child(), "main", true));
+    }
+
+    #[test]
+    fn close_of_a_window_that_owns_nothing_is_never_deferred() {
+        assert!(!should_defer_close(&running_child(), "extract-0", false));
+        assert!(!should_defer_close(&idle(), "main", false));
+    }
 }

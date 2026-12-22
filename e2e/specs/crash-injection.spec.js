@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
   queueConfirmResult,
+  setSelectValue,
   startPowerCompress,
   startPowerExtract,
   waitForE2eHook,
@@ -77,6 +78,13 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
     );
 
     if (CASE.operation === "extract") {
+      if (CASE.policy === "skip" || CASE.policy === "replace") {
+        await setSelectValue("#extract-existing-policy", CASE.policy);
+      }
+      if (CASE.policy === "replace") {
+        // The Replace confirm is a webview dialog; the E2E queue answers it.
+        await queueConfirmResult(true);
+      }
       await startPowerExtract(CASE.archive, CASE.destination);
     } else {
       if (CASE.outputMode === "existing") {
@@ -98,16 +106,43 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
       `no recovery journal survived the ${CASE.point} crash`,
     );
     assert.equal(journalAtCrash.archive, CASE.operation === "create");
+    if (CASE.policy === "replace") {
+      // Replace journals are format 2, so a format 1 build keeps them.
+      assert.equal(journalAtCrash.formatVersion, 2, "replace journal format");
+    }
 
     await waitForAppExit(30_000);
     globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;
 
     const destinationRoot =
       CASE.operation === "extract" ? CASE.destination : CASE.output;
+    const leftoverEntries = findLeftovers(CASE.root);
+    if (CASE.deleteEmptyStageAfterCrash) {
+      assert.equal(
+        leftoverEntries.filter((name) => name.endsWith(".move-plan.json"))
+          .length,
+        1,
+        "the committed Replace case must leave its move plan for the fixture change",
+      );
+    }
     const atCrash = {
       destination: treeManifest(destinationRoot),
-      leftovers: findLeftovers(CASE.root),
+      leftovers: leftoverEntries,
     };
+    if (CASE.deletePublishedItemBetweenLaunches) {
+      const published = (atCrash.destination ?? []).filter(
+        (entry) =>
+          entry.kind === "file" &&
+          !entry.path.includes("/") &&
+          !entry.path.startsWith(".zinnia-") &&
+          entry.path !== "keep.txt",
+      );
+      assert.ok(
+        published.length > 0,
+        "the crash left no published item for the between-launch deletion",
+      );
+      atCrash.publishedItemsForDeletion = published.map((entry) => entry.path);
+    }
     writeEvidence(EVIDENCE_DIR, `${CASE.id}.crash`, {
       scenario: CASE.id,
       phase: "crash",
@@ -115,6 +150,9 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
       crashPoint: CASE.point,
       marker: markerPoint,
       appExited: true,
+      deleteEmptyStageAfterCrash: CASE.deleteEmptyStageAfterCrash === true,
+      deletePublishedItemBetweenLaunches:
+        CASE.deletePublishedItemBetweenLaunches === true,
       journalAtCrash,
       atCrash,
       preManifest: readJsonIfPresent(CASE.preManifestFile),

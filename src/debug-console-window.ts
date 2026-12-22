@@ -5,6 +5,9 @@ import {
   installNativeWebviewContextMenuGuard,
   setNativeWebviewContextMenuAllowed,
 } from "./webview-context-menu";
+import { parseSettingsRaw } from "./settings-model";
+import { appendCappedLogText } from "./log-tail";
+import { redactSensitiveText } from "./utils";
 
 const MAX_LOG_LINES = 1000;
 
@@ -14,18 +17,9 @@ function $(id: string): HTMLElement {
   return el;
 }
 
-function trimLog(logEl: HTMLElement): void {
-  const text = logEl.textContent || "";
-  const lines = text.split("\n");
-  if (lines.length > MAX_LOG_LINES) {
-    logEl.textContent = lines.slice(lines.length - MAX_LOG_LINES).join("\n");
-  }
-}
-
 function appendLine(line: string): void {
   const logEl = $("dbg-log");
-  logEl.textContent += `${line}\n`;
-  trimLog(logEl);
+  appendCappedLogText(logEl, `${line}\n`, MAX_LOG_LINES);
   logEl.scrollTop = logEl.scrollHeight;
 }
 
@@ -41,16 +35,9 @@ async function syncThemeAndFx(): Promise<void> {
   let themePref = "system";
   try {
     const raw = await invoke<string>("load_settings");
-    const parsed = JSON.parse(raw) as {
-      basicWindowEffects?: unknown;
-      theme?: unknown;
-    };
-    if (typeof parsed.basicWindowEffects === "boolean") {
-      effectsEnabled = parsed.basicWindowEffects;
-    }
-    if (typeof parsed.theme === "string") {
-      themePref = parsed.theme;
-    }
+    const { settings } = parseSettingsRaw(raw);
+    effectsEnabled = settings.basicWindowEffects;
+    themePref = settings.theme;
   } catch {
     // Defaults match SETTING_DEFAULTS.
   }
@@ -64,8 +51,10 @@ async function syncThemeAndFx(): Promise<void> {
 
   const enabled = supports && effectsEnabled;
   document.documentElement.dataset.windowFx = enabled ? "basic" : "opaque";
+  // Only "system" clears the app-global native appearance; explicit themes pin it.
+  const followSystem = themePref === "system";
   try {
-    await invoke("set_workspace_window_fx", { enabled, dark });
+    await invoke("set_workspace_window_fx", { enabled, dark, followSystem });
   } catch {
     // CSS still paints correctly if native vibrancy is unavailable.
   }
@@ -103,6 +92,14 @@ async function closeWindow(
 }
 
 async function run(): Promise<void> {
+  window.addEventListener("unhandledrejection", (event) => {
+    event.preventDefault();
+    const reason =
+      event.reason instanceof Error
+        ? event.reason.message
+        : String(event.reason);
+    appendLine(redactSensitiveText(`Unhandled promise rejection: ${reason}`));
+  });
   installNativeWebviewContextMenuGuard();
   setNativeWebviewContextMenuAllowed(true);
   const appWindow = getCurrentWebviewWindow();

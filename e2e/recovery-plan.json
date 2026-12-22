@@ -1,5 +1,5 @@
 {
-  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs two unpackaged app launches on one profile: a crash launch with ZINNIA_E2E_CRASH_AT, then a clean relaunch that must recover. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
+  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs a crash launch with ZINNIA_E2E_CRASH_AT and a clean relaunch on one profile; entries with orphanSweepRestart run a third launcher on that same profile after acknowledgment. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
   "crashCases": [
     {
       "id": "extract-after-journal",
@@ -16,6 +16,22 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-before-promote-stage-renamed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "renameStageToMissingDestination": true,
+      "expect": "acknowledgeable-preserved"
+    },
+    {
+      "id": "extract-before-promote-stage-changed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "moveStageAsideAndInstallChangedDestination": true,
+      "expect": "ambiguous-blocked"
+    },
+    {
       "id": "extract-mid-promotion",
       "operation": "extract",
       "point": "mid-promotion",
@@ -23,10 +39,109 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deleteEmptyStageAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-user-deleted-published",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deletePublishedItemBetweenLaunches": true,
+      "expect": "acknowledgeable"
+    },
+    {
+      "id": "extract-mid-batch",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "expect": "rolled-back"
+    },
+    {
       "id": "extract-after-commit",
       "operation": "extract",
       "point": "after-commit",
       "destination": "absent",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-skip-before-promote",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "conflict",
+      "policy": "skip",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-before-promote",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-after-backup",
+      "operation": "extract",
+      "point": "after-backup-rename",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-promotion",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-batch",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "replace-all",
+      "entries": 300,
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-after-commit",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-replace-after-commit-deleted-stage",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
+      "expect": "committed"
+    },
+    {
+      "id": "extract-replace-during-delete",
+      "operation": "extract",
+      "point": "during-backup-delete",
+      "destination": "conflict",
+      "policy": "replace",
       "expect": "committed"
     },
     {
@@ -51,11 +166,72 @@
       "expect": "rolled-back"
     },
     {
+      "id": "create-mid-promotion-parent-moved",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "moveOutputFolderAwayAfterCrash": true,
+      "expect": "acknowledgeable-output-missing"
+    },
+    {
       "id": "create-after-commit",
       "operation": "create",
       "point": "after-commit",
       "output": "existing",
       "expect": "committed"
+    },
+    {
+      "id": "create-unreadable-acknowledged",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "corruptJournalAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "unreadable-acknowledged"
+    },
+    {
+      "id": "extract-mid-batch-user-file",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "userFilesAfterCrash": ["out/hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-batch-user-edit",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "replace-all",
+      "entries": 300,
+      "policy": "replace",
+      "userFilesAfterCrash": ["out/hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-mid-promotion-user-sidecar",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deleteEmptyStageAfterCrash": true,
+      "userFilesAfterCrash": ["out/._hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-after-journal-user-archive",
+      "operation": "create",
+      "point": "after-journal",
+      "output": "absent",
+      "userFilesAfterCrash": ["out/archive.7z"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-before-promote-user-archive",
+      "operation": "create",
+      "point": "before-promote",
+      "output": "absent",
+      "userFilesAfterCrash": ["out/archive.7z"],
+      "expect": "rolled-back"
     }
   ],
   "scenarioSpecs": [
@@ -63,7 +239,63 @@
     "./specs/cancel-extract.spec.js",
     "./specs/hostile-archives.spec.js",
     "./specs/split-update.spec.js",
-    "./specs/release-safeguards.spec.js"
+    "./specs/release-safeguards.spec.js",
+    "./specs/compress-flows.spec.js",
+    "./specs/extract-flows.spec.js",
+    "./specs/settings-flows.spec.js",
+    "./specs/ui-surfaces.spec.js",
+    "./specs/older-journal.spec.js",
+    "./specs/pending-registry.spec.js",
+    "./specs/cancel-race.spec.js",
+    "./specs/cancel-race-compound.spec.js",
+    "./specs/audit-argv.spec.js",
+    "./specs/audit-listing.spec.js",
+    "./specs/audit-operations.spec.js",
+    "./specs/audit-keyboard.spec.js",
+    "./specs/audit-presets.spec.js",
+    "./specs/audit-settings.spec.js",
+    "./specs/audit-tools.spec.js",
+    "./specs/audit-convert.spec.js",
+    "./specs/audit-password.spec.js",
+    "./specs/audit-basic.spec.js",
+    "./specs/audit-lifecycle.spec.js",
+    "./specs/audit-picker.spec.js",
+    "./specs/audit-a11y.spec.js",
+    "./specs/audit-copy.spec.js",
+    "./specs/beta2-rust-launch-exit.spec.js",
+    "./specs/beta2-fe-boot-stop.spec.js",
+    "./specs/beta2-fe-basic-sync.spec.js",
+    "./specs/beta2-fe-password-batch.spec.js",
+    "./specs/beta2-rust-stream-listing.spec.js",
+    "./specs/beta2-quick-extract-recovery.spec.js",
+    "./specs/beta2-fe-large-listing.spec.js",
+    "./specs/beta2-basic-destination.spec.js",
+    "./specs/beta2-ui-markup.spec.js",
+    "./specs/beta2-fe-chrome.spec.js",
+    "./specs/beta2-fe-cleanup.spec.js",
+    "./specs/beta2-styles-basic.spec.js",
+    "./specs/beta2-styles-core.spec.js",
+    "./specs/beta2-copy-sweep.spec.js",
+    "./specs/posix-backslash-names.spec.js",
+    "./specs/stable-browse-state.spec.js",
+    "./specs/stable-copy-a11y.spec.js",
+    "./specs/stable-routing.spec.js",
+    "./specs/stable-lenient-links.spec.js",
+    "./specs/stable-windows-junction.spec.js",
+    "./specs/stable-windows-names.spec.js",
+    "./specs/stable-snapshot-fallback.spec.js",
+    "./specs/stable-readonly-dirs.spec.js",
+    "./specs/stable-zstd.spec.js",
+    "./specs/stable-smart-unwrap.spec.js",
+    "./specs/stable-single-file-extract.spec.js",
+    "./specs/stable-open-action.spec.js",
+    "./specs/stable-partial-compress.spec.js",
+    "./specs/stable-detected-type.spec.js",
+    "./specs/stable-existing-files.spec.js",
+    "./specs/stable-replace-existing.spec.js",
+    "./specs/stable-locked-archive.spec.js",
+    "./specs/stable-volume-root.spec.js",
+    "./specs/stable-final-app.spec.js"
   ],
-  "suiteCount": 23
+  "suiteCount": 122
 }

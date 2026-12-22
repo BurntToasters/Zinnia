@@ -11,21 +11,26 @@ import {
   setCancelAvailable,
   setStatus,
 } from "../ui";
+import { forgetBrowseSecrets } from "../ui/inputs";
 import {
   formatArchiveIoDiagnosticsForDebug,
   formatCommandOutputForLogs,
 } from "../output-logging";
 import {
   describe7zError,
+  hasClosedStdinBreakSignal,
+  isClosedStdinPasswordRejection,
   looksLikePasswordRequiredError,
 } from "../error-hints";
-import { promptInput } from "../prompt-modal";
+import { promptPassword, type PasswordPromptOutcome } from "../prompt-modal";
 import { withPassword } from "./args";
 import { basename } from "../path-display";
 import { formatEta, type ProgressUpdate } from "../progress-update";
 import { debugLog, isDebugEnabled } from "../debug-mode";
 import {
   invokeRun7z as invokeRun7zRequest,
+  type ReplaceConsent,
+  type Run7zRequest,
   type RunResult,
 } from "./backend-ipc";
 import { showToast } from "../toast";
@@ -33,7 +38,60 @@ import { assertRunResult } from "../utils";
 
 export const formatBatchEta = formatEta;
 
-export type Run7zResult = RunResult;
+/**
+ * `skipped` is set when the user chose "Skip this archive" in a batch.
+ * `notices` is optional and untrusted; `describeRunNotices` judges each entry.
+ */
+export type Run7zResult = RunResult & {
+  skipped?: boolean;
+  passwordRequired?: boolean;
+  notices?: unknown[];
+};
+
+export {
+  describeRunNotices,
+  skippedInputCount,
+  skippedLinkCount,
+} from "../utils";
+
+let completionNotices: string[] = [];
+let completionIncomplete = false;
+let completionWarning: string | null = null;
+
+/**
+ * Lines for the Basic completion message of the run that is ending. Basic
+ * completion reads them once when the run reports Done. `incomplete` is set
+ * when a create left items out, so the completion says so in its title.
+ * `warning` is a separate sentence for a published accepted warning so Basic
+ * renders a warning title/message instead of clean-success copy.
+ */
+export function setCompletionNotices(
+  lines: string[],
+  incomplete = false,
+  warning: string | null = null,
+): void {
+  completionNotices = lines;
+  completionIncomplete = incomplete;
+  completionWarning = warning;
+}
+
+export function takeCompletionNotices(): string[] {
+  const lines = completionNotices;
+  completionNotices = [];
+  return lines;
+}
+
+export function takeCompletionIncomplete(): boolean {
+  const incomplete = completionIncomplete;
+  completionIncomplete = false;
+  return incomplete;
+}
+
+export function takeCompletionWarning(): string | null {
+  const warning = completionWarning;
+  completionWarning = null;
+  return warning;
+}
 
 const OUTPUT_TRUNCATION_LIMIT_MIB = 10;
 const RUNTIME_PROBE_TIMEOUT_MS = 7000;
@@ -66,16 +124,23 @@ export function showOperationError(
   }
   if (getWorkspaceMode() === "basic") return;
   const hint = describe7zError(stdout, stderr);
-  const hintLine = hint ? ` ${hint}` : "";
   if (code === 1) {
     showToast(
-      `7-Zip stopped with warnings (exit code 1). Output was not published.${hintLine}`,
+      hint
+        ? `The operation stopped and nothing was saved. ${hint}`
+        : "The operation stopped because of a warning, and nothing was saved. See the log for details.",
       "error",
       0,
     );
     return;
   }
-  showToast(`Operation failed with exit code ${code}.${hintLine}`, "error", 0);
+  showToast(
+    hint
+      ? `The operation failed. ${hint}`
+      : `The operation failed (code ${code}). See the log for details.`,
+    "error",
+    0,
+  );
 }
 
 // Paired with each field's Show/Hide toggle button id. Clearing `.value`
@@ -95,6 +160,7 @@ export function clearPasswordFields(): void {
   for (const [inputId, toggleId] of PASSWORD_FIELD_TOGGLES) {
     resetPasswordFieldControl(inputId, toggleId);
   }
+  forgetBrowseSecrets();
 }
 
 export function logCommandResult(
@@ -153,6 +219,9 @@ export function logTruncationNotice(result: Run7zResult): void {
   );
 }
 
+/** Exact backend text when a second archive operation is refused. */
+const BACKEND_BUSY_MESSAGE = "Another archive operation is already running.";
+
 export async function ensureRuntimeReady(): Promise<boolean> {
   try {
     runtimeProbePromise ??= withTimeout(
@@ -165,6 +234,18 @@ export async function ensureRuntimeReady(): Promise<boolean> {
   } catch (err) {
     runtimeProbePromise = null;
     const msg = err instanceof Error ? err.message : String(err);
+    // The backend refuses the probe while another window's job holds it. The
+    // runtime is fine then, so it must not be reported as broken.
+    if (msg.includes(BACKEND_BUSY_MESSAGE)) {
+      log(`7-Zip runtime check skipped: ${msg}`);
+      hideProgress();
+      showToast(
+        "Another archive operation is already running. Try again when it finishes.",
+        "info",
+        5000,
+      );
+      return false;
+    }
     log(`7-Zip runtime check failed: ${msg}`, "error");
     setStatus("Missing runtime dependency", 3000);
     hideProgress();
@@ -197,15 +278,18 @@ export async function invokeGuardedRun7z(
   args: string[],
   expectedArchiveIdentity?: string,
   markOfTheWebSource?: string,
+  replaceConsent?: ReplaceConsent,
 ): Promise<Run7zResult> {
   sevenZipRunInFlight = true;
   try {
-    const result = await invokeRun7zRequest<unknown>({
+    const request: Run7zRequest = {
       args,
       ...(expectedArchiveIdentity ? { expectedArchiveIdentity } : {}),
       ...(markOfTheWebSource ? { markOfTheWebSource } : {}),
       ...(isDebugEnabled() ? { includeIoDiagnostics: true } : {}),
-    });
+      ...(replaceConsent ? { replaceConsent } : {}),
+    };
+    const result = await invokeRun7zRequest<unknown>(request);
     assertRunResult(result);
     const typedResult = result as Run7zResult;
     if (isDebugEnabled() && typedResult.ioDiagnostics) {
@@ -256,51 +340,153 @@ export async function withLiveProgress<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export type PasswordCarry = { value: string };
+type PasswordCarry = { value: string };
 
+type PasswordRetryOptions = {
+  /** Batch callers only. Lets the password prompt skip this archive. */
+  allowSkip?: boolean;
+  /** Batch callers only. Names the archive in the prompt label. */
+  batch?: boolean;
+  /**
+   * Batch callers only. The password already in args was carried over from an
+   * earlier archive, not typed by the user for this archive.
+   */
+  passwordIsCarried?: boolean;
+  /**
+   * Replace approval captured before the run. It is fixed for every attempt,
+   * including a password retry or a skip, and is never recalculated here.
+   */
+  replaceConsent?: ReplaceConsent;
+};
+
+const PASSWORD_PROMPT_TITLE = "Password required";
+const FIRST_PASSWORD_LABEL = "This archive is encrypted. Enter password:";
+const RETRY_PASSWORD_LABEL = "Incorrect password. Enter the archive password:";
+
+/**
+ * Prompt label. `archiveName` is set only for batch runs. The label is set as
+ * text content, so the name is never parsed as markup.
+ */
+function passwordPromptLabel(
+  wrongPassword: boolean,
+  archiveName: string | null,
+): string {
+  if (archiveName === null) {
+    return wrongPassword ? RETRY_PASSWORD_LABEL : FIRST_PASSWORD_LABEL;
+  }
+  return wrongPassword
+    ? `Incorrect password for "${archiveName}". Try again:`
+    : `"${archiveName}" is encrypted. Enter its password:`;
+}
+
+function cancelledRunResult(): Run7zResult {
+  return { stdout: "", stderr: "Operation cancelled by user", code: -1 };
+}
+
+function archivePathFromArgs(args: string[]): string {
+  const separator = args.indexOf("--");
+  return separator === -1 ? "" : (args[separator + 1] ?? "");
+}
+
+function isPasswordRequiredResult(result: Run7zResult): boolean {
+  if (
+    result.passwordRequired === true ||
+    looksLikePasswordRequiredError(result.stdout, result.stderr)
+  ) {
+    return true;
+  }
+  if (result.code !== 2 && result.code !== 255) return false;
+  // With stdin closed, 7-Zip aborts a password prompt with "Break signaled" on
+  // stderr. Stderr is never truncated, so this is the only reliable signal.
+  // Truncated stdout alone says nothing about a password (CRC, disk-full, etc.).
+  return hasClosedStdinBreakSignal(result.stderr);
+}
+
+async function invokeRunForPasswordRetry(
+  args: string[],
+  expectedArchiveIdentity: string | undefined,
+  convertPasswordRejection: boolean,
+  replaceConsent: ReplaceConsent | undefined,
+  passwordAlreadySent = false,
+): Promise<Run7zResult> {
+  try {
+    return await invokeGuardedRun7z(
+      args,
+      expectedArchiveIdentity,
+      undefined,
+      replaceConsent,
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    // Header-encrypted archives can fail backend member-safety listing before
+    // `run_7z` has a normal result. Convert only a recognized password prompt
+    // into retry flow; all other backend errors remain rejected. Once a
+    // password was sent, a closed-stdin abort means the child that prompts
+    // cannot receive `-p` (e.g. a compound TAR), so re-prompting would loop.
+    if (!convertPasswordRejection || !isClosedStdinPasswordRejection(detail)) {
+      throw error;
+    }
+    if (passwordAlreadySent && hasClosedStdinBreakSignal(detail)) {
+      throw error;
+    }
+    return { stdout: "", stderr: detail, code: 255, passwordRequired: true };
+  }
+}
+
+/**
+ * Runs 7-Zip and, for a password failure, prompts until a password is accepted
+ * or the user cancels. Skip (batch only) returns a `skipped` result so the
+ * caller moves on without stopping the batch.
+ */
 export async function runWithPasswordRetry(
   args: string[],
   retryForMissingPassword: boolean,
   confirmLabel = "Extract",
   expectedArchiveIdentity?: string,
   passwordCarry?: PasswordCarry,
+  options: PasswordRetryOptions = {},
 ): Promise<Run7zResult> {
   if (state.cancelRequested || state.batchCancelled) {
-    return {
-      stdout: "",
-      stderr: "Operation cancelled by user",
-      code: -1,
-    };
+    return cancelledRunResult();
   }
   const hasPasswordSwitch = args.some(
     (arg) => arg.length > 2 && arg.slice(0, 2).toLowerCase() === "-p",
   );
-  let effectiveArgs =
+  const effectiveArgs =
     passwordCarry?.value && !hasPasswordSwitch
       ? withPassword(args, passwordCarry.value)
       : args;
-  let result: Run7zResult;
-  try {
-    result = await invokeGuardedRun7z(effectiveArgs, expectedArchiveIdentity);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    // Header-encrypted archives can fail backend member-safety listing before
-    // `run_7z` has a normal result. Convert only a recognized password prompt
-    // into retry flow; all other backend errors remain rejected.
-    if (
-      !retryForMissingPassword ||
-      !looksLikePasswordRequiredError("", detail)
-    ) {
-      throw error;
-    }
-    result = { stdout: "", stderr: detail, code: 255 };
-  }
-  if (
+  // Once a password has gone to 7-Zip, a repeated failure means it was wrong.
+  let passwordSent = effectiveArgs !== args || hasPasswordSwitch;
+  // Only a password the user typed for this archive gets the "Incorrect
+  // password" wording. A carried password that misses is a first attempt here.
+  const sentPasswordIsCarried =
+    effectiveArgs !== args || options.passwordIsCarried === true;
+  let userTypedPassword = passwordSent && !sentPasswordIsCarried;
+  const archiveName = options.batch ? basename(archivePathFromArgs(args)) : "";
+  const batchArchiveName = archiveName || null;
+  let result = await invokeRunForPasswordRetry(
+    effectiveArgs,
+    expectedArchiveIdentity,
+    retryForMissingPassword,
+    options.replaceConsent,
+  );
+  while (
     retryForMissingPassword &&
     result.code > 1 &&
-    looksLikePasswordRequiredError(result.stdout, result.stderr)
+    isPasswordRequiredResult(result)
   ) {
     if (state.cancelRequested || state.batchCancelled) {
+      return result;
+    }
+    // A password was already in the args, yet the same closed-stdin prompt
+    // aborted again. That child cannot receive `-p`, so prompting forever never
+    // succeeds; surface the failure instead.
+    if (passwordSent && hasClosedStdinBreakSignal(result.stderr)) {
+      log(
+        "The archive tool requested a password again after one was sent; the nested format cannot accept it.",
+        "error",
+      );
       return result;
     }
     setCancelAvailable(true);
@@ -308,34 +494,40 @@ export async function runWithPasswordRetry(
     const cancelBtn = document.getElementById("cancel-action");
     const onCancel = () => abort.abort();
     cancelBtn?.addEventListener("click", onCancel);
-    let password: string | null;
+    let outcome: PasswordPromptOutcome;
     try {
-      password = await promptInput({
-        title: "Password required",
-        label: "This archive is encrypted. Enter password:",
-        password: true,
+      outcome = await promptPassword({
+        title: PASSWORD_PROMPT_TITLE,
+        label: passwordPromptLabel(userTypedPassword, batchArchiveName),
         confirmLabel,
+        allowSkip: options.allowSkip === true,
         signal: abort.signal,
       });
     } finally {
       cancelBtn?.removeEventListener("click", onCancel);
     }
-    if (state.cancelRequested || !password) {
-      state.cancelRequested = true;
-      return {
-        stdout: "",
-        stderr: "Operation cancelled by user",
-        code: -1,
-      };
-    }
-    if (password) {
-      if (passwordCarry) passwordCarry.value = password;
-      setStatus("Retrying with password");
-      result = await invokeGuardedRun7z(
-        withPassword(effectiveArgs, password),
-        expectedArchiveIdentity,
+    if (outcome.kind === "skip") {
+      const archive = archivePathFromArgs(args);
+      log(
+        `Skipped ${archive ? basename(archive) : "archive"} at your request.`,
       );
+      return { stdout: "", stderr: "Skipped by user", code: -1, skipped: true };
     }
+    if (state.cancelRequested || outcome.kind === "cancel") {
+      state.cancelRequested = true;
+      return { ...cancelledRunResult(), passwordRequired: true };
+    }
+    if (passwordCarry) passwordCarry.value = outcome.value;
+    setStatus("Retrying with password");
+    result = await invokeRunForPasswordRetry(
+      withPassword(args, outcome.value),
+      expectedArchiveIdentity,
+      true,
+      options.replaceConsent,
+      true,
+    );
+    passwordSent = true;
+    userTypedPassword = true;
   }
   return result;
 }

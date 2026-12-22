@@ -68,7 +68,10 @@ pub(crate) fn normalize_destination_path(
             path.canonicalize().map_err(|e| e.to_string())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => std::path::Path::new("."),
+            };
             let canonical_parent = parent
                 .canonicalize()
                 .map_err(|e| format!("Could not resolve destination parent: {e}"))?;
@@ -81,10 +84,23 @@ pub(crate) fn normalize_destination_path(
     }
 }
 
+/// True for a single-stream archive name. The rule lives in archive_detect, which
+/// the mismatch check also uses. Mirrors isSingleStreamArchive in src/extract-path.ts.
+pub(crate) fn is_single_stream_archive(name: &str) -> bool {
+    crate::archive_detect::is_single_stream_name(name)
+}
+
 /// Keep aligned with `src/extract-path.ts` deriveExtractDestinationPath + parent fallback.
 pub fn derive_extract_destination_path(archive_path: &str) -> Option<std::path::PathBuf> {
     if archive_path.is_empty() {
         return None;
+    }
+    // A one-file archive extracts beside itself. Without a parent part the folder
+    // rule below keeps today's result.
+    if is_single_stream_archive(&split_path_parts(archive_path).name) {
+        if let Some(parent) = parent_dir_path(archive_path) {
+            return Some(parent);
+        }
     }
     if let Some(derived) = derive_extract_folder_destination(archive_path) {
         return Some(derived);
@@ -186,7 +202,11 @@ pub(crate) fn join_path(parent: &str, name: &str, separator: char) -> String {
     if parent.is_empty() {
         return name.to_string();
     }
-    if parent.ends_with('/') || parent.ends_with('\\') {
+    // On POSIX a trailing backslash is a literal file name character. Only
+    // Windows drive/UNC paths treat either slash as an existing separator.
+    let parent_ends_with_separator = parent.ends_with(separator)
+        || (looks_like_windows_path(parent) && (parent.ends_with('/') || parent.ends_with('\\')));
+    if parent_ends_with_separator {
         return format!("{parent}{name}");
     }
     format!("{parent}{separator}{name}")
@@ -253,26 +273,84 @@ fn shell_namespace_refusal(path: &str, windows: bool) -> Option<&'static str> {
     )
 }
 
-pub(crate) fn derive_extract_folder_name(archive_name: &str) -> Option<String> {
-    const SUFFIXES: &[&str] = &[
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz2", ".tgz", ".txz", ".7z", ".zip", ".rar", ".tar",
-        ".gz", ".bz2", ".xz",
-    ];
-    let cleaned = archive_name;
-    if cleaned.is_empty() {
+/// `name` without a known archive suffix, or None when there is no suffix or
+/// nothing would be left before it. Matches ASCII case-insensitively.
+fn strip_known_archive_suffix<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    let bytes = name.as_bytes();
+    suffixes.iter().find_map(|suffix| {
+        let keep = bytes.len().checked_sub(suffix.len())?;
+        (keep > 0 && bytes[keep..].eq_ignore_ascii_case(suffix.as_bytes())).then(|| &name[..keep])
+    })
+}
+
+/// Splits `name` at its last dot into (base, extension). The base must be
+/// non-empty.
+fn split_last_dot(name: &str) -> Option<(&str, &str)> {
+    let dot = name.rfind('.')?;
+    (dot > 0).then(|| (&name[..dot], &name[dot + 1..]))
+}
+
+fn is_ascii_digits(text: &str, min_len: usize) -> bool {
+    text.len() >= min_len && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `^(.+)\.part0*\d+\.rar$`, case-insensitive. Returns group 1.
+fn part_rar_base(archive_name: &str) -> Option<&str> {
+    let keep = archive_name.len().checked_sub(4)?;
+    if !archive_name.as_bytes()[keep..].eq_ignore_ascii_case(b".rar") {
         return None;
     }
-    let lower = cleaned.to_ascii_lowercase();
-    for suffix in SUFFIXES {
-        if lower.ends_with(suffix) && cleaned.len() > suffix.len() {
-            return Some(sanitize_extract_folder_name(
-                &cleaned[..cleaned.len() - suffix.len()],
-            ));
-        }
+    let (base, part) = split_last_dot(&archive_name[..keep])?;
+    if !part.get(..4)?.eq_ignore_ascii_case("part") {
+        return None;
     }
-    Some(sanitize_extract_folder_name(&format!(
-        "{cleaned}_extracted"
-    )))
+    is_ascii_digits(part.get(4..)?, 1).then_some(base)
+}
+
+/// `^(.+)\.z\d{2,}$`, case-insensitive. Returns group 1.
+fn zip_split_base(archive_name: &str) -> Option<&str> {
+    let (base, extension) = split_last_dot(archive_name)?;
+    let digits = extension.strip_prefix(['z', 'Z'])?;
+    is_ascii_digits(digits, 2).then_some(base)
+}
+
+/// `^(.+)\.\d{3,}$`, kept only when group 1 ends in a known archive suffix so
+/// `report.2024` is not a volume. Returns group 1.
+fn numeric_volume_base<'a>(archive_name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    let (base, extension) = split_last_dot(archive_name)?;
+    (is_ascii_digits(extension, 3) && strip_known_archive_suffix(base, suffixes).is_some())
+        .then_some(base)
+}
+
+/// Base name of a split volume (`a.7z.001`, `a.part1.rar`, `a.z01`), or None.
+/// Mirrors splitVolumeBaseName in src/extract-path.ts.
+fn split_volume_base_name<'a>(archive_name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    part_rar_base(archive_name)
+        .or_else(|| zip_split_base(archive_name))
+        .or_else(|| numeric_volume_base(archive_name, suffixes))
+}
+
+/// Default extract folder for an archive name. Mirrors deriveExtractFolderName
+/// in src/extract-path.ts.
+pub(crate) fn derive_extract_folder_name(archive_name: &str) -> Option<String> {
+    // Known archive suffixes, compound forms first. Mirrors KNOWN_ARCHIVE_SUFFIXES
+    // in src/extract-path.ts.
+    const SUFFIXES: &[&str] = &[
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tbz2", ".tgz", ".txz", ".tzst", ".7z",
+        ".zip", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst",
+    ];
+    if archive_name.is_empty() {
+        return None;
+    }
+    if let Some(base) = split_volume_base_name(archive_name, SUFFIXES) {
+        let stem = strip_known_archive_suffix(base, SUFFIXES).unwrap_or(base);
+        return Some(sanitize_extract_folder_name(stem));
+    }
+    let folder = match strip_known_archive_suffix(archive_name, SUFFIXES) {
+        Some(stem) => stem.to_string(),
+        None => format!("{archive_name}_extracted"),
+    };
+    Some(sanitize_extract_folder_name(&folder))
 }
 
 /// Ensure an extract window's `-o` / open path matches the destination bound at spawn.
@@ -324,6 +402,54 @@ pub fn assert_extract_bound_archive(
     }
     Ok(())
 }
+pub(crate) fn destination_in_chosen_folder(
+    chosen: &std::path::Path,
+    archive: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let meta = std::fs::symlink_metadata(chosen)
+        .map_err(|_| "The chosen folder does not exist or cannot be read.".to_string())?;
+    crate::path_safety::reject_link_or_reparse(chosen, &meta).map_err(|_| {
+        "A symbolic link or reparse point cannot be used as the destination folder.".to_string()
+    })?;
+    if !meta.is_dir() {
+        return Err("Choose a folder, not a file.".to_string());
+    }
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "The archive name is not valid text.".to_string())?;
+    // A one-file archive extracts into the chosen folder itself.
+    if is_single_stream_archive(name) {
+        return Ok(chosen.to_path_buf());
+    }
+    let folder = derive_extract_folder_name(name)
+        .ok_or_else(|| "Could not derive a folder name for this archive.".to_string())?;
+    let destination = chosen.join(folder);
+    match crate::path_safety::classify_extract_destination(&destination)? {
+        crate::path_safety::ExtractDestinationStatus::Invalid => {
+            Err("A file or link already uses that name in the chosen folder.".to_string())
+        }
+        crate::path_safety::ExtractDestinationStatus::Missing
+        | crate::path_safety::ExtractDestinationStatus::Directory => Ok(destination),
+    }
+}
+
+pub(crate) fn apply_picked_folder(
+    bindings: &mut std::collections::HashMap<String, super::ExtractBoundPaths>,
+    label: &str,
+    picked: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let bound = bindings
+        .get_mut(label)
+        .ok_or_else(|| "Extract window has no bound destination.".to_string())?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let destination = destination_in_chosen_folder(&folder, &bound.archive)?;
+    bound.destination = destination.clone();
+    Ok(Some(destination))
+}
+
 #[tauri::command(async)]
 pub fn register_extract_open_path(
     app: tauri::AppHandle,
@@ -517,6 +643,21 @@ pub fn drain_pending_paths(
     Ok(std::mem::take(&mut *q))
 }
 
+/// Explorer passes a drive root as `"C:\"`. Windows argv parsing reads the
+/// backslash before the closing quote as an escaped quote, so the argument
+/// arrives as `C:"`. A quote can never be part of a Windows path, so on Windows
+/// a trailing quote is the backslash it replaced. Other platforms return the
+/// argument unchanged. `is_windows` is passed in so every host can test both
+/// branches.
+pub(crate) fn repair_windows_trailing_quote(arg: &str, is_windows: bool) -> String {
+    if is_windows {
+        if let Some(stem) = arg.strip_suffix('"') {
+            return format!("{stem}\\");
+        }
+    }
+    arg.to_string()
+}
+
 pub(crate) fn normalize_open_path_arg(arg: &str) -> Option<String> {
     if arg.is_empty() || arg == "--" {
         return None;
@@ -534,7 +675,7 @@ pub(crate) fn normalize_open_path_arg(arg: &str) -> Option<String> {
         }
     }
 
-    Some(arg.to_string())
+    Some(repair_windows_trailing_quote(arg, cfg!(windows)))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -607,6 +748,131 @@ mod derived_folder_name_tests {
             derive_extract_folder_name("report.2026.zip").as_deref(),
             Some("report.2026")
         );
+    }
+
+    // Expected values mirror splitVolumeBaseName and deriveExtractFolderName in
+    // src/extract-path.ts.
+    #[test]
+    fn numeric_split_volumes_strip_to_the_archive_stem() {
+        assert_eq!(derive_extract_folder_name("a.7z.001").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("a.zip.001").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.tar.gz.001").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("x.tar.001").as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.gz.0001").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn part_and_zip_split_volumes_strip_to_the_archive_stem() {
+        assert_eq!(
+            derive_extract_folder_name("a.part1.rar").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.PART01.RAR").as_deref(),
+            Some("a")
+        );
+        assert_eq!(derive_extract_folder_name("a.z01").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.Z12").as_deref(), Some("a"));
+        // One digit is not a zip split volume.
+        assert_eq!(
+            derive_extract_folder_name("a.z1").as_deref(),
+            Some("a.z1_extracted")
+        );
+    }
+
+    #[test]
+    fn numeric_suffix_without_an_archive_base_is_not_a_volume() {
+        assert_eq!(
+            derive_extract_folder_name("report.2024").as_deref(),
+            Some("report.2024_extracted")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.001").as_deref(),
+            Some("a.001_extracted")
+        );
+        // Two digits is not a numeric volume.
+        assert_eq!(
+            derive_extract_folder_name("a.7z.01").as_deref(),
+            Some("a.7z.01_extracted")
+        );
+    }
+
+    #[test]
+    fn plain_archives_keep_their_suffix_rule() {
+        assert_eq!(derive_extract_folder_name("a.zip").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.tar.gz").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("a.tar.zst").as_deref(),
+            Some("a")
+        );
+        assert_eq!(derive_extract_folder_name("a.tzst").as_deref(), Some("a"));
+        assert_eq!(derive_extract_folder_name("a.zst").as_deref(), Some("a"));
+        assert_eq!(
+            derive_extract_folder_name("A.TAR.ZST").as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            derive_extract_folder_name("report.2024.zst").as_deref(),
+            Some("report.2024")
+        );
+        assert_eq!(
+            derive_extract_folder_name("a.tar.zst.001").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn volume_suffix_without_a_base_is_not_stripped_to_an_empty_name() {
+        assert_eq!(
+            derive_extract_folder_name(".7z.001").as_deref(),
+            Some(".7z.001_extracted")
+        );
+        // No base before the part marker, so the plain `.rar` rule applies.
+        assert_eq!(
+            derive_extract_folder_name(".part1.rar").as_deref(),
+            Some(".part1")
+        );
+    }
+
+    #[test]
+    fn volume_bases_are_sanitized_like_any_other_folder() {
+        assert_eq!(
+            derive_extract_folder_name("CON.part1.rar").as_deref(),
+            Some("_extracted")
+        );
+        assert_eq!(
+            derive_extract_folder_name("notes:ads.7z.001").as_deref(),
+            Some("_extracted")
+        );
+    }
+
+    #[test]
+    fn non_ascii_volume_names_keep_their_characters() {
+        assert_eq!(
+            derive_extract_folder_name("résumé.7z.001").as_deref(),
+            Some("résumé")
+        );
+        assert_eq!(
+            derive_extract_folder_name("日本.part1.rar").as_deref(),
+            Some("日本")
+        );
+    }
+
+    #[test]
+    fn empty_archive_name_has_no_folder() {
+        assert_eq!(derive_extract_folder_name(""), None);
     }
 }
 
@@ -682,6 +948,484 @@ mod shell_namespace_tests {
         assert_eq!(
             derive_extract_folder_name("draft{1}.zip").as_deref(),
             Some("draft{1}")
+        );
+    }
+}
+
+#[cfg(test)]
+mod relative_destination_tests {
+    use super::{derive_extract_destination_path, normalize_destination_path};
+    use std::path::{Path, PathBuf};
+
+    fn canonical_cwd() -> PathBuf {
+        std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("canonical cwd")
+    }
+
+    fn missing_leaf(stem: &str) -> String {
+        format!("zinnia-beta2-{stem}-{}", std::process::id())
+    }
+
+    #[test]
+    fn relative_leaf_without_parent_resolves_under_current_dir() {
+        let leaf = missing_leaf("bare-leaf");
+        let normalized = normalize_destination_path(Path::new(&leaf)).expect("normalize");
+        assert_eq!(normalized, canonical_cwd().join(&leaf));
+    }
+
+    #[test]
+    fn relative_archive_destination_resolves_under_current_dir() {
+        let leaf = missing_leaf("archive");
+        let destination =
+            derive_extract_destination_path(&format!("{leaf}.zip")).expect("destination");
+        assert_eq!(destination, PathBuf::from(&leaf));
+        let normalized = normalize_destination_path(&destination).expect("normalize");
+        assert_eq!(normalized, canonical_cwd().join(&leaf));
+    }
+
+    #[test]
+    fn dot_slash_archive_destination_resolves_under_current_dir() {
+        let leaf = missing_leaf("dot-slash");
+        let destination =
+            derive_extract_destination_path(&format!("./{leaf}.zip")).expect("destination");
+        let normalized = normalize_destination_path(&destination).expect("normalize");
+        assert_eq!(normalized, canonical_cwd().join(&leaf));
+    }
+
+    #[test]
+    fn relative_subdirectory_destination_resolves_under_current_dir() {
+        assert!(
+            Path::new("src").is_dir(),
+            "cargo runs unit tests from the package root, which holds src/"
+        );
+        let leaf = missing_leaf("subdir");
+        let normalized =
+            normalize_destination_path(&PathBuf::from("src").join(&leaf)).expect("normalize");
+        assert_eq!(
+            normalized,
+            canonical_cwd()
+                .join("src")
+                .canonicalize()
+                .expect("canonical src")
+                .join(&leaf)
+        );
+    }
+
+    #[test]
+    fn absolute_destination_is_unchanged_by_relative_resolution() {
+        let base = std::env::temp_dir().canonicalize().expect("temp dir");
+        let leaf = missing_leaf("absolute");
+        let normalized = normalize_destination_path(&base.join(&leaf)).expect("normalize");
+        assert_eq!(normalized, base.join(&leaf));
+    }
+}
+
+#[cfg(test)]
+mod chosen_destination_tests {
+    use super::{
+        apply_picked_folder, derive_extract_destination_path, destination_in_chosen_folder,
+    };
+    use crate::launch::ExtractBoundPaths;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(stem: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("zinnia-beta2-chosen-{stem}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn chosen_folder(&self, name: &str) -> PathBuf {
+            let folder = self.0.join(name);
+            std::fs::create_dir_all(&folder).expect("chosen folder");
+            folder
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_directory_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
+    #[cfg(windows)]
+    fn make_directory_link(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/C mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("cmd");
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+    }
+
+    fn binding(archive: &str, destination: &str) -> ExtractBoundPaths {
+        ExtractBoundPaths {
+            destination: PathBuf::from(destination),
+            archive: PathBuf::from(archive),
+        }
+    }
+
+    fn snapshot(bindings: &HashMap<String, ExtractBoundPaths>) -> Vec<(String, PathBuf, PathBuf)> {
+        let mut rows: Vec<_> = bindings
+            .iter()
+            .map(|(label, bound)| {
+                (
+                    label.clone(),
+                    bound.destination.clone(),
+                    bound.archive.clone(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn chosen_folder_derives_the_leaf_the_first_destination_used() {
+        let scratch = Scratch::new("leaf-match");
+        let chosen = scratch.chosen_folder("pick");
+        for archive in ["/data/hello.7z", "/data/report.tar.gz", "/data/Invoice.zip"] {
+            let first = derive_extract_destination_path(archive).expect("first destination");
+            let derived =
+                destination_in_chosen_folder(&chosen, Path::new(archive)).expect("derived");
+            assert_eq!(derived.file_name(), first.file_name(), "{archive}");
+            assert_eq!(derived.parent(), Some(chosen.as_path()), "{archive}");
+        }
+    }
+
+    #[test]
+    fn archive_without_a_known_suffix_keeps_the_extracted_suffix_rule() {
+        let scratch = Scratch::new("no-suffix");
+        let chosen = scratch.chosen_folder("pick");
+        let derived =
+            destination_in_chosen_folder(&chosen, Path::new("/data/notes.txt")).expect("derived");
+        assert_eq!(derived, chosen.join("notes.txt_extracted"));
+    }
+
+    #[test]
+    fn missing_chosen_folder_is_rejected() {
+        let scratch = Scratch::new("missing");
+        let chosen = scratch.path().join("absent");
+        let error = destination_in_chosen_folder(&chosen, Path::new("/data/hello.7z"))
+            .expect_err("missing folder");
+        assert!(error.contains("folder"), "{error}");
+    }
+
+    #[test]
+    fn chosen_path_that_is_a_file_is_rejected() {
+        let scratch = Scratch::new("file-pick");
+        let file = scratch.path().join("plain.txt");
+        std::fs::write(&file, b"plain").expect("file");
+        assert!(destination_in_chosen_folder(&file, Path::new("/data/hello.7z")).is_err());
+    }
+
+    #[test]
+    fn symlink_or_junction_chosen_folder_is_rejected() {
+        let scratch = Scratch::new("link-pick");
+        let target = scratch.chosen_folder("target");
+        let link = scratch.path().join("link");
+        make_directory_link(&link, &target);
+        let error = destination_in_chosen_folder(&link, Path::new("/data/hello.7z"))
+            .expect_err("link folder");
+        assert!(error.contains("link"), "{error}");
+    }
+
+    #[test]
+    fn existing_file_at_the_derived_name_is_rejected() {
+        let scratch = Scratch::new("collision-file");
+        let chosen = scratch.chosen_folder("pick");
+        std::fs::write(chosen.join("hello"), b"occupied").expect("collision");
+        assert!(destination_in_chosen_folder(&chosen, Path::new("/data/hello.7z")).is_err());
+    }
+
+    #[test]
+    fn existing_link_at_the_derived_name_is_rejected() {
+        let scratch = Scratch::new("collision-link");
+        let chosen = scratch.chosen_folder("pick");
+        let target = scratch.chosen_folder("elsewhere");
+        make_directory_link(&chosen.join("hello"), &target);
+        let error = destination_in_chosen_folder(&chosen, Path::new("/data/hello.7z"))
+            .expect_err("link at derived name");
+        assert!(error.contains("link"), "{error}");
+    }
+
+    #[test]
+    fn existing_directory_at_the_derived_name_is_allowed_like_the_first_destination() {
+        let scratch = Scratch::new("collision-dir");
+        let chosen = scratch.chosen_folder("pick");
+        std::fs::create_dir_all(chosen.join("hello")).expect("existing destination");
+        let derived =
+            destination_in_chosen_folder(&chosen, Path::new("/data/hello.7z")).expect("merge");
+        assert_eq!(derived, chosen.join("hello"));
+    }
+
+    #[test]
+    fn destination_in_chosen_folder_single_stream_is_the_folder() {
+        let scratch = Scratch::new("single-stream");
+        let chosen = scratch.chosen_folder("pick");
+        let derived = destination_in_chosen_folder(&chosen, Path::new("/data/notes.txt.gz"))
+            .expect("derived");
+        assert_eq!(derived, chosen);
+    }
+
+    #[test]
+    fn single_stream_chosen_link_is_still_refused() {
+        let scratch = Scratch::new("single-stream-link");
+        let target = scratch.chosen_folder("target");
+        let link = scratch.path().join("link");
+        make_directory_link(&link, &target);
+        let error = destination_in_chosen_folder(&link, Path::new("/data/notes.txt.gz"))
+            .expect_err("link folder");
+        assert!(error.contains("link"), "{error}");
+    }
+
+    #[test]
+    fn apply_picked_folder_binds_the_chosen_folder_for_a_single_stream_archive() {
+        let scratch = Scratch::new("single-stream-bind");
+        let chosen = scratch.chosen_folder("pick");
+        let mut bindings = HashMap::from([(
+            "extract-0".to_string(),
+            binding("/data/notes.txt.gz", "/data/notes.txt"),
+        )]);
+        let applied =
+            apply_picked_folder(&mut bindings, "extract-0", Some(chosen.clone())).expect("rebind");
+        assert_eq!(applied, Some(chosen.clone()));
+        assert_eq!(bindings["extract-0"].destination, chosen);
+    }
+
+    #[test]
+    fn cancelled_pick_returns_none_and_keeps_the_binding() {
+        let mut bindings = HashMap::from([(
+            "extract-0".to_string(),
+            binding("/data/hello.7z", "/data/readonly/hello"),
+        )]);
+        let before = snapshot(&bindings);
+        let outcome =
+            apply_picked_folder(&mut bindings, "extract-0", None).expect("cancel is not an error");
+        assert_eq!(outcome, None);
+        assert_eq!(snapshot(&bindings), before);
+    }
+
+    #[test]
+    fn picked_folder_replaces_only_the_target_labels_destination() {
+        let scratch = Scratch::new("rebind");
+        let chosen = scratch.chosen_folder("writable");
+        let mut bindings = HashMap::from([
+            (
+                "extract-0".to_string(),
+                binding("/data/hello.7z", "/data/readonly/hello"),
+            ),
+            (
+                "extract-1".to_string(),
+                binding("/other/notes.zip", "/other/notes"),
+            ),
+        ]);
+        let outcome =
+            apply_picked_folder(&mut bindings, "extract-0", Some(chosen.clone())).expect("rebind");
+        let expected = chosen.join("hello");
+        assert_eq!(outcome, Some(expected.clone()));
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings["extract-0"].destination, expected);
+        assert_eq!(
+            bindings["extract-0"].archive,
+            PathBuf::from("/data/hello.7z")
+        );
+        assert_eq!(
+            bindings["extract-1"].destination,
+            PathBuf::from("/other/notes")
+        );
+        assert_eq!(
+            bindings["extract-1"].archive,
+            PathBuf::from("/other/notes.zip")
+        );
+    }
+
+    #[test]
+    fn rejected_pick_leaves_the_binding_unchanged() {
+        let scratch = Scratch::new("rejected-pick");
+        let file = scratch.path().join("plain.txt");
+        std::fs::write(&file, b"plain").expect("file");
+        let mut bindings = HashMap::from([(
+            "extract-0".to_string(),
+            binding("/data/hello.7z", "/data/readonly/hello"),
+        )]);
+        let before = snapshot(&bindings);
+        assert!(apply_picked_folder(&mut bindings, "extract-0", Some(file)).is_err());
+        assert_eq!(snapshot(&bindings), before);
+    }
+
+    #[test]
+    fn rebinding_a_label_without_a_binding_is_rejected() {
+        let scratch = Scratch::new("no-binding");
+        let chosen = scratch.chosen_folder("pick");
+        let mut bindings: HashMap<String, ExtractBoundPaths> = HashMap::new();
+        assert!(apply_picked_folder(&mut bindings, "extract-9", Some(chosen)).is_err());
+        assert!(bindings.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod single_stream_tests {
+    use super::{derive_extract_destination_path, is_single_stream_archive};
+    use std::path::PathBuf;
+
+    #[test]
+    fn single_stream_predicate_matches_frontend_rules() {
+        for name in [
+            "notes.txt.gz",
+            "a.bz2",
+            "a.xz",
+            "a.zst",
+            "NOTES.TXT.GZ",
+            "my.tar.gz.gz",
+        ] {
+            assert!(is_single_stream_archive(name), "{name}");
+        }
+        for name in [
+            "a.tar.gz",
+            "a.tar.bz2",
+            "a.tar.xz",
+            "a.tar.zst",
+            "A.TAR.ZST",
+            "a.tgz",
+            "a.tbz2",
+            "a.txz",
+            "a.tzst",
+            "a.gz.001",
+            "a.zst.001",
+            "a.zip",
+            "a.7z",
+            ".gz",
+            "a.tar",
+        ] {
+            assert!(!is_single_stream_archive(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn single_stream_destination_is_the_folder_that_holds_the_archive() {
+        assert_eq!(
+            derive_extract_destination_path("/data/notes.txt.gz"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/NOTES.TXT.GZ"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/a.zst"),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(
+            derive_extract_destination_path(r"C:\data\notes.gz"),
+            Some(PathBuf::from(r"C:\data"))
+        );
+    }
+
+    #[test]
+    fn compound_tar_and_split_volume_keep_their_folder() {
+        assert_eq!(
+            derive_extract_destination_path("/data/report.tar.gz"),
+            Some(PathBuf::from("/data/report"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/a.gz.001"),
+            Some(PathBuf::from("/data/a"))
+        );
+    }
+
+    #[test]
+    fn bare_single_stream_name_keeps_today_result() {
+        assert_eq!(
+            derive_extract_destination_path("notes.txt.gz"),
+            Some(PathBuf::from("notes.txt"))
+        );
+    }
+
+    #[test]
+    fn mismatch_snapshot_name_does_not_change_user_destination() {
+        // The destination comes from the user's name. The snapshot name is internal.
+        assert_eq!(
+            derive_extract_destination_path("/data/really.zip"),
+            Some(PathBuf::from("/data/really"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("/data/bundle.tgz"),
+            Some(PathBuf::from("/data/bundle"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_join_tests {
+    use super::{derive_extract_destination_path, join_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn posix_trailing_literal_backslash_is_not_a_separator() {
+        assert_eq!(
+            join_path("/tmp/work\\", "out.7z", '/'),
+            "/tmp/work\\/out.7z"
+        );
+        assert_eq!(join_path("/tmp/work/", "out.7z", '/'), "/tmp/work/out.7z");
+        assert_eq!(
+            derive_extract_destination_path("/tmp/work\\/example.zip"),
+            Some(PathBuf::from("/tmp/work\\/example"))
+        );
+    }
+
+    #[test]
+    fn windows_drive_unc_and_mixed_slashes_keep_their_join_rule() {
+        assert_eq!(join_path("C:\\docs", "out.zip", '\\'), "C:\\docs\\out.zip");
+        assert_eq!(
+            join_path("C:\\docs\\", "out.zip", '\\'),
+            "C:\\docs\\out.zip"
+        );
+        assert_eq!(join_path("C:/docs/", "out.zip", '\\'), "C:/docs/out.zip");
+        assert_eq!(
+            join_path("\\\\server\\share\\folder", "out.zip", '\\'),
+            "\\\\server\\share\\folder\\out.zip"
+        );
+        assert_eq!(
+            join_path("\\\\server\\share\\", "out.zip", '\\'),
+            "\\\\server\\share\\out.zip"
+        );
+        assert_eq!(
+            join_path("\\\\server/share/", "out.zip", '\\'),
+            "\\\\server/share/out.zip"
+        );
+        assert_eq!(
+            derive_extract_destination_path("C:\\docs\\example.zip"),
+            Some(PathBuf::from("C:\\docs\\example"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("C:/docs\\example.zip"),
+            Some(PathBuf::from("C:/docs\\example"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("\\\\server\\share\\folder\\example.zip"),
+            Some(PathBuf::from("\\\\server\\share\\folder\\example"))
         );
     }
 }

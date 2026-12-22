@@ -20,25 +20,24 @@ pub fn path_is_under_or_equal(root: &Path, candidate: &Path) -> bool {
 
 /// True when the metadata describes a symbolic link or (on Windows) any reparse point.
 pub fn is_link_or_reparse(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        meta.file_type().is_symlink()
     }
 }
 
 /// Junctions, mount points, and cloud placeholders. NTFS symlinks return false.
 ///
 /// Rust's `FileType::is_symlink()` is also true for name-surrogate junctions.
-#[cfg(windows)]
+/// Production code reads the tag itself (see `windows_reparse_tag`), so this
+/// helper is only used by tests.
+#[cfg(all(windows, test))]
 pub fn is_non_symlink_reparse(path: &Path, meta: &Metadata) -> bool {
     if !is_link_or_reparse(meta) {
         return false;
@@ -49,8 +48,10 @@ pub fn is_non_symlink_reparse(path: &Path, meta: &Metadata) -> bool {
     }
 }
 
+/// The reparse tag of a link or reparse entry, or `None` when it cannot be read.
+/// Does not follow the link.
 #[cfg(windows)]
-fn windows_reparse_tag(path: &Path) -> Option<u32> {
+pub(crate) fn windows_reparse_tag(path: &Path) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -153,6 +154,75 @@ fn read_lexically_contained_relative_symlink(
         }
     }
     Ok(target)
+}
+
+/// During extraction, a valid symlink may appear before its target. The quota
+/// walker never follows links, so allow only that temporary missing-target
+/// state. Resolvable targets still receive the same OS-resolved containment
+/// check. Final validation uses the same contained-dangling rule.
+pub(crate) fn assert_relative_symlink_during_write(
+    root: &Path,
+    link_path: &Path,
+) -> Result<(), String> {
+    let target = read_lexically_contained_relative_symlink(root, link_path)?;
+    let canonical_root = canonical_root(root)?;
+    let unresolved = link_path.parent().unwrap_or(link_path).join(target);
+    match unresolved.canonicalize() {
+        Ok(resolved) => {
+            assert_resolved_target_within_root(&canonical_root, link_path, &resolved).map(|_| ())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let ancestor = deepest_resolvable_ancestor(&unresolved)?;
+            assert_resolved_target_within_root(&canonical_root, link_path, &ancestor).map(|_| ())
+        }
+        Err(error) => Err(format!(
+            "Archive symbolic link target cannot be resolved safely: {} ({error})",
+            link_path.display()
+        )),
+    }
+}
+
+/// Judge one symlink that the in-flight walk found while 7-Zip is still
+/// writing. `Ok(true)` keeps the link for the post-extract scrub. `Ok(false)`
+/// means the link vanished before it could be read, so the walk skips it.
+///
+/// The only exception to `assert_relative_symlink_during_write` is an absolute
+/// target that lies inside the stage root and has no `..`. 7-Zip writes that
+/// form when it remaps an absolute link (for example to `OUT/etc/hosts`). The
+/// scrub removes it, and final validation rejects any survivor.
+pub(crate) fn in_flight_symlink_check(root: &Path, link_path: &Path) -> Result<bool, String> {
+    let error = match assert_relative_symlink_during_write(root, link_path) {
+        Ok(()) => return Ok(true),
+        Err(error) => error,
+    };
+    let target = match std::fs::read_link(link_path) {
+        Ok(target) => target,
+        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(read_error) => return Err(read_error.to_string()),
+    };
+    if target.is_absolute() && absolute_target_is_remapped_into_stage(root, &target) {
+        return Ok(true);
+    }
+    Err(error)
+}
+
+/// True when an absolute target lies lexically inside the stage root, with no
+/// `..` component. The root is compared as given and canonicalized, because the
+/// same folder can be spelled `/var/...` or `/private/var/...` on macOS.
+fn absolute_target_is_remapped_into_stage(root: &Path, target: &Path) -> bool {
+    if target
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if target.starts_with(root) {
+        return true;
+    }
+    root.canonicalize()
+        .is_ok_and(|canonical| target.starts_with(canonical))
 }
 
 fn canonical_root(root: &Path) -> Result<std::path::PathBuf, String> {
@@ -290,32 +360,6 @@ pub(crate) fn resolve_relative_symlink_within_root(
     }
 }
 
-/// During extraction, a valid symlink may appear before its target. The quota
-/// walker never follows links, so allow only that temporary missing-target
-/// state. Resolvable targets still receive the same OS-resolved containment
-/// check. Final validation uses the same contained-dangling rule.
-pub(crate) fn assert_relative_symlink_during_write(
-    root: &Path,
-    link_path: &Path,
-) -> Result<(), String> {
-    let target = read_lexically_contained_relative_symlink(root, link_path)?;
-    let canonical_root = canonical_root(root)?;
-    let unresolved = link_path.parent().unwrap_or(link_path).join(target);
-    match unresolved.canonicalize() {
-        Ok(resolved) => {
-            assert_resolved_target_within_root(&canonical_root, link_path, &resolved).map(|_| ())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let ancestor = deepest_resolvable_ancestor(&unresolved)?;
-            assert_resolved_target_within_root(&canonical_root, link_path, &ancestor).map(|_| ())
-        }
-        Err(error) => Err(format!(
-            "Archive symbolic link target cannot be resolved safely: {} ({error})",
-            link_path.display()
-        )),
-    }
-}
-
 pub fn assert_relative_symlink_within_root(root: &Path, link_path: &Path) -> Result<(), String> {
     resolve_relative_symlink_within_root(root, link_path).map(|_| ())
 }
@@ -362,6 +406,26 @@ pub fn classify_extract_destination(path: &Path) -> Result<ExtractDestinationSta
                 Ok(ExtractDestinationStatus::Directory)
             }
         }
+    }
+}
+
+/// The user opened the archive through its folder, so that folder may be a link.
+/// Only the exact parent path is resolved, and the real folder is then checked
+/// like any other. Every other path comes back unchanged, so its link check
+/// still refuses it. A dangling link or a link to a file also stays unchanged.
+pub fn destination_for_archive_folder(requested: &Path, archive: &Path) -> std::path::PathBuf {
+    if archive.parent() != Some(requested) {
+        return requested.to_path_buf();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(requested) else {
+        return requested.to_path_buf();
+    };
+    if !is_link_or_reparse(&meta) {
+        return requested.to_path_buf();
+    }
+    match requested.canonicalize() {
+        Ok(real) if real.is_dir() => real,
+        _ => requested.to_path_buf(),
     }
 }
 
@@ -625,6 +689,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn plain_archive_folder_is_unchanged() {
+        let root = temp_root("plain-archive-folder");
+        std::fs::create_dir_all(&root).expect("dir");
+        let archive = root.join("notes.txt.gz");
+        assert_eq!(destination_for_archive_folder(&root, &archive), root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_archive_folder_is_accepted_only_for_its_own_archive() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("linked-archive-folder");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        let link = root.join("dl");
+        symlink(&real, &link).expect("folder symlink");
+        let archive = link.join("notes.txt.gz");
+
+        let resolved = destination_for_archive_folder(&link, &archive);
+        assert_eq!(resolved, real.canonicalize().expect("canonical"));
+        assert_eq!(
+            classify_extract_destination(&resolved).expect("classify resolved"),
+            ExtractDestinationStatus::Directory
+        );
+
+        // Same folder through another link: the typed path is not the archive's parent.
+        let other = root.join("other");
+        symlink(&real, &other).expect("other symlink");
+        let refused = destination_for_archive_folder(&other, &archive);
+        assert_eq!(refused, other);
+        assert_eq!(
+            classify_extract_destination(&refused).expect("classify other"),
+            ExtractDestinationStatus::Invalid
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_archive_folder_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("dangling-archive-folder");
+        std::fs::create_dir_all(&root).expect("dir");
+        let link = root.join("dl");
+        symlink(root.join("missing"), &link).expect("dangling symlink");
+        let archive = link.join("notes.txt.gz");
+
+        let resolved = destination_for_archive_folder(&link, &archive);
+        assert_eq!(resolved, link);
+        assert_eq!(
+            classify_extract_destination(&resolved).expect("classify dangling"),
+            ExtractDestinationStatus::Invalid
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_link_archive_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("file-archive-folder");
+        std::fs::create_dir_all(&root).expect("dir");
+        let file = root.join("real-file.txt");
+        std::fs::write(&file, b"ok").expect("file");
+        let link = root.join("dl");
+        symlink(&file, &link).expect("file symlink");
+        let archive = link.join("notes.txt.gz");
+
+        let resolved = destination_for_archive_folder(&link, &archive);
+        assert_eq!(resolved, link);
+        assert_eq!(
+            classify_extract_destination(&resolved).expect("classify file link"),
+            ExtractDestinationStatus::Invalid
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn assert_helpers_reject_symlinks() {
@@ -821,6 +964,80 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_remapped_absolute_inside_stage_is_tolerated() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("in-flight-remap");
+        std::fs::create_dir_all(root.join("d")).expect("dir");
+        let link = root.join("d/abs");
+        symlink(root.join("etc/hosts"), &link).expect("remapped link");
+        assert_eq!(in_flight_symlink_check(&root, &link), Ok(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_remapped_absolute_accepts_canonical_root_spelling() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("in-flight-canon");
+        std::fs::create_dir_all(root.join("d")).expect("dir");
+        let canonical = root.canonicalize().expect("canonical root");
+        let link = root.join("d/abs");
+        symlink(canonical.join("etc/hosts"), &link).expect("canonical remap");
+        assert_eq!(in_flight_symlink_check(&root, &link), Ok(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_absolute_outside_stage_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("in-flight-outside");
+        std::fs::create_dir_all(root.join("d")).expect("dir");
+        let link = root.join("d/abs");
+        symlink("/etc/hosts", &link).expect("absolute link");
+        let error = in_flight_symlink_check(&root, &link).expect_err("outside target");
+        assert!(error.contains("absolute symbolic link"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_absolute_with_parent_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("in-flight-parent");
+        std::fs::create_dir_all(root.join("d")).expect("dir");
+        let link = root.join("d/abs");
+        symlink(format!("{}/../outside", root.display()), &link).expect("parent link");
+        assert!(in_flight_symlink_check(&root, &link).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_escaping_relative_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("in-flight-relative");
+        std::fs::create_dir_all(root.join("d")).expect("dir");
+        let link = root.join("d/esc");
+        symlink("../../../../etc/passwd", &link).expect("escaping link");
+        assert!(in_flight_symlink_check(&root, &link).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_vanished_link_is_skipped() {
+        let root = temp_root("in-flight-vanished");
+        std::fs::create_dir_all(&root).expect("root");
+        assert_eq!(
+            in_flight_symlink_check(&root, &root.join("gone")),
+            Ok(false)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

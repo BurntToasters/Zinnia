@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { promptInput } from "../prompt-modal";
+import { promptPassword } from "../prompt-modal";
 import {
   isEncryptedFlag,
   methodLooksEncrypted,
@@ -23,7 +23,7 @@ import { state } from "../state";
 import { clearDebugConsole, setDebugEnabled } from "../debug-mode";
 
 vi.mock("../prompt-modal", () => ({
-  promptInput: vi.fn().mockResolvedValue(null),
+  promptPassword: vi.fn().mockResolvedValue({ kind: "cancel" }),
 }));
 
 describe("isEncryptedFlag", () => {
@@ -218,12 +218,155 @@ describe("describe7zError", () => {
     expect(
       describe7zError("", "The system cannot find the path specified"),
     ).toMatch(/no longer exists/i);
-    expect(describe7zError("", "file not found")).toMatch(/no longer exists/i);
+    expect(
+      describe7zError("", "The system cannot find the file specified"),
+    ).toMatch(/no longer exists/i);
+    expect(describe7zError("", "No such file or directory")).toMatch(
+      /no longer exists/i,
+    );
+    expect(describe7zError("", "method not found")).toBe("");
   });
 
-  it("hints for create/permission failures", () => {
+  it("hints for create failures without blaming permissions", () => {
     expect(describe7zError("", "Can not create output file")).toMatch(
-      /permission/i,
+      /could not create/i,
+    );
+    expect(
+      describe7zError(
+        "",
+        "Cannot create output directory : errno=17 : File exists : ro/sub/",
+      ),
+    ).toMatch(/could not create/i);
+  });
+
+  it("keeps the permission hint when create failures say access is denied", () => {
+    expect(
+      describe7zError("", "Cannot create output file: Permission denied"),
+    ).toMatch(/permission/i);
+  });
+
+  it("V-hint-member-names: member listings never trigger a hint", () => {
+    expect(describe7zError("- disk full.txt\n- crc failed.log", "")).toBe("");
+    expect(
+      describe7zError("- disk full.txt\nERROR: CRC Failed : data.bin", ""),
+    ).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy. First affected file: data.bin.",
+    );
+  });
+
+  it("V-hint-order: password and disk hints still win over damage", () => {
+    expect(
+      describe7zError("", "ERROR: Wrong password : a.7z\nCRC Failed"),
+    ).toMatch(/wrong or missing password/i);
+    expect(describe7zError("", "No space left on device\nCRC Failed")).toMatch(
+      /disk space/i,
+    );
+  });
+
+  it("V-hint-in-use: files held by another process get the in-use hint", () => {
+    const hint = "A file is in use by another app. Close it and try again.";
+    expect(
+      describe7zError(
+        "",
+        "The process cannot access the file because it is being used by another process.",
+      ),
+    ).toBe(hint);
+    expect(describe7zError("", "Sharing violation")).toBe(hint);
+  });
+
+  it("V-hint-operation-not-permitted: macOS privacy denials use the permission hint", () => {
+    expect(describe7zError("", "Operation not permitted")).toBe(
+      "Zinnia does not have permission to read or write one of these files. Check the file and the destination folder.",
+    );
+  });
+
+  it("V-hint-permission-text: the permission hint does not blame only the destination", () => {
+    expect(describe7zError("", "Access is denied.")).toBe(
+      "Zinnia does not have permission to read or write one of these files. Check the file and the destination folder.",
+    );
+  });
+
+  it("V-hint-split-missing: a missing split part gets its own hint", () => {
+    const hint =
+      "A part of this split archive is missing. Put all parts in the same folder and try again.";
+    expect(describe7zError("", "Missing volume : archive.7z.002")).toBe(hint);
+    expect(
+      describe7zError("", "ERROR: Unexpected end of archive : movie.7z.002"),
+    ).toBe(hint);
+  });
+
+  it("V-hint-unexpected-end-plain: unexpected end without a split part stays damaged", () => {
+    expect(describe7zError("", "Unexpected end of archive")).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy.",
+    );
+  });
+
+  it("V-hint-symlink-privilege: Windows link privilege failures get the Developer Mode hint", () => {
+    expect(
+      describe7zError(
+        "",
+        "ERROR: Cannot create symbolic link : link.txt\nERROR: A required privilege is not held by the client : link.txt",
+      ),
+    ).toBe(
+      "This archive contains links that Windows only lets administrators create. Turn on Developer Mode in Windows settings, or extract as an administrator.",
+    );
+  });
+
+  it("V-hint-symlink-no-privilege: a link failure without the privilege line falls through to the create hint", () => {
+    expect(
+      describe7zError("", "Cannot create symbolic link : link.txt"),
+    ).toMatch(/could not create/i);
+  });
+
+  it("V-hint-method-text: unsupported methods get the Zinnia wording", () => {
+    expect(describe7zError("", "Unsupported Method")).toBe(
+      "This archive uses a compression method Zinnia does not support.",
+    );
+  });
+
+  it("V-hint-damaged-text: damaged archives get the download-again wording", () => {
+    expect(describe7zError("", "CRC Failed")).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy.",
+    );
+  });
+
+  it("V-affected-file-suffix: one unambiguous member names the first affected file", () => {
+    expect(
+      describe7zError(
+        "",
+        "ERROR: Cannot open output file : errno=13 : Permission denied : ro2\\src.txt",
+      ),
+    ).toBe(
+      "Zinnia does not have permission to read or write one of these files. Check the file and the destination folder. First affected file: src.txt.",
+    );
+  });
+
+  it("V-affected-file-ambiguous: two different members give no file name", () => {
+    expect(
+      describe7zError(
+        "",
+        "ERROR: CRC Failed : a.txt\nERROR: CRC Failed : b.txt",
+      ),
+    ).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy.",
+    );
+  });
+
+  it("V-affected-file-archive-level: an archive-level line gives no file name", () => {
+    expect(
+      describe7zError(
+        "",
+        "ERROR: C:\\zinnia\\broken.7z : Unexpected end of archive",
+      ),
+    ).toBe(
+      "The archive appears damaged. Download it again or ask the sender for a new copy.",
+    );
+  });
+
+  it("V-affected-file-long: the file name is cut at 80 characters", () => {
+    const longName = `${"a".repeat(90)}.txt`;
+    expect(describe7zError("", `ERROR: CRC Failed : dir/${longName}`)).toBe(
+      `The archive appears damaged. Download it again or ask the sender for a new copy. First affected file: ${"a".repeat(79)}….`,
     );
   });
 
@@ -278,7 +421,7 @@ describe("withPassword", () => {
 describe("runWithPasswordRetry", () => {
   it("retries a header-encrypted safety-list rejection with a password", async () => {
     const invokeMock = vi.mocked(invoke);
-    const promptMock = vi.mocked(promptInput);
+    const promptMock = vi.mocked(promptPassword);
     invokeMock.mockReset();
     promptMock.mockReset();
     invokeMock
@@ -293,7 +436,7 @@ describe("runWithPasswordRetry", () => {
         code: 0,
         archiveIdentityAfter: "archive-identity",
       });
-    promptMock.mockResolvedValueOnce("secret");
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "secret" });
 
     const result = await runWithPasswordRetry(
       ["x", "-o/tmp/out", "--", "/tmp/headers.7z"],
@@ -313,7 +456,7 @@ describe("runWithPasswordRetry", () => {
 
   it("does not convert unrelated backend failures into password prompts", async () => {
     const invokeMock = vi.mocked(invoke);
-    const promptMock = vi.mocked(promptInput);
+    const promptMock = vi.mocked(promptPassword);
     invokeMock.mockReset();
     promptMock.mockReset();
     const failure = new Error("Archive snapshot disk unavailable");
@@ -327,7 +470,7 @@ describe("runWithPasswordRetry", () => {
 
   it("re-enables Cancel and ignores Finalizing while the password prompt is open", async () => {
     const invokeMock = vi.mocked(invoke);
-    const promptMock = vi.mocked(promptInput);
+    const promptMock = vi.mocked(promptPassword);
     invokeMock.mockReset();
     promptMock.mockReset();
     let handler: ((event: { payload: unknown }) => void) | undefined;
@@ -340,7 +483,7 @@ describe("runWithPasswordRetry", () => {
         "Could not list archive members for path safety: Enter password:",
       ),
     );
-    let resolvePrompt: ((value: string | null) => void) | undefined;
+    let resolvePrompt: ((value: { kind: "cancel" }) => void) | undefined;
     promptMock.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -372,7 +515,7 @@ describe("runWithPasswordRetry", () => {
       "Finalizing…",
     );
 
-    resolvePrompt?.(null);
+    resolvePrompt?.({ kind: "cancel" });
     const cancelled = await result;
     expect(cancelled.code).toBe(-1);
     expect(state.cancelRequested).toBe(true);
@@ -459,6 +602,62 @@ describe("run_7z I/O diagnostics", () => {
     expect(
       document.getElementById("debug-console-log")?.textContent ?? "",
     ).toBe("");
+  });
+});
+
+describe("run_7z Replace approval", () => {
+  const CONSENT = {
+    destinationToken: "d".repeat(64),
+    inputToken: "e".repeat(64),
+    inputs: ["/in/a.7z", "/in/b.zip"],
+  };
+
+  it("sends the approval with the archive identity request", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue({ stdout: "", stderr: "", code: 0 });
+
+    await invokeGuardedRun7z(
+      ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+      "identity-a",
+      undefined,
+      CONSENT,
+    );
+
+    const payload = invokeMock.mock.calls[0]?.[1] as { requestJson: string };
+    expect(JSON.parse(payload.requestJson)).toEqual({
+      args: ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+      expectedArchiveIdentity: "identity-a",
+      replaceConsent: CONSENT,
+    });
+  });
+
+  it("omits the approval when no caller supplied one", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue({ stdout: "", stderr: "", code: 0 });
+
+    await invokeGuardedRun7z(["x", "-o/out", "-aou", "--", "/in/a.7z"]);
+
+    const payload = invokeMock.mock.calls[0]?.[1] as { requestJson: string };
+    expect(JSON.parse(payload.requestJson)).not.toHaveProperty(
+      "replaceConsent",
+    );
+  });
+
+  it("rejects an approval with a malformed input list before invoking", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+
+    await expect(
+      invokeGuardedRun7z(
+        ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+        "identity-a",
+        undefined,
+        { ...CONSENT, inputs: [] },
+      ),
+    ).rejects.toThrow(/approval/i);
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 });
 
