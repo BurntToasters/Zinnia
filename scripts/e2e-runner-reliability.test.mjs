@@ -2288,9 +2288,11 @@ test("keep-going classifies only a finished suite launch as a suite failure", as
     classify(await commandFailure("process.exit(130)")),
     "interrupt",
   );
+  // On Windows the deadline also covers the first process snapshot, which can
+  // take longer than 300 ms. Cleanup of a timeout before it is never proven.
   const timeout = await e2eRunner
     .runBoundedCommand(process.execPath, ["-e", "setTimeout(()=>{},60000)"], {
-      timeoutMs: 300,
+      timeoutMs: process.platform === "win32" ? 10_000 : 300,
     })
     .catch((error) => error);
   assert.match(timeout.message, /timed out/);

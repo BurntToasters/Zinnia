@@ -129,9 +129,9 @@ again.
 
 If `npm run release:prepare` was run separately and completed successfully, use
 the matching `release:win:resume`, `release:mac:resume`, or
-`release:linux:x64:resume` command. `release:linux` is the x64 release alias;
-run `release:linux:arm64` only on native ARM64 hardware or an explicitly
-configured emulator. Resume still runs branch/upstream preflight
+`release:linux:x64:resume` command. `release:linux` is the x64 release alias.
+Linux ARM64 is wired but not supported, so `release:linux:arm64` is not part of
+a release. Resume still runs branch/upstream preflight
 and refuses sessions from a different commit, version, lockfile, platform,
 architecture, Node/Rust toolchain, or sessions older than 24 hours. Do not run
 `release:prepare` manually and then use the non-resume entry point, because the
@@ -164,11 +164,12 @@ The `b`, `r`, and `release:*` scripts intentionally reset and clean their Git
 worktrees. Run them only on disposable, isolated build VMs. Before publishing,
 verify that the draft contains the expected Windows x64/ARM64 NSIS installers,
 universal macOS DMG/ZIP, Linux x64 AppImage/DEB/RPM/Flatpak, updater
-manifests/signatures, SHA-256 lists, and GPG detached signatures. Include Linux
-ARM64 AppImage/DEB/RPM only when intentionally running `release:linux:arm64`;
-the normal public release currently ships Linux x64 only. Flatpak remains
-x64-only (`flatpak:bundle` / `release:linux:x64`); `release:linux:arm64` does
-not build a Flatpak.
+manifests/signatures, SHA-256 lists, and GPG detached signatures.
+
+Linux releases are x64 only. Linux ARM64 is wired (build and release scripts,
+the 7-Zip sidecar, optional updater targets, and CI checks) for a possible
+future addition. It is not supported: no Linux ARM64 build is made or released,
+and none is planned.
 
 AppImage desktop entries reuse the Debian data layout, including
 `bundle.linux.deb.desktopTemplate` (`linux/desktop-template.hbs`). Keep that

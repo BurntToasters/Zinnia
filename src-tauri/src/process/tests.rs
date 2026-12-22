@@ -8276,7 +8276,9 @@ fn missing_stage_sibling_changed_destination_is_blocked() {
     std::fs::create_dir(&stage).expect("original stage");
     let identity = super::journal::path_identity(&stage).expect("stage identity");
     std::fs::rename(&stage, &destination).expect("simulate whole-stage publish");
-    std::fs::remove_dir(&destination).expect("remove published destination");
+    // Moved aside, not deleted: ext4 can give a deleted directory's inode to the
+    // next one, and then the replacement would have the recorded identity.
+    std::fs::rename(&destination, root.join("original")).expect("move published destination");
     std::fs::create_dir(&destination).expect("replacement destination");
     std::fs::write(destination.join("replacement.txt"), b"replacement")
         .expect("replacement marker");
@@ -9209,10 +9211,17 @@ fn real_7z_metadata_warning_accepts_member_names_that_look_like_messages() {
         eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
         return;
     };
+    // Windows cannot hold a ':' in a file name (NTFS would make an alternate
+    // stream), prints '\' separators and erases progress with CR, not backspace.
+    let (errors_name, member_line) = if cfg!(windows) {
+        ("d/Errors", "\r- d\\warnings.py")
+    } else {
+        ("d/Errors: x", "\u{8}- d/warnings.py")
+    };
     let root = temp_root("zinnia-tail-member-names");
     let source = root.join("source");
     put_file(&source, "d/warnings.py", b"print(1)\n");
-    put_file(&source, "d/Errors: x", b"e\n");
+    put_file(&source, errors_name, b"e\n");
     let archive = root.join("tail.zip");
     zip_of(&binary, &source, &archive, &["d"]);
     // Bytes after the end record are a known metadata-only warning.
@@ -9230,7 +9239,7 @@ fn real_7z_metadata_warning_accepts_member_names_that_look_like_messages() {
         "{stdout:?}"
     );
     assert!(
-        stdout.contains("\u{8}- d/warnings.py"),
+        stdout.contains(member_line),
         "the member line is glued behind progress: {stdout:?}"
     );
     assert!(

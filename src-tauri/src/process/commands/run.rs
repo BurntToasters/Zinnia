@@ -3506,8 +3506,9 @@ Warnings: 1
             .expect("input stage parent")
             .to_path_buf();
         // Replace the owned stage with a new directory at the same path so the
-        // identity-checked retry must fail closed.
-        std::fs::remove_dir_all(&input_stage).expect("remove original stage");
+        // identity-checked retry must fail closed. The original is moved aside,
+        // not deleted: ext4 can give a deleted directory's inode to the next one.
+        std::fs::rename(&input_stage, root.join("original-stage")).expect("move original stage");
         std::fs::create_dir_all(&input_stage).expect("replacement stage");
         let journal_path = root.join("active-transaction.json");
         let previous = b"previous unresolved journal bytes";

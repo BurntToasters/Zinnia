@@ -189,8 +189,8 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
 >
 > Optional (not a release): run
 > `REQUIRE_UPDATER_LIVE=1 npm run validate:updater:live` on a networked machine
-> to require both complete standard live channel matrices. Linux ARM64 remains
-> optional unless added with `REQUIRED_UPDATER_TARGETS`. Default CI fixture
+> to require both complete standard live channel matrices. Linux ARM64 is
+> wired but not supported, so it is not in the required set. Default CI fixture
 > validation remains the pre-publish check.
 
 ### Failure modes

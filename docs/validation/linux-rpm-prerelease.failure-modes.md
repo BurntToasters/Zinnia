@@ -15,14 +15,14 @@ Failure modes recorded before implementation:
 
 - Beta RPM packaging fails after compilation has succeeded.
 - A workaround changes the application or updater version and breaks identity.
-- Fixing x64 leaves the supported Linux arm64 release path broken.
+- Fixing x64 leaves the wired (not supported) Linux arm64 path broken.
 - A dependency update silently restores the affected native Linux bundler.
 - A broad rollback removes Windows/macOS CLI fixes unnecessarily.
 - The wrapper and older Linux native binding are incompatible.
 - A stable version stops bundling or RPM files fail release-name matching.
 
-Containment: pin only the native GNU Linux CLI packages for the two supported
-release architectures to 2.12.2 using npm overrides. The JS wrapper and other
+Containment: pin only the native GNU Linux CLI packages for x64 and the
+wired but unsupported arm64 to 2.12.2 using npm overrides. The JS wrapper and other
 platform binaries stay on 2.12.4. This also temporarily rolls back intervening
 native Linux CLI changes (including its bundled ZIP-library update); remove
 these overrides after verifying a released upstream fix. Application runtime
