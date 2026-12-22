@@ -26,6 +26,58 @@ enum InputFamilyMode {
     CompressionInput,
 }
 
+struct NumberedPattern {
+    prefix: String,
+    lower_prefix: String,
+    suffix: String,
+    lower_suffix: String,
+    min_width: usize,
+}
+
+impl NumberedPattern {
+    fn new(prefix: String, suffix: String, min_width: usize) -> Self {
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let lower_suffix = suffix.to_ascii_lowercase();
+        Self {
+            prefix,
+            lower_prefix,
+            suffix,
+            lower_suffix,
+            min_width,
+        }
+    }
+
+    fn candidate_name(&self, index: u32) -> String {
+        format!(
+            "{}{:0width$}{}",
+            self.prefix,
+            index,
+            self.suffix,
+            width = self.min_width
+        )
+    }
+
+    fn parse_index(&self, folded_name: &str) -> Option<u32> {
+        let rest = folded_name.strip_prefix(&self.lower_prefix)?;
+        let rest = rest.strip_suffix(&self.lower_suffix)?;
+        if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let index: u32 = rest.parse().ok()?;
+        let canonical = format!("{:0width$}", index, width = self.min_width);
+        (canonical == rest).then_some(index)
+    }
+}
+
+fn decimal_digits(mut value: u32) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 fn selected_part_or_error(
     path: &std::path::Path,
     mode: InputFamilyMode,
@@ -150,15 +202,37 @@ fn resolve_archive_input_family(
         parent: &std::path::Path,
         family_prefix: &str,
         folded_siblings: &mut Option<FoldedSiblingIndex>,
-        mut candidate_for: impl FnMut(u32) -> std::path::PathBuf,
+        pattern: &NumberedPattern,
     ) -> Result<Vec<std::path::PathBuf>, String> {
         let mut family = Vec::new();
         for index in 1..=MAX_ARCHIVE_VOLUMES {
-            let candidate = parent.join(candidate_for(index));
+            let candidate = parent.join(pattern.candidate_name(index));
             let Some(candidate) = resolve_volume(&candidate, family_prefix, folded_siblings)?
             else {
-                for later in index.saturating_add(1)..=MAX_ARCHIVE_VOLUMES.saturating_add(1) {
-                    let later_candidate = parent.join(candidate_for(later));
+                let width = pattern.min_width.max(decimal_digits(index));
+                // Only a later candidate in the same zero-padded width layer
+                // can prove a gap. A wider suffix (`.2024` beside a short
+                // `.001`/`.002` set) is unrelated until the narrower layer is
+                // complete. Inspect existing siblings instead of constructing
+                // thousands of absent candidate paths.
+                let layer_max = if width >= 5 {
+                    MAX_ARCHIVE_VOLUMES.saturating_add(1)
+                } else {
+                    (10u32.pow(width as u32) - 1).min(MAX_ARCHIVE_VOLUMES.saturating_add(1))
+                };
+                let mut later_indices: Vec<u32> = folded_siblings
+                    .as_ref()
+                    .map(|siblings| {
+                        siblings
+                            .keys()
+                            .filter_map(|key| pattern.parse_index(key))
+                            .filter(|later| *later > index && *later <= layer_max)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                later_indices.sort_unstable();
+                for later in later_indices {
+                    let later_candidate = parent.join(pattern.candidate_name(later));
                     if resolve_volume(&later_candidate, family_prefix, folded_siblings)?.is_some() {
                         return Err(format!(
                             "Archive volume family has a numbering gap before {}.",
@@ -170,7 +244,7 @@ fn resolve_archive_input_family(
             };
             family.push(candidate);
         }
-        let overflow = parent.join(candidate_for(MAX_ARCHIVE_VOLUMES + 1));
+        let overflow = parent.join(pattern.candidate_name(MAX_ARCHIVE_VOLUMES + 1));
         if resolve_volume(&overflow, family_prefix, folded_siblings)?.is_some() {
             return Err(format!(
                 "Archive has more than {MAX_ARCHIVE_VOLUMES} volumes."
@@ -219,9 +293,8 @@ fn resolve_archive_input_family(
         }
         let family_prefix = format!("{}.", base.to_ascii_lowercase());
         let mut folded_siblings = None;
-        return collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-            std::path::PathBuf::from(format!("{base}.{index:03}"))
-        });
+        let pattern = NumberedPattern::new(format!("{base}."), String::new(), 3);
+        return collect_numbered(parent, &family_prefix, &mut folded_siblings, &pattern);
     }
 
     if lower.ends_with(".rar") {
@@ -241,10 +314,9 @@ fn resolve_archive_input_family(
                 let suffix = &name[rar_start..];
                 let width = digits.len();
                 let family_prefix = prefix.to_ascii_lowercase();
+                let pattern = NumberedPattern::new(prefix.to_string(), suffix.to_string(), width);
                 let mut folded_siblings = None;
-                return collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-                    std::path::PathBuf::from(format!("{prefix}{index:0width$}{suffix}"))
-                });
+                return collect_numbered(parent, &family_prefix, &mut folded_siblings, &pattern);
             }
         }
 
@@ -285,8 +357,9 @@ fn resolve_archive_input_family(
         }
     }
 
-    // Reject selecting a non-first legacy RAR volume directly.
-    if let Some(extension) = lower.rsplit_once('.').map(|(_, extension)| extension) {
+    // Reject selecting a non-first legacy RAR volume directly. `.zNN` is also
+    // the split ZIP part spelling, so decide by same-base family evidence.
+    if let Some((_, extension)) = lower.rsplit_once('.') {
         if extension.len() == 3
             && extension
                 .as_bytes()
@@ -294,11 +367,37 @@ fn resolve_archive_input_family(
                 .is_some_and(|letter| (b'r'..=b'z').contains(letter))
             && extension[1..].bytes().all(|byte| byte.is_ascii_digit())
         {
-            return selected_part_or_error(
-                path,
-                mode,
-                "Select the first (.rar) legacy RAR volume for extraction.",
-            );
+            let message = if extension.as_bytes()[0] == b'z' {
+                let base = &name[..name.len() - extension.len() - 1];
+                let family_prefix = format!("{}.", base.to_ascii_lowercase());
+                let mut folded_siblings = None;
+                let zip_final = resolve_volume(
+                    &parent.join(format!("{base}.zip")),
+                    &family_prefix,
+                    &mut folded_siblings,
+                )?
+                .is_some();
+                let legacy_first = resolve_volume(
+                    &parent.join(format!("{base}.rar")),
+                    &family_prefix,
+                    &mut folded_siblings,
+                )?
+                .is_some()
+                    || resolve_volume(
+                        &parent.join(format!("{base}.r00")),
+                        &family_prefix,
+                        &mut folded_siblings,
+                    )?
+                    .is_some();
+                if zip_final || !legacy_first {
+                    "Select the final (.zip) split ZIP volume for extraction."
+                } else {
+                    "Select the first (.rar) legacy RAR volume for extraction."
+                }
+            } else {
+                "Select the first (.rar) legacy RAR volume for extraction."
+            };
+            return selected_part_or_error(path, mode, message);
         }
     }
 
@@ -309,10 +408,9 @@ fn resolve_archive_input_family(
         let family_prefix = format!("{}.", base.to_ascii_lowercase());
         let mut folded_siblings = None;
         if resolve_volume(&first_split, &family_prefix, &mut folded_siblings)?.is_some() {
+            let pattern = NumberedPattern::new(format!("{base}.z"), String::new(), 2);
             let mut family =
-                collect_numbered(parent, &family_prefix, &mut folded_siblings, |index| {
-                    std::path::PathBuf::from(format!("{base}.z{index:02}"))
-                })?;
+                collect_numbered(parent, &family_prefix, &mut folded_siblings, &pattern)?;
             family.push(path.to_path_buf());
             return Ok(family);
         }
@@ -332,4 +430,175 @@ fn resolve_archive_input_family(
     }
 
     Ok(vec![path.to_path_buf()])
+}
+
+#[cfg(test)]
+mod volume_family_tests {
+    use super::{archive_compression_input_family, archive_input_family};
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("zinnia-volume-family-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("write family file");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn short_numbered_family_ignores_unrelated_2024_suffix() {
+        let dir = TempDir::new("short-2024");
+        let first = dir.write("bundle.7z.001", b"one");
+        let second = dir.write("bundle.7z.002", b"two");
+        let unrelated = dir.write("bundle.7z.2024", b"keep me");
+
+        assert_eq!(
+            archive_input_family(&first).expect("short family"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            archive_compression_input_family(&first).expect("compression family"),
+            vec![first, second]
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).expect("read unrelated"),
+            b"keep me"
+        );
+    }
+
+    #[test]
+    fn numbered_family_refuses_a_genuine_three_digit_gap() {
+        let dir = TempDir::new("three-digit-gap");
+        let first = dir.write("bundle.7z.001", b"one");
+        dir.write("bundle.7z.002", b"two");
+        dir.write("bundle.7z.004", b"four");
+
+        let error = archive_input_family(&first).expect_err("gap must fail closed");
+        assert!(error.contains("numbering gap"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn short_numbered_family_ignores_four_digit_suffix_without_999() {
+        let dir = TempDir::new("short-ignores-wide");
+        let first = dir.write("bundle.7z.001", b"one");
+        let second = dir.write("bundle.7z.002", b"two");
+        let unrelated = dir.write("bundle.7z.1000", b"keep me");
+
+        assert_eq!(
+            archive_input_family(&first).expect("short family"),
+            vec![first, second]
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).expect("read unrelated"),
+            b"keep me"
+        );
+    }
+
+    #[test]
+    fn numbered_family_keeps_four_digit_continuation_after_999() {
+        let dir = TempDir::new("four-digit-layer");
+        let mut first = PathBuf::new();
+        for index in 1..=999 {
+            let path = dir.write(&format!("bundle.7z.{index:03}"), b"part");
+            if index == 1 {
+                first = path;
+            }
+        }
+        dir.write("bundle.7z.1001", b"part");
+
+        let error = archive_input_family(&first).expect_err("missing .1000 is a gap");
+        assert!(error.contains("numbering gap"), "unexpected error: {error}");
+        assert!(
+            error.contains("bundle.7z.1001") || error.contains("bundle.7z.1000"),
+            "unexpected error: {error}"
+        );
+
+        let thousand = dir.write("bundle.7z.1000", b"part");
+        let family = archive_input_family(&first).expect("continued family");
+        assert_eq!(family.len(), 1001);
+        assert_eq!(family.first(), Some(&first));
+        assert_eq!(
+            family.get(999),
+            Some(&thousand),
+            "the four-digit continuation follows .999"
+        );
+        assert_eq!(
+            family.last().unwrap().file_name().unwrap().to_str(),
+            Some("bundle.7z.1001")
+        );
+    }
+
+    #[test]
+    fn split_zip_z01_error_requests_the_final_zip_volume() {
+        let dir = TempDir::new("split-zip-z01");
+        let first = dir.write("archive.z01", b"one");
+        let second = dir.write("archive.z02", b"two");
+        dir.write("archive.zip", b"final");
+
+        for selected in [&first, &second] {
+            let error = archive_input_family(selected).expect_err("non-final split ZIP part");
+            assert!(
+                error.contains("final (.zip) split ZIP"),
+                "unexpected error: {error}"
+            );
+            assert!(!error.contains("legacy RAR"), "unexpected error: {error}");
+            assert!(!error.contains(".rar"), "unexpected error: {error}");
+        }
+    }
+
+    #[test]
+    fn legacy_rar_z01_error_requests_the_first_rar_volume() {
+        let dir = TempDir::new("legacy-rar-z01");
+        let rar = dir.write("archive.rar", b"first");
+        let r00 = dir.write("archive.r00", b"second");
+
+        let legacy = archive_input_family(&rar).expect("legacy family");
+        assert_eq!(legacy, vec![rar, r00]);
+
+        let z01 = dir.write("archive.z01", b"legacy continuation");
+        let error = archive_input_family(&z01).expect_err("legacy continuation");
+        assert!(
+            error.contains("first (.rar) legacy RAR"),
+            "unexpected error: {error}"
+        );
+        assert!(!error.contains("split ZIP"), "unexpected error: {error}");
+
+        let error =
+            archive_input_family(&dir.path().join("archive.r00")).expect_err("legacy continuation");
+        assert!(
+            error.contains("first (.rar) legacy RAR"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn lone_z01_defaults_to_the_split_zip_message() {
+        let dir = TempDir::new("lone-z01");
+        let z01 = dir.write("archive.z01", b"part");
+        let error = archive_input_family(&z01).expect_err("split ZIP first part");
+        assert!(
+            error.contains("final (.zip) split ZIP"),
+            "unexpected error: {error}"
+        );
+    }
 }

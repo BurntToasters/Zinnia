@@ -43,6 +43,8 @@ const EXISTS_TITLE = "Destination already exists";
 const REPLACE_TITLE = "Replace existing files?";
 const INVALID_DESTINATION_MESSAGE =
   "Choose a normal folder as the destination. Files, links and junctions cannot be used.";
+const MISSING_BATCH_PARENT_MESSAGE =
+  "The destination folder does not exist. Choose an existing parent folder as the destination.";
 const INSPECTION_MESSAGE = "Could not check the destination folder.";
 const EXISTS_SUFFIX_FOR_POLICY: Record<
   Exclude<ExistingFilePolicy, "replace">,
@@ -285,6 +287,16 @@ export async function confirmBatchExtractDestinationsConsent(
   );
   if (parentInspection.status === "invalid") {
     throw new Error(INVALID_DESTINATION_MESSAGE);
+  }
+  // Container destinations derive parent/<folder> and cannot be staged when
+  // the parent is absent. Reject before inspecting jobs or asking about child
+  // folders. All single-stream destinations use the parent itself and keep the
+  // existing missing-folder support.
+  if (
+    parentInspection.status === "missing" &&
+    destinations.some((destination) => destination !== parent)
+  ) {
+    throw new Error(MISSING_BATCH_PARENT_MESSAGE);
   }
 
   // Under Replace, a single-stream output goes into `parent` and replaces a file

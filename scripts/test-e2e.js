@@ -29,6 +29,8 @@ import {
   CRASH_SPEC,
   RECOVERY_SPEC,
   collectEvidence,
+  corruptVerifiedJournalAfterCrash,
+  crashCaseHasOrphanSweepRestart,
   deleteVerifiedPublishedItem,
   expectedRecoverySuiteCount,
   journalPathForProfile,
@@ -1173,9 +1175,11 @@ function cleanupE2eProfile(profileDir) {
 }
 
 /**
- * Crash-recovery matrix and hazard scenarios. Each crash case is two launches
- * on one fresh profile (crash, then clean relaunch); each scenario spec gets
- * its own profile. Every launch is a suite entry in the result artifact.
+ * Crash-recovery matrix and hazard scenarios. Each crash case runs crash then
+ * clean relaunch on one fresh profile; a case with orphanSweepRestart adds a
+ * third recovery-spec launcher on that same profile after acknowledgment. Each
+ * scenario spec gets its own profile. Every launch is a suite entry in the
+ * result artifact.
  */
 export async function runRecoveryScenarios({
   reportDir,
@@ -1202,6 +1206,8 @@ export async function runRecoveryScenarios({
   const moveStageAsideAndInstallDestination =
     hooks.moveStageAsideAndInstallDestination ??
     moveVerifiedStageAsideAndInstallChangedDestination;
+  const corruptJournal =
+    hooks.corruptJournal ?? corruptVerifiedJournalAfterCrash;
   if (expectedRecoverySuiteCount(plan) !== plan.suiteCount) {
     throw new Error(
       "e2e/recovery-plan.json suiteCount does not match its crash cases and scenario specs.",
@@ -1379,6 +1385,25 @@ export async function runRecoveryScenarios({
               fixtureChange,
             });
           }
+          if (runRecovery && testCase.corruptJournalAfterCrash) {
+            const fixtureChange = corruptJournal(profile, info);
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.fixture.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "fixture-change",
+                  ...fixtureChange,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
+              ...info,
+              fixtureChange,
+            });
+          }
           if (runRecovery) {
             phase = "recovery";
             await runPhase(
@@ -1387,6 +1412,20 @@ export async function runRecoveryScenarios({
               `recovery-${testCase.id}-restart.log`,
               caseEnv,
             );
+            if (crashCaseHasOrphanSweepRestart(testCase)) {
+              phase = "orphan-sweep";
+              await runPhase(
+                profile,
+                RECOVERY_SPEC,
+                `recovery-${testCase.id}-orphan-sweep.log`,
+                {
+                  ZINNIA_E2E_CASE: JSON.stringify({
+                    ...JSON.parse(caseEnv.ZINNIA_E2E_CASE),
+                    launchPhase: "orphan-sweep",
+                  }),
+                },
+              );
+            }
           }
           break;
         } catch (error) {
@@ -1415,12 +1454,27 @@ export async function runRecoveryScenarios({
                       `recovery-${testCase.id}-restart`,
                       `recovery-${testCase.id}-restart.log`,
                     )
-                  : false;
+                  : phase === "orphan-sweep"
+                    ? recordFailedSuite(
+                        error,
+                        RECOVERY_SPEC,
+                        `recovery-${testCase.id}-orphan-sweep`,
+                        `recovery-${testCase.id}-orphan-sweep.log`,
+                      )
+                    : false;
             if (!recorded) throw error;
             // The recovery launch reads the state its crash launch leaves, so
             // it is not run after a failed crash launch.
             if (phase === "crash" && runRecovery) {
               notRunSuites.push(`recovery-${testCase.id}-restart`);
+              if (crashCaseHasOrphanSweepRestart(testCase)) {
+                notRunSuites.push(`recovery-${testCase.id}-orphan-sweep`);
+              }
+            } else if (
+              phase === "recovery" &&
+              crashCaseHasOrphanSweepRestart(testCase)
+            ) {
+              notRunSuites.push(`recovery-${testCase.id}-orphan-sweep`);
             }
             break;
           }

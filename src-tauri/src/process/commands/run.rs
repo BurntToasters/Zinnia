@@ -10,12 +10,12 @@ use super::super::commit::{
     commit_cleanup, commit_failure_should_scrub_staging, rollback_cleanup, PublishStrategy,
 };
 use super::super::journal::{
-    clear_cleanup_journal, write_cleanup_journal_with_policy, CleanupJournalGuard,
+    cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, read_cleanup_journal_at,
+    write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
 };
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
-    recover_interrupted_transaction, retract_scrub_archive_journal_or_fail,
-    wait_for_startup_recovery,
+    recover_interrupted_transaction, rollback_archive_journal, wait_for_startup_recovery,
 };
 use super::super::staging::{
     assert_extract_archive_members_safe_with_summary, assert_update_encryption_policy,
@@ -38,7 +38,8 @@ use super::{
     assert_probed_version_matches_bundle, parse_7z_version, parse_run_7z_request, Run7zRequest,
 };
 use crate::output::{
-    output_limit_for_command, sanitize_output, ListingLineFilter, WarningScan, MAX_OUTPUT_BYTES,
+    output_limit_for_command, sanitize_output, visible_stdout_line, ListingLineFilter, WarningScan,
+    MAX_OUTPUT_BYTES,
 };
 use crate::progress::parse_progress_line;
 
@@ -59,6 +60,252 @@ pub(super) fn release_snapshot_handles_for_plan(plan: &CleanupPlan) {
 }
 pub(super) fn elapsed_ms(start: std::time::Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn requires_startup_cleanup_wait(args: &[String]) -> bool {
+    let command = args.first().map(String::as_str);
+    if !matches!(command, Some("l" | "t" | "b")) {
+        return true;
+    }
+    if !matches!(command, Some("l" | "t")) {
+        return false;
+    }
+    let Some(archive) = args
+        .iter()
+        .position(|arg| arg == "--")
+        .and_then(|separator| args.get(separator + 1))
+    else {
+        return false;
+    };
+    crate::archive_detect::is_compound_tar_name(archive)
+}
+
+/// Wait for the startup recovery/cleanup pass while still honoring Cancel.
+/// The wait future keeps its own timeout in recovery.rs; this wrapper only
+/// observes its completion and aborts promptly when the user cancels.
+async fn wait_for_startup_recovery_or_cancellation(state: &RunningProcess) -> Result<(), String> {
+    let wait = wait_for_startup_recovery();
+    tokio::pin!(wait);
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(25), wait.as_mut()).await {
+            Ok(result) => return result,
+            Err(_) => {
+                if preparation_was_cancelled(state)? {
+                    return Err("Archive operation was cancelled during preparation.".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// True only for 7-Zip's real standalone metadata warning block: a standalone
+/// `WARNINGS:` header immediately followed by a recognized metadata marker, a
+/// positive standalone `Warnings: N` summary, and no member/file name lines
+/// masquerading as report lines. Only report lines are scanned; archive path
+/// and ordinary listing-field lines (which may contain the word "warning") are
+/// ignored.
+fn has_standalone_metadata_warning_report(stdout: &str, stderr: &str) -> bool {
+    if !stdout.contains("WARNINGS:") {
+        return false;
+    }
+    let mut report_scan = WarningScan::default();
+    let mut saw_header = false;
+    let mut saw_positive_count = false;
+    let mut saw_metadata_marker = false;
+    let mut expect_warning_line = false;
+    for physical_line in stdout.lines() {
+        for raw in physical_line.split('\r') {
+            let line = visible_stdout_line(raw);
+            if line.is_empty() {
+                expect_warning_line = false;
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            let ignored = line.starts_with("- ")
+                || line.contains(" = ")
+                || lower.starts_with("listing archive:")
+                || lower.starts_with("testing archive:")
+                || lower.starts_with("extracting archive:");
+            if ignored {
+                expect_warning_line = false;
+                continue;
+            }
+            report_scan.push_line(&line);
+            if line == "WARNINGS:" {
+                saw_header = true;
+                expect_warning_line = true;
+                continue;
+            }
+            if let Some(rest) = lower.strip_prefix("warnings:") {
+                let count = rest.trim();
+                if !count.is_empty()
+                    && count.bytes().all(|byte| byte.is_ascii_digit())
+                    && count.parse::<u64>().is_ok_and(|value| value > 0)
+                {
+                    saw_positive_count = true;
+                }
+                expect_warning_line = false;
+                continue;
+            }
+            if expect_warning_line {
+                expect_warning_line = false;
+                let mut detail_scan = WarningScan::default();
+                detail_scan.push_line(&line);
+                if detail_scan.metadata_only("") {
+                    saw_metadata_marker = true;
+                }
+            }
+        }
+    }
+    saw_header && saw_positive_count && saw_metadata_marker && report_scan.metadata_only(stderr)
+}
+
+/// 7-Zip 26.06 can exit 0 while reporting a metadata-only warning block (for
+/// example a ZIP with trailing bytes). Only a complete, successful x/l/t output
+/// with the real report shape and the metadata-only classifier gains warning
+/// code 1. Exit 1 and failure/cancel acceptance are untouched.
+fn successful_metadata_warning_code(
+    exit_code: i32,
+    output_is_complete: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Option<i32> {
+    if exit_code != 0 || !output_is_complete {
+        return None;
+    }
+    has_standalone_metadata_warning_report(stdout, stderr).then_some(1)
+}
+
+fn final_warning_code(
+    was_cancelled: bool,
+    inner_exit_code: i32,
+    inner_warning_code: Option<i32>,
+    outer_compound_tar_warning_code: Option<i32>,
+) -> Option<i32> {
+    if was_cancelled {
+        return None;
+    }
+    if inner_warning_code.is_some() {
+        return inner_warning_code;
+    }
+    if inner_exit_code == 0 {
+        outer_compound_tar_warning_code
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommitFailureCleanupAction {
+    RetryOwnStagingOnly,
+    ScrubOwnedArchiveJournal,
+    RetainForRecovery,
+}
+
+fn commit_failure_cleanup_action(
+    plan: &CleanupPlan,
+    owns_journal: bool,
+    error: &str,
+) -> CommitFailureCleanupAction {
+    if !commit_failure_should_scrub_staging(plan, error) {
+        return CommitFailureCleanupAction::RetainForRecovery;
+    }
+    if plan.staged_archive.is_some() {
+        if owns_journal {
+            CommitFailureCleanupAction::ScrubOwnedArchiveJournal
+        } else {
+            CommitFailureCleanupAction::RetainForRecovery
+        }
+    } else {
+        CommitFailureCleanupAction::RetryOwnStagingOnly
+    }
+}
+
+fn archive_journal_matches_plan(journal: &CleanupJournal, plan: &CleanupPlan) -> bool {
+    let Some((staged, destination)) = &plan.staged_archive else {
+        return false;
+    };
+    let Some(stage) = staged.parent() else {
+        return false;
+    };
+    let expected_previous: Vec<std::path::PathBuf> = plan
+        .expected_archive_family
+        .iter()
+        .map(|snapshot| snapshot.path.clone())
+        .collect();
+    journal.archive
+        && journal.stage.as_path() == stage
+        && journal.destination.as_path() == destination.as_path()
+        && journal.archive_phase == Some(ArchiveJournalPhase::InProgress)
+        && journal.previous_archive_family == expected_previous
+        && journal
+            .extract_stage_identity
+            .as_ref()
+            .is_some_and(|recorded| {
+                plan.stage_identity(stage)
+                    .is_some_and(|expected| file_identities_match(recorded, expected))
+            })
+}
+
+fn settle_archive_scrub_failure_at(
+    plan: &CleanupPlan,
+    owns_journal: bool,
+    journal_path: Option<&std::path::Path>,
+    error: String,
+) -> Result<Result<(), String>, String> {
+    match commit_failure_cleanup_action(plan, owns_journal, &error) {
+        CommitFailureCleanupAction::RetryOwnStagingOnly => match rollback_cleanup(plan) {
+            Ok(()) => Ok(Err(error)),
+            Err(rollback_error) => Err(format!(
+                "{error}; also failed to clean staging: {rollback_error}"
+            )),
+        },
+        CommitFailureCleanupAction::ScrubOwnedArchiveJournal => {
+            let Some(journal_path) = journal_path else {
+                return Err(format!(
+                    "{error}; also failed to retract partial archive outputs: the recovery journal path is unavailable"
+                ));
+            };
+            let journal = match read_cleanup_journal_at(journal_path) {
+                Ok(Some(journal)) => journal,
+                Ok(None) => {
+                    return Err(format!(
+                        "{error}; also failed to retract partial archive outputs: the recovery journal disappeared before archive scrub; staging was preserved."
+                    ))
+                }
+                Err(journal_error) => {
+                    return Err(format!(
+                        "{error}; also failed to retract partial archive outputs: could not read recovery journal for scrub: {journal_error}"
+                    ))
+                }
+            };
+            if !archive_journal_matches_plan(&journal, plan) {
+                return Err(format!(
+                    "{error}; also failed to retract partial archive outputs: the recovery journal does not match the failed archive plan; staging and journal were preserved."
+                ));
+            }
+            if let Err(rollback_error) = rollback_cleanup(plan) {
+                return Err(format!(
+                    "{error}; also failed to clean staging: {rollback_error}"
+                ));
+            }
+            if let Err(retract_error) = rollback_archive_journal(&journal) {
+                return Err(format!(
+                    "{error}; also failed to retract partial archive outputs: {}",
+                    retract_error.into_message()
+                ));
+            }
+            match clear_cleanup_journal_at(journal_path) {
+                Ok(()) => Ok(Err(error)),
+                Err(journal_error) => Err(format!(
+                    "{error}; also failed to clear recovery journal: {journal_error}"
+                )),
+            }
+        }
+        CommitFailureCleanupAction::RetainForRecovery => Err(format!(
+            "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
+        )),
+    }
 }
 
 pub(super) fn archive_path_from_args(args: &[String]) -> Option<std::path::PathBuf> {
@@ -653,7 +900,7 @@ pub(super) async fn prepare_compound_tar_snapshot(
     state: &tauri::State<'_, RunningProcess>,
     cleanup_plan: &mut CleanupPlan,
     caller_args: &[String],
-) -> Result<(), String> {
+) -> Result<Option<i32>, String> {
     let snapshot = cleanup_plan.staged_input_archive.clone().ok_or_else(|| {
         "Compound TAR extraction is missing its private input snapshot.".to_string()
     })?;
@@ -705,7 +952,7 @@ pub(super) async fn prepare_compound_tar_snapshot(
             }
         }
 
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (quota_finished, quota_finished_rx) = tauri::async_runtime::channel::<()>(1);
         let quota_task = cleanup_plan
             .max_extract_bytes
             .zip(cleanup_plan.min_free_bytes)
@@ -715,12 +962,12 @@ pub(super) async fn prepare_compound_tar_snapshot(
                     outer_stage.clone(),
                     max_bytes,
                     min_free_bytes,
-                    finished.clone(),
+                    quota_finished_rx,
                     Some(outer_manifest.clone()),
                 ))
             });
         let collected = collect_command_output(&mut rx, MAX_OUTPUT_BYTES, |_| {}).await;
-        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(quota_finished);
         if let Some(task) = quota_task {
             let _ = task.await;
         }
@@ -752,6 +999,16 @@ pub(super) async fn prepare_compound_tar_snapshot(
                 format!("Could not unpack the outer compressed stream: {detail}")
             });
         }
+        let outer_warning_code = if code == 0 {
+            successful_metadata_warning_code(
+                code,
+                collected.output_is_complete(),
+                &collected.stdout,
+                &collected.stderr,
+            )
+        } else {
+            Some(code)
+        };
 
         let max_bytes = cleanup_plan.max_extract_bytes.unwrap_or(u64::MAX);
         validate_staged_tree(&outer_stage, max_bytes)?;
@@ -765,7 +1022,7 @@ pub(super) async fn prepare_compound_tar_snapshot(
         if let Ok(mut process) = lock_process(state) {
             process.cleanup_plan = Some(cleanup_plan.clone());
         }
-        Ok(())
+        Ok(outer_warning_code)
     }
     .await;
 
@@ -1016,17 +1273,21 @@ pub(super) async fn run_7z_inner(
 
     // Read-only commands never touch an interrupted transaction's stage, so an
     // unresolved journal must not block browsing, testing, or benchmarking.
+    // Compound TAR Browse/Test does create and register an input snapshot, so
+    // it must wait for the startup cleanup pass before registering any stage.
     let requires_recovery = !matches!(args.first().map(String::as_str), Some("l" | "t" | "b"));
+    let needs_startup_cleanup_wait = requires_startup_cleanup_wait(&args);
     // Startup recovery may take time on a large interrupted transaction. The
     // operation already owns its prepare slot, so Cancel is meaningful here.
     let recovery_started = std::time::Instant::now();
-    if requires_recovery {
-        if let Err(error) = wait_for_startup_recovery().await {
+    if needs_startup_cleanup_wait {
+        if let Err(error) = wait_for_startup_recovery_or_cancellation(&state).await {
             release_prepare_slot_best_effort(&state);
             return Err(error);
         }
         abort_cancelled_preparation(&state)?;
-
+    }
+    if requires_recovery {
         let recovery_app = app.clone();
         let recovery_result = match tokio::task::spawn_blocking(move || {
             recover_interrupted_transaction(&recovery_app)
@@ -1154,16 +1415,18 @@ pub(super) async fn run_7z_inner(
         ));
     }
 
+    let mut compound_tar_outer_warning_code = None;
     if compound_tar_operation {
-        if let Err(error) =
-            prepare_compound_tar_snapshot(&app, &state, &mut cleanup_plan, &args).await
-        {
-            return Err(finalize_preparation_error(
-                &state,
-                &cleanup_plan,
-                None,
-                error,
-            ));
+        match prepare_compound_tar_snapshot(&app, &state, &mut cleanup_plan, &args).await {
+            Ok(warning_code) => compound_tar_outer_warning_code = warning_code,
+            Err(error) => {
+                return Err(finalize_preparation_error(
+                    &state,
+                    &cleanup_plan,
+                    None,
+                    error,
+                ));
+            }
         }
     }
 
@@ -1173,12 +1436,14 @@ pub(super) async fn run_7z_inner(
     // it may clear. A not-published failure, including a refusal to overwrite a
     // journal that still owns recovery, leaves any previous journal in place, so
     // rolling back the stages created here must not clear it.
+    let journal_owned;
     let mut journal_guard = match write_cleanup_journal_with_policy(
         &app,
         &cleanup_plan,
         existing_policy.replaces_files(),
     ) {
         Ok(active) => {
+            journal_owned = active;
             let guard = CleanupJournalGuard::new(app.clone(), active);
             #[cfg(feature = "e2e")]
             crate::process::e2e_crash::crash_point("after-journal");
@@ -1604,7 +1869,7 @@ pub(super) async fn run_7z_inner(
         }
     });
     let quota_started = std::time::Instant::now();
-    let quota_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (quota_finished, quota_finished_rx) = tauri::async_runtime::channel::<()>(1);
     let quota_task = cleanup_plan
         .staged_extract
         .as_ref()
@@ -1618,7 +1883,7 @@ pub(super) async fn run_7z_inner(
                         staged.clone(),
                         max_bytes,
                         min_free_bytes,
-                        quota_finished.clone(),
+                        quota_finished_rx,
                         extract_manifest.clone(),
                     ))
                 })
@@ -1676,7 +1941,7 @@ pub(super) async fn run_7z_inner(
     }
     heartbeat_task.abort();
     let _ = heartbeat_task.await;
-    quota_finished.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(quota_finished);
     if let Some(task) = quota_task {
         let _ = task.await;
     }
@@ -1702,11 +1967,23 @@ pub(super) async fn run_7z_inner(
 
     let exit_code = collected.exit_code();
     let listing_or_test = matches!(args.first().map(String::as_str), Some("l" | "t"));
-    let warning_code = ((cleanup_plan.staged_extract.is_some() || listing_or_test)
+    let exit_zero_warning_code =
+        if matches!(args.first().map(String::as_str), Some("x" | "l" | "t")) {
+            successful_metadata_warning_code(
+                exit_code,
+                collected.output_is_complete(),
+                &collected.stdout,
+                &collected.stderr,
+            )
+        } else {
+            None
+        };
+    let inner_warning_code = ((cleanup_plan.staged_extract.is_some() || listing_or_test)
         && collected.accepts_exit_one_with(|stdout, stderr| {
             extract_warning_is_metadata_only(stdout, stderr)
         }))
-    .then_some(exit_code);
+    .then_some(exit_code)
+    .or(exit_zero_warning_code);
     // Exit 2 whose only problems are refused escaping links is accepted for a
     // private extract stage. The scrub below checks every refusal against a real
     // stage file before anything is published.
@@ -1788,10 +2065,22 @@ pub(super) async fn run_7z_inner(
         }
     };
 
+    let warning_code = final_warning_code(
+        was_cancelled,
+        exit_code,
+        inner_warning_code,
+        if collected.output_is_complete() {
+            compound_tar_outer_warning_code
+        } else {
+            None
+        },
+    );
+
     // Commit/rollback can walk, rename, sync, and delete large trees. Keep that
     // off the async runtime so other Tauri tasks are not blocked.
     let finalize_app = app.clone();
     let finalize_plan = cleanup_plan.clone();
+    let finalize_owns_journal = journal_owned;
     let finalize_entry_count = extract_manifest
         .as_ref()
         .map(|manifest| manifest.entry_count);
@@ -1990,9 +2279,11 @@ pub(super) async fn run_7z_inner(
         // folder identity changed, or a selected peer whose family, name or
         // identity changed, refuses instead of replacing, so a missing or
         // replaced destination never acquires destructive merge rights.
+        let mut publication_policy = existing_policy;
         let mut consent_protected = Vec::new();
+        let mut approved_target: Option<super::super::commit::ApprovedReplacement> = None;
         if let Some(consent) = replace_consent.as_ref() {
-            let Some((_, destination)) = finalize_plan.staged_extract.as_ref() else {
+            let Some((stage, destination)) = finalize_plan.staged_extract.as_ref() else {
                 return match rollback_cleanup(&finalize_plan) {
                     Ok(()) => Ok(Err(
                         "A Replace confirmation was supplied for an operation that publishes no extraction. Nothing was replaced."
@@ -2003,8 +2294,12 @@ pub(super) async fn run_7z_inner(
                     )),
                 };
             };
-            match super::replace::verify_at_publication(consent, destination) {
-                Ok(identities) => consent_protected = identities,
+            match super::replace::publication_policy(consent, stage, destination) {
+                Ok((policy, identities, approved)) => {
+                    publication_policy = policy;
+                    consent_protected = identities;
+                    approved_target = approved;
+                }
                 Err(error) => {
                     return match rollback_cleanup(&finalize_plan) {
                         Ok(()) => Ok(Err(error)),
@@ -2015,7 +2310,7 @@ pub(super) async fn run_7z_inner(
                 }
             }
         }
-        let mut protected = if existing_policy.replaces_files() {
+        let mut protected = if publication_policy.replaces_files() {
             match super::super::commit::protected_archive_identities(
                 finalize_original_archive.as_deref(),
             ) {
@@ -2038,7 +2333,13 @@ pub(super) async fn run_7z_inner(
         // so a collision with a selected peer (or its hard-link alias) takes
         // the existing Keep both path instead of Replace.
         protected.extend(consent_protected);
-        match commit_cleanup(&finalize_app, &finalize_plan, existing_policy, &protected) {
+        match commit_cleanup(
+            &finalize_app,
+            &finalize_plan,
+            publication_policy,
+            &protected,
+            approved_target.as_ref(),
+        ) {
             Ok(outcome) => {
                 if let Some(notice) = outcome.existing_replaced {
                     if let Ok(mut slot) = existing_replaced_slot.lock() {
@@ -2079,53 +2380,70 @@ pub(super) async fn run_7z_inner(
                     ));
                 }
                 let error = error.into_message();
-                if commit_failure_should_scrub_staging(&finalize_plan, &error) {
-                    // Safe orphan scrub (add-mode / no recovery backups).
-                    // Retract any partial publishes from the journal BEFORE
-                    // clearing it; clearing alone left destinations orphaned
-                    // when live retract during commit also failed.
-                    match rollback_cleanup(&finalize_plan) {
-                        Ok(()) => {
-                            if let Err(retract_error) =
-                                retract_scrub_archive_journal_or_fail(&finalize_app)
-                            {
+                match commit_failure_cleanup_action(
+                    &finalize_plan,
+                    finalize_owns_journal,
+                    &error,
+                ) {
+                    CommitFailureCleanupAction::RetryOwnStagingOnly => {
+                        // Input-only/nontransactional plans own no recovery
+                        // journal. Retry their own staging cleanup and release
+                        // the slot only after it succeeds; never touch a
+                        // previous journal.
+                        settle_archive_scrub_failure_at(
+                            &finalize_plan,
+                            finalize_owns_journal,
+                            None,
+                            error,
+                        )
+                    }
+                    CommitFailureCleanupAction::ScrubOwnedArchiveJournal => {
+                        let journal_path = match cleanup_journal_path(&finalize_app) {
+                            Ok(path) => path,
+                            Err(journal_error) => {
                                 return Err(format!(
-                                    "{error}; also failed to retract partial archive outputs: {retract_error}"
-                                ));
+                                    "{error}; also failed to retract partial archive outputs: could not resolve recovery journal path: {journal_error}"
+                                ))
                             }
-                            match clear_cleanup_journal(&finalize_app) {
-                                // Cleanup is complete. Preserve the original
-                                // operation failure, but release ownership below.
-                                Ok(()) => Ok(Err(error)),
-                                Err(journal_error) => Err(format!(
-                                    "{error}; also failed to clear recovery journal: {journal_error}"
-                                )),
-                            }
+                        };
+                        // Safe orphan scrub for the owning archive plan after
+                        // verifying the live journal matches this plan. Retract
+                        // any partial publishes BEFORE clearing the journal.
+                        let result = settle_archive_scrub_failure_at(
+                            &finalize_plan,
+                            finalize_owns_journal,
+                            Some(&journal_path),
+                            error,
+                        );
+                        if result.is_ok() {
+                            // The matched journal was already cleared; suppress
+                            // the outer guard's duplicate clear.
+                            journal_retained_slot
+                                .store(true, std::sync::atomic::Ordering::Release);
                         }
-                        Err(rollback_error) => Err(format!(
-                            "{error}; also failed to clean staging: {rollback_error}"
-                        )),
+                        result
                     }
-                } else {
-                    // A failed extract whose rollback worked is finished now by the
-                    // recovery the next start runs, so no stage is left in the output.
-                    // If recovery fails, the stage stays for the next attempt.
-                    if finalize_plan.staged_extract.is_some()
-                        && recover_interrupted_transaction(&finalize_app).is_ok()
-                    {
-                        // Recovery owns its own clear or retention decision. It
-                        // can return success while deliberately retaining a
-                        // committed marker for the backups_kept_once retry, so
-                        // suppress the outer clear. When recovery did clear,
-                        // there is nothing left for that clear to remove.
-                        journal_retained_slot
-                            .store(true, std::sync::atomic::Ordering::Release);
-                        return Ok(Err(error));
+                    CommitFailureCleanupAction::RetainForRecovery => {
+                        // A failed extract whose rollback worked is finished now by the
+                        // recovery the next start runs, so no stage is left in the output.
+                        // If recovery fails, the stage stays for the next attempt.
+                        if finalize_plan.staged_extract.is_some()
+                            && recover_interrupted_transaction(&finalize_app).is_ok()
+                        {
+                            // Recovery owns its own clear or retention decision. It
+                            // can return success while deliberately retaining a
+                            // committed marker for the backups_kept_once retry, so
+                            // suppress the outer clear. When recovery did clear,
+                            // there is nothing left for that clear to remove.
+                            journal_retained_slot
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            return Ok(Err(error));
+                        }
+                        // Keep stage for journal recovery (update backups / extract merge).
+                        Err(format!(
+                            "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
+                        ))
                     }
-                    // Keep stage for journal recovery (update backups / extract merge).
-                    Err(format!(
-                        "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
-                    ))
                 }
             }
         }
@@ -2674,5 +2992,483 @@ mod volume_root_staging_tests {
         );
         assert!(stage.is_dir(), "the owned inside stage stays in place");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod read_only_recovery_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        archive_journal_matches_plan, commit_failure_cleanup_action, final_warning_code,
+        requires_startup_cleanup_wait, settle_archive_scrub_failure_at,
+        successful_metadata_warning_code, CommitFailureCleanupAction,
+    };
+    use crate::process::commit::archive_backup_path;
+    use crate::process::journal::{
+        encode_cleanup_journal, path_identity, regular_file_identity_with_fingerprint,
+        ArchiveJournalPhase, CleanupJournal,
+    };
+    use crate::process::CleanupPlan;
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zinnia-run-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).expect("test root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    fn empty_plan() -> CleanupPlan {
+        CleanupPlan {
+            staged_extract: None,
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: Vec::new(),
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: false,
+        }
+    }
+
+    fn input_only_plan(root: &Path) -> CleanupPlan {
+        let stage = root.join(format!(".zinnia-input-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("input stage");
+        let snapshot = stage.join("bundle.tar.gz");
+        std::fs::write(&snapshot, b"snapshot").expect("snapshot");
+        let identity = path_identity(&stage).expect("input stage identity");
+        CleanupPlan {
+            staged_extract: None,
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: Some(snapshot),
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: vec![(stage, identity)],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: false,
+        }
+    }
+
+    fn archive_plan(root: &Path) -> (CleanupPlan, PathBuf, PathBuf) {
+        let stage = root.join(format!(".zinnia-archive-{}", "a".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("archive stage");
+        let identity = path_identity(&stage).expect("archive stage identity");
+        let destination = root.join("out.zip");
+        let staged = stage.join("out.zip");
+        let plan = CleanupPlan {
+            staged_extract: None,
+            staged_archive: Some((staged, destination.clone())),
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: vec![(stage.clone(), identity)],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: false,
+        };
+        (plan, stage, destination)
+    }
+
+    fn extract_plan(root: &Path) -> CleanupPlan {
+        CleanupPlan {
+            staged_extract: Some((root.join("extract-stage"), root.join("out"))),
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: Vec::new(),
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: false,
+        }
+    }
+
+    fn journal_for_plan(plan: &CleanupPlan) -> CleanupJournal {
+        let (staged, destination) = plan.staged_archive.as_ref().expect("archive plan");
+        let stage = staged.parent().expect("stage parent").to_path_buf();
+        let identity = plan
+            .stage_identity(&stage)
+            .expect("plan stage identity")
+            .clone();
+        CleanupJournal {
+            format_version: 1,
+            stage,
+            destination: destination.clone(),
+            archive: true,
+            extract_stage_placement: None,
+            move_plan_sidecar: false,
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(identity),
+            extract_phase: None,
+            archive_phase: Some(ArchiveJournalPhase::InProgress),
+            child_process: None,
+            backups_kept_once: false,
+        }
+    }
+
+    fn write_journal(path: &Path, journal: &mut CleanupJournal) {
+        let json = encode_cleanup_journal(journal).expect("encode journal");
+        std::fs::write(path, json).expect("write journal");
+    }
+
+    #[test]
+    fn startup_cleanup_wait_covers_mutating_and_compound_read_only_snapshots() {
+        let root = TestRoot::new("wait");
+        let plain = root.join("plain.7z").to_string_lossy().into_owned();
+        let missing_compound = root.join("missing.tar.gz").to_string_lossy().into_owned();
+        let uppercase_compound = root.join("missing.TAR.GZ").to_string_lossy().into_owned();
+
+        assert!(requires_startup_cleanup_wait(&argv(&["x", "--", &plain])));
+        assert!(requires_startup_cleanup_wait(&argv(&["a", "--", &plain])));
+        assert!(requires_startup_cleanup_wait(&argv(&["u", "--", &plain])));
+        assert!(!requires_startup_cleanup_wait(&argv(&["l", "--", &plain])));
+        assert!(!requires_startup_cleanup_wait(&argv(&["t", "--", &plain])));
+        assert!(!requires_startup_cleanup_wait(&argv(&["b", "--", &plain])));
+        assert!(requires_startup_cleanup_wait(&argv(&[
+            "l",
+            "--",
+            &missing_compound
+        ])));
+        assert!(requires_startup_cleanup_wait(&argv(&[
+            "t",
+            "--",
+            &uppercase_compound
+        ])));
+        assert!(!requires_startup_cleanup_wait(&argv(&[
+            "b",
+            "--",
+            &missing_compound
+        ])));
+    }
+
+    #[test]
+    fn successful_metadata_warning_requires_a_real_report_and_classifier() {
+        const TRAILING_WARNING_REPORT: &str = "\
+7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06
+
+Testing archive: /tmp/trailing.zip
+
+WARNINGS:
+There are data after the end of archive
+
+Everything is Ok
+
+Archives with Warnings: 1
+
+Warnings: 1
+";
+        assert_eq!(
+            successful_metadata_warning_code(0, true, TRAILING_WARNING_REPORT, ""),
+            Some(1)
+        );
+        assert_eq!(
+            successful_metadata_warning_code(1, true, TRAILING_WARNING_REPORT, ""),
+            None,
+            "the exit-1 path keeps its existing classifier"
+        );
+        assert_eq!(
+            successful_metadata_warning_code(0, false, TRAILING_WARNING_REPORT, ""),
+            None
+        );
+        let without_header = TRAILING_WARNING_REPORT.replace("WARNINGS:\n", "");
+        assert_eq!(
+            successful_metadata_warning_code(0, true, &without_header, ""),
+            None
+        );
+        let without_count = TRAILING_WARNING_REPORT.replace("Warnings: 1\n", "");
+        assert_eq!(
+            successful_metadata_warning_code(0, true, &without_count, ""),
+            None
+        );
+        let zero_count = TRAILING_WARNING_REPORT.replace("Warnings: 1", "Warnings: 0");
+        assert_eq!(
+            successful_metadata_warning_code(0, true, &zero_count, ""),
+            None
+        );
+        let unsafe_warning = TRAILING_WARNING_REPORT.replace(
+            "There are data after the end of archive",
+            "CRC Failed : hello.txt",
+        );
+        assert_eq!(
+            successful_metadata_warning_code(0, true, &unsafe_warning, ""),
+            None
+        );
+        let unknown_line = format!("{TRAILING_WARNING_REPORT}WARNING: surprise\n");
+        assert_eq!(
+            successful_metadata_warning_code(0, true, &unknown_line, ""),
+            None
+        );
+        assert_eq!(
+            successful_metadata_warning_code(0, true, TRAILING_WARNING_REPORT, "WARNING: surprise"),
+            None
+        );
+        let member_named_warning =
+            "- WARNINGS:\n- There are data after the end of archive\nWarnings: 1\n";
+        assert_eq!(
+            successful_metadata_warning_code(0, true, member_named_warning, ""),
+            None
+        );
+        let listing_named_warning = "Listing archive: /tmp/WARNINGS:\n----------\nPath = There are data after the end of archive\nWarnings: 1\n";
+        assert_eq!(
+            successful_metadata_warning_code(0, true, listing_named_warning, ""),
+            None
+        );
+    }
+
+    #[test]
+    fn outer_warning_only_reaches_an_otherwise_successful_inner_result() {
+        assert_eq!(final_warning_code(false, 0, None, Some(1)), Some(1));
+        assert_eq!(final_warning_code(false, 0, Some(1), Some(1)), Some(1));
+        assert_eq!(final_warning_code(false, 0, Some(1), None), Some(1));
+        assert_eq!(final_warning_code(false, 0, None, None), None);
+        assert_eq!(final_warning_code(false, 1, Some(1), Some(1)), Some(1));
+        assert_eq!(final_warning_code(false, 1, None, Some(1)), None);
+        assert_eq!(final_warning_code(false, 2, None, Some(1)), None);
+        assert_eq!(final_warning_code(false, -1, None, Some(1)), None);
+        assert_eq!(final_warning_code(true, 0, None, Some(1)), None);
+        assert_eq!(final_warning_code(true, 0, Some(1), Some(1)), None);
+    }
+
+    #[test]
+    fn failed_commit_action_never_scrubs_journal_for_input_only_or_nontransactional_plans() {
+        let root = TestRoot::new("action");
+        let input_only = input_only_plan(&root);
+        assert_eq!(
+            commit_failure_cleanup_action(&input_only, false, "transient input cleanup"),
+            CommitFailureCleanupAction::RetryOwnStagingOnly
+        );
+        let empty = empty_plan();
+        assert_eq!(
+            commit_failure_cleanup_action(&empty, false, "journal path unavailable"),
+            CommitFailureCleanupAction::RetryOwnStagingOnly
+        );
+        let extraction = extract_plan(&root);
+        assert_eq!(
+            commit_failure_cleanup_action(&extraction, true, "extract failed"),
+            CommitFailureCleanupAction::RetainForRecovery
+        );
+        let (archive, stage, _destination) = archive_plan(&root);
+        assert_eq!(
+            commit_failure_cleanup_action(&archive, true, "publish failed"),
+            CommitFailureCleanupAction::ScrubOwnedArchiveJournal
+        );
+        assert_eq!(
+            commit_failure_cleanup_action(&archive, false, "publish failed"),
+            CommitFailureCleanupAction::RetainForRecovery
+        );
+        let backup = archive_backup_path(&stage, 0);
+        std::fs::write(&backup, b"recovery backup").expect("backup");
+        assert_eq!(
+            commit_failure_cleanup_action(&archive, true, "publish failed"),
+            CommitFailureCleanupAction::RetainForRecovery,
+            "a backup must keep the transaction recovery-owned"
+        );
+        std::fs::remove_file(&backup).expect("remove backup");
+        assert_eq!(
+            commit_failure_cleanup_action(
+                &archive,
+                true,
+                "Some error; transaction was committed, but recovery artifact cleanup failed"
+            ),
+            CommitFailureCleanupAction::RetainForRecovery
+        );
+    }
+
+    #[test]
+    fn input_only_failed_commit_retries_own_stage_and_never_touches_previous_journal() {
+        let root = TestRoot::new("input-only");
+        let plan = input_only_plan(&root);
+        let input_stage = plan
+            .staged_input_archive
+            .as_ref()
+            .expect("snapshot")
+            .parent()
+            .expect("input stage parent")
+            .to_path_buf();
+        let journal_path = root.join("active-transaction.json");
+        let previous = b"previous unresolved journal bytes";
+        std::fs::write(&journal_path, previous).expect("previous journal");
+        let error = "Could not remove archive input snapshot: transient".to_string();
+
+        let inner =
+            settle_archive_scrub_failure_at(&plan, false, Some(&journal_path), error.clone())
+                .expect("retried cleanup completes");
+        assert_eq!(inner.unwrap_err(), error);
+        assert!(!input_stage.exists(), "own input stage was not removed");
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            previous,
+            "input-only cleanup touched the previous journal"
+        );
+    }
+
+    #[test]
+    fn nontransactional_failed_commit_releases_without_touching_previous_journal() {
+        let root = TestRoot::new("nontransactional");
+        let plan = empty_plan();
+        let journal_path = root.join("active-transaction.json");
+        let previous = b"previous unresolved journal bytes";
+        std::fs::write(&journal_path, previous).expect("previous journal");
+        let error = "Could not resolve the recovery journal path".to_string();
+
+        let inner =
+            settle_archive_scrub_failure_at(&plan, false, Some(&journal_path), error.clone())
+                .expect("no staging cleanup needed");
+        assert_eq!(inner.unwrap_err(), error);
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            previous,
+            "nontransactional cleanup touched the previous journal"
+        );
+    }
+
+    #[test]
+    fn failed_input_stage_retry_keeps_the_slot_and_previous_journal() {
+        let root = TestRoot::new("input-retry-fails");
+        let plan = input_only_plan(&root);
+        let input_stage = plan
+            .staged_input_archive
+            .as_ref()
+            .expect("snapshot")
+            .parent()
+            .expect("input stage parent")
+            .to_path_buf();
+        // Replace the owned stage with a new directory at the same path so the
+        // identity-checked retry must fail closed.
+        std::fs::remove_dir_all(&input_stage).expect("remove original stage");
+        std::fs::create_dir_all(&input_stage).expect("replacement stage");
+        let journal_path = root.join("active-transaction.json");
+        let previous = b"previous unresolved journal bytes";
+        std::fs::write(&journal_path, previous).expect("previous journal");
+        let error = "Could not remove archive input snapshot: transient".to_string();
+
+        let outer =
+            settle_archive_scrub_failure_at(&plan, false, Some(&journal_path), error.clone())
+                .expect_err("a failed retry must retain ownership");
+        assert!(outer.contains(&error));
+        assert_eq!(std::fs::read(&journal_path).expect("journal"), previous);
+        assert!(input_stage.exists(), "the unproven replacement was deleted");
+    }
+
+    #[test]
+    fn matching_archive_journal_scrub_retracts_partial_output_and_clears_only_it() {
+        let root = TestRoot::new("archive-scrub");
+        let (plan, stage, destination) = archive_plan(&root);
+        std::fs::write(&destination, b"partial published archive").expect("partial output");
+        let journal_path = root.join("active-transaction.json");
+        let mut journal = journal_for_plan(&plan);
+        let identity =
+            regular_file_identity_with_fingerprint(&destination).expect("output identity");
+        journal.next_archive_family = vec![destination.clone()];
+        journal.next_archive_identities = vec![Some(identity)];
+        write_journal(&journal_path, &mut journal);
+        assert!(archive_journal_matches_plan(&journal, &plan));
+        let error = "Could not publish archive output".to_string();
+
+        let inner =
+            settle_archive_scrub_failure_at(&plan, true, Some(&journal_path), error.clone())
+                .expect("matched archive scrub completes");
+        assert_eq!(inner.unwrap_err(), error);
+        assert!(!stage.exists(), "own archive stage was not removed");
+        assert!(
+            !destination.exists(),
+            "partial archive output was not retracted"
+        );
+        assert!(
+            !journal_path.exists(),
+            "matched journal was not cleared after retraction"
+        );
+    }
+
+    #[test]
+    fn archive_scrub_refuses_mismatch_and_preserves_backups_and_journal() {
+        let root = TestRoot::new("archive-mismatch");
+        let (plan, stage, destination) = archive_plan(&root);
+        let journal_path = root.join("active-transaction.json");
+        let mut journal = journal_for_plan(&plan);
+        journal.destination = root.join("other.zip");
+        write_journal(&journal_path, &mut journal);
+        let journal_bytes = std::fs::read(&journal_path).expect("journal bytes");
+        std::fs::write(&destination, b"preserved destination").expect("destination");
+        let error = "Could not publish archive output".to_string();
+
+        let outer =
+            settle_archive_scrub_failure_at(&plan, true, Some(&journal_path), error.clone())
+                .expect_err("a mismatched journal must refuse scrub");
+        assert!(outer.contains("does not match"));
+        assert!(stage.exists(), "mismatched journal deleted the stage");
+        assert_eq!(
+            std::fs::read(&destination).expect("destination"),
+            b"preserved destination"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            journal_bytes
+        );
+
+        std::fs::remove_file(&journal_path).expect("remove journal");
+        let outer =
+            settle_archive_scrub_failure_at(&plan, true, Some(&journal_path), error.clone())
+                .expect_err("a missing journal must refuse scrub");
+        assert!(outer.contains("journal"));
+        assert!(stage.exists(), "missing journal deleted the stage");
+
+        let backup = archive_backup_path(&stage, 0);
+        std::fs::write(&backup, b"recovery backup").expect("backup");
+        write_journal(&journal_path, &mut journal);
+        let backup_journal_bytes = std::fs::read(&journal_path).expect("journal bytes");
+        let outer =
+            settle_archive_scrub_failure_at(&plan, true, Some(&journal_path), error.clone())
+                .expect_err("a backup keeps the transaction recovery-owned");
+        assert!(outer.contains(&error));
+        assert_eq!(
+            std::fs::read(&backup).expect("backup"),
+            b"recovery backup",
+            "backup was deleted"
+        );
+        assert!(stage.exists());
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            backup_journal_bytes
+        );
     }
 }

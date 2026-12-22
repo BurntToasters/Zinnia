@@ -33,6 +33,7 @@ import {
 } from "./archive-io-policy.mjs";
 import { resolveBetaBaseline } from "./resolve-archive-io-baseline.mjs";
 import { syncChangelogForVersion } from "./sync-version-helpers.js";
+import { validateChangelogForVersion } from "./validate-changelog-version.js";
 import {
   checkArchiveIoStructure,
   STRUCTURAL_SOURCE_PATHS,
@@ -86,6 +87,8 @@ async function assertProcessStopped(pid) {
 // - deleted source files disappear from a path allowlist that omits deletions;
 // - allowed manifests hide dependency, script, feature, or build-policy edits;
 // - release notes hide edits outside the new stable section;
+// - stable changelog sync leaves or strips the Beta callout inconsistently with both validators;
+// - callout removal changes unrelated alerts, historical notes, or table links;
 // - a baseline JSON exists but comes from a different commit or has no matching measurements;
 // - timeout fires while abort cleanup waits, then late operation success wins;
 // - a benchmark resolves after its wall-clock deadline inside a callback before the overdue timer runs;
@@ -365,13 +368,28 @@ test("stable metadata policy rejects behavior hidden in allowed manifests", () =
   );
 });
 
-test("stable metadata policy confines changelog edits to the new release section", () => {
+const STABLE_CHANGELOG_FIXTURE = (() => {
   const baseVersion = "1.2.3-beta.2";
   const headVersion = "1.2.3";
+  const betaCallout = "> [!NOTE]\n> 🅱️ This is a Beta build.\n\n";
+  const placeholder = "- **Fix:** (add release notes)";
   const baseContent = [
+    "> [!NOTE]",
+    "> 🅱️ This is a Beta build.",
+    "",
     "# ⬇️ Downloads",
-    "https://example.invalid/releases/download/v1.2.3-beta.2/app",
-    "> macOS downloads require macOS 26 or later.",
+    "",
+    "| Windows |",
+    "| --- |",
+    "| [x64](https://example.invalid/releases/download/v1.2.3-beta.2/Zinnia-Windows-x64.exe) |",
+    "",
+    "> macOS downloads require a supported macOS version.",
+    "",
+    "> [!IMPORTANT]",
+    "> Example signature notice.",
+    "",
+    "### Support",
+    "",
     "Zinnia! A cross platform 7Z gui frontend built on Tauri V2!",
     "",
     "## Changes in `v1.2.3-beta.2:`",
@@ -382,12 +400,30 @@ test("stable metadata policy confines changelog edits to the new release section
     "",
     "- Historical notes.",
     "",
+    "## Changes in `v1.2.1:`",
+    "",
+    "- Older historical notes.",
+    "",
   ].join("\n");
   const synchronized = syncChangelogForVersion(baseContent, headVersion);
   const headContent = synchronized.replace(
-    "- **Fix:** (add release notes)",
+    placeholder,
     "- **Fix:** Final stable notes.",
   );
+  return {
+    baseVersion,
+    headVersion,
+    betaCallout,
+    placeholder,
+    baseContent,
+    synchronized,
+    headContent,
+  };
+})();
+
+test("stable metadata policy confines changelog edits to the new release section", () => {
+  const { baseVersion, headVersion, baseContent, headContent } =
+    STABLE_CHANGELOG_FIXTURE;
   const check = (content) =>
     validateStableMetadataFile({
       path: "CHANGELOG.md",
@@ -404,7 +440,13 @@ test("stable metadata policy confines changelog edits to the new release section
     /outside/,
   );
   assert.throws(
-    () => check(headContent.replace("macOS 26", "macOS 25")),
+    () =>
+      check(
+        headContent.replace(
+          "supported macOS version",
+          "different macOS version",
+        ),
+      ),
     /outside/,
   );
   assert.throws(
@@ -416,6 +458,126 @@ test("stable metadata policy confines changelog edits to the new release section
         ),
       ),
     /section/,
+  );
+});
+
+test("stable changelog sync removes only the real Beta callout through both validators", () => {
+  const {
+    baseVersion,
+    headVersion,
+    betaCallout,
+    placeholder,
+    baseContent,
+    synchronized,
+    headContent,
+  } = STABLE_CHANGELOG_FIXTURE;
+  assert.ok(baseContent.startsWith(betaCallout));
+
+  const betaSynced = syncChangelogForVersion(baseContent, baseVersion);
+  assert.ok(betaSynced.startsWith(betaCallout));
+  assert.deepEqual(validateChangelogForVersion(betaSynced, baseVersion), []);
+
+  assert.ok(synchronized.startsWith("# ⬇️ Downloads"));
+  assert.doesNotMatch(synchronized, /This is a Beta build/);
+  assert.equal(
+    syncChangelogForVersion(synchronized, headVersion),
+    synchronized,
+  );
+  assert.match(synchronized, /> \[!IMPORTANT\]\n> Example signature notice\./);
+  assert.match(
+    synchronized,
+    /> macOS downloads require a supported macOS version\./,
+  );
+  assert.match(
+    synchronized,
+    /https:\/\/example\.invalid\/releases\/download\/v1\.2\.3\/Zinnia-Windows-x64\.exe/,
+  );
+  assert.doesNotMatch(
+    synchronized,
+    /\/releases\/download\/v\d+\.\d+\.\d+-beta\.\d+\//,
+  );
+
+  const historicalHeading = "## Changes in `v1.2.3-beta.2:`";
+  for (const heading of [
+    historicalHeading,
+    "## Changes in `v1.2.2:`",
+    "## Changes in `v1.2.1:`",
+  ]) {
+    assert.ok(synchronized.includes(heading));
+  }
+  const historicalStart = baseContent.indexOf(historicalHeading);
+  assert.ok(synchronized.endsWith(baseContent.slice(historicalStart)));
+
+  assert.ok(synchronized.includes(placeholder));
+  assert.deepEqual(validateChangelogForVersion(headContent, headVersion), []);
+
+  const validate = (content) =>
+    validateStableMetadataFile({
+      path: "CHANGELOG.md",
+      baseContent,
+      headContent: content,
+      baseVersion,
+      headVersion,
+    });
+  assert.doesNotThrow(() => validate(headContent));
+
+  const withCalloutRetained = betaCallout + headContent;
+  assert.match(
+    validateChangelogForVersion(withCalloutRetained, headVersion).join("\n"),
+    /Beta callout/,
+  );
+  assert.throws(() => validate(withCalloutRetained), /outside/);
+
+  const historicalNote = headContent
+    .slice(headContent.indexOf(historicalHeading))
+    .match(/^- .+$/m)?.[0];
+  assert.ok(historicalNote);
+  const historicalEdited = headContent.replace(
+    historicalNote,
+    "- **Fix:** Unrelated historical edit.",
+  );
+  assert.throws(() => validate(historicalEdited), /outside/);
+  assert.throws(
+    () =>
+      validate(
+        headContent.replace(
+          "- Older historical notes.",
+          "- Edited older historical notes.",
+        ),
+      ),
+    /outside/,
+  );
+
+  const footerEdited = `${headContent}Unrelated footer.\n`;
+  assert.throws(() => validate(footerEdited), /outside/);
+
+  const staleLinks = headContent.replaceAll(
+    `/releases/download/v${headVersion}/`,
+    `/releases/download/v${headVersion}-beta.99/`,
+  );
+  assert.notEqual(staleLinks, headContent);
+  assert.match(
+    validateChangelogForVersion(staleLinks, headVersion).join("\n"),
+    /prerelease download URLs/,
+  );
+  assert.throws(() => validate(staleLinks), /outside/);
+
+  const modifiedHeading = "> 🅱️ This is a Beta build. Extra line.";
+  const modifiedSynced = syncChangelogForVersion(
+    baseContent.replace(betaCallout, `> [!NOTE]\n${modifiedHeading}\n\n`),
+    headVersion,
+  );
+  assert.ok(modifiedSynced.startsWith(`> [!NOTE]\n${modifiedHeading}\n\n`));
+
+  const historicalCalloutBase = baseContent
+    .slice(betaCallout.length)
+    .replace(historicalHeading, `${betaCallout}${historicalHeading}`);
+  const historicalCalloutSynced = syncChangelogForVersion(
+    historicalCalloutBase,
+    headVersion,
+  );
+  assert.ok(
+    historicalCalloutSynced.includes(`${betaCallout}${historicalHeading}`),
   );
 });
 

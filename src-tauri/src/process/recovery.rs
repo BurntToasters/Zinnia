@@ -1,7 +1,5 @@
 //! Startup recovery for interrupted archive transactions.
 
-use tauri::Manager;
-
 use super::commit::{
     archive_backup_path, archive_family, rollback_persisted_move_plan_recovery,
     rollback_persisted_move_plan_recovery_missing_stage,
@@ -10,10 +8,9 @@ use super::journal::{
     check_journal_format_supported, cleanup_journal_path, clear_acknowledged_cleanup_journal_at,
     clear_cleanup_journal_at, ensure_path_identity, ensure_recovery_path_unchanged,
     file_identities_match, is_safe_stage_dir_name, move_plan_path, read_bounded_nofollow_bytes,
-    read_cleanup_journal_at, remove_recovery_regular_file_if_matches, ArchiveJournalPhase,
-    CleanupJournal, ExtractJournalPhase, FileIdentity,
-    RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
-    RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
+    remove_recovery_regular_file_if_matches, ArchiveJournalPhase, CleanupJournal,
+    ExtractJournalPhase, FileIdentity, RecoveryAcknowledgmentBasis as AcknowledgmentBasis,
+    RecoveryFailure, RecoveryKind, RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
 };
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -369,8 +366,9 @@ pub(crate) fn cleanup_committed_archive_journal(journal: &CleanupJournal) -> Res
 /// Fail closed when a scrub must retract partial archive output recorded in the
 /// recovery journal path. Missing journals are fine; corrupt ones must not be
 /// cleared silently by the caller.
+#[cfg(test)]
 pub(crate) fn retract_scrub_archive_journal_at(path: &std::path::Path) -> Result<(), String> {
-    let Some(journal) = read_cleanup_journal_at(path)
+    let Some(journal) = super::journal::read_cleanup_journal_at(path)
         .map_err(|error| format!("Could not read recovery journal for scrub: {error}"))?
     else {
         return Ok(());
@@ -379,12 +377,6 @@ pub(crate) fn retract_scrub_archive_journal_at(path: &std::path::Path) -> Result
         rollback_archive_journal(&journal).map_err(RecoveryOperationError::into_message)?;
     }
     Ok(())
-}
-
-/// Fail closed when a scrub must retract partial archive output recorded in the
-/// active journal. Missing or corrupt journals must not be cleared silently.
-pub(crate) fn retract_scrub_archive_journal_or_fail(app: &tauri::AppHandle) -> Result<(), String> {
-    retract_scrub_archive_journal_at(&cleanup_journal_path(app)?)
 }
 
 /// True when `candidate` is the destination archive itself or one of its
@@ -504,6 +496,13 @@ pub(crate) fn rollback_archive_journal(
                 )
                 .into());
             };
+            if identity.fingerprint().is_none() {
+                return Err(format!(
+                    "Refusing to roll back archive output {} because its published identity is missing a content fingerprint; the archive and recovery journal were preserved.",
+                    current.display()
+                )
+                .into());
+            }
             remove_recovery_regular_file_if_matches(&current, identity)?;
         }
     }
@@ -605,13 +604,10 @@ fn acknowledge_preserved_transaction_at(app: &tauri::AppHandle) -> Result<String
         .lock()
         .map_err(|_| "Archive recovery lock is unavailable.".to_string())?;
     let path = cleanup_journal_path(app)?;
-    acknowledge_preserved_transaction_path(Some(app), &path)
+    acknowledge_preserved_transaction_path(&path)
 }
 
-fn acknowledge_preserved_transaction_path(
-    app: Option<&tauri::AppHandle>,
-    path: &std::path::Path,
-) -> Result<String, String> {
+fn acknowledge_preserved_transaction_path(path: &std::path::Path) -> Result<String, String> {
     let bytes = match read_bounded_nofollow_bytes(path, MAX_RECOVERY_JOURNAL_BYTES)? {
         Some(bytes) => bytes,
         None => {
@@ -673,6 +669,35 @@ fn acknowledge_preserved_transaction_path(
                 .to_string(),
         );
     }
+    // Protect the acknowledged transaction before clearing its marker. A
+    // pending record left after a marker clear would make its backups and
+    // sidecars look like abandoned orphans on the next launch. Unregister is a
+    // strict durable write; also flush the cache folder after it so the final
+    // empty-registry unlink is durable on platforms where fs_secure deletion
+    // does not sync the directory. On failure keep the marker and bound
+    // evidence so the same acknowledgment can be retried.
+    if let Some(journal) = journal.as_ref() {
+        let cache_dir = path.parent().ok_or_else(|| {
+            "Could not protect the acknowledged transaction because the recovery marker has no \
+             parent folder."
+                .to_string()
+        })?;
+        super::journal::unregister_pending_stage(cache_dir, &journal.stage).map_err(|error| {
+            format!(
+                "Could not unregister the acknowledged transaction's pending-stage record before \
+                 clearing the recovery marker: {error} The recovery marker was preserved."
+            )
+        })?;
+        crate::settings_store::sync_parent_directory(&super::journal::pending_stages_path(
+            cache_dir,
+        ))
+        .map_err(|error| {
+            format!(
+                "Could not durably flush the acknowledged transaction's pending-stage registry \
+                 before clearing the recovery marker: {error} The recovery marker was preserved."
+            )
+        })?;
+    }
     clear_acknowledged_cleanup_journal_at(path)?;
     set_acknowledgment_evidence(None);
     set_startup_recovery_error(None);
@@ -682,16 +707,6 @@ fn acknowledge_preserved_transaction_path(
                 .to_string(),
         );
     };
-    if let Some(app) = app {
-        if let Ok(cache_dir) = app.path().app_cache_dir() {
-            if let Err(error) = super::journal::unregister_pending_stage(&cache_dir, &journal.stage)
-            {
-                eprintln!(
-                    "Could not clear the pending record for an acknowledged transaction: {error}"
-                );
-            }
-        }
-    }
     Ok(acknowledgment_outcome(&journal, recovery_failed))
 }
 
@@ -702,7 +717,7 @@ pub(crate) fn acknowledge_preserved_transaction_path_at_for_test(
     let _recovery_guard = RECOVERY_LOCK
         .lock()
         .map_err(|_| "Archive recovery lock is unavailable.".to_string())?;
-    acknowledge_preserved_transaction_path(None, path)
+    acknowledge_preserved_transaction_path(path)
 }
 
 fn acknowledgment_outcome(journal: &CleanupJournal, recovery_failed: bool) -> String {
@@ -755,11 +770,11 @@ pub fn set_startup_recovery_error(failure: Option<RecoveryFailure>) {
 #[tauri::command]
 pub async fn get_startup_recovery_status() -> Option<RecoveryFailure> {
     // A one-shot read during UI initialization used to race the maintenance
-    // thread: a later recovery failure was recorded but never surfaced. Make
-    // the command resolve only once the authoritative pass has finished.
-    if let Err(error) = wait_for_startup_recovery().await {
-        return Some(RecoveryFailure::error(error));
-    }
+    // thread: a later recovery failure was recorded but never surfaced. The
+    // status command must await the true completion even on slow startup so
+    // the authoritative error reaches the app instead of a timeout message.
+    // Mutations keep their bounded wait below.
+    wait_for_startup_recovery_completion().await;
     STARTUP_RECOVERY_ERROR
         .lock()
         .ok()
@@ -768,20 +783,24 @@ pub async fn get_startup_recovery_status() -> Option<RecoveryFailure> {
 
 const STARTUP_RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub(crate) async fn wait_for_startup_recovery() -> Result<(), String> {
-    // Back off instead of a 1ms spin. Do not mark recovery done on timeout;
-    // run_7z must fail closed instead of claiming the slot then blocking on
-    // RECOVERY_LOCK with a misleading "busy" UI.
-    let started = tokio::time::Instant::now();
+async fn wait_for_startup_recovery_completion() {
     let mut delay_ms = 10u64;
     while !STARTUP_RECOVERY_DONE.load(std::sync::atomic::Ordering::Acquire) {
-        if started.elapsed() >= STARTUP_RECOVERY_WAIT {
-            return Err("Startup recovery is still running. Wait and try again.".to_string());
-        }
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         delay_ms = (delay_ms + 10).min(50);
     }
-    Ok(())
+}
+
+pub(crate) async fn wait_for_startup_recovery() -> Result<(), String> {
+    // Do not mark recovery done on timeout; run_7z must fail closed instead of
+    // claiming the slot then blocking on RECOVERY_LOCK with a misleading
+    // "busy" UI.
+    tokio::time::timeout(
+        STARTUP_RECOVERY_WAIT,
+        wait_for_startup_recovery_completion(),
+    )
+    .await
+    .map_err(|_| "Startup recovery is still running. Wait and try again.".to_string())
 }
 
 pub fn recover_interrupted_transaction(app: &tauri::AppHandle) -> Result<(), RecoveryFailure> {
@@ -1555,6 +1574,219 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(journal_path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn readable_acknowledgment_fixture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Vec<u8>,
+    ) {
+        let root = temp_root(name);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let stage = root.join(format!(".zinnia-extract-{}", "e".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::write(stage.join("staged.txt"), b"staged\n").expect("staged file");
+        let other_stage = root.join(format!(".zinnia-extract-{}", "f".repeat(32)));
+        std::fs::create_dir_all(&other_stage).expect("other stage");
+        let stage_identity = super::super::journal::path_identity(&stage).expect("stage identity");
+        let other_identity =
+            super::super::journal::path_identity(&other_stage).expect("other identity");
+        super::super::journal::register_pending_stage(&cache, &stage, &stage_identity)
+            .expect("register stage");
+        super::super::journal::register_pending_stage(&cache, &other_stage, &other_identity)
+            .expect("register other stage");
+        let journal_path = cache.join("active-transaction.json");
+        let destination = root.join("out");
+        let journal = serde_json::json!({
+            "format_version": 99,
+            "stage": stage.to_string_lossy(),
+            "destination": destination.to_string_lossy(),
+            "archive": false,
+            "extract_stage_placement": "inside_destination",
+            "move_plan_sidecar": true,
+            "previous_archive_family": [],
+            "extract_phase": "in_progress"
+        });
+        let bytes = serde_json::to_vec(&journal).expect("journal json");
+        std::fs::write(&journal_path, &bytes).expect("write journal");
+        (root, cache, journal_path, stage, other_stage, bytes)
+    }
+
+    #[test]
+    fn readable_acknowledgment_unregister_failure_keeps_marker_and_evidence() {
+        let (root, cache, journal_path, stage, _other, journal_bytes) =
+            readable_acknowledgment_fixture("zinnia-ack-unregister-failure");
+        let pending_path = cache.join("pending-stages.json");
+        let pending_before = std::fs::read(&pending_path).expect("pending registry");
+        let failure = recover_journal_path_at(&journal_path).expect_err("newer format banner");
+        assert_eq!(failure.kind, RecoveryKind::Newer);
+        assert!(failure.can_acknowledge, "{}", failure.message);
+
+        crate::settings_store::arm_write_fault(
+            &pending_path,
+            crate::settings_store::WriteFault::FileSync,
+            1,
+        );
+        let error = acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect_err("failed pending protection must not clear the marker");
+        crate::settings_store::clear_write_faults_for(&pending_path);
+
+        assert!(error.contains("pending"), "unexpected error: {error}");
+        assert!(journal_path.exists(), "the marker must remain on failure");
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes"),
+            journal_bytes,
+            "failed acknowledgment changed the journal"
+        );
+        assert_eq!(
+            std::fs::read(&pending_path).expect("pending registry"),
+            pending_before,
+            "failed unregister changed the pending records"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("staged.txt")).expect("staged file"),
+            b"staged\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn readable_acknowledgment_retry_clears_marker_after_unregister_recovers() {
+        let (root, cache, journal_path, stage, other_stage, _journal_bytes) =
+            readable_acknowledgment_fixture("zinnia-ack-unregister-retry");
+        let pending_path = cache.join("pending-stages.json");
+        let failure = recover_journal_path_at(&journal_path).expect_err("newer format banner");
+        assert_eq!(failure.kind, RecoveryKind::Newer);
+        assert!(failure.can_acknowledge, "{}", failure.message);
+
+        crate::settings_store::arm_write_fault(
+            &pending_path,
+            crate::settings_store::WriteFault::FileSync,
+            1,
+        );
+        acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect_err("failed pending protection must not clear the marker");
+        crate::settings_store::clear_write_faults_for(&pending_path);
+        assert!(journal_path.exists());
+
+        let outcome = acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect("retry after pending protection recovers");
+        assert!(outcome.contains("newer Zinnia version"), "{outcome}");
+        assert!(!journal_path.exists(), "the marker was cleared on retry");
+        assert_eq!(
+            super::super::journal::read_pending_stages(&cache).expect("pending registry"),
+            vec![other_stage.to_string_lossy().to_string()],
+            "only the acknowledged stage was unregistered"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("staged.txt")).expect("staged file"),
+            b"staged\n",
+            "acknowledgment must leave transaction files unchanged"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unreadable_acknowledgment_preserves_archive_backup_across_restart() {
+        use sha2::Digest as _;
+
+        let root = temp_root("zinnia-ack-unreadable-archive-backup");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let stage = root.join(format!(".zinnia-archive-{}", "a".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let destination = root.join("out.7z");
+        let original = b"original archive family bytes\n";
+        std::fs::write(&destination, original).expect("original archive");
+        let original_sha: [u8; 32] = sha2::Sha256::digest(original).into();
+
+        let stage_identity = super::super::journal::path_identity(&stage).expect("stage identity");
+        super::super::journal::register_pending_stage(&cache, &stage, &stage_identity)
+            .expect("register stage");
+        let expected_archive_family =
+            super::super::commit::archive_destination_family_snapshot(&destination)
+                .expect("destination family");
+        let plan = super::super::CleanupPlan {
+            staged_extract: None,
+            staged_archive: Some((stage.join("out.7z"), destination.clone())),
+            expected_archive_family,
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: Some(cache.clone()),
+            stage_identities: vec![(stage.clone(), stage_identity)],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: true,
+        };
+        let journal_path = cache.join("active-transaction.json");
+        super::super::journal::write_cleanup_journal_at(&journal_path, &plan, false)
+            .expect("archive journal");
+        let original_identity =
+            super::super::journal::regular_file_identity_with_fingerprint(&destination)
+                .expect("original identity");
+        super::super::journal::record_archive_journal_backup_at(
+            &journal_path,
+            &plan,
+            &destination,
+            &original_identity,
+        )
+        .expect("record backup before rename");
+        let backup = super::super::commit::archive_backup_path(&stage, 0);
+        std::fs::rename(&destination, &backup).expect("move original aside");
+        let backup_identity =
+            super::super::journal::regular_file_identity_with_fingerprint(&backup)
+                .expect("backup identity");
+        super::super::journal::record_archive_journal_backup_at(
+            &journal_path,
+            &plan,
+            &destination,
+            &backup_identity,
+        )
+        .expect("record sealed backup identity");
+        std::fs::write(&destination, b"partial new archive\n").expect("partial publication");
+        std::fs::write(&journal_path, b"{\"format_version\":1,\"stage\":")
+            .expect("unreadable marker");
+
+        let failure =
+            recover_journal_path_at(&journal_path).expect_err("unreadable journal is preserved");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(failure.message.contains("Could not parse recovery journal"));
+        acknowledge_preserved_transaction_path_at_for_test(&journal_path)
+            .expect("unreadable marker accepted");
+        assert!(
+            !journal_path.exists(),
+            "accept cleared the unreadable marker"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("backup after accept"),
+            original
+        );
+
+        super::super::journal::cleanup_orphan_stages_at(&cache).expect("restart orphan sweep");
+        let surviving = std::fs::read(&backup).expect("original backup survives restart");
+        let surviving_sha: [u8; 32] = sha2::Sha256::digest(&surviving).into();
+        assert_eq!(
+            surviving_sha, original_sha,
+            "original archive hash changed after unreadable acknowledgment and restart"
+        );
+        assert!(stage.is_dir(), "backup-bearing stage was preserved");
+        assert_eq!(
+            super::super::journal::read_pending_stages(&cache).expect("pending registry"),
+            vec![stage.to_string_lossy().to_string()],
+            "backup-bearing pending record was preserved"
+        );
+        super::super::journal::cleanup_orphan_stages_at(&cache).expect("repeat orphan sweep");
+        assert_eq!(
+            std::fs::read(&backup).expect("backup after repeat sweep"),
+            original
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

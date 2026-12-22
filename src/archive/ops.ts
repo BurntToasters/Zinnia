@@ -4,6 +4,9 @@ import { confirmWithE2eQueue } from "../e2e-dialog";
 import { listenToOwnWindow } from "../window-events";
 import {
   $,
+  ACCEPTED_ARCHIVE_WARNING,
+  ACCEPTED_METADATA_WARNING,
+  acceptedWarningBatchNotice,
   addRunNoticeCounts,
   batchExistingReplaceNotice,
   batchExistingSkipNotice,
@@ -11,8 +14,10 @@ import {
   batchRetainedBackupNotice,
   basicBatchFinderMetadataNotice,
   basicBatchLinkNotice,
+  completionWithNotices,
   emptyBatchNoticeSummary,
   finderMetadataOmittedCount,
+  isAcceptedWarningResult,
   NOTHING_EXTRACTED_MESSAGE,
   nothingExtractedMessage,
   setCompletionTitle,
@@ -44,6 +49,7 @@ import {
   buildArgs,
   buildExtractArgsFor,
   currentExistingFilePolicy,
+  resetReplacePolicyAfterExtraction,
 } from "./args";
 import {
   ARCHIVE_VOLUME_CONFIRM_TITLE,
@@ -262,33 +268,68 @@ async function runSingleOperation(outputConfirmed: boolean) {
     devLog(`Exit code: ${result.code}`);
 
     if (result.code === 0) {
+      const acceptedWarning = isAcceptedWarningResult(result);
+      const warningLine = acceptedWarning
+        ? mode === "extract"
+          ? ACCEPTED_METADATA_WARNING
+          : ACCEPTED_ARCHIVE_WARNING
+        : null;
       const noticeLines = describeRunNotices(result);
       const finderOmitted = finderMetadataOmittedCount(result);
       const leftOut =
         mode === "extract" ? finderOmitted > 0 : skippedInputCount(result) > 0;
       for (const line of noticeLines) log(line);
-      if (getWorkspaceMode() === "basic") {
-        setCompletionNotices(noticeLines, leftOut);
+      if (warningLine) log(warningLine);
+      const basic = getWorkspaceMode() === "basic";
+      if (basic) {
+        setCompletionNotices(noticeLines, leftOut, warningLine);
       }
-      setStatus("Done", 2000);
+      setStatus(
+        basic ? "Done" : acceptedWarning ? "Done with warnings" : "Done",
+        2000,
+      );
       hideProgress();
       if (isDebugEnabled()) {
         debugLog(`${mode} operation finished successfully.`);
       }
-      showToast(
-        mode === "extract"
-          ? (nothingExtractedMessage(result) ??
-              (leftOut
-                ? "Extraction finished with items left out."
-                : "Extraction complete."))
-          : updateMode
-            ? "Archive updated."
-            : leftOut
-              ? "Archive created with items left out."
-              : "Archive created.",
-        "success",
-      );
-      if (noticeLines.length > 0 && getWorkspaceMode() !== "basic") {
+      let successText: string;
+      if (mode === "extract") {
+        const nothing = nothingExtractedMessage(result);
+        if (nothing) {
+          successText = acceptedWarning
+            ? completionWithNotices(nothing, [ACCEPTED_METADATA_WARNING])
+            : nothing;
+        } else if (acceptedWarning) {
+          successText = leftOut
+            ? completionWithNotices(
+                "Extraction finished with items left out.",
+                [ACCEPTED_METADATA_WARNING],
+              )
+            : ACCEPTED_METADATA_WARNING;
+        } else {
+          successText = leftOut
+            ? "Extraction finished with items left out."
+            : "Extraction complete.";
+        }
+      } else if (acceptedWarning) {
+        const base = updateMode
+          ? "Archive updated."
+          : leftOut
+            ? "Archive created with items left out."
+            : "Archive created.";
+        successText = completionWithNotices(base, [
+          warningLine ?? ACCEPTED_ARCHIVE_WARNING,
+        ]);
+      } else {
+        successText = updateMode
+          ? "Archive updated."
+          : leftOut
+            ? "Archive created with items left out."
+            : "Archive created.";
+      }
+      if (acceptedWarning) showToast(successText, "success", 0);
+      else showToast(successText, "success");
+      if (noticeLines.length > 0 && !basic) {
         // Sticky until dismissed, so the skipped-link list is not lost.
         showToast(noticeLines.join(" "), "info", 0);
       }
@@ -331,6 +372,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
     }
   } finally {
     if (sevenZipStarted) clearPasswordFields();
+    if (mode === "extract") resetReplacePolicyAfterExtraction();
     setRunning(false);
   }
 }
@@ -352,6 +394,7 @@ type BatchOutcome = {
   failed: number;
   skipped: number;
   warningFailures: number;
+  warningSuccesses: number;
   failedNames: string[];
   failedReasons: string[];
   skippedNames: string[];
@@ -397,10 +440,19 @@ function basicBatchFailureDetail(
   outcome: BatchOutcome,
   notices: BatchNoticeSummary,
 ): string {
-  const { succeeded, failed, skipped, failedNames, failedReasons } = outcome;
+  const {
+    succeeded,
+    failed,
+    skipped,
+    warningSuccesses,
+    failedNames,
+    failedReasons,
+  } = outcome;
+  const warningDetail =
+    warningSuccesses > 0 ? ` (${warningSuccesses} with warnings)` : "";
   const extracted =
     succeeded > 0
-      ? `${pluralArchives(succeeded)} extracted`
+      ? `${pluralArchives(succeeded)} extracted${warningDetail}`
       : "0 archives extracted";
   const skippedDetail = skipped ? `, ${skipped} skipped` : "";
   const shown = failedNames
@@ -421,19 +473,25 @@ function basicBatchFailureDetail(
   // Successful archives may still have left items out; Basic has no log.
   const batchNotices = basicBatchNoticeText(notices);
   if (batchNotices.length > 0) parts.push(batchNotices);
+  if (warningSuccesses > 0) {
+    parts.push(acceptedWarningBatchNotice(warningSuccesses));
+  }
   return parts.join(" ");
 }
 
 function batchOutcomeSummary(outcome: BatchOutcome): string {
-  const { succeeded, failed, skipped, warningFailures } = outcome;
+  const { succeeded, failed, skipped, warningFailures, warningSuccesses } =
+    outcome;
+  const warningSuccessDetail =
+    warningSuccesses > 0 ? ` (${warningSuccesses} with warnings)` : "";
   const warningDetail = warningFailures
     ? ` (${warningFailures} warning exit${warningFailures === 1 ? "" : "s"})`
     : "";
   const skippedDetail = skipped ? `, ${skipped} skipped` : "";
   const counts =
     failed > 0
-      ? `${succeeded} succeeded, ${failed} failed${warningDetail}${skippedDetail}.`
-      : `${succeeded} succeeded, ${skipped} skipped.`;
+      ? `${succeeded} succeeded${warningSuccessDetail}, ${failed} failed${warningDetail}${skippedDetail}.`
+      : `${succeeded} succeeded${warningSuccessDetail}, ${skipped} skipped.`;
   const parts = [counts];
   if (outcome.failedNames.length > 0) {
     parts.push(
@@ -515,6 +573,7 @@ export async function runBatchExtract() {
     let failed = 0;
     let skipped = 0;
     let warningFailures = 0;
+    let warningSuccesses = 0;
     const notices = emptyBatchNoticeSummary();
     // False only when every succeeded archive published nothing because its items existed.
     let publishedAny = false;
@@ -612,9 +671,14 @@ export async function runBatchExtract() {
         if (result.code === 0) {
           // Published work still contributes its notices before a stop.
           succeeded++;
+          const acceptedWarning = isAcceptedWarningResult(result);
+          if (acceptedWarning) warningSuccesses++;
           addRunNoticeCounts(notices, result);
           if (nothingExtractedMessage(result) === null) publishedAny = true;
           const noticeLines = describeRunNotices(result);
+          if (acceptedWarning) {
+            log(`${basename(archive)}: ${ACCEPTED_METADATA_WARNING}`);
+          }
           if (noticeLines.length > 0) {
             log(`${basename(archive)}: ${noticeLines.join(" ")}`);
           }
@@ -658,20 +722,28 @@ export async function runBatchExtract() {
     hideProgress();
     const basic = getWorkspaceMode() === "basic";
     const batchCancelled = state.batchCancelled || state.cancelRequested;
+    const warningSuccessNotice =
+      warningSuccesses > 0 ? acceptedWarningBatchNotice(warningSuccesses) : "";
+    const basicNotices = basicBatchNoticeText(notices);
     // One sticky line for the whole batch, whichever summary below applies.
-    const batchSticky = batchNoticeToastText(notices);
+    const batchSticky = [batchNoticeToastText(notices), warningSuccessNotice]
+      .filter((part) => part.length > 0)
+      .join(" ");
     if (basic && !batchCancelled && failed === 0) {
       // The Done status below turns this into the Basic completion message. A
       // batch with failures never reaches Done, so nothing is left to leak.
-      const basicNotices = basicBatchNoticeText(notices);
       setCompletionNotices(
         basicNotices ? [basicNotices] : [],
         notices.finderMetadata > 0,
+        warningSuccessNotice || null,
       );
     }
     if (batchCancelled) {
       if (basic) {
-        const cancellationNotice = basicBatchNoticeText(notices) || undefined;
+        const cancellationNotice =
+          [basicBatchNoticeText(notices), warningSuccessNotice]
+            .filter((part) => part.length > 0)
+            .join(" ") || undefined;
         setStatus("Cancelled", 3000, cancellationNotice);
       } else {
         setStatus("Cancelled", 3000);
@@ -679,17 +751,31 @@ export async function runBatchExtract() {
         showToast("Batch extraction was cancelled.", "info", 5000);
       }
     } else if (failed === 0 && skipped === 0) {
-      setStatus("Done", 3000);
+      const warning = warningSuccesses > 0;
+      setStatus(basic ? "Done" : warning ? "Done with warnings" : "Done", 3000);
       if (!basic) {
-        showToast(
-          publishedAny
-            ? notices.finderMetadata > 0
+        let toastText: string;
+        if (!publishedAny) {
+          toastText = warning
+            ? completionWithNotices(NOTHING_EXTRACTED_MESSAGE, [
+                ACCEPTED_METADATA_WARNING,
+              ])
+            : NOTHING_EXTRACTED_MESSAGE;
+        } else if (warning) {
+          toastText =
+            notices.finderMetadata > 0
+              ? completionWithNotices(
+                  `Finished extracting ${succeeded} archive${succeeded !== 1 ? "s" : ""} with items left out.`,
+                  [ACCEPTED_METADATA_WARNING],
+                )
+              : `Finished extracting ${succeeded} archive${succeeded !== 1 ? "s" : ""} with warnings. Check the extracted files.`;
+        } else {
+          toastText =
+            notices.finderMetadata > 0
               ? `Finished extracting ${succeeded} archive${succeeded !== 1 ? "s" : ""} with items left out.`
-              : `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`
-            : NOTHING_EXTRACTED_MESSAGE,
-          "success",
-          5000,
-        );
+              : `Successfully extracted ${succeeded} archive${succeeded !== 1 ? "s" : ""}.`;
+        }
+        showToast(toastText, "success", 5000);
       }
     } else if (failed === 0) {
       const summary = batchOutcomeSummary({
@@ -697,6 +783,7 @@ export async function runBatchExtract() {
         failed,
         skipped,
         warningFailures,
+        warningSuccesses,
         failedNames,
         failedReasons,
         skippedNames,
@@ -707,34 +794,21 @@ export async function runBatchExtract() {
         showToast(summary, "success", 7000);
       }
     } else {
-      const summary = batchOutcomeSummary({
+      const outcome: BatchOutcome = {
         succeeded,
         failed,
         skipped,
         warningFailures,
+        warningSuccesses,
         failedNames,
         failedReasons,
         skippedNames,
-      });
+      };
+      const summary = batchOutcomeSummary(outcome);
       log(summary, "error");
       if (basic) {
         if (succeeded > 0) setCompletionTitle(FINISHED_WITH_ERRORS_TITLE);
-        setStatus(
-          "Error",
-          4000,
-          basicBatchFailureDetail(
-            {
-              succeeded,
-              failed,
-              skipped,
-              warningFailures,
-              failedNames,
-              failedReasons,
-              skippedNames,
-            },
-            notices,
-          ),
-        );
+        setStatus("Error", 4000, basicBatchFailureDetail(outcome, notices));
       } else {
         setStatus("Error", 4000, summary);
       }
@@ -774,6 +848,7 @@ export async function runBatchExtract() {
     ) as HTMLInputElement | null;
     if (basicExtractPath) basicExtractPath.disabled = false;
     if (basicExtractPassword) basicExtractPassword.disabled = false;
+    resetReplacePolicyAfterExtraction();
     setRunning(false);
   }
 }

@@ -22,6 +22,8 @@ vi.mock("../prompt-modal", () => ({
 const invokeMock = vi.mocked(invoke);
 
 const INVALID_MESSAGE = /Choose a normal folder as the destination/;
+const MISSING_PARENT_MESSAGE =
+  "The destination folder does not exist. Choose an existing parent folder as the destination.";
 const EXISTS_ONE =
   'The folder "a" already exists. Existing items will be kept, and extracted items with matching names will be renamed. Continue?';
 const EXISTS_SUFFIX =
@@ -169,12 +171,62 @@ describe("confirmBatchExtractDestinations", () => {
     ).toEqual(["/out", "/out/a", "/out/b"]);
   });
 
-  it("does not prompt when the parent and every derived folder are missing", async () => {
+  it("rejects a missing parent when a batch includes a container destination", async () => {
+    for (const policy of ["keep-both", "skip"] as const) {
+      invokeMock.mockClear();
+      statusByPath({});
+      await expect(
+        confirmBatchExtractDestinations("/out", ["/out/a"], [], policy),
+      ).rejects.toThrow(MISSING_PARENT_MESSAGE);
+      expect(confirmChoice).not.toHaveBeenCalled();
+      expect(
+        invokeMock.mock.calls.map(
+          ([, payload]) => (payload as { path: string }).path,
+        ),
+      ).toEqual(["/out"]);
+    }
+  });
+
+  it("rejects a mixed stream and container batch with a missing parent in both orders", async () => {
+    for (const destinations of [
+      ["/out/bundle", "/out"],
+      ["/out", "/out/bundle"],
+    ]) {
+      invokeMock.mockClear();
+      statusByPath({});
+      await expect(
+        confirmBatchExtractDestinations(
+          "/out",
+          destinations,
+          ["/in/bundle.zip", "/in/notes.txt.gz"],
+          "keep-both",
+        ),
+      ).rejects.toThrow(MISSING_PARENT_MESSAGE);
+      expect(
+        invokeMock.mock.calls.map(
+          ([, payload]) => (payload as { path: string }).path,
+        ),
+      ).toEqual(["/out"]);
+    }
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("keeps all-single-stream missing-folder support under Keep both", async () => {
     statusByPath({});
     await expect(
-      confirmBatchExtractDestinations("/out", ["/out/a"]),
+      confirmBatchExtractDestinations(
+        "/out",
+        ["/out", "/out"],
+        ["/a/notes.txt.gz", "/b/notes.txt.xz"],
+        "keep-both",
+      ),
     ).resolves.toBe(true);
     expect(confirmChoice).not.toHaveBeenCalled();
+    expect(
+      invokeMock.mock.calls.map(
+        ([, payload]) => (payload as { path: string }).path,
+      ),
+    ).toEqual(["/out"]);
   });
 
   it("rejects an invalid parent without inspecting the derived folders", async () => {
@@ -187,7 +239,11 @@ describe("confirmBatchExtractDestinations", () => {
   });
 
   it("names the invalid derived folder and does not prompt", async () => {
-    statusByPath({ "/out/a": "directory", "/out/b": "invalid" });
+    statusByPath({
+      "/out": "directory",
+      "/out/a": "directory",
+      "/out/b": "invalid",
+    });
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a", "/out/b"]),
     ).rejects.toThrow(/Folder: "b"/);
@@ -195,7 +251,7 @@ describe("confirmBatchExtractDestinations", () => {
   });
 
   it("asks once with the singular message for one existing folder", async () => {
-    statusByPath({ "/out/a": "directory" });
+    statusByPath({ "/out": "directory", "/out/a": "directory" });
     confirmChoice.mockResolvedValue(true);
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a", "/out/b"]),
@@ -210,7 +266,7 @@ describe("confirmBatchExtractDestinations", () => {
   });
 
   it("returns false when the single batch confirm is cancelled", async () => {
-    statusByPath({ "/out/a": "directory" });
+    statusByPath({ "/out": "directory", "/out/a": "directory" });
     confirmChoice.mockResolvedValue(false);
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a"]),
@@ -219,7 +275,11 @@ describe("confirmBatchExtractDestinations", () => {
   });
 
   it("asks once with the count message for several existing folders", async () => {
-    statusByPath({ "/out/a": "directory", "/out/b": "directory" });
+    statusByPath({
+      "/out": "directory",
+      "/out/a": "directory",
+      "/out/b": "directory",
+    });
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a", "/out/b", "/out/c"]),
     ).resolves.toBe(true);
@@ -239,6 +299,7 @@ describe("confirmBatchExtractDestinations", () => {
   it("names the folder check when an inspect call rejects", async () => {
     invokeMock.mockImplementation((_command, payload) => {
       const path = (payload as { path: string }).path;
+      if (path === "/out") return Promise.resolve("directory");
       if (path === "/out/a") return Promise.reject(new Error("boom"));
       return Promise.resolve("missing");
     });
@@ -250,7 +311,7 @@ describe("confirmBatchExtractDestinations", () => {
 
   it("skips the dialog in E2E builds and records the title", async () => {
     e2eEnv.isE2eFrontend.mockReturnValue(true);
-    statusByPath({ "/out/a": "directory" });
+    statusByPath({ "/out": "directory", "/out/a": "directory" });
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a"]),
     ).resolves.toBe(true);
@@ -260,7 +321,7 @@ describe("confirmBatchExtractDestinations", () => {
 
   it("uses a queued E2E answer for the batch confirm", async () => {
     e2eEnv.isE2eFrontend.mockReturnValue(true);
-    statusByPath({ "/out/a": "directory" });
+    statusByPath({ "/out": "directory", "/out/a": "directory" });
     queueE2eConfirmResult(false);
     await expect(
       confirmBatchExtractDestinations("/out", ["/out/a"]),
@@ -443,7 +504,7 @@ describe("existing folder question for the skip policy", () => {
     invokeMock.mockImplementation((_command, payload) => {
       const path = (payload as { path: string }).path;
       return Promise.resolve(
-        path.endsWith("/one") || path.endsWith("/two")
+        path === "/tmp/out" || path.endsWith("/one") || path.endsWith("/two")
           ? "directory"
           : "missing",
       );
@@ -631,6 +692,7 @@ describe("replace question", () => {
 
   it("asks once for a batch and names the number of existing folders", async () => {
     identityByPath({
+      "/tmp/out": { status: "directory", destinationToken: DEST_TOKEN },
       "/tmp/out/one": { status: "directory", destinationToken: DEST_TOKEN },
       "/tmp/out/two": {
         status: "directory",
@@ -763,7 +825,7 @@ describe("Replace identity approval (R01/R03)", () => {
     expect(confirmChoice).toHaveBeenCalledTimes(1);
   });
 
-  it("carries the parent's input approval to an existing folder when the parent is missing", async () => {
+  it("rejects a missing parent before inspecting an existing child folder", async () => {
     identityByPath({
       "/out": { status: "missing" },
       "/out/a": {
@@ -772,27 +834,75 @@ describe("Replace identity approval (R01/R03)", () => {
       },
     });
 
+    await expect(
+      confirmBatchExtractDestinationsConsent(
+        "/out",
+        ["/out/a"],
+        ["/in/a.7z"],
+        "replace",
+      ),
+    ).rejects.toThrow(MISSING_PARENT_MESSAGE);
+    expect(confirmChoice).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.map(([, payload]) => payload)).toEqual([
+      {
+        path: "/out",
+        includeIdentity: true,
+        replaceInputs: ["/in/a.7z"],
+      },
+    ]);
+  });
+
+  it("rejects a mixed Replace batch with a missing parent in both orders", async () => {
+    for (const destinations of [
+      ["/out/bundle", "/out"],
+      ["/out", "/out/bundle"],
+    ]) {
+      invokeMock.mockClear();
+      identityByPath({});
+      await expect(
+        confirmBatchExtractDestinationsConsent(
+          "/out",
+          destinations,
+          ["/in/bundle.zip", "/in/notes.txt.gz"],
+          "replace",
+        ),
+      ).rejects.toThrow(MISSING_PARENT_MESSAGE);
+      expect(invokeMock.mock.calls.map(([, payload]) => payload)).toEqual([
+        {
+          path: "/out",
+          includeIdentity: true,
+          replaceInputs: ["/in/bundle.zip", "/in/notes.txt.gz"],
+        },
+      ]);
+    }
+    expect(confirmChoice).not.toHaveBeenCalled();
+  });
+
+  it("downgrades Replace for an all-single-stream missing parent", async () => {
+    identityByPath({});
+
     const decision = await confirmBatchExtractDestinationsConsent(
       "/out",
-      ["/out/a"],
-      ["/in/a.7z"],
+      ["/out", "/out"],
+      ["/a/notes.txt.gz", "/b/notes.txt.xz"],
       "replace",
     );
 
     expect(decision).toEqual({
       proceed: true,
       jobs: [
-        {
-          destination: "/out/a",
-          policy: "replace",
-          replaceConsent: {
-            destinationToken: SECOND_DEST_TOKEN,
-            inputToken: INPUT_TOKEN,
-            inputs: ["/in/a.7z"],
-          },
-        },
+        { destination: "/out", policy: "keep-both" },
+        { destination: "/out", policy: "keep-both" },
       ],
     });
+    expect(confirmChoice).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.map(([, payload]) => payload)).toEqual([
+      {
+        path: "/out",
+        includeIdentity: true,
+        replaceInputs: ["/a/notes.txt.gz", "/b/notes.txt.xz"],
+      },
+    ]);
   });
 
   it("gives a shared single-stream job the parent destination approval", async () => {
@@ -851,16 +961,10 @@ describe("Replace identity approval (R01/R03)", () => {
   });
 
   it("rejects an unexpected input identity on a folder-only check", async () => {
-    invokeMock.mockImplementation((_command, payload) => {
-      const request = payload as { path: string; replaceInputs?: string[] };
-      if (request.replaceInputs) {
-        return Promise.resolve({ status: "missing", inputToken: INPUT_TOKEN });
-      }
-      return Promise.resolve({
-        status: "directory",
-        destinationToken: DEST_TOKEN,
-        inputToken: INPUT_TOKEN,
-      });
+    invokeMock.mockResolvedValue({
+      status: "directory",
+      destinationToken: DEST_TOKEN,
+      inputToken: INPUT_TOKEN,
     });
 
     await expect(

@@ -353,6 +353,119 @@ function snapshotEvidence(snapshot) {
   };
 }
 
+/**
+ * Verify the fixture's unreadable-journal evidence against the on-disk
+ * pre-state manifest, backup, and owned generated stage.
+ */
+function assertOriginalBackupIntact(fixture, preManifest) {
+  assert.ok(fixture, "the case needs its verified fixture change");
+  assert.equal(fixture.kind, "corrupt-verified-journal");
+  assert.equal(fixture.journalWasExpectedPath, true);
+  assert.equal(fixture.journalPathInsideProfile, true);
+  assert.equal(fixture.journalCorrupted, true);
+  assert.equal(fixture.journalUnparseable, true);
+  assert.equal(fixture.originalFromPreManifest, true);
+  assert.equal(fixture.backupMatchesPreManifest, true);
+  assert.equal(fixture.backupIsRegularFile, true);
+  assert.equal(fixture.backupInsideWork, true);
+  assert.equal(fixture.backupInsideCase, true);
+  assert.equal(fixture.stageInsideWork, true);
+  assert.equal(fixture.stageInsideCase, true);
+  assert.equal(fixture.stageIsRealDirectory, true);
+  assert.equal(fixture.pendingRegistryUnchanged, true);
+  assert.equal(fixture.pendingRecordPreserved, true);
+  const original = fileEntry(preManifest, fixture.originalRelativePath);
+  assert.ok(
+    original,
+    `the pre-state manifest lacks ${fixture.originalRelativePath}`,
+  );
+  assert.equal(
+    original.kind,
+    "file",
+    "the original archive was not a plain file",
+  );
+  assert.equal(
+    original.size,
+    fixture.originalSize,
+    "the original archive size changed",
+  );
+  assert.equal(
+    original.sha256,
+    fixture.originalSha256,
+    "the original archive hash changed",
+  );
+  const backupStat = fs.lstatSync(fixture.backupPath);
+  assert.equal(
+    backupStat.isSymbolicLink(),
+    false,
+    "the original archive backup is a symbolic link",
+  );
+  assert.equal(
+    backupStat.isFile(),
+    true,
+    "the original archive backup is not a regular file",
+  );
+  assert.equal(
+    backupStat.size,
+    original.size,
+    "the original archive backup size does not match the pre-state manifest",
+  );
+  const backupSha256 = sha256File(fixture.backupPath);
+  assert.equal(
+    backupSha256,
+    original.sha256,
+    "the original archive backup bytes do not match the pre-state manifest hash",
+  );
+  const stageStat = fs.lstatSync(fixture.stagePath);
+  assert.equal(
+    stageStat.isSymbolicLink(),
+    false,
+    "the transaction archive stage is a symbolic link",
+  );
+  assert.equal(
+    stageStat.isDirectory(),
+    true,
+    "the transaction archive stage is not a directory",
+  );
+  return { original, backupSha256, stageExists: true };
+}
+
+/** The backup-bearing pending record must survive acknowledgment and restart. */
+function assertPendingRecordPreservesStage(fixture) {
+  const registryPath = path.join(
+    path.dirname(CASE.journal),
+    PENDING_REGISTRY_FILE,
+  );
+  assert.equal(
+    canonicalPathForComparison(registryPath),
+    canonicalPathForComparison(fixture.pendingRegistryPath),
+    "the fixture recorded another pending-stage registry",
+  );
+  const records = readJsonIfPresent(registryPath);
+  assert.ok(
+    Array.isArray(records),
+    `the pending-stage registry is missing or invalid: ${registryPath}`,
+  );
+  const canonicalStage = canonicalPathForComparison(fixture.stagePath);
+  const matches = records.filter(
+    (record) =>
+      record !== null &&
+      typeof record === "object" &&
+      typeof record.path === "string" &&
+      canonicalPathForComparison(record.path) === canonicalStage,
+  );
+  assert.equal(
+    matches.length,
+    1,
+    `expected exactly one pending registry record for ${fixture.stagePath}, found ${matches.length}`,
+  );
+  return {
+    registryPath,
+    recordPath: matches[0].path,
+    canonicalPath: canonicalStage,
+  };
+}
+
 function assertDestinationState(preManifest, currentManifest) {
   if (CASE.operation === "extract") {
     if (CASE.expect === "committed") {
@@ -428,6 +541,76 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     await waitForE2eHook();
   });
 
+  if (CASE?.launchPhase === "orphan-sweep") {
+    it("completes startup orphan sweep after the unreadable acknowledgment", async () => {
+      assert.equal(
+        process.env.ZINNIA_E2E_CRASH_AT ?? "",
+        "",
+        "orphan-sweep restart inherited a crash point",
+      );
+      // Startup recovery runs on a background thread, and this restart only
+      // marks done after the orphan sweep finishes.
+      const status = await awaitStartupRecoveryStatus();
+      assert.equal(
+        status.error,
+        undefined,
+        `status call failed: ${status.error}`,
+      );
+      assert.equal(
+        status.value,
+        null,
+        `orphan-sweep restart reported recovery: ${JSON.stringify(status.value)}`,
+      );
+      const banner = await bannerState();
+      assert.equal(
+        banner.visible,
+        false,
+        `startup banner shown after orphan sweep: ${banner.text}`,
+      );
+      const fixture = CASE.fixtureChange;
+      assert.ok(fixture, "the orphan-sweep restart needs its fixture change");
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      const { original, backupSha256, stageExists } =
+        assertOriginalBackupIntact(fixture, preManifest);
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        false,
+        "the orphan-sweep restart left the recovery marker behind",
+      );
+      const pendingRegistry = assertPendingRecordPreservesStage(fixture);
+      const currentManifest = treeManifest(CASE.root);
+      assert.deepEqual(
+        currentManifest,
+        fixture.postManifest,
+        "startup orphan sweep changed preserved transaction files",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.orphan-sweep`, {
+        scenario: CASE.id,
+        phase: "orphan-sweep-restart",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        banner: banner.visible ? banner.text : null,
+        journalPresent: false,
+        journalPath: CASE.journal,
+        originalSha256: original.sha256,
+        backupPath: fixture.backupPath,
+        backupExists: true,
+        backupSha256,
+        backupBytesKept: true,
+        backupMatchesPreManifest: true,
+        stagePath: fixture.stagePath,
+        stageExists,
+        pendingRegistry,
+        pendingRegistrySha256: sha256File(pendingRegistry.registryPath),
+        pendingRegistryPreserved: true,
+        caseManifestPreserved: true,
+      });
+    });
+    return;
+  }
+
   it(`recovers after the ${CASE.point} crash (expect ${CASE.expect})`, async () => {
     assert.equal(
       process.env.ZINNIA_E2E_CRASH_AT ?? "",
@@ -442,6 +625,88 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       undefined,
       `status call failed: ${status.error}`,
     );
+    if (CASE.expect === "unreadable-acknowledged") {
+      const fixture = CASE.fixtureChange;
+      assert.ok(fixture, "the case needs its verified fixture change");
+      assert.notEqual(
+        status.value,
+        null,
+        "unreadable recovery journal was not reported",
+      );
+      // recovery.rs classifies an unparsable active journal as acknowledgeable
+      // with RecoveryKind::Ambiguous, serialized as "ambiguous".
+      assert.equal(status.value.kind, "ambiguous");
+      assert.equal(
+        status.value.canAcknowledge,
+        true,
+        "an unreadable journal must offer acknowledgment",
+      );
+      assert.match(status.value.message, /Could not parse recovery journal/);
+      const banner = await bannerState();
+      assert.equal(
+        banner.visible,
+        true,
+        "unreadable-journal banner is missing",
+      );
+      assert.equal(
+        banner.acknowledgeVisible,
+        true,
+        "unreadable-journal banner has no Accept button",
+      );
+      assert.match(banner.text, /Could not parse recovery journal/);
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      const { original, backupSha256, stageExists } =
+        assertOriginalBackupIntact(fixture, preManifest);
+      const pendingRegistry = assertPendingRecordPreservesStage(fixture);
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        true,
+        "an unreadable journal must keep the recovery marker until Accept",
+      );
+      assert.equal(
+        sha256File(CASE.journal),
+        fixture.journalAfterSha256,
+        "startup recovery changed the unreadable journal bytes",
+      );
+      assert.throws(
+        () => JSON.parse(fs.readFileSync(CASE.journal, "utf8")),
+        "the recovery journal is still parseable before Accept",
+      );
+      const currentManifest = treeManifest(CASE.root);
+      assert.deepEqual(
+        currentManifest,
+        fixture.postManifest,
+        "startup recovery changed the preserved transaction before Accept",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
+        scenario: CASE.id,
+        phase: "unreadable-acknowledgeable",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        banner: banner.text,
+        bannerVisible: banner.visible,
+        acknowledgeVisible: banner.acknowledgeVisible,
+        journalPresent: true,
+        journalPath: CASE.journal,
+        journalSha256: fixture.journalAfterSha256,
+        journalCorrupted: true,
+        journalUnparseable: true,
+        originalSha256: original.sha256,
+        backupPath: fixture.backupPath,
+        backupSha256,
+        backupBytesKept: true,
+        backupMatchesPreManifest: true,
+        stagePath: fixture.stagePath,
+        stageExists,
+        pendingRegistry,
+        pendingRegistrySha256: fixture.pendingRegistrySha256After,
+        pendingRegistryPreserved: true,
+        postManifestPreserved: true,
+      });
+      return;
+    }
     if (CASE.expect === "acknowledgeable-preserved") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");
@@ -873,6 +1138,89 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
 
   it("completes a new operation on the recovered state", async () => {
     await waitForArchiveIdle();
+    if (CASE.expect === "unreadable-acknowledged") {
+      const fixture = CASE.fixtureChange;
+      assert.ok(fixture, "the case needs its verified fixture change");
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      assertOriginalBackupIntact(fixture, preManifest);
+      const pendingRegistry = assertPendingRecordPreservesStage(fixture);
+      const beforeAccept = treeManifest(CASE.root);
+      const pendingBeforeSha256 = sha256File(fixture.pendingRegistryPath);
+      assert.equal(
+        pendingBeforeSha256,
+        fixture.pendingRegistrySha256After,
+        "the pending-stage registry changed before Accept",
+      );
+      await queueConfirmResult(true);
+      await browser.execute(() => {
+        document.getElementById("startup-recovery-banner-acknowledge")?.click();
+      });
+      await browser.waitUntil(() => !fs.existsSync(CASE.journal), {
+        timeout: 30_000,
+        timeoutMsg: "Accept did not clear the unreadable recovery journal",
+      });
+      await browser.waitUntil(
+        async () => {
+          const text = (await bannerState()).text;
+          return (
+            /Unreadable recovery journal accepted/.test(text) &&
+            /recovery journal was cleared/.test(text)
+          );
+        },
+        {
+          timeout: 15_000,
+          timeoutMsg:
+            "Accept did not report that the unreadable recovery journal was cleared",
+        },
+      );
+      const banner = await bannerState();
+      assert.equal(
+        banner.acknowledgeVisible,
+        false,
+        "Accept left the acknowledge button visible",
+      );
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        false,
+        "Accept left the recovery journal marker behind",
+      );
+      const { original, backupSha256, stageExists } =
+        assertOriginalBackupIntact(fixture, preManifest);
+      assertPendingRecordPreservesStage(fixture);
+      assert.equal(
+        sha256File(fixture.pendingRegistryPath),
+        pendingBeforeSha256,
+        "Accept changed the pending-stage registry",
+      );
+      assert.deepEqual(
+        treeManifest(CASE.root),
+        beforeAccept,
+        "Accept changed the preserved transaction files",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
+        scenario: CASE.id,
+        phase: "accepted-unreadable",
+        operation: CASE.operation,
+        journalPresent: false,
+        journalPath: CASE.journal,
+        banner: banner.text,
+        bannerVisible: banner.visible,
+        acknowledgeVisible: banner.acknowledgeVisible,
+        acceptClearedMarker: true,
+        originalSha256: original.sha256,
+        backupPath: fixture.backupPath,
+        backupSha256,
+        backupBytesKept: true,
+        backupMatchesPreManifest: true,
+        stagePath: fixture.stagePath,
+        stageExists,
+        pendingRegistry,
+        pendingRegistrySha256: pendingBeforeSha256,
+        pendingRegistryPreserved: true,
+        caseFilesUnchangedByAccept: true,
+      });
+      return;
+    }
     if (CASE.expect === "acknowledgeable-preserved") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");

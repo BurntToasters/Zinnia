@@ -11,6 +11,8 @@ import {
   clickBasicRunExtract,
   confirmDialogTitles,
   confirmInputModal,
+  dismissToasts,
+  domValue,
   prepareBasicExtract,
   queueConfirmResult,
   setSelectValue,
@@ -264,9 +266,22 @@ function fileWithHash(root, sha256) {
   return entry ? path.join(root, entry.path) : null;
 }
 
+/** Dismiss earlier toasts and wait until none remain, so evidence is fresh. */
+async function clearToasts() {
+  await dismissToasts();
+  await browser.waitUntil(async () => (await toastTexts()).length === 0, {
+    timeout: 10_000,
+    interval: 100,
+    timeoutMsg: "stale toasts did not clear before the next case",
+  });
+}
+
 /** Start a Power Replace batch and return the confirm titles it added. */
 async function startReplaceBatch(inputs, dest, { queue = true } = {}) {
   await waitForArchiveIdle();
+  await clearToasts();
+  // Every run explicitly chooses Replace again; the app resets the select to
+  // Keep both after an attempted operation.
   await setSelectValue("#extract-existing-policy", "replace");
   const titlesBefore = (await confirmDialogTitles()).length;
   if (queue) await queueConfirmResult(true);
@@ -331,6 +346,7 @@ async function runPower(
 ) {
   await waitForArchiveIdle();
   await browser.pause(1000);
+  await clearToasts();
   const before = new Set(await uiLines());
   await setSelectValue("#extract-existing-policy", policy);
   await queueConfirmResult(answer);
@@ -517,6 +533,7 @@ describe("stable replace existing", function () {
     writeFileAt(notes, OLD_TEXT);
     const titlesBefore = (await confirmDialogTitles()).length;
     await waitForArchiveIdle();
+    await clearToasts();
     await setSelectValue("#extract-existing-policy", "replace");
     await queueConfirmResult(false);
     await startPowerBatchExtract([gz, zip], dest);
@@ -587,6 +604,7 @@ describe("stable replace existing", function () {
     writeFileAt(path.join(dest, "text", "text.txt"), OLD_TEXT);
     const titlesBefore = (await confirmDialogTitles()).length;
     await waitForArchiveIdle();
+    await clearToasts();
     await setSelectValue("#extract-existing-policy", "replace");
     await queueConfirmResult(true);
     await startPowerBatchExtract(archives, dest);
@@ -839,6 +857,207 @@ describe("stable replace existing", function () {
     });
   });
 
+  it("two single streams into an existing folder replace the old file once and keep both in both orders", async () => {
+    for (const order of ["gz-first", "xz-first"]) {
+      const work = prepareStreamPair(`r03-shared-existing-${order}`);
+      const gz = path.join(work.caseDir, "notes.txt.gz");
+      const xz = path.join(work.caseDir, "notes.txt.xz");
+      const notes = path.join(work.dest, "notes.txt");
+      writeFileAt(notes, OLD_TEXT);
+      const oldHash = sha256Text(OLD_TEXT);
+      const gzHash = sha256Text(NOTES_GZ);
+      const xzHash = sha256Text(NOTES_XZ);
+      const inputs = order === "gz-first" ? [gz, xz] : [xz, gz];
+      const before = inputHashes(inputs);
+      assert.equal(
+        hashAt(notes),
+        oldHash,
+        `${order}: the preexisting control is present`,
+      );
+
+      const titles = await startReplaceBatch(inputs, work.dest);
+      assert.deepEqual(
+        titles,
+        [REPLACE_QUESTION],
+        `${order}: one Replace prompt`,
+      );
+
+      const firstHash = order === "gz-first" ? gzHash : xzHash;
+      const secondHash = order === "gz-first" ? xzHash : gzHash;
+      const kept = path.join(work.dest, keptName("notes", 2, ".txt"));
+      assert.equal(
+        hashAt(notes),
+        firstHash,
+        `${order}: the first stream replaces the old control`,
+      );
+      assert.equal(
+        hashAt(kept),
+        secondHash,
+        `${order}: the second stream keeps both under a distinct name`,
+      );
+      const found = hashesIn(work.dest);
+      assert.ok(found.has(gzHash), `${order}: gzip payload hash survives`);
+      assert.ok(found.has(xzHash), `${order}: xz payload hash survives`);
+      assert.equal(
+        found.has(oldHash),
+        false,
+        `${order}: the old control hash is gone`,
+      );
+      assert.equal(
+        filesIn(work.dest).length,
+        2,
+        `${order}: exactly the two incoming files remain`,
+      );
+      assert.deepEqual(
+        inputHashes(inputs),
+        before,
+        `${order}: selected inputs are unchanged`,
+      );
+      const policyAfter = await domValue("#extract-existing-policy");
+      assert.equal(
+        policyAfter,
+        "keep-both",
+        `${order}: Replace resets to Keep both`,
+      );
+      const toasts = await toastTexts();
+      assert.ok(
+        toasts.includes(BATCH_SUCCESS_TWO),
+        `${order}: fresh success toast: ${JSON.stringify(toasts)}`,
+      );
+      assert.ok(
+        toasts.includes(REPLACED_ONE),
+        `${order}: the old file was replaced once: ${JSON.stringify(toasts)}`,
+      );
+      assert.equal(
+        toasts.includes(REPLACED_TWO),
+        false,
+        `${order}: no doubled replace toast`,
+      );
+      assertNoFailure(toasts, `${order}: toasts`);
+      await recordBatch(`r03-shared-existing-${order}`, work, {
+        selected: inputs,
+        hashed: inputs,
+        before,
+        titles,
+        toasts,
+        oldSha256: oldHash,
+        gzSha256: gzHash,
+        xzSha256: xzHash,
+        policyAfter,
+      });
+    }
+  });
+
+  it("canonically equivalent Unicode stems keep both report payloads on APFS", async () => {
+    const caseDir = path.join(ROOT, "r03-unicode-equivalent-stems");
+    removeTree(caseDir);
+    const nfcSource = path.join(caseDir, "nfc-source");
+    const nfdSource = path.join(caseDir, "nfd-source");
+    const nfcArchive = path.join(nfcSource, "caf\u00e9.zip");
+    const nfdArchive = path.join(nfdSource, "cafe\u0301.zip");
+    const nfcReport = "nfc report distinct payload\n";
+    const nfdReport = "nfd report distinct payload\n";
+    writeFileAt(path.join(nfcSource, "report.txt"), nfcReport);
+    writeFileAt(path.join(nfdSource, "report.txt"), nfdReport);
+    run7z(sidecar, ["a", "-tzip", "-mx=0", nfcArchive, "report.txt"], {
+      cwd: nfcSource,
+    });
+    run7z(sidecar, ["a", "-tzip", "-mx=0", nfdArchive, "report.txt"], {
+      cwd: nfdSource,
+    });
+    const dest = path.join(caseDir, "out");
+    const oldReport = path.join(dest, "caf\u00e9", "report.txt");
+    writeFileAt(oldReport, OLD_REPORT);
+
+    const inputs = [nfcArchive, nfdArchive];
+    const before = inputHashes(inputs);
+    const nfcHash = sha256Text(nfcReport);
+    const nfdHash = sha256Text(nfdReport);
+    const oldHash = sha256Text(OLD_REPORT);
+
+    const titles = await startReplaceBatch(inputs, dest);
+
+    assert.deepEqual(titles, [REPLACE_QUESTION], "one Replace prompt");
+    const toasts = await toastTexts();
+    assert.ok(
+      toasts.includes(BATCH_SUCCESS_TWO),
+      `both archives succeeded: ${JSON.stringify(toasts)}`,
+    );
+    const found = hashesIn(dest);
+    assert.ok(found.has(nfcHash), "the NFC report payload survives");
+    assert.ok(found.has(nfdHash), "the NFD report payload survives");
+    assert.equal(found.has(oldHash), false, "the old control hash is gone");
+    assert.deepEqual(inputHashes(inputs), before, "inputs are unchanged");
+    await recordBatch(
+      "r03-unicode-equivalent-stems",
+      { caseDir, dest },
+      {
+        selected: inputs,
+        hashed: inputs,
+        before,
+        titles,
+        toasts,
+        nfcSha256: nfcHash,
+        nfdSha256: nfdHash,
+        oldSha256: oldHash,
+        payloadFiles: filesIn(dest).map((entry) => entry.path),
+      },
+    );
+  });
+
+  it("a mixed batch with a subfolder refuses a missing parent in both orders", async () => {
+    for (const order of ["container-first", "stream-first"]) {
+      const tag = `missing-parent-${order}`;
+      const caseDir = path.join(ROOT, tag);
+      removeTree(caseDir);
+      fs.mkdirSync(caseDir, { recursive: true });
+      const archive = path.join(caseDir, "report.zip");
+      fs.copyFileSync(path.join(FIXTURES, "report.zip"), archive);
+      const gz = path.join(caseDir, "notes.txt.gz");
+      writeFileAt(gz, zlib.gzipSync(Buffer.from(NOTES_GZ)));
+      const dest = path.join(caseDir, "missing-out");
+      assert.equal(
+        fs.existsSync(dest),
+        false,
+        `${order}: the parent starts absent`,
+      );
+      const inputs =
+        order === "container-first" ? [archive, gz] : [gz, archive];
+      const before = inputHashes(inputs);
+      const titles = await startReplaceBatch(inputs, dest, { queue: false });
+      assert.deepEqual(titles, [], `${order}: no consent prompt`);
+      assert.equal(
+        fs.existsSync(dest),
+        false,
+        `${order}: no destination was created`,
+      );
+      assert.deepEqual(
+        inputHashes(inputs),
+        before,
+        `${order}: selected inputs are unchanged`,
+      );
+      const toasts = await toastTexts();
+      assert.ok(
+        toasts.some((toast) =>
+          toast.includes("Choose an existing parent folder"),
+        ),
+        `${order}: actionable missing-parent toast: ${JSON.stringify(toasts)}`,
+      );
+      await recordBatch(
+        tag,
+        { caseDir, dest },
+        {
+          selected: inputs,
+          hashed: inputs,
+          before,
+          titles,
+          toasts,
+          policyAfter: await domValue("#extract-existing-policy"),
+        },
+      );
+    }
+  });
+
   it("a file found after inspection is preserved", async () => {
     const caseDir = path.join(ROOT, "r03-late-writer");
     removeTree(caseDir);
@@ -854,6 +1073,7 @@ describe("stable replace existing", function () {
     const late = path.join(dest, "late.txt");
     const archiveSha256 = hashAt(archive);
     await waitForArchiveIdle();
+    await clearToasts();
     await setSelectValue("#extract-existing-policy", "replace");
     const titlesBefore = (await confirmDialogTitles()).length;
     await startPowerExtract(archive, dest);
@@ -895,6 +1115,79 @@ describe("stable replace existing", function () {
         logTail: await logTail(),
         lateSha256: hashAt(late),
         incomingPath: incoming ? path.relative(dest, incoming) : null,
+      },
+    );
+  });
+
+  it("Replace resets to Keep both after a failed attempt", async () => {
+    const caseDir = path.join(ROOT, "replace-reset");
+    removeTree(caseDir);
+    const archive = path.join(caseDir, "broken.zip");
+    fs.mkdirSync(caseDir, { recursive: true });
+    fs.copyFileSync(path.join(FIXTURES, "report.zip"), archive);
+    fs.truncateSync(archive, 64);
+    const dest = path.join(caseDir, "out");
+    const old = path.join(dest, "report.txt");
+    writeFileAt(old, OLD_REPORT);
+    const oldHash = sha256Text(OLD_REPORT);
+    const archiveHash = hashAt(archive);
+
+    await waitForArchiveIdle();
+    await clearToasts();
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await setSelectValue("#extract-existing-policy", "replace");
+    await queueConfirmResult(true);
+    await startPowerExtract(archive, dest);
+    await browser.waitUntil(
+      async () =>
+        (await toastTexts()).some((toast) =>
+          /operation (?:failed|stopped)/i.test(toast),
+        ),
+      {
+        timeout: 120_000,
+        interval: 200,
+        timeoutMsg: `the failed Replace attempt did not report an error; ${await uiDiagnostics()}`,
+      },
+    );
+    await waitForArchiveIdle(120_000);
+    await browser.pause(500);
+    const titles = (await confirmDialogTitles()).slice(titlesBefore);
+    const policyAfter = await domValue("#extract-existing-policy");
+    const toasts = await toastTexts();
+    assert.equal(
+      policyAfter,
+      "keep-both",
+      "Replace resets to Keep both after the attempted operation",
+    );
+    assert.equal(hashAt(old), oldHash, "the failed attempt leaves old bytes");
+    assert.equal(
+      hashAt(archive),
+      archiveHash,
+      "the selected archive is unchanged",
+    );
+    assert.deepEqual(
+      titles,
+      [REPLACE_QUESTION],
+      "the Replace prompt was shown once",
+    );
+    assert.equal(
+      filesIn(dest).length,
+      1,
+      "nothing was published over the old file",
+    );
+    recordCase(
+      "replace-reset",
+      { caseDir, dest },
+      {
+        selected: [path.basename(archive)],
+        inputSha256Before: { [path.basename(archive)]: archiveHash },
+        inputSha256After: inputHashes([archive]),
+        titles,
+        toasts,
+        policyAfter,
+        oldSha256: oldHash,
+        oldSha256After: hashAt(old),
+        logTail: await logTail(),
       },
     );
   });
@@ -949,6 +1242,7 @@ describe("stable replace existing", function () {
     const work = prepareCase("basic", "report.zip", {
       "report.txt": OLD_REPORT,
     });
+    await clearToasts();
     await setSelectValue("#extract-existing-policy", "replace");
     await prepareBasicExtract(work.archive, work.dest);
     await clickBasicRunExtract();

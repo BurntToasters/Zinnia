@@ -18,6 +18,7 @@ import {
   setCheckbox,
   setInputValue,
   setSelectValue,
+  uiDiagnostics,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -43,6 +44,8 @@ const ADD_TAB_PASSWORD = "ZinniaE2e-AddTab";
 // Small enough to finish in seconds; large enough for 7-Zip to report percent.
 const LARGE_BYTES = 16 * 1024 * 1024;
 const PROGRESS_BUDGET_MS = 90_000;
+const OBSERVED_PROGRESS_LINE_LIMIT = 80;
+const OBSERVED_PERCENT_LINE_LIMIT = 100;
 
 /** Encrypted 7z (content only, names visible) with one member, hello.txt. */
 function makeEncryptedSource(name) {
@@ -168,26 +171,98 @@ async function titlesSince(count) {
 }
 
 /**
- * Samples the Power progress line until `done()` is true or the budget ends.
- * A failed read is skipped so one slow WebDriver call cannot end the sample.
+ * Install a fresh observer on #progress before clicking the operation. Only
+ * real text mutations while the line is visible are recorded; stale text from
+ * an earlier run is never seeded.
  */
-async function sampleProgressUntil(
-  done,
-  { budgetMs = PROGRESS_BUDGET_MS, stopAfterPercent = false } = {},
-) {
-  const seen = new Set();
-  const deadline = Date.now() + budgetMs;
-  while (!done() && Date.now() < deadline) {
-    const text = await domText("#progress").catch(() => null);
-    if (text && text.trim()) seen.add(text.trim());
-    if (stopAfterPercent && percentLinesOf(seen).length > 0) break;
-    await browser.pause(100);
-  }
-  return seen;
+async function startProgressWatch() {
+  await browser.execute(
+    (lineLimit, percentLimit) => {
+      const progress = document.getElementById("progress");
+      if (!progress) throw new Error("missing #progress");
+      window.__auditProgressWatch?.observer?.disconnect();
+      delete window.__auditProgressWatch;
+      const state = {
+        observer: null,
+        lines: [],
+        percentLines: [],
+        seen: 0,
+      };
+      let lastLine = "";
+      const record = (mutations) => {
+        if (progress.hidden) return;
+        const textChanged = mutations.some(
+          (mutation) =>
+            mutation.type === "childList" || mutation.type === "characterData",
+        );
+        if (!textChanged) return;
+        const text = (progress.textContent ?? "").trim();
+        if (!text || text === lastLine) return;
+        lastLine = text;
+        state.seen += 1;
+        if (state.lines.length < lineLimit) state.lines.push(text);
+        if (/\d+%/.test(text) && state.percentLines.length < percentLimit) {
+          state.percentLines.push(text);
+        }
+      };
+      const observer = new MutationObserver(record);
+      observer.observe(progress, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["hidden"],
+      });
+      state.observer = observer;
+      window.__auditProgressWatch = state;
+    },
+    OBSERVED_PROGRESS_LINE_LIMIT,
+    OBSERVED_PERCENT_LINE_LIMIT,
+  );
 }
 
-function percentLinesOf(seen) {
-  return [...seen].filter((line) => /\d+%/.test(line));
+async function stopProgressWatch() {
+  return browser.execute(() => {
+    const state = window.__auditProgressWatch;
+    if (!state) return { lines: [], percentLines: [], seen: 0 };
+    state.observer?.disconnect();
+    const observed = {
+      lines: [...state.lines],
+      percentLines: [...state.percentLines],
+      seen: state.seen,
+    };
+    delete window.__auditProgressWatch;
+    return observed;
+  });
+}
+
+async function waitForObservedProgress(timeout, timeoutMsg) {
+  await browser.waitUntil(
+    () => browser.execute(() => (window.__auditProgressWatch?.seen ?? 0) > 0),
+    { timeout, interval: 50, timeoutMsg },
+  );
+}
+
+/** Run an action with a fresh progress observer and always clean it up. */
+async function withProgressWatch(action) {
+  await startProgressWatch();
+  let observed = null;
+  try {
+    await action();
+    observed = await stopProgressWatch();
+    return observed;
+  } catch (error) {
+    observed = await stopProgressWatch().catch(() => null);
+    const diagnostics = await uiDiagnostics().catch(() => "unavailable");
+    const detail = `progress observed: ${JSON.stringify(observed)}\nui diagnostics: ${diagnostics}`;
+    if (error instanceof Error) {
+      error.message = `${error.message}\n${detail}`;
+      throw error;
+    }
+    throw new Error(`${String(error)}\n${detail}`);
+  } finally {
+    await stopProgressWatch().catch(() => undefined);
+  }
 }
 
 function makePlainSource(name, payload, archiveName) {
@@ -645,15 +720,22 @@ describe("audit convert and add-files flows", function () {
     await setSelectValue("#convert-format", "zip");
     await setInputValue("#convert-password", ZIP_PASSWORD);
     await queueDialogResult(dest);
-    await submitConvertDialog();
 
-    const seen = await sampleProgressUntil(() => fs.existsSync(dest));
+    const observed = await withProgressWatch(async () => {
+      await submitConvertDialog();
+      await browser.waitUntil(() => fs.existsSync(dest), {
+        timeout: PROGRESS_BUDGET_MS,
+        interval: 100,
+        timeoutMsg: `progress convert did not write ${dest}`,
+      });
+      await waitForArchiveIdle();
+    });
+
     assert.ok(fs.existsSync(dest), `progress convert did not write ${dest}`);
-    await waitForArchiveIdle();
-    const percentLines = percentLinesOf(seen);
+    const percentLines = observed.percentLines;
     assert.ok(
       percentLines.length > 0,
-      `no percent shown during convert: ${JSON.stringify([...seen].slice(0, 10))}`,
+      `no percent shown during convert: ${JSON.stringify(observed.lines.slice(0, 10))}`,
     );
 
     writeEvidence(EVIDENCE_DIR, "audit-convert-progress", {
@@ -662,6 +744,7 @@ describe("audit convert and add-files flows", function () {
       dest,
       percentSamples: percentLines.length,
       sampleLine: percentLines[0] ?? null,
+      observedLines: observed.lines.slice(0, 40),
     });
   });
 
@@ -680,24 +763,27 @@ describe("audit convert and add-files flows", function () {
 
     await openBrowseArchive(archive, "hello.txt");
     await queueDialogResult([extra]);
-    await browser.execute(() => {
-      document.getElementById("browse-add-files")?.click();
-    });
 
-    const seen = await sampleProgressUntil(() => false, {
-      stopAfterPercent: true,
+    const observed = await withProgressWatch(async () => {
+      await browser.execute(() => {
+        document.getElementById("browse-add-files")?.click();
+      });
+      await waitForObservedProgress(
+        PROGRESS_BUDGET_MS,
+        "Add files did not show progress after click",
+      );
+      await waitForArchiveIdle();
     });
-    await waitForArchiveIdle();
     const listing = listWithoutPassword(archive).stdout;
     assert.match(
       listing,
       /big-add\.bin/,
       "Add files did not update the archive",
     );
-    const percentLines = percentLinesOf(seen);
+    const percentLines = observed.percentLines;
     assert.ok(
       percentLines.length > 0,
-      `no percent shown during Add files: ${JSON.stringify([...seen].slice(0, 10))}`,
+      `no percent shown during Add files: ${JSON.stringify(observed.lines.slice(0, 10))}`,
     );
 
     writeEvidence(EVIDENCE_DIR, "audit-add-files-progress", {
@@ -705,6 +791,7 @@ describe("audit convert and add-files flows", function () {
       archive,
       percentSamples: percentLines.length,
       sampleLine: percentLines[0] ?? null,
+      observedLines: observed.lines.slice(0, 40),
     });
   });
 });

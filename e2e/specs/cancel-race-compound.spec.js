@@ -36,6 +36,17 @@ async function waitForNoChildren(timeout) {
   });
 }
 
+async function invokeRun7z(request) {
+  const outcome = await browser.executeAsync((requestJson, done) => {
+    window.__TAURI_INTERNALS__.invoke("run_7z", { requestJson }).then(
+      (result) => done({ result }),
+      (error) => done({ error: String(error) }),
+    );
+  }, JSON.stringify(request));
+  assert.equal(outcome.error, undefined, `run_7z failed: ${outcome.error}`);
+  return outcome.result;
+}
+
 describe(`cancel during the ${CASE?.point ?? "(missing)"} pause, compound TAR`, function () {
   this.timeout(10 * 60_000);
 
@@ -98,7 +109,7 @@ describe(`cancel during the ${CASE?.point ?? "(missing)"} pause, compound TAR`, 
       `cancelled extraction published ${CASE.destination}`,
     );
     assert.deepEqual(
-      findLeftovers(CASE.root).filter((name) => name.startsWith(".zinnia-")),
+      findLeftovers(CASE.root),
       [],
       "cancel left a stage behind",
     );
@@ -135,10 +146,127 @@ describe(`cancel during the ${CASE?.point ?? "(missing)"} pause, compound TAR`, 
       boundMs: CASE.pauseMs + CANCEL_MARGIN_MS,
       childrenAfterCancel: sevenZipProcesses().length,
       destinationExistsAfterCancel: fs.existsSync(CASE.destination),
-      leftoverStages: findLeftovers(CASE.root).filter((name) =>
-        name.startsWith(".zinnia-"),
-      ),
+      leftoverStages: findLeftovers(CASE.root),
       rerunPayloadMatched: true,
+    });
+  });
+
+  it("keeps read-only compound TAR usable with an unresolved journal and reports the trailing-data warning", async () => {
+    assert.ok(JOURNAL, "ZINNIA_E2E_JOURNAL is not set");
+    assert.equal(
+      fs.existsSync(JOURNAL),
+      false,
+      "recovery journal existed before the unresolved fixture was written",
+    );
+    const unresolvedJournal = Buffer.from(
+      "{ not a recoverable transaction journal\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.dirname(JOURNAL), { recursive: true });
+    fs.writeFileSync(JOURNAL, unresolvedJournal, { flag: "wx" });
+
+    const journalBytesUnchanged = () =>
+      fs.existsSync(JOURNAL) &&
+      fs.readFileSync(JOURNAL).equals(unresolvedJournal);
+    const snapshotLeftovers = () => findLeftovers(CASE.root);
+
+    const listed = await invokeRun7z({
+      args: ["l", "-slt", "-spd", "--", CASE.archive],
+    });
+    assert.equal(
+      listed.code,
+      0,
+      `compound TAR listing failed: ${listed.stderr}`,
+    );
+    assert.equal(
+      journalBytesUnchanged(),
+      true,
+      "compound TAR listing changed the unresolved journal",
+    );
+    assert.deepEqual(
+      snapshotLeftovers(),
+      [],
+      "compound TAR listing left its input snapshot behind",
+    );
+
+    const tested = await invokeRun7z({
+      args: ["t", "-spd", "--", CASE.archive],
+    });
+    assert.equal(tested.code, 0, `compound TAR test failed: ${tested.stderr}`);
+    assert.equal(
+      journalBytesUnchanged(),
+      true,
+      "compound TAR test changed the unresolved journal",
+    );
+    assert.deepEqual(
+      snapshotLeftovers(),
+      [],
+      "compound TAR test left its input snapshot behind",
+    );
+    fs.rmSync(JOURNAL, { force: true });
+
+    const readOnlyDir = path.join(CASE.root, "read-only");
+    fs.mkdirSync(readOnlyDir, { recursive: true });
+    const trailingZip = path.join(readOnlyDir, "trailing.zip");
+    const helloZip = process.env.ZINNIA_E2E_HELLO_ZIP;
+    assert.ok(helloZip && fs.existsSync(helloZip), "hello.zip fixture missing");
+    fs.writeFileSync(
+      trailingZip,
+      Buffer.concat([
+        fs.readFileSync(helloZip),
+        Buffer.from("TRAILING-BYTES\n"),
+      ]),
+    );
+
+    const warningTest = await invokeRun7z({
+      args: ["t", "-spd", "--", trailingZip],
+    });
+    assert.equal(
+      warningTest.code,
+      0,
+      `trailing-data test failed: ${warningTest.stderr}`,
+    );
+    assert.equal(
+      warningTest.warning_code,
+      1,
+      `trailing-data test did not report warning_code 1: ${JSON.stringify(warningTest)}`,
+    );
+
+    const warningList = await invokeRun7z({
+      args: ["l", "-slt", "-spd", "--", trailingZip],
+    });
+    assert.equal(
+      warningList.code,
+      0,
+      `trailing-data listing failed: ${warningList.stderr}`,
+    );
+    assert.equal(
+      warningList.warning_code,
+      1,
+      `trailing-data listing did not report warning_code 1: ${JSON.stringify(warningList)}`,
+    );
+    assert.equal(
+      fs.existsSync(JOURNAL),
+      false,
+      "read-only warning checks created a recovery journal",
+    );
+    assert.deepEqual(
+      snapshotLeftovers(),
+      [],
+      "read-only warning checks left a stage behind",
+    );
+
+    writeEvidence(EVIDENCE_DIR, `${CASE.id}-read-only`, {
+      scenario: `${CASE.id}-read-only`,
+      journalPathChecked: true,
+      journalBytesUnchangedAfterReadOnlyRuns: true,
+      compoundListCode: listed.code,
+      compoundTestCode: tested.code,
+      trailingDataWarningTestCode: warningTest.code,
+      trailingDataWarningTestCodeValue: warningTest.warning_code ?? null,
+      trailingDataWarningListCode: warningList.code,
+      trailingDataWarningListCodeValue: warningList.warning_code ?? null,
+      leftoverStages: snapshotLeftovers(),
     });
   });
 });

@@ -4,10 +4,15 @@ This runbook covers the final transition from an accepted beta to its stable
 release. In commands below, replace `X.Y.Z` with the stable version and `N`
 with the accepted beta number. Do not use it to bypass a failed candidate or
 `main` gate. Run these commands from the canonical repository. Uncommitted
-files do not block quality-gate proof recording or release scripts. Proof still
-checks the commit, lockfiles, environment, and completion time; it does not
-identify arbitrary workspace edits. Flatpak source export continues to use
-`git archive HEAD`, so local edits are excluded from that bundle.
+files do not block quality-gate proof recording or release scripts, and dirty
+working trees remain intentionally eligible. The proof binds the tested
+working tree through `sourceSha256`, which covers tracked files and untracked
+non-ignored files, including additions, edits, and tracked deletions, while
+excluding generated Tauri schema paths and the proof and session files
+themselves. It also checks the commit, lockfiles, environment, and completion
+time; any later edit to a covered path invalidates the proof. Flatpak source
+export continues to use `git archive HEAD`, so only committed `HEAD` is
+exported and local edits and untracked files are excluded from that bundle.
 The legacy `--require-clean-proof` flag requires proof recording, without a
 clean-working-tree requirement.
 
@@ -236,6 +241,17 @@ npm run release:linux
 Run `release:linux:arm64` only on the supported ARM64 release environment when
 that artifact is part of the release. Do not use beta recovery overrides for a
 stable release.
+
+Each platform release command finishes with `release:finalize`, which runs
+`release:mirror` and then resets and cleans the git worktree (`git fetch
+origin`, `git reset --hard @{u}`, and `git clean -fd`) after mirroring. That
+discards uncommitted tracked edits and removes untracked files and directories
+after the mirror completes. Preserve uncommitted work elsewhere before
+starting, or run `npm run release:mirror` directly: it is non-destructive to
+the git worktree and does not reset or clean it, though it still removes
+build-only entries under `release/` while mirroring. The dirty-worktree
+allowance in this runbook does not protect uncommitted files from
+`release:finalize`.
 
 The platform release commands and `release:prepare` temporarily skip unpackaged
 GUI E2E on signing VMs. All remaining checks still run, and the quality-gate

@@ -56,18 +56,23 @@ export {
 
 let completionNotices: string[] = [];
 let completionIncomplete = false;
+let completionWarning: string | null = null;
 
 /**
  * Lines for the Basic completion message of the run that is ending. Basic
  * completion reads them once when the run reports Done. `incomplete` is set
  * when a create left items out, so the completion says so in its title.
+ * `warning` is a separate sentence for a published accepted warning so Basic
+ * renders a warning title/message instead of clean-success copy.
  */
 export function setCompletionNotices(
   lines: string[],
   incomplete = false,
+  warning: string | null = null,
 ): void {
   completionNotices = lines;
   completionIncomplete = incomplete;
+  completionWarning = warning;
 }
 
 export function takeCompletionNotices(): string[] {
@@ -80,6 +85,12 @@ export function takeCompletionIncomplete(): boolean {
   const incomplete = completionIncomplete;
   completionIncomplete = false;
   return incomplete;
+}
+
+export function takeCompletionWarning(): string | null {
+  const warning = completionWarning;
+  completionWarning = null;
+  return warning;
 }
 
 const OUTPUT_TRUNCATION_LIMIT_MIB = 10;

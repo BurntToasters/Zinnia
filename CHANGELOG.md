@@ -23,16 +23,20 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 
 ## Changes in `v0.7.0-beta.6:`
 
-- **Replace:** In a batch, Replace now asks once about the shared destination even when `.gz`, `.bz2`, `.xz` or `.zst` archives come from other folders.
+- **Replace:** In a batch, Replace now asks once about the shared destination even when `.gz`, `.bz2`, `.xz` or `.zst` archives come from other folders. When two streams produce the same file name, both incoming results are kept instead of one overwriting the other, and different archive names that refer to the same existing output folder (such as two Unicode spellings on macOS) keep earlier results when later batch jobs run. The existing-file choice in Power also resets to Keep both after an extraction or batch attempt.
+- **Extract:** A mixed batch, or any batch with an archive that needs a subfolder, now requires an existing parent folder and stops with a clear message before starting. Batches of single-stream archives into a new folder still work.
 - **Basic:** A batch with some failures ends with "Finished with errors" and lists the failed archives with plain reasons.
 - **UI:** Opening another archive during a quick extraction now waits, then extracts, instead of reporting a broken 7-Zip runtime.
 - **UI:** Reset and restart, and the Linux update restart, no longer reopen the archive that started the previous run.
 - **Windows:** Update and uninstall now remove only Zinnia's own association defaults and backups, so a removed Zinnia class is not left as the handler.
 - **Windows:** Uninstall can finish when a script policy blocks the package cleanup and no context-menu package remains. It still stops when one remains or the check fails.
 - **All platforms:** Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is left out of extracted output. Zinnia now says when items were left out, and Convert refuses rather than recompress an incomplete archive.
+- **All platforms:** Accepted archive warnings from listing, extraction and add files now stay visible in Basic and Power, and Convert shows warnings from its extract and compress steps instead of reporting clean success. Batch results also count how many archives finished with warnings.
 - **macOS:** Archives marked immutable or append-only now extract. Zinnia changes only its private copy, not the archive.
 - **UI:** Link-free archives extract at the top of a drive. An archive with links is refused there and asks for a subfolder.
 - **Codebase:** A completed extraction is not rolled back if its empty staging folder is gone. An interrupted extraction keeps files you changed and any replaced original it cannot restore, and Accept only clears the recovery marker.
+- **Recovery:** Accepting an unreadable recovery marker now clears only the marker, so the next restart keeps the original archive backups. Interrupted archive recovery now refuses to remove a published copy output that lacks a matching saved content fingerprint.
+- **Paths:** On macOS and Linux, folders or archive names ending in a literal backslash now keep it when Zinnia builds extract or compress paths. An unrelated file such as `archive.7z.2024` beside a short split set no longer stops extraction as a numbering gap, and split ZIP `.z01` parts are no longer mislabeled as legacy RAR volumes.
 - **CI:** A failed E2E suite no longer hides the suites that run after it.
 
 ### Known issues

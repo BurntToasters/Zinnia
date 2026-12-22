@@ -202,7 +202,11 @@ pub(crate) fn join_path(parent: &str, name: &str, separator: char) -> String {
     if parent.is_empty() {
         return name.to_string();
     }
-    if parent.ends_with('/') || parent.ends_with('\\') {
+    // On POSIX a trailing backslash is a literal file name character. Only
+    // Windows drive/UNC paths treat either slash as an existing separator.
+    let parent_ends_with_separator = parent.ends_with(separator)
+        || (looks_like_windows_path(parent) && (parent.ends_with('/') || parent.ends_with('\\')));
+    if parent_ends_with_separator {
         return format!("{parent}{name}");
     }
     format!("{parent}{separator}{name}")
@@ -1354,6 +1358,59 @@ mod single_stream_tests {
         assert_eq!(
             derive_extract_destination_path("/data/bundle.tgz"),
             Some(PathBuf::from("/data/bundle"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_join_tests {
+    use super::{derive_extract_destination_path, join_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn posix_trailing_literal_backslash_is_not_a_separator() {
+        assert_eq!(
+            join_path("/tmp/work\\", "out.7z", '/'),
+            "/tmp/work\\/out.7z"
+        );
+        assert_eq!(join_path("/tmp/work/", "out.7z", '/'), "/tmp/work/out.7z");
+        assert_eq!(
+            derive_extract_destination_path("/tmp/work\\/example.zip"),
+            Some(PathBuf::from("/tmp/work\\/example"))
+        );
+    }
+
+    #[test]
+    fn windows_drive_unc_and_mixed_slashes_keep_their_join_rule() {
+        assert_eq!(join_path("C:\\docs", "out.zip", '\\'), "C:\\docs\\out.zip");
+        assert_eq!(
+            join_path("C:\\docs\\", "out.zip", '\\'),
+            "C:\\docs\\out.zip"
+        );
+        assert_eq!(join_path("C:/docs/", "out.zip", '\\'), "C:/docs/out.zip");
+        assert_eq!(
+            join_path("\\\\server\\share\\folder", "out.zip", '\\'),
+            "\\\\server\\share\\folder\\out.zip"
+        );
+        assert_eq!(
+            join_path("\\\\server\\share\\", "out.zip", '\\'),
+            "\\\\server\\share\\out.zip"
+        );
+        assert_eq!(
+            join_path("\\\\server/share/", "out.zip", '\\'),
+            "\\\\server/share/out.zip"
+        );
+        assert_eq!(
+            derive_extract_destination_path("C:\\docs\\example.zip"),
+            Some(PathBuf::from("C:\\docs\\example"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("C:/docs\\example.zip"),
+            Some(PathBuf::from("C:/docs\\example"))
+        );
+        assert_eq!(
+            derive_extract_destination_path("\\\\server\\share\\folder\\example.zip"),
+            Some(PathBuf::from("\\\\server\\share\\folder\\example"))
         );
     }
 }

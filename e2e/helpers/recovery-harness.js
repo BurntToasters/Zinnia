@@ -20,9 +20,26 @@ export function loadRecoveryPlan(planPath = RECOVERY_PLAN_PATH) {
   return JSON.parse(fs.readFileSync(planPath, "utf8"));
 }
 
-/** Expected wdio suite count: base suites, a crash/recovery pair per case, one per scenario spec. */
+/** Whether this crash case adds a third launcher after acknowledgment. */
+export function crashCaseHasOrphanSweepRestart(testCase) {
+  return testCase.orphanSweepRestart === true;
+}
+
+/** Launches per crash case: crash and recovery, plus the orphan-sweep restart. */
+export function crashCaseLaunchCount(testCase) {
+  return 2 + (crashCaseHasOrphanSweepRestart(testCase) ? 1 : 0);
+}
+
+/** Expected wdio suite count: base suites, per-case launches, one per scenario spec. */
 export function expectedRecoverySuiteCount(plan) {
-  return 2 + plan.crashCases.length * 2 + plan.scenarioSpecs.length;
+  return (
+    2 +
+    plan.crashCases.reduce(
+      (total, testCase) => total + crashCaseLaunchCount(testCase),
+      0,
+    ) +
+    plan.scenarioSpecs.length
+  );
 }
 
 export function sha256File(file) {
@@ -185,6 +202,23 @@ export function prepareCrashCase(profile, testCase) {
       `crash case ${testCase.id}: stage fixture changes apply only to extract`,
     );
   }
+  if (
+    (testCase.corruptJournalAfterCrash !== undefined ||
+      testCase.orphanSweepRestart !== undefined) &&
+    testCase.operation !== "create"
+  ) {
+    throw new Error(
+      `crash case ${testCase.id}: journal fixture changes apply only to create`,
+    );
+  }
+  if (
+    testCase.orphanSweepRestart !== undefined &&
+    testCase.corruptJournalAfterCrash !== true
+  ) {
+    throw new Error(
+      `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash`,
+    );
+  }
   const root = path.join(profile.work, "cases", testCase.id);
   fs.mkdirSync(root, { recursive: true });
   const info = {
@@ -285,6 +319,8 @@ export function prepareCrashCase(profile, testCase) {
 }
 
 const EXTRACT_STAGE_NAME = /^\.zinnia-extract-[0-9a-f]{32}$/;
+const ARCHIVE_STAGE_NAME = /^\.zinnia-archive-[0-9a-f]{32}$/;
+const CORRUPT_JOURNAL_TEXT = '{"format_version":1,"stage":';
 
 function pathBasename(value) {
   return process.platform === "win32"
@@ -298,6 +334,25 @@ function samePath(left, right) {
       ? path.win32.resolve(String(value)).toLowerCase()
       : path.posix.resolve(String(value));
   return normalize(left) === normalize(right);
+}
+
+/** Comparison key that strips Windows verbatim prefixes and resolves links. */
+function canonicalPathForComparison(value) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(String(value));
+  } catch {
+    resolved = path.resolve(String(value));
+  }
+  if (process.platform === "win32") {
+    return resolved
+      .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+      .replace(/^\\\\\?\\/i, "")
+      .replace(/\//g, "\\")
+      .replace(/\\+$/, "")
+      .toLowerCase();
+  }
+  return resolved;
 }
 
 function isInside(root, candidate) {
@@ -955,6 +1010,323 @@ export function deleteVerifiedPublishedItem(profile, info) {
     ),
     destinationInsideWork: true,
     deletedItemInsideDestination: true,
+  };
+}
+
+/**
+ * Between-launch fixture change for an interrupted Create over an existing
+ * archive: verify the in-progress transaction and its original backup from the
+ * pre-state manifest, then make only the known active journal unreadable inside
+ * the isolated profile. This is the only place an E2E run corrupts a recovery
+ * journal. Returns JSON-ready evidence.
+ */
+export function corruptVerifiedJournalAfterCrash(profile, info) {
+  if (info.operation !== "create") {
+    throw new Error(
+      `crash case ${info.id}: only create has an archive journal`,
+    );
+  }
+  if (info.outputMode !== "existing") {
+    throw new Error(
+      `crash case ${info.id}: unreadable acknowledgment needs an existing archive`,
+    );
+  }
+  if (typeof info.output !== "string" || typeof info.journal !== "string") {
+    throw new Error(
+      `crash case ${info.id}: archive output or journal is missing`,
+    );
+  }
+  if (
+    typeof info.root !== "string" ||
+    typeof info.preManifestFile !== "string"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: case root or pre-manifest is missing`,
+    );
+  }
+  const expectedJournal = journalPathForProfile(profile.profileDir);
+  if (
+    canonicalPathForComparison(info.journal) !==
+    canonicalPathForComparison(expectedJournal)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal is not the known profile journal: ${info.journal}`,
+    );
+  }
+  const journalPath = path.resolve(info.journal);
+  const journalStat = fs.lstatSync(journalPath);
+  if (
+    journalStat.isSymbolicLink() ||
+    !journalStat.isFile() ||
+    journalStat.nlink !== 1
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal is not a regular single-link non-link file: ${journalPath}`,
+    );
+  }
+  const profileRoot = canonicalPathForComparison(profile.profileDir);
+  const workRoot = canonicalPathForComparison(profile.work);
+  const caseRoot = canonicalPathForComparison(info.root);
+  const journalReal = canonicalPathForComparison(journalPath);
+  if (!isInside(profileRoot, journalReal)) {
+    throw new Error(
+      `crash case ${info.id}: journal is outside the isolated profile: ${journalReal}`,
+    );
+  }
+  const journalBeforeBytes = fs.readFileSync(journalPath);
+  const journalBeforeSha256 = crypto
+    .createHash("sha256")
+    .update(journalBeforeBytes)
+    .digest("hex");
+  let journal;
+  try {
+    journal = JSON.parse(journalBeforeBytes.toString("utf8"));
+  } catch {
+    throw new Error(
+      `crash case ${info.id}: journal is unreadable before the fixture change`,
+    );
+  }
+  if (
+    !journal ||
+    typeof journal !== "object" ||
+    journal.archive !== true ||
+    journal.archive_phase !== "in_progress"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal is not an in-progress archive transaction`,
+    );
+  }
+  if (
+    typeof journal.stage !== "string" ||
+    typeof journal.destination !== "string"
+  ) {
+    throw new Error(`crash case ${info.id}: journal does not name its paths`);
+  }
+  const recordedStage = path.resolve(journal.stage);
+  const stageStat = fs.lstatSync(recordedStage);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedStage}`,
+    );
+  }
+  const stageReal = fs.realpathSync(recordedStage);
+  const destinationStat = fs.lstatSync(info.output);
+  if (destinationStat.isSymbolicLink() || !destinationStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: archive output is not a regular non-link file: ${info.output}`,
+    );
+  }
+  const destinationReal = fs.realpathSync(info.output);
+  const stageKey = canonicalPathForComparison(stageReal);
+  const destinationKey = canonicalPathForComparison(destinationReal);
+  if (!isInside(workRoot, stageKey) || !isInside(caseRoot, stageKey)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is outside the isolated case: ${stageReal}`,
+    );
+  }
+  if (path.dirname(stageKey) !== path.dirname(destinationKey)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not beside its archive output: ${stageReal}`,
+    );
+  }
+  if (!ARCHIVE_STAGE_NAME.test(pathBasename(stageReal))) {
+    throw new Error(
+      `crash case ${info.id}: journal stage does not have Zinnia's archive stage name: ${stageReal}`,
+    );
+  }
+  if (canonicalPathForComparison(journal.destination) !== destinationKey) {
+    throw new Error(
+      `crash case ${info.id}: journal destination does not match the case`,
+    );
+  }
+  if (
+    !Array.isArray(journal.previous_archive_family) ||
+    journal.previous_archive_family.length !== 1 ||
+    canonicalPathForComparison(journal.previous_archive_family[0]) !==
+      destinationKey
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal does not record exactly the original archive family`,
+    );
+  }
+  if (
+    !Array.isArray(journal.previous_archive_identities) ||
+    journal.previous_archive_identities.length !== 1 ||
+    journal.previous_archive_identities[0] == null ||
+    typeof journal.previous_archive_identities[0] !== "object"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal does not record the original archive identity`,
+    );
+  }
+  const preManifest = readJsonIfPresent(info.preManifestFile);
+  if (!Array.isArray(preManifest)) {
+    throw new Error(
+      `crash case ${info.id}: pre-state manifest is missing or invalid`,
+    );
+  }
+  const relativeOutput = path
+    .relative(info.root, info.output)
+    .split(path.sep)
+    .join("/");
+  const original = preManifest.find((entry) => entry.path === relativeOutput);
+  if (
+    !original ||
+    original.kind !== "file" ||
+    typeof original.sha256 !== "string" ||
+    typeof original.size !== "number"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: pre-state manifest has no original archive ${relativeOutput}`,
+    );
+  }
+  const backupPath = path.join(
+    path.dirname(stageReal),
+    `${pathBasename(stageReal)}.backup-0`,
+  );
+  let backupStat;
+  try {
+    backupStat = fs.lstatSync(backupPath);
+  } catch (error) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup is missing: ${backupPath} (${error.message})`,
+    );
+  }
+  if (backupStat.isSymbolicLink() || !backupStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup is not a regular non-link file: ${backupPath}`,
+    );
+  }
+  const backupReal = fs.realpathSync(backupPath);
+  if (
+    !isInside(workRoot, canonicalPathForComparison(backupReal)) ||
+    !isInside(caseRoot, canonicalPathForComparison(backupReal))
+  ) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup is outside the isolated case: ${backupReal}`,
+    );
+  }
+  const backupSha256 = sha256File(backupPath);
+  if (backupSha256 !== original.sha256 || backupStat.size !== original.size) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup does not match ${relativeOutput} from the pre-state manifest`,
+    );
+  }
+  const pendingRegistryPath = path.join(
+    path.dirname(journalPath),
+    PENDING_REGISTRY_FILE,
+  );
+  const pendingStat = fs.lstatSync(pendingRegistryPath);
+  if (pendingStat.isSymbolicLink() || !pendingStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: pending-stage registry is not a regular non-link file: ${pendingRegistryPath}`,
+    );
+  }
+  const pendingBeforeBytes = fs.readFileSync(pendingRegistryPath);
+  let pendingRecords;
+  try {
+    pendingRecords = JSON.parse(pendingBeforeBytes.toString("utf8"));
+  } catch {
+    throw new Error(
+      `crash case ${info.id}: pending-stage registry is unreadable`,
+    );
+  }
+  if (!Array.isArray(pendingRecords)) {
+    throw new Error(
+      `crash case ${info.id}: pending-stage registry is not a list`,
+    );
+  }
+  const matchingPending = pendingRecords.filter(
+    (record) =>
+      record !== null &&
+      typeof record === "object" &&
+      typeof record.path === "string" &&
+      canonicalPathForComparison(record.path) === stageKey,
+  );
+  if (matchingPending.length !== 1) {
+    throw new Error(
+      `crash case ${info.id}: expected one pending record for ${stageReal}, found ${matchingPending.length}`,
+    );
+  }
+  const caseManifestBefore = treeManifest(info.root);
+  fs.writeFileSync(journalPath, CORRUPT_JOURNAL_TEXT);
+  let journalUnparseable = false;
+  try {
+    JSON.parse(fs.readFileSync(journalPath, "utf8"));
+  } catch {
+    journalUnparseable = true;
+  }
+  if (!journalUnparseable) {
+    throw new Error(
+      `crash case ${info.id}: fixture journal corruption was still parseable`,
+    );
+  }
+  const journalAfterSha256 = sha256File(journalPath);
+  if (journalAfterSha256 === journalBeforeSha256) {
+    throw new Error(
+      `crash case ${info.id}: fixture journal corruption did not change the bytes`,
+    );
+  }
+  const caseManifestAfter = treeManifest(info.root);
+  if (
+    JSON.stringify(caseManifestBefore) !== JSON.stringify(caseManifestAfter)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal corruption changed case files`,
+    );
+  }
+  const pendingAfterBytes = fs.readFileSync(pendingRegistryPath);
+  if (!pendingBeforeBytes.equals(pendingAfterBytes)) {
+    throw new Error(
+      `crash case ${info.id}: journal corruption changed the pending registry`,
+    );
+  }
+  if (sha256File(backupPath) !== original.sha256) {
+    throw new Error(
+      `crash case ${info.id}: journal corruption changed the original backup`,
+    );
+  }
+  return {
+    kind: "corrupt-verified-journal",
+    journalPath,
+    journalWasExpectedPath: true,
+    journalPathInsideProfile: true,
+    journalBeforeSha256,
+    journalAfterSha256,
+    journalCorrupted: true,
+    journalUnparseable: true,
+    corruptText: CORRUPT_JOURNAL_TEXT,
+    originalFromPreManifest: true,
+    originalRelativePath: relativeOutput,
+    originalSha256: original.sha256,
+    originalSize: original.size,
+    preManifestFile: info.preManifestFile,
+    stagePath: stageReal,
+    stageName: pathBasename(stageReal),
+    stageInsideWork: true,
+    stageInsideCase: true,
+    stageIsRealDirectory: true,
+    destinationPath: destinationReal,
+    destinationInsideWork: true,
+    backupPath,
+    backupSha256,
+    backupMatchesPreManifest: true,
+    backupIsRegularFile: true,
+    backupInsideWork: true,
+    backupInsideCase: true,
+    pendingRegistryPath,
+    pendingRegistrySha256Before: crypto
+      .createHash("sha256")
+      .update(pendingBeforeBytes)
+      .digest("hex"),
+    pendingRegistrySha256After: crypto
+      .createHash("sha256")
+      .update(pendingAfterBytes)
+      .digest("hex"),
+    pendingRegistryUnchanged: true,
+    pendingRecordPreserved: true,
+    caseManifestUnchanged: true,
+    postManifest: caseManifestAfter,
   };
 }
 

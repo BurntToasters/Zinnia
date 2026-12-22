@@ -598,12 +598,46 @@ export function batchSkipNotice(count: number): string {
   return `Skipped ${count} ${verb} outside the archives in this batch. See the log for each archive.`;
 }
 
-/** A completion message: the lead sentence, then each notice, space-separated. */
+/** One completion message: the lead sentence, then each notice, space-separated. */
 export function completionWithNotices(lead: string, notices: string[]): string {
   return [lead, ...notices]
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
     .join(" ");
+}
+
+/** Shown for a published extract whose backend accepted a metadata warning. */
+export const ACCEPTED_METADATA_WARNING =
+  "Finished with warnings. Check the extracted files.";
+
+/** Shown for a published Add/Compress whose backend accepted a warning. */
+export const ACCEPTED_ARCHIVE_WARNING =
+  "Finished with warnings. Check the archive.";
+
+/**
+ * True only when the backend published the result with an accepted
+ * metadata-only warning. Raw exit code 1 is always a refusal, even if a
+ * warning_code field accompanies it.
+ */
+export function isAcceptedWarningResult(result: {
+  code?: unknown;
+  warning_code?: unknown;
+}): boolean {
+  return (
+    result.code === 0 &&
+    typeof result.warning_code === "number" &&
+    Number.isFinite(result.warning_code) &&
+    result.warning_code !== 0
+  );
+}
+
+/** One batch sentence for successful archives that finished with warnings. */
+export function acceptedWarningBatchNotice(count: number): string {
+  const noun =
+    count === 1
+      ? "1 archive finished with warnings"
+      : `${count} archives finished with warnings`;
+  return `${noun}. Check the extracted files.`;
 }
 
 let completionTitle = "";

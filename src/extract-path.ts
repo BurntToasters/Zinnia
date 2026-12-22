@@ -69,7 +69,13 @@ export function splitPathParts(rawPath: string): PathParts {
 
 function joinPath(parent: string, name: string, separator: "/" | "\\"): string {
   if (!parent) return name;
-  if (parent.endsWith("/") || parent.endsWith("\\")) return `${parent}${name}`;
+  // On POSIX a trailing backslash is a literal file name character. Only
+  // Windows drive/UNC paths treat either slash as an existing separator.
+  const parentEndsWithSeparator =
+    parent.endsWith(separator) ||
+    (looksLikeWindowsPath(parent) &&
+      (parent.endsWith("/") || parent.endsWith("\\")));
+  if (parentEndsWithSeparator) return `${parent}${name}`;
   return `${parent}${separator}${name}`;
 }
 
@@ -326,9 +332,11 @@ export function fallbackCompressParent(sourcePath: string): string | null {
 
 function normalizeInputPath(raw: string): string {
   if (!raw) return "";
-  if (raw === "/" || raw === "\\") return raw;
+  if (raw === "/") return raw;
   if (/^[A-Za-z]:[\\/]*$/.test(raw)) return `${raw.slice(0, 2)}\\`;
-  return raw.replace(/[/\\]+$/, "");
+  if (looksLikeWindowsPath(raw)) return raw.replace(/[\\/]+$/, "");
+  // POSIX backslashes are literal file name characters, not separators.
+  return raw.replace(/\/+$/, "");
 }
 
 /**

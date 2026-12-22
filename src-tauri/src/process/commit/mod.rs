@@ -26,12 +26,12 @@ pub(crate) use extract_merge::{
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{validate_move_record, write_move_plan};
-#[cfg(test)]
-pub(crate) use publish::copy_file_no_replace;
-#[cfg(test)]
-pub(crate) use publish::publish_file_no_replace;
 pub(crate) use publish::rename_file_no_replace;
 pub(crate) use publish::rename_file_no_replace_typed;
+#[cfg(test)]
+pub(crate) use publish::{
+    copy_file_no_replace, publish_copy_fallback_for_test, publish_file_no_replace, CopyJournalPhase,
+};
 pub(crate) use staged_tree::ensure_merge_targets_writable;
 pub(crate) use staged_tree::flatten_redundant_stage_root;
 #[cfg(test)]
@@ -39,6 +39,7 @@ pub(crate) use staged_tree::flatten_redundant_stage_root_with_hook;
 #[cfg(test)]
 pub(crate) use staged_tree::staged_tree_contains_symlink;
 pub(crate) use staged_tree::validate_staged_tree;
+pub(crate) use staged_tree::ApprovedReplacement;
 #[cfg(test)]
 pub(crate) use staged_tree::ExistingSkips;
 #[cfg(test)]

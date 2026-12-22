@@ -993,11 +993,34 @@ impl ExistingSkips {
     }
 }
 
+/// An allowed destructive replacement: the exact full target path, original
+/// identity, original length and original modified time approved for that path.
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovedReplacement {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) identity: FileIdentity,
+    pub(crate) len: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+impl ApprovedReplacement {
+    fn metadata_matches(&self, metadata: &std::fs::Metadata) -> bool {
+        let Some(expected_modified) = self.modified.as_ref() else {
+            return false;
+        };
+        metadata.is_file()
+            && metadata.len() == self.len
+            && metadata.modified().ok().as_ref() == Some(expected_modified)
+    }
+}
+
 /// The existing-file rules one plan applies. `protected` holds the identities
 /// that Replace must never touch: the archive being extracted and its volumes.
+/// `approved`, when set, narrows Replace to one exact path and identity.
 pub(crate) struct ExistingRules<'a> {
     pub(crate) policy: ExistingPolicy,
     pub(crate) protected: &'a [FileIdentity],
+    pub(crate) approved: Option<&'a ApprovedReplacement>,
 }
 
 /// The replaced files of one plan: how many, and the first member paths.
@@ -1069,6 +1092,33 @@ fn held_nonempty_regular_file_identity(path: &std::path::Path) -> Result<FileIde
     Ok(held)
 }
 
+fn held_approved_file_identity(
+    path: &std::path::Path,
+    approved: &ApprovedReplacement,
+) -> Option<FileIdentity> {
+    let mut file = crate::path_safety::open_regular_file_nofollow(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !approved.metadata_matches(&metadata) {
+        return None;
+    }
+    let held = file_identity(&file).ok()?;
+    if !file_identities_match(&held, &approved.identity) {
+        return None;
+    }
+    if approved.len == 0 {
+        return Some(held);
+    }
+    let held = held_regular_file_identity_with_fingerprint(&mut file).ok()?;
+    if !matches!(
+        held.fingerprint(),
+        Some(ObjectFingerprint::File { len, .. }) if *len == approved.len && *len > 0
+    ) || !file_identities_match(&held, &approved.identity)
+    {
+        return None;
+    }
+    Some(held)
+}
+
 /// The old object at `requested_target` when Replace may replace it: a regular
 /// file for a regular file, or a link for a link. Anything else, a protected
 /// identity, or a name that another record of the plan already uses, is None.
@@ -1079,6 +1129,12 @@ fn replaceable_existing(
     reserved: &std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<Option<(FileIdentity, bool)>, String> {
     if is_reserved(reserved, requested_target) {
+        return Ok(None);
+    }
+    if rules
+        .approved
+        .is_some_and(|approved| requested_target != approved.path.as_path())
+    {
         return Ok(None);
     }
     let target_meta = match std::fs::symlink_metadata(requested_target) {
@@ -1096,16 +1152,52 @@ fn replaceable_existing(
     if !like_for_like {
         return Ok(None);
     }
-    let empty = target_meta.is_file() && target_meta.len() == 0;
-    let entry_identity = super::super::journal::path_entry_identity(requested_target)?;
+    let entry_identity = if let Some(approved_target) = rules.approved {
+        if source_is_link || target_is_link || !source_meta.is_file() || !target_meta.is_file() {
+            return Ok(None);
+        }
+        if !approved_target.metadata_matches(&target_meta) {
+            return Ok(None);
+        }
+        let entry_identity = match path_entry_identity(requested_target) {
+            Ok(identity) => identity,
+            Err(_) => return Ok(None),
+        };
+        if !file_identities_match(&entry_identity, &approved_target.identity) {
+            return Ok(None);
+        }
+        entry_identity
+    } else {
+        path_entry_identity(requested_target)?
+    };
     if rules
         .protected
         .iter()
-        .any(|protected| super::super::journal::file_identities_match(&entry_identity, protected))
+        .any(|protected| file_identities_match(&entry_identity, protected))
     {
         return Ok(None);
     }
-    let identity = if target_is_link || empty {
+    let empty = target_meta.is_file() && target_meta.len() == 0;
+    let identity = if let Some(approved_target) = rules.approved {
+        let held = match held_approved_file_identity(requested_target, approved_target) {
+            Some(identity) => identity,
+            None => return Ok(None),
+        };
+        let after_meta = match std::fs::symlink_metadata(requested_target) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(None),
+        };
+        let after_identity = match path_entry_identity(requested_target) {
+            Ok(identity) => identity,
+            Err(_) => return Ok(None),
+        };
+        if !approved_target.metadata_matches(&after_meta)
+            || !file_identities_match(&after_identity, &held)
+        {
+            return Ok(None);
+        }
+        held
+    } else if target_is_link || empty {
         // The empty exFAT rule and the link rule stay identity-kind based.
         entry_identity
     } else {
@@ -1114,7 +1206,7 @@ fn replaceable_existing(
     if rules
         .protected
         .iter()
-        .any(|protected| super::super::journal::file_identities_match(&identity, protected))
+        .any(|protected| file_identities_match(&identity, protected))
     {
         return Ok(None);
     }
@@ -1610,6 +1702,7 @@ mod replace_plan_tests {
         let rules = ExistingRules {
             policy: ExistingPolicy::Replace,
             protected,
+            approved: None,
         };
         let mut reserved: std::collections::HashSet<std::path::PathBuf> =
             reserved_targets.iter().cloned().collect();
@@ -1800,6 +1893,7 @@ mod replace_plan_tests {
         let rules = ExistingRules {
             policy: ExistingPolicy::Replace,
             protected: &[],
+            approved: None,
         };
         let mut reserved = std::collections::HashSet::new();
         reserve_target(&mut reserved, &dirs.dest.join("A.txt"));

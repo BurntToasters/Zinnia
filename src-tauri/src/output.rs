@@ -200,7 +200,7 @@ const ALLOWED_WARNING_MARKERS: [&str; 6] = [
 /// backspaces, so only the text after the last one is visible, and `-bb1` member
 /// lines come glued behind it. Control characters are dropped, as in
 /// `parse_create_stdout`. Split a whole output on `\n` and `\r` first.
-fn visible_stdout_line(raw: &str) -> String {
+pub(crate) fn visible_stdout_line(raw: &str) -> String {
     let visible = raw.rsplit('\u{8}').next().unwrap_or(raw);
     let clean: String = visible.chars().filter(|ch| !ch.is_control()).collect();
     clean.trim().to_string()

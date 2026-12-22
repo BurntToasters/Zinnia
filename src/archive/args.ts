@@ -50,6 +50,18 @@ export function currentExistingFilePolicy(): ExistingFilePolicy {
   return value;
 }
 
+/**
+ * Replace is destructive and approved for one extraction attempt. Reset the
+ * Power control to Keep both after the attempt; Skip and Basic are untouched.
+ */
+export function resetReplacePolicyAfterExtraction(): void {
+  if (getWorkspaceMode() !== "power") return;
+  const select = document.getElementById(
+    "extract-existing-policy",
+  ) as HTMLSelectElement | null;
+  if (select?.value === "replace") select.value = "keep-both";
+}
+
 export function buildExtractArgsFor(
   archive: string,
   selectedPaths: string[] = [],

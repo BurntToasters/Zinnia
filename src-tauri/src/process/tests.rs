@@ -4280,6 +4280,16 @@ fn publish_no_replace_never_deletes_a_destination_it_did_not_create() {
     assert!(publish_file_no_replace(&source, &target).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"concurrent");
     assert_eq!(std::fs::read(&source).unwrap(), b"staged");
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "failed copy fallback must remove its hidden publish temp"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5937,12 +5947,16 @@ fn archive_journal_rollback_preserves_legacy_backup_without_identity() {
         next_archive_identities: vec![Some(
             super::journal::regular_file_identity_with_fingerprint(&destination).unwrap(),
         )],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
     assert!(!archive_journal_is_committed(&journal));
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("legacy backup identity is required");
+    assert!(
+        error.to_string().contains("invalid backup identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6026,12 +6040,16 @@ fn archive_journal_rollback_rejects_same_inode_rewritten_backup() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("rewritten backup must be preserved");
+    assert!(
+        error.to_string().contains("changed") || error.to_string().contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker rewrite");
     let _ = std::fs::remove_dir_all(root);
@@ -6073,12 +6091,16 @@ fn archive_journal_rollback_rejects_replaced_backup() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("replaced backup must be preserved");
+    assert!(
+        error.to_string().contains("changed") || error.to_string().contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker replacement");
     std::fs::remove_file(retained_backup).expect("release retained backup");
@@ -6116,12 +6138,17 @@ fn committed_archive_cleanup_rejects_replaced_backup() {
         next_archive_identities: vec![Some(
             super::journal::regular_file_identity_with_fingerprint(&destination).unwrap(),
         )],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
     };
 
-    assert!(cleanup_committed_archive_journal(&journal).is_err());
+    let error = cleanup_committed_archive_journal(&journal)
+        .expect_err("replaced backup must be preserved during committed cleanup");
+    assert!(
+        error.contains("changed") || error.contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-committed");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker replacement");
     assert!(stage.is_dir());
@@ -6205,11 +6232,18 @@ fn archive_journal_rollback_preserves_published_volume_without_identity() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![None],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal)
+        .expect_err("unrecorded published identity must be preserved");
+    assert!(
+        error
+            .to_string()
+            .contains("published identity was not recorded"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-unrecorded");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6297,11 +6331,15 @@ fn archive_journal_rollback_preserves_a_replacement_output() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("user replacement must be preserved");
+    assert!(
+        error.to_string().contains("preserved") || error.to_string().contains("identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user replacement");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6339,19 +6377,23 @@ fn archive_journal_rollback_preserves_an_output_modified_in_place() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect_err("modified output must be preserved");
+    let error = rollback_archive_journal(&journal).expect_err("modified output must be preserved");
+    assert!(
+        error.to_string().contains("preserved") || error.to_string().contains("identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user edit");
     assert_eq!(std::fs::read(&backup).unwrap(), b"old");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn archive_journal_rollback_retracts_unfingerprinted_matching_output() {
+fn archive_journal_rollback_preserves_unfingerprinted_matching_output() {
     let root = temp_root("zinnia-journal-unfingerprinted-retract");
     let stage = root.join(".zinnia-archive-abc");
     let destination = root.join("out.7z");
@@ -6378,10 +6420,16 @@ fn archive_journal_rollback_retracts_unfingerprinted_matching_output() {
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect("matching inode can be retracted");
+    let error = rollback_archive_journal(&journal)
+        .expect_err("unfingerprinted visible output must be preserved");
     assert!(
-        !destination.exists(),
-        "copy-fallback output should be removed"
+        error.to_string().contains("fingerprint"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("unproven output preserved"),
+        b"published",
+        "a matching inode without a content fingerprint is not proof of ownership"
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -6414,13 +6462,325 @@ fn archive_journal_rollback_preserves_replaced_unfingerprinted_output() {
         previous_archive_identities: Vec::new(),
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(identity_only)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect_err("replaced inode must be preserved");
+    let error = rollback_archive_journal(&journal)
+        .expect_err("replaced unfingerprinted output must be preserved");
+    assert!(
+        error.to_string().contains("fingerprint"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user replacement");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_copy_fallback_publishes_through_stage_with_fingerprint_before_rename() {
+    use super::commit::CopyJournalPhase;
+
+    let root = temp_root("zinnia-archive-copy-fallback");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let destination = root.join("out.7z");
+    std::fs::write(&source, b"new archive bytes").expect("staged archive");
+
+    let mut created = None;
+    let mut copied = None;
+    let mut temp_path = None;
+    super::commit::publish_copy_fallback_for_test(
+        &source,
+        &destination,
+        &stage,
+        |path, identity, phase| {
+            match phase {
+                CopyJournalPhase::Created => {
+                    created = Some(identity.clone());
+                    temp_path = Some(path.to_path_buf());
+                    assert!(
+                        path.starts_with(&stage),
+                        "copy temp must live in the owned stage: {}",
+                        path.display()
+                    );
+                    assert!(
+                        path.is_file(),
+                        "copy temp must exist at the pre-copy callback"
+                    );
+                    assert!(
+                        !destination.exists(),
+                        "target must stay absent while the copy is written"
+                    );
+                }
+                CopyJournalPhase::Copied => {
+                    copied = Some(identity.clone());
+                    assert!(
+                        !destination.exists(),
+                        "target must stay absent until after the copied identity is journaled"
+                    );
+                    assert!(
+                        path.is_file(),
+                        "copy temp must still exist before the visible rename"
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+    .expect("copy fallback publishes");
+    assert!(created.is_some());
+    let copied = copied.expect("copied identity callback");
+    assert!(
+        copied.fingerprint().is_some(),
+        "copied identity must be fingerprinted before the visible rename"
+    );
+    let published =
+        super::journal::regular_file_identity_with_fingerprint(&destination).expect("published");
+    assert_eq!(
+        copied.fingerprint(),
+        published.fingerprint(),
+        "persisted pre-rename content fingerprint must match the visible archive"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("published archive"),
+        b"new archive bytes"
+    );
+    let temp_path = temp_path.expect("copy temp path");
+    assert!(!temp_path.exists(), "the rename consumed the copy temp");
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no untracked publish temp may remain beside the target"
+    );
+    assert!(
+        std::fs::read_dir(&stage)
+            .expect("stage entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no publish temp may remain in the stage after rename"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_copy_fallback_crash_preserves_edited_same_inode_output() {
+    use super::commit::CopyJournalPhase;
+
+    let root = temp_root("zinnia-archive-copy-fallback-crash");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let destination = root.join("out.7z");
+    let backup = archive_backup_path(&stage, 0);
+    std::fs::write(&source, vec![b'A'; 32]).expect("staged archive");
+    std::fs::write(&backup, b"original archive").expect("original backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+
+    let mut copied = None;
+    super::commit::publish_copy_fallback_for_test(
+        &source,
+        &destination,
+        &stage,
+        |_, identity, phase| {
+            if phase == CopyJournalPhase::Copied {
+                copied = Some(identity.clone());
+            }
+            Ok(())
+        },
+    )
+    .expect("copy fallback publish");
+    let copied_identity = copied.expect("copied identity persisted before rename");
+    assert!(
+        copied_identity.fingerprint().is_some(),
+        "the pre-rename copied identity must carry a content fingerprint"
+    );
+    // Simulate a crash immediately after rename before the post-rename stable-ID
+    // correction: the journal still holds the pre-rename copied identity.
+    let target_before_edit =
+        super::journal::regular_file_identity(&destination).expect("target identity");
+    assert!(
+        super::journal::file_identities_match(&target_before_edit, &copied_identity),
+        "the test needs an unchanged stable identity across the rename"
+    );
+    std::fs::write(&destination, vec![b'B'; 32]).expect("same-inode user edit");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: true,
+        extract_stage_placement: None,
+        move_plan_sidecar: false,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: vec![destination.clone()],
+        previous_archive_identities: vec![Some(backup_identity)],
+        next_archive_family: vec![destination.clone()],
+        next_archive_identities: vec![Some(copied_identity)],
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
+        extract_phase: None,
+        archive_phase: Some(ArchiveJournalPhase::InProgress),
+    };
+
+    let error =
+        rollback_archive_journal(&journal).expect_err("same-inode edited output must be preserved");
+    assert!(
+        error.to_string().contains("did not match"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("edited output"),
+        vec![b'B'; 32]
+    );
+    assert_eq!(
+        std::fs::read(&backup).expect("original backup"),
+        b"original archive"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn interrupted_copy_fallback_stage_cleanup_removes_hidden_temp_and_restores_backup() {
+    let root = temp_root("zinnia-archive-copy-interrupted-cleanup");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let hidden_temp = stage.join(format!(".zinnia-publish-{}", "e".repeat(32)));
+    let destination = root.join("out.7z");
+    let backup = archive_backup_path(&stage, 0);
+    std::fs::write(&source, b"staged archive").expect("staged source");
+    std::fs::write(&hidden_temp, b"partial copied bytes").expect("interrupted copy temp");
+    std::fs::write(&backup, b"original archive").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: true,
+        extract_stage_placement: None,
+        move_plan_sidecar: false,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: vec![destination.clone()],
+        previous_archive_identities: vec![Some(backup_identity)],
+        next_archive_family: vec![destination.clone()],
+        next_archive_identities: vec![None],
+        extract_stage_identity: Some(stage_identity.clone()),
+        extract_phase: None,
+        archive_phase: Some(ArchiveJournalPhase::InProgress),
+    };
+
+    rollback_archive_journal(&journal).expect("backup restored after interrupted copy");
+    assert_eq!(
+        std::fs::read(&destination).expect("restored original"),
+        b"original archive"
+    );
+    assert!(!backup.exists(), "the verified backup was restored");
+    super::journal::cleanup_transaction_artifacts(
+        &stage,
+        Some(&stage_identity),
+        None,
+        None,
+        &journal.previous_archive_identities,
+    )
+    .expect("owned stage cleanup removes the interrupted copy temp");
+    assert!(!stage.exists());
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no untracked publish temp may remain after interrupted copy recovery"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_stage_recovery_backup_probe_fails_closed() {
+    let root = temp_root("zinnia-archive-backup-probe");
+    std::fs::create_dir_all(&root).expect("root");
+    let missing_parent = root.join("missing").join(".zinnia-archive-abc");
+    assert!(
+        archive_stage_has_recovery_backups(&missing_parent),
+        "a missing stage parent cannot prove there are no recovery backups"
+    );
+    let file_parent = root.join("not-a-directory");
+    std::fs::write(&file_parent, b"file parent").expect("file parent");
+    let stage_under_file = file_parent.join(".zinnia-archive-abc");
+    assert!(
+        archive_stage_has_recovery_backups(&stage_under_file),
+        "an unreadable stage parent must fail closed"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_journal_publish_record_requires_content_fingerprint() {
+    let (root, journal_path, journal) =
+        partial_archive_journal_fixture("zinnia-archive-publish-no-fingerprint");
+    let original_bytes = serde_json::to_vec(&journal).expect("journal json");
+    std::fs::write(&journal_path, &original_bytes).expect("write journal");
+    let stage = journal.stage.clone();
+    let destination = journal.destination.clone();
+    let plan = CleanupPlan {
+        staged_extract: None,
+        staged_archive: Some((stage.join("out.7z"), destination.clone())),
+        expected_archive_family: Vec::new(),
+        staged_input_archive: None,
+        snapshot_strategy: None,
+        cache_dir: None,
+        stage_identities: vec![(
+            stage,
+            super::journal::path_identity(&journal.stage).expect("stage identity"),
+        )],
+        max_extract_bytes: None,
+        min_free_bytes: None,
+        extract_destination_preexisting: true,
+    };
+    let raw_identity =
+        super::journal::regular_file_identity(&destination).expect("raw destination identity");
+    assert!(
+        raw_identity.fingerprint().is_none(),
+        "test fixture needs an unfingerprinted identity"
+    );
+    let failure = super::journal::record_archive_journal_published_at(
+        &journal_path,
+        &plan,
+        &destination,
+        &raw_identity,
+    )
+    .expect_err("new archive publish records require a content fingerprint");
+    assert!(
+        failure.message().contains("fingerprint"),
+        "unexpected failure: {failure}"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).expect("journal preserved"),
+        original_bytes,
+        "a rejected publish record must not rewrite the journal"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -7072,7 +7432,7 @@ fn committed_missing_stage_cleans_matching_sidecars_but_preserves_replacement() 
 }
 
 #[test]
-fn orphan_cleanup_removes_authenticated_sidecars_with_stage_present_or_missing() {
+fn orphan_cleanup_preserves_authenticated_sidecars_without_disposition() {
     for (suffix, remove_stage) in [
         ("0123456789abcdef0123456789abcdef", false),
         ("fedcba9876543210fedcba9876543210", true),
@@ -7104,10 +7464,27 @@ fn orphan_cleanup_removes_authenticated_sidecars_with_stage_present_or_missing()
         }
 
         cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
-        assert!(!stage.exists());
-        assert!(!move_plan_path(&stage).exists());
-        assert!(!move_identity_log_path(&stage).exists());
-        assert!(read_pending_stages(&cache).unwrap().is_empty());
+        if remove_stage {
+            assert!(
+                !stage.exists(),
+                "an externally missing stage must not be recreated"
+            );
+        } else {
+            assert!(stage.is_dir(), "the sidecar-bearing stage is preserved");
+        }
+        assert!(
+            move_plan_path(&stage).is_file(),
+            "an authenticated sidecar without a finished journal is preserved"
+        );
+        assert!(
+            move_identity_log_path(&stage).is_file(),
+            "an authenticated identity log without a finished journal is preserved"
+        );
+        assert_eq!(
+            read_pending_stages(&cache).unwrap(),
+            vec![stage.to_string_lossy().to_string()],
+            "the evidence-bearing pending record is preserved"
+        );
         let _ = std::fs::remove_dir_all(cache);
     }
 }
@@ -7137,10 +7514,26 @@ fn orphan_archive_backups_require_complete_matching_identity_set() {
         )
         .expect("record backup identity");
     }
-    cleanup_orphan_stages_at(&cache).expect("matching backup cleanup");
-    assert!(!matching_stage.exists());
-    assert!(!archive_backup_path(&matching_stage, 0).exists());
-    assert!(!archive_backup_path(&matching_stage, 1).exists());
+    cleanup_orphan_stages_at(&cache).expect("orphan archive backup pass");
+    assert!(
+        matching_stage.is_dir(),
+        "an orphaned stage bearing original archive backups is preserved"
+    );
+    assert_eq!(
+        std::fs::read(archive_backup_path(&matching_stage, 0)).expect("backup zero"),
+        b"backup-0",
+        "original backup zero is preserved even with a matching identity"
+    );
+    assert_eq!(
+        std::fs::read(archive_backup_path(&matching_stage, 1)).expect("backup one"),
+        b"backup-1",
+        "original backup one is preserved even with a matching identity"
+    );
+    assert_eq!(
+        read_pending_stages(&cache).unwrap(),
+        vec![matching_stage.to_string_lossy().to_string()],
+        "the backup-bearing pending record is preserved"
+    );
 
     let replaced_stage = cache.join(".zinnia-archive-fedcba9876543210fedcba9876543210");
     std::fs::create_dir(&replaced_stage).expect("replaced stage");
@@ -7181,7 +7574,10 @@ fn orphan_archive_backups_require_complete_matching_identity_set() {
     assert!(replaced_stage.is_dir());
     assert_eq!(
         read_pending_stages(&cache).unwrap(),
-        vec![replaced_stage.to_string_lossy().to_string()]
+        vec![
+            matching_stage.to_string_lossy().to_string(),
+            replaced_stage.to_string_lossy().to_string(),
+        ]
     );
     let _ = std::fs::remove_dir_all(cache);
 }

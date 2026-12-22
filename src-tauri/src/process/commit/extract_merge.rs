@@ -23,8 +23,8 @@ use super::publish::{
 };
 use super::staged_tree::{
     is_publish_temp_name, plan_staged_contents, sync_staged_tree_without_fingerprint,
-    validate_and_sync_staged_tree, ExistingReplaced, ExistingRules, ExistingSkips,
-    MAX_EXTRACTED_BYTES,
+    validate_and_sync_staged_tree, ApprovedReplacement, ExistingReplaced, ExistingRules,
+    ExistingSkips, MAX_EXTRACTED_BYTES,
 };
 use super::sync_file_best_effort;
 use super::{
@@ -2905,6 +2905,7 @@ where
         ExistingRules {
             policy: ExistingPolicy::KeepBoth,
             protected: &[],
+            approved: None,
         },
         &mut recorder,
         || mark_committed().map_err(JournalWriteFailure::not_published),
@@ -2941,6 +2942,7 @@ pub(crate) fn merge_staged_extract_with_policy(
         ExistingRules {
             policy,
             protected: &[],
+            approved: None,
         },
         &mut recorder,
         || Ok(()),
@@ -2954,13 +2956,15 @@ pub(crate) fn commit_cleanup(
     plan: &CleanupPlan,
     policy: ExistingPolicy,
     protected: &[FileIdentity],
+    approved: Option<&ApprovedReplacement>,
 ) -> Result<CommitOutcome, CommitError> {
     let journal_path = super::super::journal::cleanup_journal_path(app).map_err(|error| {
         CommitError::rollback_safe(format!(
             "Could not resolve the recovery journal path: {error}"
         ))
     })?;
-    let outcome = commit_cleanup_at(&journal_path, plan, policy, protected)?;
+    let outcome =
+        commit_cleanup_at_with_approval(&journal_path, plan, policy, protected, approved)?;
     if let Some((_, destination)) = &plan.staged_extract {
         crate::launch::remember_openable_directory(app, destination);
     }
@@ -2975,11 +2979,22 @@ pub(crate) fn commit_cleanup(
 /// Commit against an explicit journal path. The app wrapper resolves the cache
 /// path and records the openable directories; tests exercise this core directly
 /// so the production writers, commit markers and backup disposal are covered.
+#[cfg(test)]
 pub(crate) fn commit_cleanup_at(
     journal_path: &std::path::Path,
     plan: &CleanupPlan,
     policy: ExistingPolicy,
     protected: &[FileIdentity],
+) -> Result<CommitOutcome, CommitError> {
+    commit_cleanup_at_with_approval(journal_path, plan, policy, protected, None)
+}
+
+fn commit_cleanup_at_with_approval(
+    journal_path: &std::path::Path,
+    plan: &CleanupPlan,
+    policy: ExistingPolicy,
+    protected: &[FileIdentity],
+    approved: Option<&ApprovedReplacement>,
 ) -> Result<CommitOutcome, CommitError> {
     let mut publish_strategy = None;
     let mut existing_skipped = None;
@@ -3006,7 +3021,11 @@ pub(crate) fn commit_cleanup_at(
             destination,
             stage_identity,
             plan.max_extract_bytes.unwrap_or(MAX_EXTRACTED_BYTES),
-            ExistingRules { policy, protected },
+            ExistingRules {
+                policy,
+                protected,
+                approved,
+            },
             &mut recorder,
             || super::super::journal::mark_extract_journal_committed_at(journal_path, plan),
         )
@@ -3253,6 +3272,7 @@ mod batch_merge_tests {
             ExistingRules {
                 policy,
                 protected: &[],
+                approved: None,
             },
             recorder,
             || Ok(()),
@@ -3872,6 +3892,7 @@ mod batch_merge_tests {
             ExistingRules {
                 policy: ExistingPolicy::Replace,
                 protected: &[],
+                approved: None,
             },
             recorder,
             || Ok(()),
@@ -5704,6 +5725,7 @@ mod batch_merge_tests {
             &ExistingRules {
                 policy: ExistingPolicy::Replace,
                 protected: &[],
+                approved: None,
             },
             &mut reserved,
             &mut plan,
@@ -5760,6 +5782,7 @@ mod batch_merge_tests {
             &ExistingRules {
                 policy: ExistingPolicy::Replace,
                 protected: &[],
+                approved: None,
             },
             &mut reserved,
             &mut plan,
@@ -5917,6 +5940,7 @@ mod batch_merge_tests {
             &ExistingRules {
                 policy: ExistingPolicy::Replace,
                 protected: &[],
+                approved: None,
             },
             &mut reserved,
             &mut plan,

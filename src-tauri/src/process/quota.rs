@@ -239,7 +239,7 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
     staged: std::path::PathBuf,
     max_bytes: u64,
     min_free_bytes: u64,
-    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut finished: tauri::async_runtime::Receiver<()>,
     manifest: Option<ArchiveManifestSummary>,
 ) {
     // A trusted SLT manifest already bounds member bytes, entries, and path
@@ -257,12 +257,17 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
     let mut poll_delay = std::time::Duration::from_millis(250);
     let mut first_poll = true;
     const TRANSIENT_FREE_SPACE_HEADROOM: u64 = 64 * 1024 * 1024;
-    while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-        if !first_poll {
-            tokio::time::sleep(poll_delay).await;
+    while !finished.is_closed() {
+        // Channel close means the child finished; it only interrupts this idle wait.
+        if !first_poll
+            && tokio::time::timeout(poll_delay, finished.recv())
+                .await
+                .is_ok()
+        {
+            break;
         }
         first_poll = false;
-        if finished.load(std::sync::atomic::Ordering::Relaxed) {
+        if finished.is_closed() {
             break;
         }
 

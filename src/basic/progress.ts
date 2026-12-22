@@ -3,6 +3,7 @@ import {
   isSevenZipRunInFlight,
   takeCompletionIncomplete,
   takeCompletionNotices,
+  takeCompletionWarning,
 } from "../archive/runtime";
 import { completionWithNotices, takeCompletionTitle } from "../utils";
 import { readSplitSize } from "../archive";
@@ -634,12 +635,16 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     // success sentence in the same message. They never change the title.
     const noticeLines = takeCompletionNotices();
     const leftOut = takeCompletionIncomplete();
+    const warningLine = takeCompletionWarning();
     if (partialSummary) {
       renderBasicCompletion(
         section,
         "partial",
         "Extraction incomplete",
-        completionWithNotices(partialSummary, noticeLines),
+        completionWithNotices(partialSummary, [
+          ...(warningLine ? [warningLine] : []),
+          ...noticeLines,
+        ]),
         pathLabel,
       );
     } else if (leftOut) {
@@ -655,8 +660,24 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
           extracting
             ? "Extraction finished with items left out."
             : "Archive created with items left out.",
-          noticeLines,
+          [...(warningLine ? [warningLine] : []), ...noticeLines],
         ),
+        pathLabel,
+      );
+      if (extracting) {
+        if (state.inputs[0]) rememberRecentArchive(state.inputs[0]);
+      } else if (pathLabel) {
+        rememberRecentArchive(pathLabel);
+      }
+    } else if (warningLine) {
+      const extracting = section === "extract";
+      showBasicCompletion(
+        section,
+        true,
+        extracting
+          ? "Extraction complete with warnings"
+          : "Archive created with warnings",
+        completionWithNotices(warningLine, noticeLines),
         pathLabel,
       );
       if (extracting) {

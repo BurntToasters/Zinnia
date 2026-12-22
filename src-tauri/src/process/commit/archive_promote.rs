@@ -12,7 +12,9 @@ use super::super::staging::path_entry_exists;
 use super::super::{ArchiveDestinationSnapshot, CleanupPlan};
 #[cfg(test)]
 use super::archive_destination_family_snapshot;
-use super::publish::{publish_file_no_replace_with_created, rename_file_no_replace};
+use super::publish::{
+    publish_file_no_replace_with_created, rename_file_no_replace, CopyJournalPhase,
+};
 use super::PublishStrategy;
 use super::{
     archive_backup_path, archive_destination_for, archive_destination_snapshot_from_open_file,
@@ -210,27 +212,45 @@ where
             record_published(&target, &expected_identity).map_err(ownership_error)?;
             let mut created_identity = None;
             journal_publish_failure = None;
-            let selected_strategy =
-                publish_file_no_replace_with_created(&source, &target, |_, identity, _| {
-                    // The compatibility copy path allocates a new object. Journal
-                    // the final family name with that identity while its create-new
-                    // handle is still open and before any bytes are copied, then
-                    // again with the identity after the copy (first write may change
-                    // a FAT/exFAT placeholder inode) and before the rename. The
-                    // journal accepts only planned family names, so the hidden temp
-                    // sibling is not journaled and is not visible at the final name.
-                    match record_published(&target, identity) {
-                        Ok(()) => {
-                            created_identity = Some(identity.clone());
-                            Ok(())
-                        }
-                        Err(failure) => {
-                            let message = failure.message().to_string();
-                            journal_publish_failure = Some(failure);
-                            Err(message)
+            let selected_strategy = publish_file_no_replace_with_created(
+                &source,
+                &target,
+                stage_dir,
+                |_, identity, phase| {
+                    // The compatibility copy path allocates a new object inside
+                    // the owned stage. It journals the final family name with the
+                    // copied identity, including its content fingerprint, while
+                    // the create-new handle is still open and before any visible
+                    // rename. The pre-copy raw identity is not persisted for the
+                    // final name: the hidden temp lives in the owned stage and can
+                    // never be visible at that name. The journal accepts only
+                    // planned family names.
+                    match phase {
+                        CopyJournalPhase::Created => Ok(()),
+                        CopyJournalPhase::Copied => {
+                            if identity.fingerprint().is_none()
+                                || identity.fingerprint() != expected_identity.fingerprint()
+                            {
+                                return Err(format!(
+                                    "Copied archive output changed before publication: {}",
+                                    target.display()
+                                ));
+                            }
+                            match record_published(&target, identity) {
+                                Ok(()) => {
+                                    created_identity = Some(identity.clone());
+                                    Ok(())
+                                }
+                                Err(failure) => {
+                                    let message = failure.message().to_string();
+                                    journal_publish_failure = Some(failure);
+                                    Err(message)
+                                }
+                            }
                         }
                     }
-                });
+                },
+            );
             let selected_strategy = match selected_strategy {
                 Ok(strategy) => strategy,
                 Err(error) => {
@@ -253,7 +273,7 @@ where
                 target.clone(),
                 source.clone(),
                 match created_identity.clone() {
-                    Some(created) => identity_with_fingerprint_from(created, &expected_identity)?,
+                    Some(created) => created,
                     None => expected_identity.clone(),
                 },
             ));
@@ -387,23 +407,31 @@ pub(crate) fn promote_archive_family(
 }
 
 /// True when the archive stage still holds `backup-*` files needed for journal recovery.
-/// Fail closed: if the directory cannot be listed, assume backups may exist.
+/// Fail closed: if the parent is missing, cannot be listed, or an entry cannot be
+/// read, assume backups may exist.
 pub(crate) fn archive_stage_has_recovery_backups(stage_dir: &std::path::Path) -> bool {
     let Some(parent) = stage_dir.parent() else {
         return true;
     };
-    let stage_name = stage_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(".zinnia-archive-unknown");
+    let Some(stage_name) = stage_dir.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
     let prefix = format!("{stage_name}.backup-");
-    match std::fs::read_dir(parent) {
-        Ok(entries) => entries
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return true,
+    };
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
     }
+    false
 }
 
 /// After a failed commit, only scrub staging when it cannot be needed for recovery.

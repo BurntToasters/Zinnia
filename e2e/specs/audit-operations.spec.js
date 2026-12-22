@@ -13,17 +13,20 @@ import {
   confirmDialogTitles,
   abortArchiveOperationIfBusy,
   confirmInputModal,
+  dismissToasts,
   domText,
   domValue,
   flushPendingSettingsWrites,
   isInputModalOpen,
   openBasicBrowseForArchive,
+  openBrowseArchive,
   queueConfirmResult,
   queueDialogResult,
   setCheckbox,
   setInputValue,
   setSelectValue,
   startPowerCompress,
+  startPowerExtract,
   switchToBasicWorkspace,
   switchToPowerWorkspace,
   toastTexts,
@@ -34,7 +37,7 @@ import {
   waitForMainWindow,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
-import { writeEvidence } from "../helpers/recovery-harness.js";
+import { treeManifest, writeEvidence } from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const PAYLOAD = process.env.ZINNIA_E2E_PAYLOAD;
@@ -54,6 +57,33 @@ function writeInput(dir, name = "hello.txt", content = PAYLOAD) {
   const file = path.join(dir, name);
   fs.writeFileSync(file, content);
   return file;
+}
+
+/** Dismiss earlier toasts and wait until none remain, so evidence is fresh. */
+async function clearToasts() {
+  await dismissToasts();
+  await browser.waitUntil(async () => (await toastTexts()).length === 0, {
+    timeout: 10_000,
+    interval: 100,
+    timeoutMsg: "stale toasts did not clear before the next case",
+  });
+}
+
+/**
+ * Copy the profile's hello.zip and append bytes after the ZIP end record.
+ * Bundled 7-Zip 26.06 warns "There are data after the end of archive" and
+ * exits 0 for x, l and t; the Rust side reports warning_code 1 (accepted
+ * metadata-only warning).
+ */
+function copyHelloZipWithTrailingBytes(dir, name) {
+  const source = process.env.ZINNIA_E2E_HELLO_ZIP;
+  assert.ok(source, "ZINNIA_E2E_HELLO_ZIP is not set");
+  const archive = path.join(dir, name);
+  fs.writeFileSync(
+    archive,
+    Buffer.concat([fs.readFileSync(source), Buffer.from("TRAILING-BYTES")]),
+  );
+  return archive;
 }
 
 /** Build a 7z fixture with `run7z`; header encryption is opt-in. */
@@ -585,6 +615,139 @@ describe("Archive operation flows", function () {
       confirmTitles: titles,
       successToast: "Archive updated.",
       listsExtra: listingHasMember(listing, "extra.txt"),
+      listsOld: listingHasMember(listing, "old.txt"),
+    });
+  });
+
+  it("shows a fresh warning for a trailing-data ZIP extract and still writes the payload", async () => {
+    const dir = freshDir("accepted-warning-extract");
+    const archive = copyHelloZipWithTrailingBytes(dir, "hello-trailing.zip");
+    const dest = path.join(dir, "out");
+
+    await switchToPowerWorkspace();
+    await waitForArchiveIdle();
+    await clearToasts();
+    await startPowerExtract(archive, dest);
+
+    await waitForToastContaining(
+      "Finished with warnings. Check the extracted files.",
+      `Power extract did not show a fresh warning toast; ${await domText("#log")}`,
+    );
+    const extracted = path.join(dest, "hello.txt");
+    await browser.waitUntil(() => fs.existsSync(extracted), {
+      timeout: 120_000,
+      timeoutMsg: `trailing-data ZIP extract did not write ${extracted}`,
+    });
+    await waitForArchiveIdle();
+
+    const payload = fs.readFileSync(extracted, "utf8");
+    assert.equal(
+      payload,
+      PAYLOAD,
+      "ZIP with trailing data changed the payload",
+    );
+    const toasts = await toastTexts();
+    assert.ok(
+      toasts.some((line) =>
+        line.includes("Finished with warnings. Check the extracted files."),
+      ),
+      `fresh warning toast missing: ${JSON.stringify(toasts)}`,
+    );
+    assert.ok(
+      !toasts.some(
+        (line) =>
+          line === "Extraction complete." ||
+          line.includes("Failed to list archive contents"),
+      ),
+      `warning was presented as clean success or error: ${JSON.stringify(toasts)}`,
+    );
+    const status = await domText("#status");
+    const visible = await browser.execute(() => ({
+      status: document.getElementById("status")?.textContent ?? "",
+      toasts: [...document.querySelectorAll(".toast-message")].map(
+        (toast) => toast.textContent ?? "",
+      ),
+      logTail: (document.getElementById("log")?.textContent ?? "")
+        .split("\n")
+        .slice(-8),
+    }));
+
+    writeEvidence(EVIDENCE_DIR, "audit-operations-accepted-warning-extract", {
+      scenario: "accepted-warning-extract",
+      archive,
+      destination: dest,
+      payload,
+      status,
+      toasts,
+      visible,
+      tree: treeManifest(dest),
+    });
+  });
+
+  it("shows fresh Browse and integrity warnings for a trailing-data ZIP without claiming exit code", async () => {
+    const dir = freshDir("accepted-warning-browse");
+    const archive = copyHelloZipWithTrailingBytes(
+      dir,
+      "hello-trailing-browse.zip",
+    );
+
+    await switchToPowerWorkspace();
+    await waitForArchiveIdle();
+    await clearToasts();
+    await openBrowseArchive(archive, "hello.txt");
+
+    await waitForToastContaining(
+      "Archive listed with warnings",
+      `Browse did not show a fresh warning toast; ${await domText("#log")}`,
+    );
+    const listingShowsHello = (await domText("#browse-tbody")).includes(
+      "hello.txt",
+    );
+    assert.ok(listingShowsHello, "trailing-data ZIP did not list hello.txt");
+    const browseStatus = await domText("#status");
+    const browseToasts = await toastTexts();
+    assert.ok(
+      browseToasts.some((line) =>
+        line.includes("Archive listed with warnings"),
+      ),
+      `Browse warning toast missing: ${JSON.stringify(browseToasts)}`,
+    );
+    assert.ok(
+      !browseToasts.some((line) =>
+        line.includes("Failed to list archive contents"),
+      ),
+      `Browse treated the accepted warning as a listing failure: ${JSON.stringify(browseToasts)}`,
+    );
+
+    await clearToasts();
+    await clickId("browse-test");
+    await waitForToastContaining(
+      "not considered a clean pass",
+      `Integrity test did not report the accepted warning; ${await domText("#toast-region")}`,
+    );
+    const integrityToasts = await toastTexts();
+    const integrityToast =
+      integrityToasts.find((line) =>
+        line.includes("not considered a clean pass"),
+      ) ?? "";
+    assert.ok(
+      integrityToast.includes("warning code"),
+      `integrity toast omitted the warning code: ${integrityToast}`,
+    );
+    assert.ok(
+      !/exit code/i.test(integrityToast),
+      `integrity toast claimed an exit code for an accepted warning: ${integrityToast}`,
+    );
+    await waitForArchiveIdle();
+
+    writeEvidence(EVIDENCE_DIR, "audit-operations-accepted-warning-browse", {
+      scenario: "accepted-warning-browse-and-integrity",
+      archive,
+      listingShowsHello,
+      browseStatus,
+      browseToasts,
+      integrityToast,
+      logTail: (await domText("#log")).split("\n").slice(-12),
     });
   });
 });

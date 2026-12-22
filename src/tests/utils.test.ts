@@ -21,6 +21,15 @@ import {
   trapFocus,
   releaseFocusTrap,
 } from "../utils";
+import {
+  deriveBatchExtractDestinations,
+  deriveExtractDestinationPath,
+  deriveOutputArchivePath,
+  resolveExtractDestinationAutofill,
+  resolveOutputArchiveAutofill,
+  swapArchiveExtension,
+  withArchiveFileName,
+} from "../extract-path";
 
 function setVisibleForFocus(el: HTMLElement, parent: HTMLElement): void {
   Object.defineProperty(el, "offsetParent", {
@@ -601,6 +610,87 @@ describe("existing-skipped notices", () => {
         notices: [{ kind: "existing-skipped", count: 0, examples: [] }],
       }),
     ).toEqual([]);
+  });
+});
+
+describe("POSIX trailing literal backslash paths", () => {
+  // On POSIX a trailing backslash is part of the directory name, not a separator.
+  const backslashDir = "/tmp/work\\";
+
+  it("joins extract destinations inside a directory whose name ends in a backslash", () => {
+    expect(deriveExtractDestinationPath(`${backslashDir}/example.zip`)).toBe(
+      `${backslashDir}/example`,
+    );
+    expect(deriveExtractDestinationPath(`${backslashDir}/archive.tar.gz`)).toBe(
+      `${backslashDir}/archive`,
+    );
+  });
+
+  it("joins batch extract destinations and keeps the literal backslash folder", () => {
+    expect(
+      deriveBatchExtractDestinations(backslashDir, [
+        "/in/a.7z",
+        "/in/notes.txt.gz",
+      ]),
+    ).toEqual([`${backslashDir}/a`, backslashDir]);
+    expect(
+      resolveExtractDestinationAutofill("", null, `${backslashDir}/a.zip`, [
+        `${backslashDir}/a.zip`,
+        `${backslashDir}/b.zip`,
+      ]),
+    ).toBe(backslashDir);
+  });
+
+  it("keeps a compress folder name ending in a backslash and places output beside it", () => {
+    expect(deriveOutputArchivePath([backslashDir], "7z")).toBe(
+      `${backslashDir}.7z`,
+    );
+    expect(resolveOutputArchiveAutofill("", null, [backslashDir], "gzip")).toBe(
+      `${backslashDir}.gz`,
+    );
+    expect(
+      deriveOutputArchivePath(
+        [`${backslashDir}/a.txt`, `${backslashDir}/b.txt`],
+        "zip",
+      ),
+    ).toBe(`${backslashDir}/work\\.zip`);
+  });
+
+  it("does not double or drop separators when replacing a file name or extension", () => {
+    expect(
+      withArchiveFileName(`${backslashDir}/current.7z`, "/other/derived.zip"),
+    ).toBe(`${backslashDir}/derived.zip`);
+    expect(swapArchiveExtension(`${backslashDir}/report.7z`, "zip")).toBe(
+      `${backslashDir}/report.zip`,
+    );
+  });
+
+  it("preserves trailing separators on POSIX slash paths", () => {
+    expect(deriveOutputArchivePath(["/home/user/folder/"], "7z")).toBe(
+      "/home/user/folder.7z",
+    );
+    expect(
+      deriveBatchExtractDestinations("/out/", ["/in/a.7z", "/in/b.zip"]),
+    ).toEqual(["/out/a", "/out/b"]);
+  });
+
+  it("preserves Windows drive, UNC, and mixed-slash joining", () => {
+    expect(deriveOutputArchivePath(["C:\\docs\\readme.txt"], "zip")).toBe(
+      "C:\\docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs/readme.txt"], "zip")).toBe(
+      "C:/docs/readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs\\readme.txt"], "zip")).toBe(
+      "C:/docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:\\docs\\"], "zip")).toBe("C:\\docs.zip");
+    expect(
+      deriveOutputArchivePath(["\\\\server\\share\\folder\\readme.txt"], "zip"),
+    ).toBe("\\\\server\\share\\folder\\readme.txt.zip");
+    expect(deriveExtractDestinationPath("C:/docs\\example.zip")).toBe(
+      "C:/docs\\example",
+    );
   });
 });
 

@@ -1446,6 +1446,12 @@ pub(crate) fn record_archive_journal_published_at(
             "Archive recovery journal has invalid identity records.",
         ));
     }
+    if identity.fingerprint().is_none() {
+        return Err(JournalWriteFailure::not_published(format!(
+            "Refusing to journal archive output {} without a content fingerprint.",
+            published.display()
+        )));
+    }
     let index = journal
         .next_archive_family
         .iter()

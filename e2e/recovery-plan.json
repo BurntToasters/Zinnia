@@ -1,5 +1,5 @@
 {
-  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs two unpackaged app launches on one profile: a crash launch with ZINNIA_E2E_CRASH_AT, then a clean relaunch that must recover. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
+  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs a crash launch with ZINNIA_E2E_CRASH_AT and a clean relaunch on one profile; entries with orphanSweepRestart run a third launcher on that same profile after acknowledgment. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
   "crashCases": [
     {
       "id": "extract-after-journal",
@@ -171,6 +171,15 @@
       "point": "after-commit",
       "output": "existing",
       "expect": "committed"
+    },
+    {
+      "id": "create-unreadable-acknowledged",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "corruptJournalAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "unreadable-acknowledged"
     }
   ],
   "scenarioSpecs": [
@@ -235,5 +244,5 @@
     "./specs/stable-locked-archive.spec.js",
     "./specs/stable-volume-root.spec.js"
   ],
-  "suiteCount": 106
+  "suiteCount": 109
 }

@@ -10,7 +10,7 @@ use super::PublishStrategy;
 /// Journal points of a create-new copy. `Created` runs while the object is
 /// empty; `Copied` runs after its bytes are written and before any rename.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CopyJournalPhase {
+pub(crate) enum CopyJournalPhase {
     Created,
     Copied,
 }
@@ -20,11 +20,16 @@ pub(crate) fn publish_file_no_replace(
     source: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), String> {
-    publish_file_no_replace_with_created(source, target, |_, _, _| Ok(())).map(|_| ())
+    let temp_dir = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    publish_file_no_replace_with_created(source, target, temp_dir, |_, _, _| Ok(())).map(|_| ())
 }
 pub(super) fn publish_file_no_replace_with_created(
     source: &std::path::Path,
     target: &std::path::Path,
+    temp_dir: &std::path::Path,
     journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
 ) -> Result<PublishStrategy, String> {
     let source_file = crate::path_safety::open_regular_file_nofollow(source)?;
@@ -37,7 +42,8 @@ pub(super) fn publish_file_no_replace_with_created(
     // same-filesystem atomic move. Every publication path refuses an existing
     // target, and no error path unlinks a pathname whose identity may have changed.
     // Only the create-new copy fallback writes bytes incrementally, and only into
-    // a hidden sibling that is renamed into place after it is durable.
+    // a hidden temporary inside the owned stage that is renamed into place after
+    // its fingerprinted identity is durable.
     match rename_file_no_replace(source, target) {
         Ok(()) => Ok(PublishStrategy::DirectRename),
         Err(rename_error) => {
@@ -49,15 +55,18 @@ pub(super) fn publish_file_no_replace_with_created(
                 // Some removable, network, and userspace filesystems support
                 // neither exclusive rename nor hard links. create_new still
                 // guarantees that this compatibility path never overwrites an
-                // existing destination. The recovery journal removes a partial
-                // file after interruption; only this fallback loses atomic
-                // visibility because the filesystem provides no atomic primitive.
-                publish_copy_fallback_with_created(source, target, journal).map_err(|copy_error| {
-                    format!(
-                        "Could not publish archive output {} without replacement: {rename_error}; hard-link fallback failed: {link_error}; exclusive-copy fallback failed: {copy_error}",
-                        target.display()
-                    )
-                })?;
+                // existing destination. The copy stays hidden in the owned
+                // stage, its fingerprinted identity is journaled before
+                // publication, and the final no-replace rename keeps partial
+                // bytes from becoming visible at the target name.
+                publish_copy_fallback_with_created(source, target, temp_dir, journal).map_err(
+                    |copy_error| {
+                        format!(
+                            "Could not publish archive output {} without replacement: {rename_error}; hard-link fallback failed: {link_error}; exclusive-copy fallback failed: {copy_error}",
+                            target.display()
+                        )
+                    },
+                )?;
                 PublishStrategy::CopyFallback
             } else {
                 PublishStrategy::HardLinkFallback
@@ -73,25 +82,39 @@ pub(super) fn publish_file_no_replace_with_created(
     }
 }
 
-/// Exclusive-copy fallback that never exposes bytes at the final name. The copy
-/// lands in a hidden `.zinnia-publish-<token>` sibling, is journaled through
-/// `journal` while it is empty and again after its bytes are written, and is
-/// moved into place with the no-replace rename. A failed move removes the temp
-/// only if it is still our exact object.
+/// Exclusive-copy fallback that never exposes partial bytes at the final name.
+/// The copy lands in a hidden `.zinnia-publish-<token>` inside the transaction's
+/// owned stage directory (which is beside the target) and is renamed into place
+/// with the no-replace rename. `Created` reports the empty temporary's raw
+/// identity; callers that journal visible names wait for `Copied`, which carries
+/// the copied object's sealed content fingerprint before any rename. A failed
+/// move removes the temp only if it is still our exact object, and a crash leaves
+/// it under the identity-owned stage where staged cleanup removes it.
 fn publish_copy_fallback_with_created(
     source: &std::path::Path,
     target: &std::path::Path,
+    temp_dir: &std::path::Path,
     journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
 ) -> Result<(), String> {
-    let temp = target.with_file_name(format!(
+    let temp = temp_dir.join(format!(
         ".zinnia-publish-{}",
         super::super::staging::random_token()?
     ));
-    let identity = copy_file_no_replace_identity(source, &temp, journal)?;
+    let identity = copy_file_no_replace_identity(source, &temp, journal, true)?;
     if let Err(rename_error) = rename_file_no_replace(&temp, target) {
         return Err(exclusive_copy_cleanup_error(&temp, &identity, rename_error));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn publish_copy_fallback_for_test(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    temp_dir: &std::path::Path,
+    journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
+) -> Result<(), String> {
+    publish_copy_fallback_with_created(source, target, temp_dir, journal)
 }
 
 #[cfg(test)]
@@ -107,13 +130,14 @@ pub(super) fn copy_file_no_replace_with_created(
     target: &std::path::Path,
     journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
 ) -> Result<(), String> {
-    copy_file_no_replace_identity(source, target, journal).map(drop)
+    copy_file_no_replace_identity(source, target, journal, false).map(drop)
 }
 
 fn copy_file_no_replace_identity(
     source: &std::path::Path,
     target: &std::path::Path,
     mut journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
+    fingerprint: bool,
 ) -> Result<FileIdentity, String> {
     let mut source_file = crate::path_safety::open_regular_file_nofollow(source)?;
     #[cfg(unix)]
@@ -121,7 +145,11 @@ fn copy_file_no_replace_identity(
     #[cfg(unix)]
     let source_permissions = source_metadata.permissions();
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true);
+    if fingerprint {
+        options.read(true);
+    }
+    options.create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -176,6 +204,14 @@ fn copy_file_no_replace_identity(
                     target.display()
                 )
             })?;
+        if fingerprint {
+            // Fingerprint the copied object through the still-held create-new
+            // handle before the caller can make it visible by rename. Recovery
+            // can then distinguish an untouched copy from a same-inode edit.
+            target_identity = super::super::journal::held_regular_file_identity_with_fingerprint(
+                &mut target_file,
+            )?;
+        }
         journal(target, &target_identity, CopyJournalPhase::Copied)
     })();
     if copy_result.is_err() {

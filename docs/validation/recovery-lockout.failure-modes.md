@@ -441,3 +441,151 @@ running another failed mutation re-establishes matching evidence safely.
     and delete only that verified path. The recovery spec must wait for a detail
     line naming the payload file, not an absolute path string. Covered by the
     `extract-user-deleted-published` E2E case.
+
+## Recovery acknowledgment, orphan evidence, and startup status inventory (written before the change)
+
+This inventory was written before any test or production code for this fix.
+Context: an interrupted Create over an existing archive moves the original
+archive volumes to sibling `.backup-N` files and records their identities in
+both the active journal and the pending-stage registry. If the active journal
+becomes unreadable, acknowledgment clears the marker without being able to
+identify its stage. On the next launch the missing marker used to send the
+remaining pending record through orphan cleanup, which deleted the original
+archive backups, move plans, and identity logs using only the pending record's
+identity proof. Readable acknowledgment likewise cleared the marker before a
+best-effort pending unregister, so an unregister failure or crash between the
+two steps created the same deletion path.
+
+The rule this inventory checks: a pending record proves file identity, never
+transaction disposition. Only startup recovery's full loader (`recover_loaded_journal`,
+which checks durable disposition, placement, family, child state, and artifact
+provenance) may dispose of user backups. Orphan cleanup never authorizes
+deletion of needed transaction evidence. A missing journal permits only
+harmless stage cleanup; an unreadable or unsupported journal propagates its
+error and performs no sweep; a readable journal leaves every stage it names
+alone, including committed phases. Backup-bearing or otherwise ambiguous
+pending evidence is preserved whenever its files exist, including after an
+unreadable acknowledgment and restart.
+
+### Failure inventory
+
+1. A-F1: An unreadable recovery journal is accepted. The marker is cleared and
+   no pending unregister can identify a stage. On restart, the pending record
+   for an interrupted Create over an existing archive still lists the original
+   backup identities. Old orphan cleanup deletes those backups, the stage, and
+   the original archive data. Must preserve the pending record and backup files
+   across the restart; the original archive bytes and hash must survive.
+2. A-F2: The same unreadable acknowledgment leaves a pending record with a
+   move plan and identity log. Old orphan cleanup deletes both sidecars using
+   the record identities even though the plan may still name `.zinnia-replaced-`
+   backups in the destination. Must preserve needed sidecars and their pending
+   record when the journal is missing.
+3. A-F3: A readable acknowledgment clears the marker before unregistering the
+   pending record. If unregister fails, or the process stops after the marker
+   clear, the next startup sees a missing journal and a leftover record with
+   backups or sidecars and deletes them. Must durably unregister the pending
+   record before clearing the marker, including flushing the cache folder after
+   the final empty-registry file unlink on platforms where `fs_secure` removal
+   does not sync the directory. If unregister or that flush fails, return an
+   error, keep the marker and acknowledgment evidence, and allow a retry; never
+   clear the marker on failed protection. If marker removal itself fails after
+   unregister, the retained journal still carries the identities needed for
+   recovery.
+4. A-F4: Orphan cleanup treats any identity-matched pending record as
+   authorization to delete archive backups or sidecars, even when the active
+   journal only says committed without recovery's full disposition, placement,
+   family, child, and provenance checks. Orphan cleanup must never
+   independently authorize deletion of needed transaction evidence: read the
+   active marker once before the loop, propagate unreadable/unsupported errors
+   with no sweep, leave every marker-named stage alone including committed
+   phases, and preserve backup-bearing or sidecar-bearing evidence whenever
+   its artifacts exist. Only `recover_loaded_journal` owns disposition and
+   disposal.
+5. A-F5: Orphan cleanup must still clean genuinely harmless abandoned stages,
+   such as an owned empty stage registered before any journal or sidecar was
+   written, and may drop stale evidence records whose files are all absent. It
+   must still fail closed and preserve the stage when an unrecorded sidecar or
+   backup exists.
+6. A-F6: A readable acknowledgment of a newer or older format journal must keep
+   its existing behavior: no user file is changed, the marker is cleared only
+   after pending protection succeeds, and the existing outcome messages and
+   serialized status shape are unchanged.
+7. A-F7: `get_startup_recovery_status` shares the mutation wait timeout (120
+   seconds). On a slow startup it returns a synthetic timeout error instead of
+   awaiting the authoritative recovery result, so the real startup error never
+   reaches `app-init.ts`. Mutations must keep the 120-second timeout, but the
+   status command must await true completion without a timeout and keep the
+   existing nullable serialized `RecoveryFailure` wire format. Both waits share
+   one completion future, with the mutation wait wrapping it in
+   `tokio::time::timeout`.
+8. A-F8: `rollback_archive_journal` deletes a visible published archive when
+   its recorded legacy identity has no content fingerprint as long as the inode
+   still matches. A same-inode rewrite or legacy unproven journal must not
+   authorize deletion. Must require a recorded content fingerprint before
+   removing a visible published archive and refuse a missing-fingerprint legacy
+   output with a clear error naming the missing fingerprint. Private temp
+   cleanup semantics stay unchanged.
+9. A-F9: Accept can unregister its acknowledged stage while a read-only compound
+   Browse/Test prepares or removes an input snapshot without taking
+   `RECOVERY_LOCK`. Both `register_pending_stage` and
+   `unregister_pending_stage` read-modify-write the same
+   `pending-stages.json`, so concurrent updates can resurrect an acknowledged
+   stage or lose a live snapshot. Serialize those critical sections with one
+   small pending-registry mutex, without holding another lock or calling one
+   locked function from inside the other. Startup gating still serializes the
+   orphan sweep and the `run_7z` slot still serializes mutations; `run.rs` and
+   the normal mutation flow stay unchanged.
+
+### Checks (written before the change)
+
+Rust path-based checks in `recovery.rs` and `pending.rs`:
+`unreadable_acknowledgment_preserves_archive_backup_across_restart`,
+`readable_acknowledgment_unregister_failure_keeps_marker_and_evidence`,
+`readable_acknowledgment_retry_clears_marker_after_unregister_recovers`,
+`orphan_cleanup_removes_harmless_stage_without_journal`,
+`orphan_cleanup_drops_stale_evidence_record_when_artifacts_absent`,
+`orphan_cleanup_defers_committed_archive_backups_to_recovery`, and
+`retained_journal_keeps_its_stage_from_orphan_cleanup` (refactored to exercise
+the sweep). Shared `process/tests.rs` controls cover authenticated sidecar
+preservation, matching archive backup preservation, retained-journal stages,
+and unfingerprinted archive rollback refusal. Existing newer/older
+acknowledgment, recovery, and startup checks remain controls. The real GUI
+restart flow is covered by the permanent `create-unreadable-acknowledged` E2E
+case; the `newer-journal.spec.js` scenario is unchanged because the
+newer/older acknowledgment wire behavior and messages stay the same.
+
+### Outcome (implemented)
+
+Pending orphan cleanup now reads the active marker once before its loop. A
+missing marker permits cleanup only of harmless stage-only records or stale
+evidence records whose files are all absent. An unreadable or unsupported
+marker propagates its error and performs no sweep. A readable marker leaves
+every stage it names alone regardless of phase, including committed archive
+and extraction stages. Pending records prove identity only: any record with
+archive backup identities, a move-plan identity, or an identity-log identity
+is preserved together with its artifacts whenever files exist. Orphan cleanup
+never independently authorizes deletion of backups or sidecars, even when a
+journal says committed; only `recover_loaded_journal` with full durable
+disposition, placement, family, child, and provenance checks does. Unrecorded
+sidecars and backups still fail closed.
+
+Readable acknowledgment now durably unregisters the parsed journal's pending
+stage and flushes the cache folder before clearing the marker, covering the
+final empty-registry unlink when `fs_secure` removal does not sync the
+directory. Unregister or flush failure returns an error while keeping the
+marker, evidence, and retry path; marker clear failure keeps the evidence and
+journal. Unreadable acknowledgment still clears only the marker, and pending
+evidence survives the next startup sweep. `register_pending_stage` and
+`unregister_pending_stage` now serialize their registry read-modify-write
+sections with one small pending-registry mutex, preventing Accept from racing
+a read-only compound Browse/Test snapshot registration or removal.
+
+`get_startup_recovery_status` awaits the shared completion future without a
+timeout while `wait_for_startup_recovery` wraps the same future in the
+unchanged 120-second timeout for mutations. The serialized status shape is
+unchanged.
+
+`rollback_archive_journal` refuses to remove a visible published archive
+whose recorded identity has no content fingerprint, before calling the
+identity-matched removal helper, and names the missing fingerprint in the
+error. All other rollback and private temp cleanup behavior is unchanged.
