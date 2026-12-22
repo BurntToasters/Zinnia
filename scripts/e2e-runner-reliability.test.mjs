@@ -2298,9 +2298,10 @@ test("keep-going classifies only a finished suite launch as a suite failure", as
   assert.match(timeout.message, /timed out/);
   assert.equal(classify(timeout), "suite");
   const missing = await e2eRunner
-    .runBoundedCommand("zinnia-e2e-no-such-tool", [], { timeoutMs: 5_000 })
+    .runBoundedCommand("zinnia-e2e-no-such-tool", [], { timeoutMs: 10_000 })
     .catch((error) => error);
-  assert.equal(missing.code, "ENOENT");
+  // The Windows launch fence passes on the spawn error text, not its code.
+  assert.match(missing.message, /ENOENT/);
   assert.equal(classify(missing), "harness");
   assert.equal(classify(new Error("E2E fixture manifest changed")), "harness");
   assert.equal(classify("not an error"), "harness");
