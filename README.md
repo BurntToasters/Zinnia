@@ -21,6 +21,15 @@ full Power view. It uses the 7-Zip engine that ships inside the app.
   </table>
 </div>
 
+## ⬇️ Downloads
+
+| <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux |
+| :--- | :--- | :--- |
+| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-macOS.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-Linux-x64.AppImage) |
+| | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-macOS.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/latest/download/Zinnia-Linux-x64.flatpak) |
+
+> macOS downloads require macOS 15 or later. Linux builds are x64 only.
+
 ## Features
 
 - Extract an archive to a folder from the app, from a double-click, or from the
