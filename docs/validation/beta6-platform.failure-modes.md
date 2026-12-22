@@ -172,6 +172,9 @@ Beta RPM versions are `0.7.0-beta.N`. RPM orders that above `0.7.0`, so
 `rpm -U` refuses the stable update. An epoch of 1 orders every epoch-1 version
 above every epoch-0 version.
 
+Correction: beta 6 was published with epoch 1, so this does not order stable
+`0.7.0` above beta 6. See `docs/validation/linux-rpm-prerelease.failure-modes.md`.
+
 L1. The epoch key is missing from `bundle.linux.rpm`, so stable packages do not
 upgrade betas. Covered by the Linux E2E script assertion
 (`rpm -qp --qf "%{EPOCH}"` must print 1) when `rpm` is available. Review on

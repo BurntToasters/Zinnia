@@ -88,7 +88,9 @@ Review every post-beta difference and prove that any accepted difference is
 limited to tests or documentation and cannot enter release binaries. No
 production, packaging, updater, installer, build, or release-toolchain path may
 change without another beta. Any such change requires a fresh beta, repeated
-beta smoke testing, and a full new burn-in period before stable promotion. Then
+beta smoke testing, and a full new burn-in period before stable promotion. Only
+the owner can approve an exception, for one release, and only when it is recorded
+in `docs/RELEASE-EXCEPTIONS.md` with the gate that replaces the burn-in. Then
 run the complete gate, including E2E:
 
 ```sh

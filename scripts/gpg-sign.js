@@ -412,8 +412,14 @@ function requiredLinuxTargetKeys(channelVariants, byName) {
   return targetKeys;
 }
 
-function canPopulateFallbackTarget(_target) {
-  return true;
+/**
+ * Linux gets no generic `linux-<arch>` entry. An installed DEB or RPM copy finds
+ * no entry for its own package any more, and would take the generic one, download
+ * the AppImage and fail to install it on every start. AppImage copies ask for
+ * their `-appimage` entry first.
+ */
+function canPopulateFallbackTarget(target) {
+  return target.os !== "linux";
 }
 
 function assertLinuxX64PackageSet(byName) {
@@ -429,7 +435,9 @@ function assertLinuxX64PackageSet(byName) {
     }
   }
   if (installers.size === 0) return;
-  const requiredInstallers = ["appimage", "deb", "rpm"];
+  // DEB and RPM are no longer released. Their naming, signing and target rules
+  // stay in this file, so an opt-in build still works.
+  const requiredInstallers = ["appimage"];
   const missing = requiredInstallers.filter((i) => !installers.has(i));
   if (missing.length > 0) {
     throw new Error(
@@ -575,8 +583,8 @@ function generateUpdaterManifests(files) {
         manifest.platforms[installerKey] = { url, signature };
         if (channel.targetSuffix) {
           // A beta check uses the full installer-aware key as its custom Tauri
-          // target. Give that key its own endpoint manifest so DEB/RPM installs
-          // never fall through to the AppImage fallback (and vice versa).
+          // target. Give that key its own endpoint manifest so one package type
+          // never falls through to another.
           const installerManifestName = `latest-${installerKey}.json`;
           manifests.set(installerManifestName, {
             version: VERSION,
@@ -1391,11 +1399,9 @@ function requiredPublishedBetaManifestNames() {
     "darwin-beta-aarch64-app",
     "linux-beta-x86_64",
     "linux-beta-x86_64-appimage",
-    "linux-beta-x86_64-deb",
-    "linux-beta-x86_64-rpm",
   ]);
   if (REQUIRE_LINUX_AARCH64) {
-    for (const suffix of ["", "-appimage", "-deb", "-rpm"]) {
+    for (const suffix of ["", "-appimage"]) {
       targets.add(`linux-beta-aarch64${suffix}`);
     }
   }
@@ -1413,7 +1419,7 @@ function requiredPublishedBetaManifestNames() {
 function expectedPublishedBetaManifestNames(actualNames = []) {
   const expected = new Set(requiredPublishedBetaManifestNames());
   const optionalGroups = [
-    ["", "-appimage", "-deb", "-rpm"].map(
+    ["", "-appimage"].map(
       (suffix) => `latest-linux-beta-aarch64${suffix}.json`,
     ),
   ];

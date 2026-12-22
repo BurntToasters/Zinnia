@@ -3,6 +3,7 @@ import { state } from "../state";
 import {
   getWorkspaceMode,
   getMode,
+  setMode,
   renderInputs,
   clearBrowsePasswordFields,
   setBrowsePasswordFieldVisible,
@@ -374,12 +375,25 @@ export function syncBasicWorkspaceFromPower(): void {
   rederiveBasicDestinations();
 }
 
+const BASIC_VIEW_MODES = {
+  compress: "add",
+  extract: "extract",
+  browse: "browse",
+} as const;
+
+/**
+ * Show the Basic view the user left. The mode follows the view, because Power
+ * may have changed it since. Home has no mode, so it keeps the current one.
+ */
 export function resumeBasicView(): void {
   const needsArchive =
     currentBasicView === "extract" || currentBasicView === "browse";
-  setBasicView(
-    needsArchive && state.inputs.length === 0 ? "home" : currentBasicView,
-  );
+  const view =
+    needsArchive && state.inputs.length === 0 ? "home" : currentBasicView;
+  if (view !== "home" && !state.running && !state.operationPreparing) {
+    setMode(BASIC_VIEW_MODES[view], { persist: false });
+  }
+  setBasicView(view);
 }
 
 export function updateBasicExtractInfo(): void {

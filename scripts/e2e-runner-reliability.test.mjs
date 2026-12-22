@@ -1069,7 +1069,13 @@ test(
       if (grandchildPid && processIsAlive(grandchildPid)) {
         process.kill(grandchildPid, "SIGKILL");
       }
-      rmSync(root, { recursive: true, force: true });
+      // A stopped Windows process can hold its working folder for a moment.
+      rmSync(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 100,
+      });
     }
   },
 );

@@ -183,6 +183,12 @@ pub(crate) fn ensure_extract_warm_tray(app: &tauri::AppHandle) -> bool {
     if app.tray_by_id(EXTRACT_WARM_TRAY_ID).is_some() {
         return true;
     }
+    // The Flatpak has no tray library, and the loader panics when it is missing,
+    // which ends the app. Without a tray, keep-warm does nothing there.
+    #[cfg(target_os = "linux")]
+    if crate::platform::is_flatpak() {
+        return false;
+    }
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 

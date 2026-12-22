@@ -86,8 +86,6 @@ const UPDATER_SOURCES = [
   `Zinnia_${VERSION}_arm64-setup.exe`,
   `Zinnia_${VERSION}_universal.app.tar.gz`,
   `Zinnia_${VERSION}_amd64.AppImage`,
-  `Zinnia_${VERSION}_amd64.deb`,
-  `Zinnia-${VERSION}-1.x86_64.rpm`,
 ];
 const DMG_SOURCE = `Zinnia_${VERSION}_universal.dmg`;
 const PLAIN_SOURCES = [DMG_SOURCE, "Zinnia.zip", "Zinnia-Linux.flatpak"];
@@ -695,6 +693,25 @@ async function scenarioHappyPathBeta(ctx) {
     "draft holds every required installer, sidecar, checksum and manifest",
     missing.length === 0,
     `missing: ${missing.join(", ")}`,
+  );
+  const linuxKeys = [LINUX_MANIFEST_NAME, "latest-linux-beta-x86_64.json"].map(
+    (name) =>
+      Object.keys(
+        JSON.parse(
+          ctx.server.assets
+            .get(ctx.server.findAsset(draft.id, name).id)
+            .bytes.toString("utf8"),
+        ).platforms,
+      ),
+  );
+  ctx.check(
+    "Linux feeds hold only the AppImage entry, so an installed DEB or RPM is never offered an AppImage",
+    JSON.stringify(linuxKeys) ===
+      JSON.stringify([
+        ["linux-x86_64-appimage"],
+        ["linux-beta-x86_64-appimage"],
+      ]),
+    JSON.stringify(linuxKeys),
   );
   const uploadedNames = ctx.server.requests
     .filter(

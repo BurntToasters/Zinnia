@@ -57,7 +57,8 @@ Download the installer for your system from the
 - **Windows:** run the EXE installer. Builds are available for x64 and ARM64.
 - **Linux:** use the x64 AppImage, or the Flatpak bundle, which you install
   from the downloaded file. Linux ARM64 is not supported. DEB and RPM packages
-  are deprecated and scheduled for removal in v0.8.0.
+  ended with v0.7.0 and an installed one gets no more updates. Uninstall it, then
+  use the AppImage or the Flatpak. Your settings stay in your home folder.
 
 ## Make Zinnia the default app
 
@@ -82,7 +83,7 @@ Download the installer for your system from the
   Explorer integration requires a signed NSIS install.
 - Linux x64: Ubuntu 24.04+, Debian 13+, or Fedora 43+ (or a compatible
   distribution with the required WebKitGTK runtime). The public release ships
-  x64 AppImage, DEB, RPM, and sideloaded Flatpak bundles. Linux ARM64 is not
+  an x64 AppImage and a sideloaded Flatpak bundle. Linux ARM64 is not
   supported.
 - Archive size: Browse reads listings up to `64 MiB`, enough for hundreds of
   thousands of ZIP or TAR entries. Extraction checks up to 1,000,000 entries and
@@ -119,8 +120,8 @@ native build runs.
   per-user NSIS Win32 install; the MSIX is not a Store/AppX app package; it only
   grants package identity so Explorer can load the shell DLL. See
   `src-tauri/windows/shell/README.md` and `docs/QA-CONTEXT-MENUS.md`.
-- Linux `deb`, `rpm`, and Flatpak bundles include desktop `Open`, `Extract`, and
-  `Compress` actions.
+- The Linux AppImage and Flatpak include desktop `Open`, `Extract`, and
+  `Compress` actions. An AppImage shows them after you add it to the app menu.
 - macOS users can choose Zinnia from Finder's Open With/Get Info default-app
   flow; Zinnia routes archive launches to the quick extract window. Packaged
   builds also expose Finder Sync context-menu items and Finder Services:
@@ -147,8 +148,9 @@ native build runs.
 - Updater is already configured in `src-tauri/tauri.conf.json`.
 - CI runs tests and checks on Linux, Windows, and macOS. It never builds release
   binaries, publishes releases, or consumes release signing secrets.
-- On each release VM, run `npm run b` before its platform release command. This
-  destructively resets that VM to the exact `origin/beta` tip. Then run
+- On each release VM, run `npm run b` for a beta or `npm run r` for a stable
+  release before its platform release command. This destructively resets that VM
+  to the exact `origin/beta` or `origin/main` tip. Then run
   `npm run release:win`, `npm run release:mac`, or `npm run release:linux` as
   appropriate.
 - `npm run b` and `npm run r` are destructive by design. They force the

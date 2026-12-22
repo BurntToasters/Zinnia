@@ -33,8 +33,6 @@ not set an order or a release.
   start. Attaching it earlier avoids drops that land during startup.
 - **Replace hidden Basic markup:** some Basic elements are hidden markup. Visible
   controls, or removing the unused elements, would be cleaner.
-- **Removal of DEB and RPM:** announced in v0.7.0-beta.1 for v0.8.0, so the
-  packages leave the release matrix.
 - **Hint in the UI for a wrong extension:** today the refusal appears only when a
   change is tried. A hint next to the file would say so before that.
 - **NFC and NFD name collisions:** Replace already treats names that differ only
@@ -71,3 +69,25 @@ not set an order or a release.
 - **UI polish:** completion cards, banners and settings rows have accumulated
   one-off spacing and wording. A shared pass over spacing, focus rings and short
   labels would reduce the drift and the per-screen fixes.
+- **Link loops refuse the archive:** a symbolic link that points to itself makes
+  the whole archive fail. It should be skipped with a notice, like a link that
+  points outside the destination.
+- **Tray icon in the Flatpak:** the package has no indicator library, so keeping
+  quick extract ready does nothing there. Bundling the library would enable it.
+- **Silent uninstall on Windows:** two messages in the installer script have no
+  silent answer, so a silent uninstall can wait for a click.
+- **Cancelled uninstall on Windows:** the Windows 11 menu is unregistered before
+  the uninstall is certain. A cancelled uninstall leaves it off until the next
+  install or repair.
+- **Unregister errors on Windows:** a failed package query while the menu is
+  removed counts as success, so a leftover package is not reported.
+- **Old menu entry from 0.5.x on Windows:** the duplicate `ZinniaOpen` entry of
+  those versions is no longer cleaned up.
+- **Settings file that cannot be read:** Replace and save refuses when the
+  settings file is a link, too large or not UTF-8. The user must delete the file
+  by hand.
+- **Start with a first job:** the main window can wait for the first job before
+  start finishes.
+- **Stale cancel message:** quick extract keeps "Could not cancel safely" on
+  screen after the job ends.
+- **Password after Test:** "Test, then extract" asks for the same password twice.

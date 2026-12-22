@@ -188,6 +188,50 @@
       "corruptJournalAfterCrash": true,
       "orphanSweepRestart": true,
       "expect": "unreadable-acknowledged"
+    },
+    {
+      "id": "extract-mid-batch-user-file",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "userFilesAfterCrash": ["out/hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-replace-mid-batch-user-edit",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "replace-all",
+      "entries": 300,
+      "policy": "replace",
+      "userFilesAfterCrash": ["out/hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-mid-promotion-user-sidecar",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deleteEmptyStageAfterCrash": true,
+      "userFilesAfterCrash": ["out/._hello.txt"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-after-journal-user-archive",
+      "operation": "create",
+      "point": "after-journal",
+      "output": "absent",
+      "userFilesAfterCrash": ["out/archive.7z"],
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-before-promote-user-archive",
+      "operation": "create",
+      "point": "before-promote",
+      "output": "absent",
+      "userFilesAfterCrash": ["out/archive.7z"],
+      "expect": "rolled-back"
     }
   ],
   "scenarioSpecs": [
@@ -250,7 +294,8 @@
     "./specs/stable-existing-files.spec.js",
     "./specs/stable-replace-existing.spec.js",
     "./specs/stable-locked-archive.spec.js",
-    "./specs/stable-volume-root.spec.js"
+    "./specs/stable-volume-root.spec.js",
+    "./specs/stable-final-app.spec.js"
   ],
-  "suiteCount": 111
+  "suiteCount": 122
 }

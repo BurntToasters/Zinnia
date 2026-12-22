@@ -3,7 +3,9 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::default_archiver_result;
 #[cfg(target_os = "linux")]
-use super::linux_defaults::{linux_set_archive_defaults, XdgMimeBackend};
+use super::linux_defaults::{
+    installed_zinnia_desktop_id, linux_set_archive_defaults, XdgMimeBackend,
+};
 #[cfg(target_os = "macos")]
 use super::macos_defaults::macos_set_archive_defaults;
 use super::{fallback_archive_defaults, is_packaged, DefaultArchiverResult};
@@ -59,8 +61,14 @@ fn set_zinnia_default_archiver_blocking(
         if !linux_desktop_session_available() {
             return Err("Default app changes require a running desktop session.".to_string());
         }
+        let Some(desktop_id) = installed_zinnia_desktop_id() else {
+            return Err(
+                "Zinnia is not in this desktop's app menu. Use your desktop's Default Applications settings for archive file types."
+                    .to_string(),
+            );
+        };
         let mut backend = XdgMimeBackend;
-        let results = linux_set_archive_defaults(&mut backend);
+        let results = linux_set_archive_defaults(&mut backend, desktop_id);
         return Ok(default_archiver_result(platform, results));
     }
 

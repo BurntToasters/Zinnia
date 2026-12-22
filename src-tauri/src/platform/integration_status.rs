@@ -14,8 +14,8 @@ use super::windows_defaults::command_launches_zinnia;
 #[cfg(target_os = "windows")]
 use super::windows_defaults::open_command_for_progid;
 use super::{
-    default_action_help, default_action_label, fallback_archive_defaults, is_flatpak, is_packaged,
-    linux_desktop_session_available, query_archive_defaults, OsIntegrationStatus,
+    default_action_help, default_action_label, fallback_archive_defaults, is_packaged,
+    linux_default_action_available, query_archive_defaults, OsIntegrationStatus,
 };
 
 struct FinderServicesInfo {
@@ -677,8 +677,7 @@ fn get_os_integration_status_blocking() -> OsIntegrationStatus {
     let mut status = os_integration_status_for(platform, packaged);
     status.archive_defaults = query_archive_defaults(platform, packaged);
     if platform == "linux" {
-        status.default_archiver_action_available =
-            packaged && !is_flatpak() && linux_desktop_session_available();
+        status.default_archiver_action_available = packaged && linux_default_action_available();
         status.default_app_help_available = status.default_archiver_action_available;
         status.default_archiver_help =
             default_action_help(platform, packaged, status.default_archiver_action_available)

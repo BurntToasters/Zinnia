@@ -43,6 +43,7 @@ import {
   prepareNewerJournal,
   prepareOlderJournal,
   removeVerifiedEmptyExtractStage,
+  writeUserFilesAfterCrash,
   renameVerifiedStageToMissingDestination,
 } from "../e2e/helpers/recovery-harness.js";
 export { reserveE2eWebdriverPort };
@@ -1425,6 +1426,23 @@ export async function runRecoveryScenarios({
               ...info,
               fixtureChange,
             });
+          }
+          if (runRecovery && testCase.userFilesAfterCrash) {
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.user-files.json`),
+              `${JSON.stringify(
+                {
+                  scenario: testCase.id,
+                  phase: "user-files",
+                  ...writeUserFilesAfterCrash(
+                    info,
+                    testCase.userFilesAfterCrash,
+                  ),
+                },
+                null,
+                2,
+              )}\n`,
+            );
           }
           if (runRecovery) {
             phase = "recovery";

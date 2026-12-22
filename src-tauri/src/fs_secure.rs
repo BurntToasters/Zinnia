@@ -302,9 +302,10 @@ where
         }
         rustix::fs::unlinkat(&directory, &quarantine, AtFlags::empty())?;
         // AppleDouble sidecars are the filesystem's xattr storage for the entry
-        // just removed. Cleanup is best effort and never fails quarantine.
+        // just removed. Cleanup is best effort and never fails quarantine. Beside
+        // the original name, only a sidecar that the system made is removed.
         unix::remove_apple_double_sibling(&directory, &quarantine);
-        unix::remove_apple_double_sibling(&directory, &original);
+        unix::remove_system_sidecar(&directory, &original);
         sync_file_best_effort(&directory).map_err(io::Error::other)?;
         Ok(true)
     }
@@ -458,9 +459,10 @@ where
         drop(quarantined);
         rustix::fs::unlinkat(&directory, &quarantine, AtFlags::REMOVEDIR)?;
         // The removed directory's own xattrs may have left `._` sidecars beside
-        // either name; they are cleanup-only metadata, never a fatal entry.
+        // either name; they are cleanup-only metadata, never a fatal entry. Beside
+        // the original name, only a sidecar that the system made is removed.
         unix::remove_apple_double_sibling(&directory, &quarantine);
-        unix::remove_apple_double_sibling(&directory, &original);
+        unix::remove_system_sidecar(&directory, &original);
         sync_file_best_effort(&directory).map_err(io::Error::other)?;
         Ok(true)
     }

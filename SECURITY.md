@@ -165,9 +165,13 @@ operations:
   or whose replaced original backup is missing is kept and reported as a
   conflict instead of being rolled back. A verified replaced original is
   restored; when the published target changed, the original stays under its
-  hidden name and both paths are named. A backup whose identity changed, a
-  missing identity needed to
-  classify a target, malformed plans, unsafe paths and real I/O errors remain
+  hidden name and both paths are named. The publish identity is recorded before a
+  name becomes visible. When it is missing, the staged file is still present and
+  no publish temporary or backup exists, Zinnia never wrote that name: a file
+  there belongs to the user, stays as it is and does not block recovery. The same
+  holds for an archive name without a recorded identity, unless an original waits
+  in a backup for it. A backup whose identity changed, a missing identity in any
+  other state, malformed plans, unsafe paths and real I/O errors remain
   hard failures. The banner names examples, and per-conflict details are logged.
   Accepting clears the recovery marker only and never changes files. If a
   format 2 journal's destination is unreachable, the user is told to reconnect

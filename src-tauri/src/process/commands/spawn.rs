@@ -11,7 +11,7 @@ use tauri::Manager;
 use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
 use tauri_plugin_shell::ShellExt;
 
-use crate::output::{append_limited_output, ListingLineFilter, Utf8StreamDecoder};
+use crate::output::{append_limited_output, StdoutLineFilter, Utf8StreamDecoder};
 
 use super::super::ArchiveIoDiagnostics;
 use super::argv::{add_linked_folder_exclusions, prepare_managed_listfile, ManagedListFile};
@@ -819,7 +819,7 @@ where
 pub(crate) async fn collect_command_output_filtered<F>(
     rx: &mut tauri::async_runtime::Receiver<CommandEvent>,
     max_bytes: usize,
-    mut stdout_filter: Option<ListingLineFilter>,
+    mut stdout_filter: Option<StdoutLineFilter>,
     mut on_stdout_line: F,
 ) -> CollectedOutput
 where
@@ -1016,9 +1016,7 @@ mod listing_filter_collect_tests {
             let collected = collect_command_output_filtered(
                 &mut rx,
                 40,
-                ListingLineFilter::for_listing_args(
-                    &["l", "-slt", "--", "a.zip"].map(str::to_string),
-                ),
+                StdoutLineFilter::for_args(&["l", "-slt", "--", "a.zip"].map(str::to_string)),
                 |chunk| seen_raw.borrow_mut().push_str(chunk),
             )
             .await;

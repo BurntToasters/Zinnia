@@ -40,7 +40,7 @@ use super::{
     assert_probed_version_matches_bundle, parse_7z_version, parse_run_7z_request, Run7zRequest,
 };
 use crate::output::{
-    output_limit_for_command, sanitize_output, visible_stdout_line, ListingLineFilter, WarningScan,
+    output_limit_for_command, sanitize_output, visible_stdout_line, StdoutLineFilter, WarningScan,
     MAX_OUTPUT_BYTES,
 };
 use crate::progress::parse_progress_line;
@@ -2032,9 +2032,9 @@ pub(super) async fn run_7z_inner(
     // password prompts are rejected by validation. Silence is therefore not a
     // reliable hang signal: large compression/update phases may legitimately
     // emit nothing for a long time.
-    let listing_filter = ListingLineFilter::for_listing_args(&args);
+    let stdout_filter = StdoutLineFilter::for_args(&args);
     let collected =
-        collect_command_output_filtered(&mut rx, command_output_limit, listing_filter, |chunk| {
+        collect_command_output_filtered(&mut rx, command_output_limit, stdout_filter, |chunk| {
             // 7z can produce one stdout chunk per file. Keep IPC bounded so a
             // large archive cannot make the webview spend more time rendering
             // progress than extracting. Structured state is still emitted as

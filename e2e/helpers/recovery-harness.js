@@ -326,6 +326,62 @@ export function prepareCrashCase(profile, testCase) {
   return info;
 }
 
+/** Order of `treeManifest`: names sorted per folder, a folder before its content. */
+function compareManifestPaths(left, right) {
+  const a = left.path.split("/");
+  const b = right.path.split("/");
+  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Inter-launch fixture change: the user writes files into the case after the
+ * crash and before the next start. Recovery must leave them as they are, so they
+ * become part of the expected state in the pre-state manifest.
+ */
+export function writeUserFilesAfterCrash(info, relativePaths) {
+  const expected = readJsonIfPresent(info.preManifestFile);
+  if (!Array.isArray(expected)) {
+    throw new Error(`crash case ${info.id}: pre-state manifest is missing`);
+  }
+  const root = realPath(info.root);
+  const written = relativePaths.map((relative) => {
+    const file = path.join(root, relative);
+    if (
+      !isInside(root, file) ||
+      !isInside(root, realPath(path.dirname(file)))
+    ) {
+      throw new Error(`crash case ${info.id}: ${relative} is outside the case`);
+    }
+    const known = expected.find((entry) => entry.path === relative);
+    const current = fs.lstatSync(file, { throwIfNoEntry: false });
+    // The job must not have reached this name: it is still absent, or it still
+    // holds the bytes from before the crash.
+    if (
+      known
+        ? !current?.isFile() || sha256File(file) !== known.sha256
+        : current !== undefined
+    ) {
+      throw new Error(
+        `crash case ${info.id}: the interrupted job already reached ${relative}`,
+      );
+    }
+    fs.writeFileSync(
+      file,
+      `written by the user after the crash: ${relative}\n`,
+    );
+    return { path: relative, existedBefore: Boolean(known) };
+  });
+  const merged = [
+    ...expected.filter((entry) => !relativePaths.includes(entry.path)),
+    ...treeManifest(root).filter((entry) => relativePaths.includes(entry.path)),
+  ].sort(compareManifestPaths);
+  writeJson(info.preManifestFile, merged);
+  return { userFiles: written };
+}
+
 const EXTRACT_STAGE_NAME = /^\.zinnia-extract-[0-9a-f]{32}$/;
 const ARCHIVE_STAGE_NAME = /^\.zinnia-archive-[0-9a-f]{32}$/;
 const CORRUPT_JOURNAL_TEXT = '{"format_version":1,"stage":';
@@ -336,10 +392,25 @@ function pathBasename(value) {
     : path.posix.basename(String(value));
 }
 
+/** Drop the Windows verbatim prefix that Zinnia records in its journals. */
+function stripVerbatimPrefix(value) {
+  if (process.platform !== "win32") return value;
+  return value.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/i, "");
+}
+
+/**
+ * Real path of an existing entry in one form. On Windows the native call also
+ * expands 8.3 short names (`RUNNER~1`), which a journal path never contains.
+ * Throws when the entry does not exist, like `fs.realpathSync`.
+ */
+function realPath(value) {
+  return stripVerbatimPrefix(fs.realpathSync.native(String(value)));
+}
+
 function samePath(left, right) {
   const normalize = (value) =>
     process.platform === "win32"
-      ? path.win32.resolve(String(value)).toLowerCase()
+      ? path.win32.resolve(stripVerbatimPrefix(String(value))).toLowerCase()
       : path.posix.resolve(String(value));
   return normalize(left) === normalize(right);
 }
@@ -348,17 +419,12 @@ function samePath(left, right) {
 function canonicalPathForComparison(value) {
   let resolved;
   try {
-    resolved = fs.realpathSync.native(String(value));
+    resolved = realPath(value);
   } catch {
-    resolved = path.resolve(String(value));
+    resolved = stripVerbatimPrefix(path.resolve(String(value)));
   }
   if (process.platform === "win32") {
-    return resolved
-      .replace(/^\\\\\?\\UNC\\/i, "\\\\")
-      .replace(/^\\\\\?\\/i, "")
-      .replace(/\//g, "\\")
-      .replace(/\\+$/, "")
-      .toLowerCase();
+    return resolved.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
   }
   return resolved;
 }
@@ -401,9 +467,9 @@ export function removeVerifiedEmptyExtractStage(profile, info) {
   }
   // macOS temp paths are reached through /private symlinks, so compare the
   // real directories rather than the lexical spellings.
-  const work = fs.realpathSync(profile.work);
-  const destination = fs.realpathSync(info.destination);
-  const stage = fs.realpathSync(recordedPath);
+  const work = realPath(profile.work);
+  const destination = realPath(info.destination);
+  const stage = realPath(recordedPath);
   if (!isInside(work, stage)) {
     throw new Error(
       `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
@@ -421,7 +487,7 @@ export function removeVerifiedEmptyExtractStage(profile, info) {
   }
   if (
     typeof journal.destination !== "string" ||
-    fs.realpathSync(journal.destination) !== destination
+    realPath(journal.destination) !== destination
   ) {
     throw new Error(
       `crash case ${info.id}: journal destination does not match the case`,
@@ -506,8 +572,8 @@ function verifyPrePromoteSiblingStage(profile, info) {
       `crash case ${info.id}: journal stage is not a real directory: ${recordedPath}`,
     );
   }
-  const work = fs.realpathSync(profile.work);
-  const destinationParent = fs.realpathSync(path.dirname(info.destination));
+  const work = realPath(profile.work);
+  const destinationParent = realPath(path.dirname(info.destination));
   if (!isInside(work, destinationParent)) {
     throw new Error(
       `crash case ${info.id}: destination is outside the isolated profile: ${destinationParent}`,
@@ -517,7 +583,7 @@ function verifyPrePromoteSiblingStage(profile, info) {
     destinationParent,
     path.basename(info.destination),
   );
-  const stage = fs.realpathSync(recordedPath);
+  const stage = realPath(recordedPath);
   if (!isInside(work, stage)) {
     throw new Error(
       `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
@@ -534,7 +600,7 @@ function verifyPrePromoteSiblingStage(profile, info) {
     );
   }
   const recordedDestination = path.join(
-    fs.realpathSync(path.dirname(journal.destination)),
+    realPath(path.dirname(journal.destination)),
     path.basename(journal.destination),
   );
   if (!samePath(recordedDestination, destination)) {
@@ -626,7 +692,7 @@ function verifyPrePromoteSiblingStage(profile, info) {
 export function renameVerifiedStageToMissingDestination(profile, info) {
   const verified = verifyPrePromoteSiblingStage(profile, info);
   fs.renameSync(verified.stage, verified.destination);
-  const destination = fs.realpathSync(verified.destination);
+  const destination = realPath(verified.destination);
   const destinationStat = fs.lstatSync(destination);
   if (destinationStat.isSymbolicLink() || !destinationStat.isDirectory()) {
     throw new Error(
@@ -704,10 +770,10 @@ export function moveVerifiedStageAsideAndInstallChangedDestination(
   info,
 ) {
   const verified = verifyPrePromoteSiblingStage(profile, info);
-  const work = fs.realpathSync(profile.work);
+  const work = realPath(profile.work);
   const asideRoot = path.join(info.root, "fixture-stage");
   fs.mkdirSync(asideRoot, { recursive: true });
-  if (!isInside(work, fs.realpathSync(asideRoot))) {
+  if (!isInside(work, realPath(asideRoot))) {
     throw new Error(
       `crash case ${info.id}: fixture stage parent is outside the isolated profile`,
     );
@@ -752,7 +818,7 @@ export function moveVerifiedStageAsideAndInstallChangedDestination(
     );
   }
   fs.mkdirSync(verified.destination);
-  const destination = fs.realpathSync(verified.destination);
+  const destination = realPath(verified.destination);
   if (!isInside(work, destination)) {
     throw new Error(
       `crash case ${info.id}: installed destination is outside the isolated profile: ${destination}`,
@@ -866,9 +932,9 @@ export function deleteVerifiedPublishedItem(profile, info) {
       `crash case ${info.id}: journal stage is not a real directory: ${recordedPath}`,
     );
   }
-  const work = fs.realpathSync(profile.work);
-  const destination = fs.realpathSync(info.destination);
-  const stage = fs.realpathSync(recordedPath);
+  const work = realPath(profile.work);
+  const destination = realPath(info.destination);
+  const stage = realPath(recordedPath);
   if (!isInside(work, stage)) {
     throw new Error(
       `crash case ${info.id}: journal stage is outside the isolated profile: ${stage}`,
@@ -886,7 +952,7 @@ export function deleteVerifiedPublishedItem(profile, info) {
   }
   if (
     typeof journal.destination !== "string" ||
-    !samePath(fs.realpathSync(journal.destination), destination)
+    !samePath(realPath(journal.destination), destination)
   ) {
     throw new Error(
       `crash case ${info.id}: journal destination does not match the case`,
@@ -1117,14 +1183,14 @@ export function corruptVerifiedJournalAfterCrash(profile, info) {
       `crash case ${info.id}: journal stage is not a real directory: ${recordedStage}`,
     );
   }
-  const stageReal = fs.realpathSync(recordedStage);
+  const stageReal = realPath(recordedStage);
   const destinationStat = fs.lstatSync(info.output);
   if (destinationStat.isSymbolicLink() || !destinationStat.isFile()) {
     throw new Error(
       `crash case ${info.id}: archive output is not a regular non-link file: ${info.output}`,
     );
   }
-  const destinationReal = fs.realpathSync(info.output);
+  const destinationReal = realPath(info.output);
   const stageKey = canonicalPathForComparison(stageReal);
   const destinationKey = canonicalPathForComparison(destinationReal);
   if (!isInside(workRoot, stageKey) || !isInside(caseRoot, stageKey)) {
@@ -1205,7 +1271,7 @@ export function corruptVerifiedJournalAfterCrash(profile, info) {
       `crash case ${info.id}: original archive backup is not a regular non-link file: ${backupPath}`,
     );
   }
-  const backupReal = fs.realpathSync(backupPath);
+  const backupReal = realPath(backupPath);
   if (
     !isInside(workRoot, canonicalPathForComparison(backupReal)) ||
     !isInside(caseRoot, canonicalPathForComparison(backupReal))
@@ -1406,8 +1472,8 @@ export function moveVerifiedOutputFolderAway(profile, info) {
       `crash case ${info.id}: output folder is not a real directory: ${outputFolder}`,
     );
   }
-  const work = fs.realpathSync(profile.work);
-  const folderReal = fs.realpathSync(outputFolder);
+  const work = realPath(profile.work);
+  const folderReal = realPath(outputFolder);
   if (!isInside(work, folderReal)) {
     throw new Error(
       `crash case ${info.id}: output folder is outside the isolated profile: ${folderReal}`,
@@ -1420,7 +1486,7 @@ export function moveVerifiedOutputFolderAway(profile, info) {
       `crash case ${info.id}: journal stage is not a real directory: ${recordedStage}`,
     );
   }
-  const stageReal = fs.realpathSync(recordedStage);
+  const stageReal = realPath(recordedStage);
   if (!samePath(path.dirname(stageReal), folderReal)) {
     throw new Error(
       `crash case ${info.id}: journal stage is not inside the output folder: ${stageReal}`,

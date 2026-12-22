@@ -509,7 +509,8 @@ function assertDestinationState(preManifest, currentManifest) {
     verifyArchiveHasHello(CASE.output);
     return;
   }
-  if (CASE.outputMode === "absent") {
+  // `before` also holds an archive the user wrote there after the crash.
+  if (CASE.outputMode === "absent" && before === null) {
     assert.equal(output, null, "rolled-back create left an output archive");
     return;
   }

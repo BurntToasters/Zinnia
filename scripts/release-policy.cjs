@@ -13,7 +13,7 @@ const STABLE_FORBIDDEN_ENV = [
   "SKIP_CARGO_INTEGRATION",
 ];
 
-// Stable must keep the Linux x64 deb/rpm/AppImage completeness assertion;
+// Stable must keep the Linux x64 AppImage completeness assertion;
 // only explicit disabling (ENFORCE_*=0/false) is refused, opt-in is fine.
 const STABLE_FORBIDDEN_FALSY_ENV = ["ENFORCE_LINUX_X64_PACKAGE_SET"];
 

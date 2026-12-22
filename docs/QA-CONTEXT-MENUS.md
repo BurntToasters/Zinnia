@@ -14,9 +14,9 @@ for every applicable row:
 | Windows 11   | x64                               | Signed NSIS, modern and classic Explorer menus, updater                    |
 | Windows 11   | ARM64                             | Signed ARM64 NSIS, native shell DLL, modern and classic menus, updater     |
 | Windows 10   | x64                               | Signed NSIS, classic Explorer verbs, updater                               |
-| Ubuntu 24.04 | x64                               | AppImage, DEB, sideload Flatpak; Wayland and X11                           |
-| Debian 13    | x64                               | Ubuntu-built AppImage and DEB                                              |
-| Fedora 43    | x64                               | RPM and AppImage                                                           |
+| Ubuntu 24.04 | x64                               | AppImage, sideload Flatpak; Wayland and X11                                |
+| Debian 13    | x64                               | Ubuntu-built AppImage                                                      |
+| Fedora 43    | x64                               | Ubuntu-built AppImage                                                      |
 
 The release scripts remain platform-local. This matrix is the packaged OS
 integration gate that compile smoke tests cannot replace.
@@ -256,12 +256,14 @@ default value, so it works on a non-English Windows.
 
 ## Linux desktop integration
 
-Build the AppImage and DEB on Ubuntu 24.04. Test the AppImage on Ubuntu 24.04,
-the DEB on Ubuntu 24.04 and Debian 13, and the RPM on Fedora 43. Exercise both
-Wayland and X11 where the desktop environment supports them.
+Build the AppImage on Ubuntu 24.04. Test it on Ubuntu 24.04, Debian 13 and Fedora
+43. Exercise both Wayland and X11 where the desktop environment supports them.
 
-1. Install the matching DEB/RPM or launch the AppImage. For Flatpak, install
-   the locally produced bundle (Zinnia is intentionally sideload-only).
+1. Launch the AppImage. In OS integration, **Make Zinnia default** must be off
+   and point to the desktop's own settings. Then add the AppImage to the app menu
+   with the desktop's AppImage tool. For Flatpak, install the locally produced
+   bundle (Zinnia is intentionally sideload-only), turn on the setting that keeps
+   quick extract ready, and confirm that closing the window ends the app cleanly.
 2. Confirm the launcher entry, icon, archive MIME association, and desktop
    actions **Open**, **Extract**, and **Compress** appear in the file manager.
 3. Exercise each action with ZIP, 7z, RAR, TGZ, and Zstandard (`.zst` and
@@ -281,5 +283,5 @@ Wayland and X11 where the desktop environment supports them.
 
 > **Release gate:** Complete the package-specific matrix above before publishing
 > a stable Linux artifact. One distro is not a substitute for the others. GitHub
-> CI unsigned `--no-bundle` smoke does **not** satisfy this gate; AppImage/DEB/
-> RPM/Flatpak MIME handlers and desktop actions must be exercised on build VMs.
+> CI unsigned `--no-bundle` smoke does **not** satisfy this gate; AppImage and
+> Flatpak MIME handlers and desktop actions must be exercised on build VMs.

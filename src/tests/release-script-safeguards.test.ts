@@ -744,14 +744,17 @@ describe("release script safeguards", () => {
         "latest-darwin-beta-x86_64-app.json",
         "latest-darwin-beta-aarch64-app.json",
         "latest-linux-beta-x86_64-appimage.json",
-        "latest-linux-beta-x86_64-deb.json",
-        "latest-linux-beta-x86_64-rpm.json",
       ]),
     );
+    expect(
+      requiredPublishedBetaManifestNames().filter((name) =>
+        /-(?:deb|rpm)\.json$/.test(name),
+      ),
+    ).toEqual([]);
   });
 
   it("accepts a complete optional Linux ARM64 updater target group", () => {
-    const arm64 = ["", "-appimage", "-deb", "-rpm"].map(
+    const arm64 = ["", "-appimage"].map(
       (suffix) => `latest-linux-beta-aarch64${suffix}.json`,
     );
     expect(expectedPublishedBetaManifestNames(arm64)).toEqual(
@@ -1194,9 +1197,9 @@ describe("release script safeguards", () => {
     expect(names).not.toContain("latest-linux-beta-aarch64.json");
     expect(requiredDraftAssetNames({ requireLinuxAarch64: true })).toEqual(
       expect.arrayContaining([
-        "Zinnia-Linux-arm64.deb",
+        "Zinnia-Linux-arm64.AppImage",
         "latest-linux-aarch64.json",
-        "latest-linux-beta-aarch64-rpm.json",
+        "latest-linux-beta-aarch64-appimage.json",
         "SHA256SUMS-linux-aarch64.txt",
       ]),
     );

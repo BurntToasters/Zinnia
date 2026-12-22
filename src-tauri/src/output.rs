@@ -819,6 +819,137 @@ fn listing_line_is_dropped(line: &[u8]) -> bool {
     })
 }
 
+const MEMBER_LINE_PREFIX: &[u8] = b"- ";
+/// Leading blanks of a line are held back up to this many bytes. A longer run is
+/// not a member line, so it is passed on instead of growing the buffer.
+const MEMBER_LINE_MAX_HEAD: usize = 256;
+
+#[derive(Default, PartialEq, Eq)]
+enum MemberLineState {
+    #[default]
+    Undecided,
+    Keep,
+    Drop,
+}
+
+/// Drops the `- NAME` line that `-bb1` prints for every extracted member. They
+/// carry no result, and one line per file would fill the output cap on very large
+/// archives and hide the warnings that follow. The rules match
+/// `visible_stdout_line`: `\r` ends a line like `\n`, and only the text after the
+/// last backspace is on screen.
+#[derive(Default)]
+pub struct MemberLineFilter {
+    state: MemberLineState,
+    head: Vec<u8>,
+    /// Text of the current line was passed on before a backspace erased it.
+    line_has_output: bool,
+    /// The last dropped line ended with `\r`, so a directly following `\n` is
+    /// part of the same line end.
+    after_dropped_cr: bool,
+}
+
+impl MemberLineFilter {
+    pub fn for_extract_args(args: &[String]) -> Option<Self> {
+        (args.first().map(String::as_str) == Some("x")).then(Self::default)
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        let mut out = Vec::with_capacity(chunk.len().min(4096));
+        for &byte in chunk.as_bytes() {
+            let after_dropped_cr = std::mem::take(&mut self.after_dropped_cr);
+            match byte {
+                b'\n' if after_dropped_cr => {}
+                b'\n' | b'\r' => self.end_line(&mut out, byte),
+                0x08 => self.erase(&mut out),
+                _ => match self.state {
+                    MemberLineState::Keep => out.push(byte),
+                    MemberLineState::Drop => {}
+                    MemberLineState::Undecided => {
+                        self.head.push(byte);
+                        self.decide(&mut out);
+                    }
+                },
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub fn finish(&mut self) -> String {
+        let head = std::mem::take(&mut self.head);
+        *self = Self::default();
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn decide(&mut self, out: &mut Vec<u8>) {
+        let start = self
+            .head
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+            .unwrap_or(self.head.len());
+        let visible = &self.head[start..];
+        if visible.starts_with(MEMBER_LINE_PREFIX) {
+            self.head.clear();
+            self.state = MemberLineState::Drop;
+        } else if !MEMBER_LINE_PREFIX.starts_with(visible) || self.head.len() > MEMBER_LINE_MAX_HEAD
+        {
+            out.append(&mut self.head);
+            self.line_has_output = true;
+            self.state = MemberLineState::Keep;
+        }
+    }
+
+    fn erase(&mut self, out: &mut Vec<u8>) {
+        if self.state == MemberLineState::Keep {
+            // Mark the text already passed on as erased.
+            out.push(0x08);
+        }
+        self.head.clear();
+        self.state = MemberLineState::Undecided;
+    }
+
+    fn end_line(&mut self, out: &mut Vec<u8>, end: u8) {
+        if self.state == MemberLineState::Drop {
+            if self.line_has_output {
+                out.push(b'\n');
+            }
+            self.after_dropped_cr = end == b'\r';
+        } else {
+            out.append(&mut self.head);
+            out.push(end);
+        }
+        self.state = MemberLineState::Undecided;
+        self.line_has_output = false;
+    }
+}
+
+/// The filter that runs on stdout before it counts against the output cap.
+pub enum StdoutLineFilter {
+    Listing(ListingLineFilter),
+    Members(MemberLineFilter),
+}
+
+impl StdoutLineFilter {
+    pub fn for_args(args: &[String]) -> Option<Self> {
+        ListingLineFilter::for_listing_args(args)
+            .map(Self::Listing)
+            .or_else(|| MemberLineFilter::for_extract_args(args).map(Self::Members))
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        match self {
+            Self::Listing(filter) => filter.push(chunk),
+            Self::Members(filter) => filter.push(chunk),
+        }
+    }
+
+    pub fn finish(&mut self) -> String {
+        match self {
+            Self::Listing(filter) => filter.finish(),
+            Self::Members(filter) => filter.finish(),
+        }
+    }
+}
+
 fn redact_key_value_secrets(input: &str) -> String {
     let keys = [
         "password",

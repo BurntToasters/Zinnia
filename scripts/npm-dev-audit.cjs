@@ -74,6 +74,17 @@ const REVIEWED_ADVISORIES = new Map([
   // only in getHTML(). No spec here calls it directly or through a matcher.
   // jsdom uses the patched parse5 8.1.1.
   ["GHSA-WP8C-JM64-5G84", "parse5"],
+  // Reviewed 2026-12-22. Slow or overflowing traversal of deeply nested
+  // documents and feeds in domutils <=4.0.2, fixed only in 4.1.0. cheerio 1.2.0,
+  // the latest release, still needs domutils ^3.2.2. The sole copy is domutils
+  // 3.2.2, dev-only, reached via webdriverio -> cheerio, which is loaded only in
+  // getHTML(). No spec here calls it directly or through a matcher.
+  ["GHSA-42H4-GPJH-8XHF", "domutils"],
+  ["GHSA-QX47-VPJG-465W", "domutils"],
+  ["GHSA-F3VC-4W2G-4762", "domutils"],
+  ["GHSA-5PWF-QWQ7-CWXJ", "domutils"],
+  ["GHSA-PVQX-4GHW-X6GP", "domutils"],
+  ["GHSA-67QX-9G9R-35QR", "domutils"],
 ]);
 
 function advisoryId(via) {

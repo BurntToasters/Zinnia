@@ -1438,10 +1438,52 @@ test("accepted beta baseline is resolved and verified from candidate version", (
     resolveBetaBaseline("0.6.3-beta.2", () => "a".repeat(40)),
     { tag: "v0.6.3-beta.2", sha: "a".repeat(40) },
   );
-  assert.throws(
-    () => resolveBetaBaseline("0.6.3", () => "a".repeat(40)),
-    /must be a beta version/,
+  // A beta version keeps its own tag, even when a newer beta exists.
+  assert.equal(
+    resolveBetaBaseline(
+      "0.6.3-beta.2",
+      () => "a".repeat(40),
+      () => ["v0.6.3-beta.2", "v0.6.3-beta.3"],
+    ).tag,
+    "v0.6.3-beta.2",
   );
+  // A stable version is compared with the newest beta of the same version.
+  const tags = [
+    "v0.6.3",
+    "v0.6.3-beta.9",
+    "v0.6.3-beta.10",
+    "v0.6.3-beta.11-test",
+    "v0.6.4-beta.12",
+    "v10.6.3-beta.13",
+  ];
+  assert.deepEqual(
+    resolveBetaBaseline(
+      "0.6.3",
+      (tag) => (tag === "v0.6.3-beta.10" ? "b".repeat(40) : null),
+      () => tags,
+    ),
+    { tag: "v0.6.3-beta.10", sha: "b".repeat(40) },
+  );
+  assert.throws(
+    () =>
+      resolveBetaBaseline(
+        "0.6.3",
+        () => "a".repeat(40),
+        () => ["v0.6.3", "v0.6.4-beta.1"],
+      ),
+    /No beta tag exists for 0\.6\.3/,
+  );
+  for (const version of ["0.6.3-rc.1", "0.6", "v0.6.3"]) {
+    assert.throws(
+      () =>
+        resolveBetaBaseline(
+          version,
+          () => "a".repeat(40),
+          () => tags,
+        ),
+      /must be a beta or stable version/,
+    );
+  }
   assert.throws(
     () => resolveBetaBaseline("0.6.3-beta.2", () => null),
     /accepted beta tag v0.6.3-beta.2 is unavailable/,

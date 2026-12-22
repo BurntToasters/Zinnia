@@ -25,17 +25,16 @@
 
 ## Linux
 
-- Build public AppImage and DEB artifacts on Ubuntu 24.04. It is the oldest
+- Build the public AppImage on Ubuntu 24.04. It is the oldest
   supported glibc baseline, so an AppImage built there remains compatible with
   the documented Ubuntu 24.04+ support floor. Do not build AppImages on Debian
   13, Fedora 43, or an unpinned newer host.
-- Build and test RPM artifacts on Fedora 43. Test the DEB/AppImage on Debian
-  13 and the RPM on Fedora 43; these distributions are runtime targets, not
-  interchangeable AppImage build baselines.
+- Test the AppImage on Debian 13 and Fedora 43 too. They are runtime targets, not
+  AppImage build baselines.
 - Node.js `^24.22.1 || >=26.13.0` (`engines.node` in package.json)
 - Rust (rustup)
 - Build essentials (gcc, g++, make)
-- AppImage, rpm, deb tooling if building those bundles
+- AppImage tooling if building that bundle
 - Flatpak + flatpak-builder if building Flatpak
 
 ## Rust toolchain policy
@@ -163,7 +162,7 @@ been cryptographically matched to its artifact with the public key in
 The `b`, `r`, and `release:*` scripts intentionally reset and clean their Git
 worktrees. Run them only on disposable, isolated build VMs. Before publishing,
 verify that the draft contains the expected Windows x64/ARM64 NSIS installers,
-universal macOS DMG/ZIP, Linux x64 AppImage/DEB/RPM/Flatpak, updater
+universal macOS DMG/ZIP, Linux x64 AppImage/Flatpak, updater
 manifests/signatures, SHA-256 lists, and GPG detached signatures.
 
 Linux releases are x64 only. Linux ARM64 is wired (build and release scripts,
@@ -173,12 +172,15 @@ and none is planned.
 
 AppImage desktop entries reuse the Debian data layout, including
 `bundle.linux.deb.desktopTemplate` (`linux/desktop-template.hbs`). Keep that
-template (and compound TAR MIME associations) correct for AppImage as well as
-DEB/RPM.
+template (and compound TAR MIME associations) correct for AppImage.
+
+DEB and RPM ended with v0.7.0. Their bundle settings, artifact names, signing
+rules and updater targets stay in the code, but no script builds them. For a local
+package, run `npx tauri build --bundles deb` or `--bundles rpm`. Do not publish it.
 
 CI `tauri build --no-bundle` is compile smoke only. Before publishing, run the
-Linux package matrix in `docs/QA-CONTEXT-MENUS.md` on build VMs (AppImage/DEB/
-RPM/Flatpak launchers, MIME handlers, and desktop actions).
+Linux package matrix in `docs/QA-CONTEXT-MENUS.md` on build VMs (AppImage and
+Flatpak launchers, MIME handlers, and desktop actions).
 
 The Tauri plugins are already declared in `package.json` and
 `src-tauri/Cargo.toml`; do not re-add them during normal setup.

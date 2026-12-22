@@ -13,7 +13,7 @@ mod macos_defaults;
 mod windows_defaults;
 
 #[cfg(target_os = "linux")]
-use linux_defaults::linux_query_archive_defaults_parallel;
+use linux_defaults::{installed_zinnia_desktop_id, linux_query_archive_defaults_parallel};
 #[cfg(target_os = "macos")]
 use macos_defaults::macos_query_archive_defaults;
 #[cfg(target_os = "windows")]
@@ -21,6 +21,9 @@ use windows_defaults::windows_query_archive_defaults;
 
 pub(crate) const ZINNIA_BUNDLE_ID: &str = "run.rosie.zinnia";
 pub(crate) const ZINNIA_DESKTOP_ID: &str = "run.rosie.zinnia.desktop";
+/// Name that the Tauri Linux bundler gives the desktop file. AppImage tools keep
+/// it when they add the app to the menu.
+pub(crate) const ZINNIA_BUNDLED_DESKTOP_ID: &str = "Zinnia.desktop";
 
 #[derive(Clone, Copy, Debug)]
 pub struct ArchiveDefaultTarget {
@@ -200,6 +203,9 @@ pub(crate) fn handler_is_zinnia(handler: &str) -> bool {
     if lower == ZINNIA_BUNDLE_ID || lower == ZINNIA_DESKTOP_ID {
         return true;
     }
+    if trimmed == ZINNIA_BUNDLED_DESKTOP_ID {
+        return true;
+    }
     // Windows Tauri ProgIds look like run.rosie.zinnia.zip / run.rosie.zinnia.7z.
     if lower.starts_with("run.rosie.zinnia.") {
         return true;
@@ -308,9 +314,7 @@ pub(crate) fn query_archive_defaults(platform: &str, packaged: bool) -> Vec<Arch
 
     #[cfg(target_os = "linux")]
     if platform == "linux" {
-        return linux_query_archive_defaults_parallel(
-            !is_flatpak() && linux_desktop_session_available(),
-        );
+        return linux_query_archive_defaults_parallel(linux_default_action_available());
     }
 
     #[cfg(target_os = "windows")]
@@ -321,6 +325,22 @@ pub(crate) fn query_archive_defaults(platform: &str, packaged: bool) -> Vec<Arch
     fallback_archive_defaults(platform, packaged, false)
 }
 
+/// True when Zinnia can set defaults: a desktop session is running and the desktop
+/// knows a Zinnia desktop file. A plain AppImage installs none.
+pub(crate) fn linux_default_action_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_flatpak()
+            && linux_desktop_session_available()
+            && installed_zinnia_desktop_id().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn linux_desktop_session_available() -> bool {
     std::env::var_os("DISPLAY").is_some()
         || std::env::var_os("WAYLAND_DISPLAY").is_some()

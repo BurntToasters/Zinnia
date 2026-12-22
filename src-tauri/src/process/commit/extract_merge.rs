@@ -988,6 +988,11 @@ fn rollback_replaced_record(
     // A new or edited object is visible and its original is gone. Require the
     // publish identity before deciding that this is really a new object.
     let Some(identity) = &record.publish_identity else {
+        if unidentified_record_was_never_published(record)? {
+            // The backup rename and the publish both come after the identity is
+            // recorded, so this is the user's own edit of the original.
+            return Ok(RollbackRecordOutcome::RolledBack);
+        }
         return Err(RecoveryOperationError::hard(format!(
             "Refusing to classify replaced extraction target without a recorded publish identity: {}",
             record.target.display()
@@ -1014,6 +1019,20 @@ fn rollback_replaced_record(
             "Extraction target disappeared while recovery was classifying it: {}",
             record.target.display()
         ))),
+    }
+}
+
+/// True when a record without a publish identity cannot have reached its target:
+/// the staged source is still there and no publish temp is present. The identity
+/// is always recorded before a target name becomes visible, so an object at that
+/// name belongs to the user and must be left alone.
+fn unidentified_record_was_never_published(record: &MoveRecord) -> Result<bool, String> {
+    if record.publish_identity.is_some() || !path_entry_exists(&record.source)? {
+        return Ok(false);
+    }
+    match &record.publish_temp {
+        Some(publish_temp) => Ok(!path_entry_exists(publish_temp)?),
+        None => Ok(true),
     }
 }
 
@@ -2134,20 +2153,19 @@ fn rollback_direct_record_recovery(
 ) -> Result<RollbackRecordOutcome, RecoveryOperationError> {
     let source_exists = path_entry_exists(&record.source)?;
     let Some(identity) = &record.publish_identity else {
+        if unidentified_record_was_never_published(record)? {
+            return Ok(RollbackRecordOutcome::RolledBack);
+        }
         if path_entry_exists(&record.target)? {
             return Err(RecoveryOperationError::hard(format!(
                 "Refusing to roll back an extraction target without a recorded identity: {}",
                 record.target.display()
             )));
         }
-        return if source_exists {
-            Ok(RollbackRecordOutcome::RolledBack)
-        } else {
-            Err(RecoveryOperationError::hard(format!(
-                "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
-                record.target.display()
-            )))
-        };
+        return Err(RecoveryOperationError::hard(format!(
+            "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+            record.target.display()
+        )));
     };
     match recovery_object_state(&record.target, identity)? {
         RecoveryObjectState::Missing => {
@@ -2190,20 +2208,19 @@ fn rollback_target_local_record_recovery(
     let target_exists = path_entry_exists(&record.target)?;
     let temp_exists = path_entry_exists(publish_temp)?;
     let Some(identity) = &record.publish_identity else {
+        if unidentified_record_was_never_published(record)? {
+            return Ok(RollbackRecordOutcome::RolledBack);
+        }
         if target_exists || temp_exists {
             return Err(RecoveryOperationError::hard(format!(
                 "Refusing to classify extraction publish path without a recorded publish identity: {}",
                 record.target.display()
             )));
         }
-        return if source_exists {
-            Ok(RollbackRecordOutcome::RolledBack)
-        } else {
-            Err(RecoveryOperationError::hard(format!(
-                "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
-                record.target.display()
-            )))
-        };
+        return Err(RecoveryOperationError::hard(format!(
+            "Refusing to classify a missing extraction source and target without a recorded publish identity: {}",
+            record.target.display()
+        )));
     };
     let temp_state = recovery_object_state(publish_temp, identity)?;
     if temp_state == RecoveryObjectState::Changed {
@@ -4912,7 +4929,7 @@ mod batch_merge_tests {
     }
 
     #[test]
-    fn recovery_target_local_missing_identity_with_present_target_is_hard() {
+    fn recovery_target_local_without_identity_keeps_a_present_target() {
         let root = temp_root("zinnia-recovery-copy-missing-identity");
         let destination = root.join("out");
         let staged = destination.join(format!(".zinnia-extract-{}", "0".repeat(31) + "4"));
@@ -4931,14 +4948,8 @@ mod batch_merge_tests {
             replaced: None,
         }];
 
-        let failure = recovery_rollback_plan(&staged, &destination, &plan)
-            .expect_err("a present copy target needs its publish identity");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
-        assert!(
-            failure.message.contains("publish identity"),
-            "{}",
-            failure.message
-        );
+        recovery_rollback_plan(&staged, &destination, &plan)
+            .expect("a name that was never published belongs to the user");
         assert_eq!(std::fs::read(&target).expect("target kept"), b"foreign\n");
         let _ = std::fs::remove_dir_all(root);
     }

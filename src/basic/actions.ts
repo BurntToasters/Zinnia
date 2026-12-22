@@ -435,11 +435,11 @@ async function handleBasicCompressActionOnce(
   setMode("add");
   const restorePowerOnlyFields = syncBasicBeforeRun();
   try {
-    showBasicProgress("compress");
-    hideBasicCompletion("compress");
     // Re-validate immediately before unlocking prep and starting the job so a
     // late input mutation cannot slip past the post-save check.
     if (!isBasicPreparationCurrent(preparation)) return;
+    showBasicProgress("compress");
+    hideBasicCompletion("compress");
     // Unlock prep, then enter runAction synchronously so setRunning(true)
     // closes the gap before any OS-handoff waiter can resume.
     finishBasicPreparation(preparation);
@@ -652,11 +652,11 @@ async function handleBasicExtractActionOnce(
   setMode("extract");
   const restorePowerOnlyFields = syncBasicBeforeRun();
   try {
-    showBasicProgress("extract");
-    hideBasicCompletion("extract");
     // Re-validate immediately before unlocking prep and starting the job so a
     // late input mutation cannot apply a verified password to another archive.
     if (!isBasicPreparationCurrent(preparation)) return;
+    showBasicProgress("extract");
+    hideBasicCompletion("extract");
     // Unlock prep, then enter runAction synchronously so setRunning(true)
     // closes the gap before any OS-handoff waiter can resume.
     finishBasicPreparation(preparation);

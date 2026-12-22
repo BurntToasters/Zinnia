@@ -19,6 +19,7 @@ import {
   getMode,
   hideProgress,
   log,
+  setCancelAvailable,
   setRunning,
   setStatus,
 } from "../ui";
@@ -939,6 +940,8 @@ export async function convertArchive(): Promise<void> {
     }
 
     setStatus("Recompressing");
+    // The extract phase turned Cancel off for its final step.
+    if (!state.cancelRequested) setCancelAvailable(true);
     const compress = [
       "a",
       "-sse",

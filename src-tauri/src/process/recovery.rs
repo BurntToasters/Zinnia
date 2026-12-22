@@ -1,7 +1,7 @@
 //! Startup recovery for interrupted archive transactions.
 
 use super::commit::{
-    archive_backup_path, archive_family, rollback_persisted_move_plan_recovery,
+    archive_backup_path, rollback_persisted_move_plan_recovery,
     rollback_persisted_move_plan_recovery_missing_stage,
 };
 use super::journal::{
@@ -523,16 +523,14 @@ pub(crate) fn rollback_archive_journal(
     // any partially published output.
     let backup_presence = validated.archive_backups_present;
 
-    let candidates = if journal.next_archive_family.is_empty() {
-        archive_family(&journal.destination)?
-    } else {
-        journal.next_archive_family.clone()
-    };
-    for current in candidates {
+    // The new family is recorded before the first output becomes visible. An empty
+    // list therefore means nothing was published, and an archive at the
+    // destination belongs to the user.
+    for (index, current) in journal.next_archive_family.iter().enumerate() {
         let prior_index = journal
             .previous_archive_family
             .iter()
-            .position(|target| target == &current);
+            .position(|target| target == current);
         // Only delete a destination when we can restore a backup, or when it is a
         // newly published volume (not in previous family) during an incomplete promote.
         let should_remove = match prior_index {
@@ -540,18 +538,7 @@ pub(crate) fn rollback_archive_journal(
             None => true,
         };
         if should_remove {
-            let Some(index) = journal
-                .next_archive_family
-                .iter()
-                .position(|target| target == &current)
-            else {
-                return Err(format!(
-                    "Refusing to roll back unjournaled archive output {}.",
-                    current.display()
-                )
-                .into());
-            };
-            let current_exists = match std::fs::symlink_metadata(&current) {
+            let current_exists = match std::fs::symlink_metadata(current) {
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
@@ -564,10 +551,14 @@ pub(crate) fn rollback_archive_journal(
             }
 
             // Never delete a present path unless the journal recorded the exact
-            // file identity before publication. Older or torn journals can have
-            // a blank entry; fail closed rather than deleting a same-name file
-            // that another process may have created after the crash.
+            // file identity before publication. A blank entry means this name was
+            // not published, so a file there is not Zinnia's and stays. When an
+            // original still waits in a backup for the same name, fail closed: the
+            // backup cannot go back while another file holds its name.
             let Some(Some(identity)) = journal.next_archive_identities.get(index) else {
+                if prior_index.is_none() {
+                    continue;
+                }
                 return Err(format!(
                     "Refusing to roll back archive output {} because its published identity was not recorded.",
                     current.display()
@@ -581,7 +572,7 @@ pub(crate) fn rollback_archive_journal(
                 )
                 .into());
             }
-            remove_recovery_regular_file_if_matches(&current, identity)?;
+            remove_recovery_regular_file_if_matches(current, identity)?;
         }
     }
     for (index, target) in journal.previous_archive_family.iter().enumerate() {

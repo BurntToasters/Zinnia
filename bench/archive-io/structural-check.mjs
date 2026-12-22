@@ -439,8 +439,17 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
 
   const insideRefusal = sectionAfter(
     commands,
-    /if\s+extract_stage_inside_destination\s*\{/,
+    /if\s+let\s+Some\(destination\)\s*=\s*inside_destination\.as_ref\(\)\s*\{/,
   );
+  const missingManifestRefusal =
+    insideRefusal &&
+    sectionAfter(
+      insideRefusal,
+      /let\s+Some\(manifest\)\s*=\s*extract_manifest\.as_ref\(\)\s*else\s*\{/,
+    );
+  const linkRefusal =
+    insideRefusal &&
+    sectionAfter(insideRefusal, /if\s+manifest\.has_links\(\)\s*\{/);
   const insideRelocation = sectionAfter(
     commands,
     /if\s+!extract_stage_inside_destination\s*&&\s*cleanup_plan\.extract_destination_preexisting\s*&&\s*extract_manifest\s*\.as_ref\(\)\s*\.is_some_and\(\|manifest\| !manifest\.has_links\(\)\)/,
@@ -454,11 +463,22 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
       "link-free existing destinations can use inside staging safely",
       createInsideStage != null &&
         /relocate_extract_stage_inside_destination/.test(commands) &&
-        insideRefusal != null &&
-        /extract_manifest/.test(insideRefusal) &&
-        /manifest\.has_links\(\)/.test(insideRefusal) &&
-        /VOLUME_ROOT_LINKS_REFUSAL/.test(insideRefusal) &&
+        /let\s+inside_destination\s*=\s*cleanup_plan\s*\.staged_extract\s*\.as_ref\(\)\s*\.filter\(\|\(stage, destination\)\|\s*stage\.parent\(\)\s*==\s*Some\(destination\.as_path\(\)\)\)/.test(
+          commands,
+        ) &&
+        /let\s+extract_stage_inside_destination\s*=\s*inside_destination\.is_some\(\)/.test(
+          commands,
+        ) &&
+        missingManifestRefusal != null &&
+        /return\s+Err\([\s\S]*link_proof_message\(destination\)/.test(
+          missingManifestRefusal,
+        ) &&
+        linkRefusal != null &&
+        /return\s+Err\([\s\S]*links_refusal_message\(destination\)/.test(
+          linkRefusal,
+        ) &&
         insideRelocation != null &&
+        commands.indexOf(insideRefusal) < commands.indexOf(insideRelocation) &&
         /relocate_extract_stage_inside_destination\(/.test(insideRelocation) &&
         /link-bearing-sibling-safety/.test(commands) &&
         /inside-destination-no-links/.test(commands),

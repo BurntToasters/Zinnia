@@ -406,6 +406,35 @@ pub(crate) fn remove_apple_double_sibling(directory: &std::fs::File, name: &std:
     let _ = rustix::fs::unlinkat(directory, &sibling, rustix::fs::AtFlags::empty());
 }
 
+/// Remove the sidecar beside a name that a user also uses. Only macOS on FAT and
+/// exFAT creates `._name` files by itself. On every other volume such a file is
+/// the user's own and stays. An unreadable volume type also keeps it.
+#[cfg(unix)]
+pub(crate) fn remove_system_sidecar(directory: &std::fs::File, name: &std::ffi::CStr) {
+    if volume_makes_sidecars(directory) {
+        remove_apple_double_sibling(directory, name);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn volume_makes_sidecars(directory: &std::fs::File) -> bool {
+    let Ok(stat) = rustix::fs::fstatfs(directory) else {
+        return false;
+    };
+    let kind: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    matches!(kind.as_slice(), b"msdos" | b"exfat")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn volume_makes_sidecars(_directory: &std::fs::File) -> bool {
+    false
+}
+
 #[cfg(unix)]
 pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> io::Result<()> {
     use rustix::fs::{AtFlags, Dir};

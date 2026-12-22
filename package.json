@@ -1,6 +1,6 @@
 {
   "name": "zinnia",
-  "version": "0.7.0-beta.6",
+  "version": "0.7.0",
   "license": "MPL-2.0",
   "private": true,
   "packageManager": "npm@12.2.1",
@@ -92,8 +92,8 @@
     "build:mac:universal": "npm run sync-version && npm run licenses && npm run prepare:7z && npm run build:mac:universal:prepared",
     "build:mac:zip": "node scripts/zip-macos.js",
     "mac:ssh:keychain": "bash scripts/mac-keychain-ssh.sh",
-    "build:linux:x64:prepared": "dotenv -e .env -- tauri build --target x86_64-unknown-linux-gnu --bundles appimage,deb,rpm -- --locked",
-    "build:linux:arm64:prepared": "dotenv -e .env -- tauri build --target aarch64-unknown-linux-gnu --bundles appimage,deb,rpm -- --locked",
+    "build:linux:x64:prepared": "dotenv -e .env -- tauri build --target x86_64-unknown-linux-gnu --bundles appimage -- --locked",
+    "build:linux:arm64:prepared": "dotenv -e .env -- tauri build --target aarch64-unknown-linux-gnu --bundles appimage -- --locked",
     "build:linux:prepared": "npm run build:linux:x64:prepared",
     "build:linux:x64": "npm run sync-version && npm run licenses && npm run prepare:7z && npm run build:linux:x64:prepared",
     "build:linux:arm64": "npm run sync-version && npm run licenses && npm run prepare:7z && npm run build:linux:arm64:prepared",

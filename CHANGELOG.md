@@ -1,14 +1,9 @@
-> [!NOTE]
-> 🅱️ This is a Beta build.
-
 # ⬇️ Downloads
 
-| <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                                          | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux           |
-| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ |
-| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-macOS.dmg)**   | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Linux-x64.AppImage)    |
-| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->                     | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-macOS.zip)**   | **DEB (Deprecated):** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Linux-x64.deb) |
-|                                                                                                                                                                                                                            |                                                                                                                 | **RPM (Deprecated):** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Linux-x64.rpm) |
-|                                                                                                                                                                                                                            |                                                                                                                 | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0-beta.6/Zinnia-Linux-x64.flatpak)      |
+| <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                            | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux |
+| :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
+| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-macOS.dmg)**          | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Linux-x64.AppImage) |
+| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->       | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-macOS.zip)**          | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Linux-x64.flatpak)   |
 
 > macOS downloads require macOS 15 or later.
 
@@ -21,259 +16,116 @@
 
 Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 
-## Changes in `v0.7.0-beta.6:`
+## Changes in `v0.7.0:`
 
-- **Replace:** In a batch, Replace now asks once about the shared destination even when `.gz`, `.bz2`, `.xz` or `.zst` archives come from other folders. When two streams produce the same file name, both incoming results are kept instead of one overwriting the other, and different archive names that refer to the same existing output folder (such as two Unicode spellings on macOS) keep earlier results when later batch jobs run. The existing-file choice in Power also resets to Keep both after an extraction or batch attempt.
-- **Replace:** On macOS and Linux, Replace works for files with a backslash in the name. Before, it failed and left recovery blocked.
-- **Extract:** A mixed batch, or any batch with an archive that needs a subfolder, now requires an existing parent folder and stops with a clear message before starting. Batches of single-stream archives into a new folder still work.
-- **Basic:** A batch with some failures ends with "Finished with errors" and lists the failed archives with plain reasons.
-- **UI:** Opening another archive during a quick extraction now waits, then extracts, instead of reporting a broken 7-Zip runtime.
-- **UI:** Reset and restart, and the Linux update restart, no longer reopen the archive that started the previous run.
-- **Windows:** Update and uninstall now remove only Zinnia's own association defaults and backups, so a removed Zinnia class is not left as the handler. A cancelled install also keeps Zinnia's file associations.
-- **Windows:** Uninstall can finish when a script policy blocks the package cleanup and no context-menu package remains. It still stops when one remains or the check fails.
-- **Windows:** Read-only files keep their download marker on copy. A drive root opened from Explorer resolves correctly.
-- **All platforms:** Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is left out of extracted output. Zinnia now says when items were left out, and Convert refuses rather than recompress an incomplete archive. On macOS, extraction to exFAT or FAT volumes also handles `._` files that the volume creates itself.
-- **All platforms:** Accepted archive warnings from listing, extraction and add files now stay visible in Basic and Power, and Convert shows warnings from its extract and compress steps instead of reporting clean success. Batch results also count how many archives finished with warnings.
-- **macOS:** Archives marked immutable or append-only now extract. Zinnia changes only its private copy, not the archive.
-- **UI:** Link-free archives extract at the top of a drive. An archive with links is refused there and asks for a subfolder.
-- **Codebase:** A completed extraction is not rolled back if its empty staging folder is gone. An interrupted extraction keeps files you changed and any replaced original it cannot restore, and Accept only clears the recovery marker.
-- **Recovery:** Accepting an unreadable recovery marker now clears only the marker, so the next restart keeps the original archive backups. Interrupted archive recovery now refuses to remove a published copy output that lacks a matching saved content fingerprint.
-- **Recovery:** An interrupted archive update whose drive was disconnected can now be accepted. Zinnia advises reconnecting the drive first.
-- **Recovery:** An extraction interrupted very early, or cancelled and then interrupted, no longer blocks later jobs.
-- **Recovery:** Replace backups from beta 4 or beta 5 that lack a content fingerprint no longer block recovery. Zinnia leaves the file and the backup in place and names both.
-- **Paths:** On macOS and Linux, folders or archive names ending in a literal backslash now keep it when Zinnia builds extract or compress paths. An unrelated file such as `archive.7z.2024` beside a short split set no longer stops extraction as a numbering gap, and split ZIP `.z01` parts are no longer mislabeled as legacy RAR volumes.
-- **Archives:** Browse and Test open compressed TAR archives whose name says another compression, such as bzip2 content named `.tar.gz`.
-- **Extract:** Selecting a small file from a large archive checks free space only for the selection. Small volumes are no longer stopped by the free-space reserve right after the start. Windows-style links in archives are detected before extraction.
-- **UI:** Cancelling during preparation shows Cancelled, not an error, for Add files, Convert, Test and Browse. Reset is refused while an archive job runs.
-- **UI:** The window accepts drops while another window extracts. A waiting batch, and one not started because a dialog was open, now shows a message. "Test, then extract" asks for one archive.
-- **macOS:** Cleanup of very deep folders no longer runs out of open files.
-- **Linux:** RPM packages carry an epoch, so the stable release can update a beta. Flatpak may show notifications and the tray icon.
-- **CI:** A failed E2E suite no longer hides the suites that run after it.
-- **CI:** Release scripts are also tested on Node 24.
+These notes cover everything since `v0.6.6`.
 
-### Known issues
+### Before you update
 
-- **Windows:** Opening several archives in Browse shows only the first. A queue or tabs are planned.
-- **Windows:** Replace on FAT and exFAT volumes is still unverified.
-- **Drive root:** Archives with links must go to a subfolder.
-- **Windows:** If Windows or another installer already changed the handler, Zinnia cannot recover it. Association cleanup does not change UserChoice.
-- **Recovery:** If a published file changed or a replaced original could not be restored, it stays where it is. If the destination drive was disconnected, reconnect it before accepting; hidden `.zinnia-replaced-` originals may need to be restored.
-- **Windows, exFAT and Flatpak:** The Windows installer, exFAT and Flatpak changes still need a check on real systems.
+- **Linux:** DEB and RPM packages end with this release. An installed DEB or RPM gets no more updates, and a manual update check there shows an error. Uninstall the package, then use the AppImage or the Flatpak. Your settings stay in your home folder.
+- **macOS:** Zinnia now runs on macOS 15 and later. Version 0.6.6 needed macOS 26.
+- **Removed:** Self-extracting archives, "delete files after compressing" and the path mode choice are gone.
+- **Recovery:** A job that `v0.6.2` or older left unfinished is not recovered automatically. Zinnia shows it and leaves every file as it is. Use `v0.6.2` to finish it, or accept the recovery banner to clear it.
 
-## Changes in `v0.7.0-beta.5:`
+### New
 
-- **Misc:** Updated packages; this release is mainly to test some UI updates from previous beta 4.
+- **Extract:** Several archives opened together from Finder or Explorer start at once, each into its own folder. Archives from different folders, or a mix with other files, only fill the form.
+- **Extract:** An archive that holds one folder with the archive's name no longer gets a second folder around it. A one-file archive such as `notes.txt.gz` extracts `notes.txt` beside the archive.
+- **Extract:** Power has an "If a file already exists" choice. Keep both is the default and adds a number to the new file. Skip keeps the existing file. Replace asks first, never replaces the archive itself, and keeps the old files until the whole extraction is done. Basic and quick extract always keep both.
+- **Extract:** Links that point outside the destination are skipped and named in a notice. The rest is extracted. Hard links, special files and other unsafe entries still refuse the whole archive.
+- **Quick extract:** A failed extraction offers `Retry` and `Choose another folder`, and explains the problem in plain words with the name of the first file that failed.
+- **Convert:** Convert has its own dialog and settings. It starts with 7z and no password, checks the options before it starts, and never overwrites the source archive.
+- **Compress:** Files that cannot be read are left out of a new 7z, ZIP or TAR archive, and the result says "Archive incomplete" with their names. Adding files to an existing archive stays strict.
+- **Archives:** Zstandard archives (`.zst`, `.tzst`, `.tar.zst`) open, test, browse, convert and extract. Zinnia does not create them.
+- **Archives:** An archive with the wrong extension opens by its content. Adding files to it is refused until you rename it.
+- **Basic:** `Save to` and `Extract to` rows show where Zinnia writes, each with a `Change` button.
+- **Progress:** Add files and Convert show percentage and remaining time. Copying an archive before reading it shows progress and can be cancelled.
+- **UI:** Closing or quitting during an operation asks first. Declining keeps it running. Accepting stops it safely, including the rest of a batch.
+- **UI:** Files dropped or opened while a job runs in Power wait until it ends. Basic refuses the drop with a message.
+- **UI:** Open Archive... picks an archive from a file dialog, with Cmd+O on macOS and Ctrl+O on Windows and Linux.
+- **UI:** Text fields have a context menu with Copy and Paste. Error toasts have a `Copy` button.
+- **Settings:** Choose whether opening an archive extracts it or shows its contents, and turn on a notification when an extraction finishes.
+- **Updates:** Zinnia tells you about each new version once and downloads it only when you click. A downloaded update stays available as `Update ready` until you install or discard it.
+- **Windows:** Zinnia appears in Windows Default Apps for the archive types it supports.
+- **macOS:** Added a File menu, Close Window (`Cmd+W`) and Full Screen. Folder access prompts say why Zinnia asks.
+- **Terminal:** `zinnia foo.zip` opens quick extract.
 
-## Changes in `v0.7.0-beta.4:`
+### Changed
 
-- **UI:** Moved the Basic mode update-available button out of the 38 px titlebar strip into a slim banner row at the top of the workspace so long version labels no longer overlap **Power** and **Support**.
-- **UI:** Opening a header-encrypted archive in Basic Browse now prompts for a password immediately (matching Power mode) instead of failing with `exit code 255`. Cancelling the prompt reveals the inline password field with an explicit `Unlock` button, pressing `Enter` or `Cmd+Enter` inside the password field lists the archive instead of starting extraction, and clicking `Extract all` reuses any password already typed in the Browse field without prompting again.
-- **macOS:** Prevented WebKit from scrolling the `#app` container when opening Settings mid-slide-in in Basic mode (`overflow: clip` on `#app` and `preventScroll` on initial modal focus), which previously pushed the Settings tabs and close button off the top of the window.
-- **Codebase:** Updated the pinned Rust toolchain from `1.99.1` to `1.100.0`.
-- **CI:** Windows E2E cleanup no longer fails when the kernel reports a process creation time slightly later than the spawn time. Up to 2 seconds of clock skew is accepted, but only for a live child of the runner, and a rejected identity now reports the observed time, delta and parent in the failure message.
-- **CI:** The macOS universal smoke build now runs the Finder Sync prepare step instead of skipping it, and the Windows archive benchmark resolves 8.3 short temp paths before building the baseline.
-- **CI:** Listing E2E specs now format counts with the app's own locale, so Linux runners without digit grouping pass.
-- **UI:** Browse no longer shows the rows of a previous archive after a failed listing, a cancelled password prompt or a change of the first input. Adding a second input in Power keeps the listing.
-- **UI:** After a Basic Browse listing, the password field shows "Needed to test or extract" without an Unlock button when the archive only encrypts file data, and hides when the listing was unlocked with a password. Test now reuses the password that unlocked the listing instead of prompting again.
-- **UI:** Clearer wording for the update setting and notification, local logging, Reset and restart, Encrypt and run, Test, then extract, the Basic drop zone, the Extract heading and the Windows 11 modern menu. Basic archive cards now announce "Choose archive" to screen readers, and text fields and selects keep a visible focus ring in forced colors mode.
-- **Codebase:** Refreshed in-range npm and Cargo dependencies, including `serde_json` 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650, `cookie` for RUSTSEC-2026-0594 and a replacement for the yanked `pin-project-lite` 0.2.18, and renewed the reviewed development-only npm advisory list until 2027-03-01.
+- **Compress:** New users start with the Balanced preset, a `64 MB` dictionary and a `4 GB` solid block. Saved values are kept.
+- **Compress:** The method list follows the chosen format. The first thread count uses the detected CPU count.
+- **Compress:** Junctions inside a folder on Windows are skipped and counted instead of stopping the job.
+- **Extract:** macOS Finder metadata (`._*`, `__MACOSX`, `.DS_Store`) is left out, and Zinnia says so. Convert refuses instead of writing an incomplete archive.
+- **Extract:** Split archives such as `a.7z.001` extract into a folder named `a`.
+- **Extract:** Member names that Windows does not allow are extracted with corrected names.
+- **Extract:** An archive with links cannot be extracted straight to the top of a drive. Choose a subfolder.
+- **Batch:** A batch asks once about existing destination folders. When the archives need their own subfolders, the folder you choose must exist. The summary names failed and skipped archives with plain reasons, and counts archives with warnings.
+- **Basic:** Each archive in a batch gets its own folder, so files with the same name do not mix.
+- **Browse:** Only real archives open in Browse. Word, Excel, PowerPoint, OpenDocument, JAR, EPUB and APK files go to Compress.
+- **Password:** Prompts say `Incorrect password` and ask again, have a Show/Hide button, and stay open when empty. An archive with encrypted file names asks when you open it.
+- **UI:** Clearer names: Power's first tab is `Compress`, the picker is `Extract selected`, the listing is `List contents`, and the fields are `Output archive` and `Destination folder`.
+- **UI:** A cancelled job shows `Cancelled` and a missing choice shows `Check your choices`. Technical output stays in the activity log.
+- **UI:** The file picker keeps folders first and sorts `file2` before `file10`. The activity log keeps its newest 1,000 lines.
+- **Settings:** Closing with unsaved changes asks first. Saving no longer copies the current Power form; use `Use current session values` for that.
+- **Settings:** A damaged settings file is kept as `settings.json.corrupt-<UTC time>` and Zinnia starts with fresh settings. Old `.bak` copies are no longer restored.
+- **Settings:** Custom preset names have at most 64 characters.
+- **Setup:** Every step of the setup wizard can be skipped, and Esc closes it.
+- **Accessibility:** Better contrast, High Contrast styles, focus handling, keyboard use of lists and menus, and screen reader names. Esc closes only the topmost dialog.
+- **Shortcuts:** Hints show the keys of your platform and include Basic mode.
 
-- **UI:** Only files with a known archive name and a valid archive signature open as archives. A dropped Word, Excel, PowerPoint, OpenDocument, JAR, EPUB or APK file goes to Compress instead of Browse.
-- **UI:** Several archives opened together from Finder or Explorer start extracting at once, each into its own folder beside the archives, with no extra click. Archives from different folders, or a batch that holds a file that is not an archive, only fill the form.
-- **UI:** New setting "When I open an archive". Extract it (the default) opens the quick extract window. Show its contents opens the main window in Browse.
-- **UI:** New setting "Notify when extraction finishes", off by default. It shows a system notification after a successful quick extraction and asks for notification permission only when you turn it on.
-- **UI:** Open Archive… picks an archive from a file dialog. It is Cmd+O on macOS and Ctrl+O on Windows and Linux.
-- **macOS:** Added a File menu with Open Archive… and Close Window.
-- **UI:** Shortcut hints show the keys of the current platform, Cmd on macOS and Ctrl on Windows and Linux. The setup wizard can be skipped, and archive listings can be reached with the keyboard.
-- **UI:** The update notification appears once per version. The update button still shows while an update is available.
-- **UI:** Power Extract has an "If a file already exists" choice. Keep both is the default and names the new copy `report 2.txt` on macOS and Linux, or `report (2).txt` on Windows. Skip keeps the existing file, and Replace is described below. Basic and quick extract always keep both.
-- **UI:** Replace asks first and replaces only a file with a file, or a link with a link. It never replaces the archive itself, and it is not remembered between runs.
-- **UI:** Replace keeps each old file under a hidden temporary name until the whole extraction is committed. An error or a crash puts the old files back, and recovery finishes an interrupted Replace before the next operation.
-- **UI:** Batch extraction asks about existing destination folders once for all archives, and only when a destination folder already exists.
-- **UI:** A `project.zip` that holds only a folder named `project` extracts to `project`, not `project/project`. A one-file archive such as `notes.txt.gz` extracts `notes.txt` beside the archive, with no extra folder.
-- **UI:** Read-only folders inside an archive extract on macOS. An extraction that would add files to an existing read-only folder is rolled back before anything is published, and the message names that folder.
-- **UI:** An archive with the wrong extension, such as a 7z file named `.zip`, opens by its content. Adding files to it is refused until the file is renamed, and the message says what the file holds.
-- **UI:** Basic asks for the password before it adds files to an encrypted archive.
-- **UI:** Quick extract explains failures in plain words for a file in use, a missing volume, a permission problem and an unsupported format. The message names the first file that failed, and Retry is the main button.
-- **UI:** Compress leaves out files it cannot read and creates the archive from the rest. The result says "Archive incomplete" and names what was left out. This works for 7z, ZIP and TAR only. Adding files to an archive stays strict, and an existing archive is never replaced by an incomplete one.
-- **UI:** Extraction and the safe copy of an archive keep a free-space reserve of one tenth of the free space, from 64 MiB to 512 MiB. The reserve was always 512 MiB before, which blocked small volumes.
-- **UI:** When the folder beside an archive has no room for the safe copy, Zinnia uses the app cache. Free-space messages name the volume that is short.
-- **UI:** Zstandard archives (`.zst`, `.tzst` and `.tar.zst`) open, test, browse, convert from and extract. Zinnia does not create them.
-- **UI:** After an update, Zinnia no longer opens the archive that started the previous run again.
-- **Security:** Links in an archive that point outside the extract folder are skipped, and a notice names them. The rest of the archive is extracted. Hard links, special files and every other unsafe entry still refuse the whole archive.
-- **Codebase:** Replace extractions write cleanup journal format 2. Recovery refuses a journal written by a newer Zinnia instead of guessing what to restore.
-- **Codebase:** Run results now carry notices with a kind, so skipped links, linked folders, existing files, replaced files and kept backups are reported in one shared way.
-- **Windows:** Explorer's Open with Zinnia, Extract with Zinnia and Compress with Zinnia verbs are written to the file classes Windows reads. Uninstall removes the older `run.rosie.zinnia` keys.
-- **Windows:** Zinnia is listed in Windows Default Apps for the archive types it supports. OS integration opens that page.
-- **Windows:** Default app detection no longer depends on the language of Windows, so it works on non-English systems.
-- **Windows:** Junctions inside a folder you compress are skipped and counted, and the result says how many linked folders were left out. Cloud placeholders and other reparse points still stop the compress.
-- **Windows:** Member names that Windows does not allow are extracted with corrected names. Names made only of dots and spaces are refused, and so are the console device names `CONIN$`, `CONOUT$` and `CLOCK$`.
-- **CI:** Windows ARM64 archive tests now include the 7-Zip DLL they need.
-- **macOS:** Folder access prompts say why Zinnia needs Desktop, Documents, Downloads, removable drives and network volumes.
-- **macOS:** Zstandard archives have their own file types, so Open With can offer Zinnia for `.zst` and `.tzst` files.
-- **Linux:** Zstandard archives are listed in the desktop file and the AppStream metadata. Make Zinnia default sets all twelve archive types through `xdg-mime` when a desktop session runs and the app is not a Flatpak.
+### Security
 
-### Known issues
+- **Password:** Adding files to an encrypted 7z or ZIP needs its password. ZIP archives with the weak ZipCrypto method are refused; convert them to an AES-256 ZIP first.
+- **Password:** A password typed in Basic is no longer replaced by an empty or old Power value. Before, Compress could write an unencrypted archive.
+- **Password:** Passwords are hidden in messages, logs and the command preview in more cases. The Browse password is used only for the archive it was typed for, and forgotten when that archive changes.
+- **Convert:** Writing an unencrypted copy of an encrypted archive asks first. Convert stops if the archive changes on disk in the meantime.
+- **Extract:** Folders with `*` in their path are refused, because 7-Zip would write outside the chosen folder.
+- **Recovery:** Crash recovery touches only the destination archive and its numbered parts. Records that name other files are refused.
+- **Updater:** Downloads larger than `1 GiB` are refused. The Windows updater uses `zip` 9, which fixes `RUSTSEC-2026-0367`, `RUSTSEC-2026-0368`, `RUSTSEC-2026-0369` and `RUSTSEC-2026-0429`.
 
-- **Windows:** The new Windows parts have no real device test yet. This covers junctions, corrected names, Default Apps, the Explorer verbs and Replace on Windows. They were checked by reading the code and with tests on macOS only.
-- **Windows:** The classic Extract verb cleanup and the shell extension change are not tested on a signed installer. Check Show more options after a signed install over a classic-fallback install.
-- **Linux:** The read-only folder extraction path was reviewed but not run for this beta. Only the macOS runs have results.
-- **macOS:** Leaving out unreadable files was observed with 7-Zip 26.06 on Apple silicon only. Windows and Linux output for those cases is not checked.
-- **macOS:** On a Mac that has never seen Zstandard archives, the default app change for `.zst` may not stick. Use Finder's Get Info to set it.
-- **UI:** The notification after a quick extraction and the Open Archive menu item were checked with mocks and E2E hooks. The notification has not been seen on a real desktop.
-- **UI:** High Contrast and reduced motion styles were verified by reading the CSS only. The test harness cannot emulate forced colors or reduced motion.
-- **Codebase:** Incomplete split archives in partial compress are not covered by tests.
-- **Codebase:** Replace treats names that differ only in Unicode form (NFC or NFD) as the same file. Keep both and Skip are not tested with such names.
-- **Codebase:** If a replaced file's old copy cannot be deleted after a run, Zinnia reports it once and tries once more at the next start or extraction. If that attempt fails too, the copy stays under a name like `.zinnia-replaced-<32 hex>`, and only the log names its path. Delete it by hand after checking it.
-- **Codebase:** Very large archives are still slow. A 110,000-entry ZIP extracted into an existing folder took about four minutes in testing on Windows.
-- **Codebase:** Convert cannot handle archive listings larger than `64 MiB`.
-- **Codebase:** The main window has no read-only destination fallback. Choose a writable destination folder if extraction cannot write to the selected location; the quick extract window offers `Choose another folder` instead.
-- **Codebase:** Vendored crates are not watched by Dependabot. `npm run deps:vendored` reports `tauri-plugin-wdio-webdriver` `1.4.0` (latest `1.5.1`) and `tauri-plugin-updater` `2.10.1` (latest `2.14.1`).
-- **Codebase:** Linting still uses an explicit rule list; adopting `eslint:recommended` requires adding the `@eslint/js` development dependency first.
+### Fixed
 
-> [!IMPORTANT]
-> **Note:** MSI builds are NOT provided for beta releases. Use the EXE installer.
+- **Large archives:** Extracting tens of thousands of files works, also into an existing folder, up to 1,000,000 entries. Slow drives no longer hit a two-minute limit, and Browse shows larger listings.
+- **Extract:** Selecting thousands of files works, as do names with a leading `-`, spaces or quotes.
+- **Extract:** ZIP archives with extra data at the end show a warning instead of failing.
+- **Extract:** The free-space reserve fits the drive, from 64 MiB to 512 MiB. It was always at least 512 MiB, which blocked small drives. Messages name the drive that is short.
+- **Extract:** An unrelated file such as `archive.7z.2024` beside a split archive no longer stops the extraction.
+- **Extract:** Quick extract asks for the password of an archive with encrypted file names instead of failing with `Break signaled`.
+- **Compress:** Changing the format updates the file extension, including `.tar.gz` and `.tgz`. The Store preset writes ZIP files without compression.
+- **Recovery:** Many cases that blocked Zinnia after a crash or a disconnected drive are gone. List, Test and Benchmark work while a recovery is open, and Accept clears only the recovery marker, never your files.
+- **Recovery:** A file of yours that appears where an interrupted job had not written yet no longer blocks Zinnia. The file stays as it is.
+- **Process:** 7-Zip no longer keeps running when Zinnia ends unexpectedly. On macOS, it is stopped at the next start.
+- **UI:** Progress updates live and reaches `100%`. A failed cancel keeps the job running and says so, instead of leaving Power in a wrong state.
+- **UI:** The save dialog no longer asks twice about overwriting. Enter while composing text with an input method no longer starts a job.
+- **UI:** Settings are not overwritten after the settings file fails to load.
+- **UI:** Reset and restart, and an update, no longer open the archive that started the previous run again.
+- **UI:** Toasts no longer close when you click their text, and long Windows paths wrap.
+- **UI:** The Power window keeps its size after maximize or full screen.
+- **UI:** Menu actions and shortcuts do nothing while another dialog is open.
+- **macOS:** `Cmd+Q`, Dock Quit and logout no longer leave 7-Zip running in the background.
+- **macOS:** Extraction works on exFAT and FAT drives, for archives marked immutable, and for archives with read-only folders. Free space includes space that macOS can reclaim.
+- **macOS:** File names with a backslash work. Save locations avoid read-only system folders. Paths and passwords are not autocorrected.
+- **macOS:** Basic glass follows the app theme without stacking layers. Starting from a quarantined location asks you to move `Zinnia.app` to Applications.
+- **macOS:** Opening Settings in Basic no longer pushes the tabs and the close button out of view.
+- **macOS:** Finder Services ignore items that are not files and refuse very large selections. Enabling Finder Sync reports errors.
+- **macOS and Linux:** Updates replace the app in one step, so an interrupted update does not leave it missing.
+- **Windows:** The Explorer entries for opening, extracting and compressing use the file classes that Windows reads. Default app detection works on non-English systems.
+- **Windows:** Update and uninstall remove only Zinnia's own file associations. Uninstall can finish when a script policy blocks the menu cleanup and no menu package remains.
+- **Windows:** Fixed memory leaks in the Explorer extension.
+- **Linux:** "Make Zinnia default" uses the desktop file that is installed. Without one, Zinnia points to the desktop's own settings.
+- **Flatpak:** Keeping quick extract ready no longer ends the app with an error.
 
-## Changes in `v0.7.0-beta.3:`
+### Packages
 
-- **Security:** Convert stops if the archive changes on disk after you open the Convert options. Before this fix, a file replaced by a sync client could be converted without being checked, and an encrypted replacement could be written as an unencrypted copy without asking.
-- **macOS:** Fixed extraction and recovery on exFAT and FAT volumes where exclusive renames are unsupported, including AppleDouble (`._*`) sidecar cleanup and placeholder inode handling, so extractions finish without leaving hidden staging folders or locking out the next launch.
-- **macOS:** `Cmd+Q`, Dock Quit, and system logout or shutdown now go through the busy-operation quit guard instead of exiting immediately and leaving an orphaned `7zz` process. Added Close Window (`Cmd+W`) and Full Screen items to the Window menu.
-- **macOS:** Extraction free-space checks now include APFS purgeable space (matching Finder) instead of refusing archives on volumes with reclaimable space.
-- **macOS:** Fixed Basic glass vibrancy layers stacking across theme changes, synced window appearance with the app theme (while still tracking macOS when set to System), and made switching from native fullscreen to Basic exit fullscreen before resizing.
-- **macOS:** Fixed the Finder Sync settings button opening two system windows, matched multi-file Finder opens to command-line routing, added bounded timeouts for default-app registration, and stopped relaunch or Finder Sync registration when running from App Translocation with a message to move `Zinnia.app` to Applications.
-- **macOS:** Default compression save locations now avoid read-only macOS system folders and `.app` interiors instead of applying Windows-only rules, and backslashes in macOS and Linux file names are no longer treated as path separators.
-- **macOS:** The updater compares build numbers as well as versions, so it refuses an older beta of the same release.
-- **macOS:** Each installed copy of Zinnia keeps its own update backup. Updating one copy no longer deletes the recovery backup of another copy in the same folder. Privileged updates now exchange `Contents` atomically with `renamex_np` before falling back to a two-rename swap.
-- **Linux:** AppImage updates write the new AppImage beside the installed one and replace it in one step. An interrupted update no longer leaves the launch path without an AppImage.
-- **UI:** Opening a header-encrypted archive directly in the quick extract window now prompts for a password and retries after an incorrect password instead of failing with `Break signaled`.
-- **UI:** Native menu actions (Settings, Shortcuts, Licenses) and global shortcuts stay blocked while another dialog or the setup wizard is open. Removing files, running or completing Basic operations, and opening the quick extract password modal now keep keyboard focus on a valid control and isolate background UI.
-- **UI:** Completing or skipping the setup wizard saves immediately so a pending debounced write cannot undo it, and the startup recovery banner clears the macOS traffic lights and acts as a window drag region.
-- **Codebase:** Unreachable or identity-mismatched recovery journals (such as an interrupted job on a disconnected USB drive) can now be acknowledged to clear the journal without touching files, and read-only operations (List, Test, Benchmark) are no longer blocked by a pending recovery journal.
-- **Codebase:** Bound child 7-Zip processes to parent exit (Job Objects on Windows, `PR_SET_PDEATHSIG` on Linux, and recorded child PIDs in recovery journals on macOS) to prevent orphaned 7-Zip workers after an abnormal exit.
-- **Codebase:** Forwarded passwords to the outer pass of compound TAR extractions, fixed a failed 7-Zip probe leaving operations stuck busy until restart, skipped the Windows-only nested reparse-point scan on macOS and Linux, handled unneeded stdin passwords cleanly on broken pipe, and clarified free-space pre-check errors.
-- **Codebase:** Updated Tauri to 2.12.7, Wry to 0.57.3, Tao to 0.37.3, `@tauri-apps/api` to 2.12.5, and `lucide` to 1.76.0.
-
-## Changes in `v0.7.0-beta.2:`
-
-- **Security:** Refused 7-Zip extraction folders whose path contains `*`, including folders above the destination. 7-Zip would replace the `*` with the archive name and write outside the staging folder, so Zinnia now stops before anything is written.
-- **Security:** Basic passwords are no longer replaced by empty or stale Power values. Before this fix, Compress could write an unencrypted archive after you typed a password in Basic.
-- **Security:** Password switches are hidden in messages and logs when they follow a quote, bracket, or other separator, not only a space.
-- **UI:** Accepting close or quit during a batch extract now stops the whole batch instead of starting the next archive.
-- **UI:** Basic shows where it writes: a read-only `Save to` row when compressing and an `Extract to` row when extracting, each with `Change`. Zinnia re-derives the path from your current inputs and writes to the path shown.
-- **UI:** Basic batch extraction gives each archive its own folder, so archives with the same member names no longer merge.
-- **UI:** After a failed quick extraction, `Choose another folder` lets you pick a new destination and retry there. The failure view keeps its header and footer in place.
-- **UI:** Power and Basic ask for a password when a header-encrypted archive opens without one. Power used to fail with `Break signaled`.
-- **UI:** A second wrong password on a header-encrypted archive reopens the prompt instead of ending the run.
-- **UI:** The remembered Browse password is cleared when the archive changes at the same path, so Extract all asks again.
-- **UI:** Batch extraction names the failed and skipped archives in the summary. A batch with only skipped archives no longer shows `Extraction complete`.
-- **UI:** Settings are no longer overwritten by automatic saves after the settings file fails to load.
-- **UI:** Toasts no longer dismiss when you click their text, and error toasts have a `Copy` button.
-- **UI:** Fatal startup errors keep the titlebar and its Close button visible.
-- **UI:** Fixed High Contrast, disabled-control, overflow, and banner-overlay styles in Power, Basic, and quick extract.
-- **UI:** Sentence case, one ellipsis character (`…`), and consistent terms across the app.
-- **UI:** Files dropped in Power, and files opened from the OS, wait until the running operation finishes and then show a toast. Basic drops during a running operation are refused with `An operation is already running. Drop the files again in a moment.` and are not queued.
-- **Codebase:** Extracting into an existing folder batches journal writes, so a 110,000-entry ZIP now publishes. In testing on Windows it took about four minutes.
-- **Codebase:** The extraction safety check reads the archive listing as it arrives instead of holding it in memory. The 256 MiB listing limit is gone. Extraction refuses archives with more than 1,000,000 entries or about 4 GB of listing text.
-- **Codebase:** Browse and Convert drop nine listing fields that Zinnia never shows, so about four times more entries fit in the `64 MiB` listing limit.
-- **Codebase:** `zinnia foo.zip` from a terminal opens quick extract on a cold start, resolving a relative path against the current folder.
-- **Codebase:** Forced exit no longer loops when a 7-Zip process cannot be stopped.
-- **Codebase:** Fixed later operations reporting busy after a recovery worker failed.
-- **Codebase:** Added `npm run deps:vendored`, a read-only report that compares vendored Rust crates with crates.io.
-- **Windows:** Windows 11 registration removes the classic Extract verbs as well as the Compress verbs, so entries do not stack under Show more options.
-- **Windows:** Archives with an empty Mark-of-the-Web stream no longer fail with an invalid-format error.
-- **Windows:** A failed Mark-of-the-Web copy removes its partial snapshot.
-- **Windows:** Fixed COM object and string leaks in the shell extension when a memory allocation fails.
+- **PKG:** Updated packages, including Tauri 2.12.7 and Rust 1.100.0.
 
 ### Known issues
 
-- **Codebase:** Some macOS and Linux fixes were checked by reading the code only. They were not compiled or run on those systems for this beta, including the macOS quarantine read for symlinked archives and platform cleanups.
-- **Windows:** The classic Extract verb cleanup and the shell extension change are not tested on a signed installer. Check Show more options after a signed install over a classic-fallback install.
-- **UI:** High Contrast and reduced motion styles were verified by reading the CSS only. The test harness cannot emulate forced colors or reduced motion.
-- **Codebase:** Very large archives are still slow. A 110,000-entry ZIP extracted into an existing folder took about four minutes in testing on Windows.
-- **Codebase:** Convert cannot handle archive listings larger than `64 MiB`.
-- **Codebase:** The main window has no read-only destination fallback. Choose a writable destination folder if extraction cannot write to the selected location; the quick extract window offers `Choose another folder` instead.
-- **Codebase:** Vendored crates are not watched by Dependabot. `npm run deps:vendored` reports `tauri-plugin-wdio-webdriver` `1.4.0` (latest `1.5.1`) and `tauri-plugin-updater` `2.10.1` (latest `2.14.1`).
-- **Codebase:** Linting still uses an explicit rule list; adopting `eslint:recommended` requires adding the `@eslint/js` development dependency first.
-
-> [!IMPORTANT]
-> **Note:** MSI builds are NOT provided for beta releases. Use the EXE installer.
-
-## Changes in `v0.7.0-beta.1:`
-
-- **Linux:** Deprecated `DEB` and `RPM` packages in favor of `AppImage` and `Flatpak` starting with `v0.7.0`. DEB and RPM are still built and released for now, but are scheduled for removal in `v0.8.0`.
-- **Codebase:** Removed restoration from `.bak` settings backups. Unused legacy settings are now removed when settings are saved, and upgrading from `v0.6.x` no longer shows the setup wizard again.
-- **UI:** Removed SFX, delete-after-archive, and path-mode options from `Settings` and the compression form.
-- **Security:** Removed automatic restoration of recovery records from older Zinnia versions and refused incomplete recovery records. Your files stay in place; use `v0.6.2` to finish an older recovery, or dismiss the recovery banner to clear it.
-- **UI:** Updated the default compression preset to Balanced for users who have never saved compression values, with a `64 MB` dictionary and `4 GB` solid block. Saved values are kept.
-- **UI:** Renamed Power's first mode tab to `Compress`. Basic keeps its `Make an archive` home card and uses `Compress` for its buttons.
-- **UI:** Updated compression output labels to `Output archive`, extraction targets to `Destination folder`, and Basic's output save button to `Choose location`.
-- **UI:** Renamed the selective picker to `Extract selected` across quick actions, Browse, dialog titles, and shortcut help. Listing is now labelled `List contents`.
-- **UI:** Updated the Run confirmation to ask `Replace` or `Add files` based on the current Update checkbox. Successful updates now say `Archive updated`.
-- **UI:** Fixed an issue where changing archive formats could leave the wrong output extension, including `.tar.gz` and `.tgz`. Typing an archive name keeps the folder chosen with Browse; names containing a slash are refused with a message.
-- **Codebase:** Fixed the Store preset to write ZIP entries without compression, and cleared stale dictionary settings when compression level is `0`.
-- **UI:** Updated default extraction folders for split volumes such as `a.7z.001` to use the base name, `a`.
-- **UI:** Limited custom preset names to 64 characters and rejected reserved built-in names such as `constructor`.
-- **Security:** Updated command preview to quote paths containing spaces, escape quotes, and mask passwords before quoting.
-- **UI:** Updated failure hints for 7-Zip `26.06`, including wrong passwords, invalid archives, and permission errors. Raw output stays in the activity log instead of appearing in toasts, Basic, or the extract window.
-- **Security:** Kept typed passwords when validation fails before 7-Zip starts, and cleared them once 7-Zip has started.
-- **Security:** Required the existing archive password before adding files to an encrypted 7z or ZIP. Empty or incorrect passwords can no longer add unencrypted files or files protected with a different key.
-- **Security:** Refused additions to ZIP archives containing ZipCrypto members. Convert the archive to an AES-256 ZIP first.
-- **UI:** Added percentage and ETA progress to Add files and Convert, with progress cleared after success, failure, or cancellation.
-- **UI:** Fixed live compression and extraction progress updates and made the bar reach `100%` on success.
-- **UI:** Fixed an issue where Power could leave its running state after a failed cancellation request. It now shows `Could not cancel` and keeps the operation running.
-- **UI:** Updated Benchmark to use the normal busy state, show `Benchmark cancelled` after cancellation, and label its rating as MIPS.
-- **NEW - Convert dialog:** Added a separate dialog with its own settings. Each opening defaults to 7z without a password instead of reading hidden Add-tab values.
-  - Refuses to overwrite the source archive or use an extension that does not match the selected format.
-  - Validates split size and file-name encryption before starting.
-  - Keeps Esc and Ctrl+Enter inside the dialog while it is open.
-- **Security:** Added confirmation before Convert writes an unencrypted copy of an encrypted archive. Declining writes nothing and keeps your typed values.
-- **Codebase:** Increased Browse's listing limit to `64 MiB` and extraction's safety-check listing limit from `32 MiB` to `256 MiB`. Browse shows the full accepted listing, and extracting an archive containing 30,000 files publishes every file.
-- **Codebase:** Fixed selective extraction of large selections, including 9,000 files, and names beginning with `-` or containing leading or trailing spaces or quotes.
-- **Codebase:** Removed the fixed two-minute extraction safety-check timeout so large TAR archives on slow USB drives or network shares can finish checking.
-- **UI:** Added cancellable progress when Zinnia copies an archive before reading it.
-- **Codebase:** Updated extraction of ZIP archives with trailing data to show a warning instead of failing.
-- **UI:** Updated Basic progress to show the current file name without its folder path, alongside percentage and ETA. The operation label stays `Compressing...` or `Extracting...` while running.
-- **UI:** Added a separate `Cancelled` result for Basic runs and changed validation failures to `Check your choices`. Busy messages now explain that an operation is already running.
-- **UI:** Enabled Repeat buttons only after an action that can be repeated.
-- **UI:** Added split first volumes (`.001`) and an `All files` option to Basic's open-archive dialogs.
-- **UI:** Fixed browsing of header-encrypted archives in Basic to request a password, retry after an incorrect password, and cancel without an error. Large archives with an unknown encryption state no longer leave you at an unskippable password prompt.
-- **Security:** Limited reuse of the Browse password to extraction of the archive it was entered for.
-- **UI:** Fixed duplicate overwrite confirmations in the native save dialog.
-- **UI:** Fixed an issue where Enter during IME composition could open a dialog, browse an archive, or start extraction in Basic.
-- **UI:** Updated password prompts to retry with `Incorrect password`, provide a Show/Hide toggle, and keep empty submissions open with a message. Cancel ends the run.
-- **UI:** Fixed keyboard focus when toggling selective-extraction search results and improved picker responsiveness while toggling or typing in large archives.
-- **UI:** Updated picker sorting to keep folders first and sort numbered names naturally, with `file2` before `file10`.
-- **UI:** Limited the activity log to its newest 1,000 lines and improved append performance.
-- **UI:** Added `Retry` after failed quick extractions, except validation failures, and reset the progress bar after cancellation.
-- **UI:** Added a plain-copy fallback for quick extraction's `Copy details` action when clipboard access is blocked, with `Copy failed` shown if the fallback also fails.
-- **Codebase:** Fixed recovery from corrupt `settings.json` files by moving the original to `settings.json.corrupt-<UTC time>` and creating fresh settings so Save works again.
-- **UI:** Updated compression method choices to follow the selected format and reset unsupported saved methods when settings load.
-- **UI:** Added confirmation when closing `Settings` with unsaved changes. Save does not prompt, and the reset confirmation now lists settings, custom presets, recents, and logs as the items it removes.
-- **UI:** Changed saving `Settings` to preserve existing compression defaults instead of copying the current Power form. Use `Use current session values` to copy those values explicitly.
-- **UI:** Added Skip to every setup wizard step and Esc to close the wizard. Choosing Basic when re-running setup now updates the Basic view.
-- **Codebase:** Updated the first-run thread count to use the detected CPU count, falling back to `8` if detection fails.
-- **UI:** Clarified that local logging writes operations, paths, and errors to a log file on this device.
-- **UI:** Added confirmation before closing or quitting during an operation. Declining keeps it running; accepting cancels it safely before closing.
-- **UI:** Queued dropped files and OS hand-offs during running jobs, with a toast explaining when they will be added. Hand-offs exceeding 4,096 new items now show the same limit message as drops.
-- **UI:** Fixed restored Power window size after maximize or full screen, and added double-click maximize to the Power title bar. Basic now opens at its intended workspace height.
-- **UI:** Added native text-field context menus with Copy and Paste.
-- **macOS:** Disabled autocorrect, smart dashes, and automatic capitalization in path and password fields.
-- **macOS:** Updated Finder Services to ignore non-file items and reject very large selections before converting them. Enabling Finder Sync now reports `pluginkit` errors.
-- **UI:** Prevented Keyboard Shortcuts from opening over another dialog and added Basic-mode keys to shortcut help.
-- **UI:** Fixed Esc to close only the topmost dialog or menu without also returning Basic to Home. The Basic Recent menu now supports arrow keys, Home, End, and focus restoration on Esc.
-- **UI:** Updated dialogs to focus a visible, enabled control when opened and removed startup flashes of placeholder version and platform labels.
-- **Updater:** Added a persistent `Update ready` status-bar button until a downloaded update is installed or discarded. Choosing `Later` no longer requests notification permission, and background checks or active archive operations do not open the restart prompt.
-- **UI:** Added Dismiss buttons and Esc support to timed toasts, preserved line breaks, and wrapped long Windows paths. At most three sticky toasts remain visible; a fourth closes the oldest.
-- **UI:** Added accessible names to Basic progress bars and announced the input list as a group. Screen readers now hear progress at `25%`, `50%`, `75%`, and completion instead of every percentage point.
-- **UI:** Updated control borders to meet `3:1` contrast in both themes and kept text at least `12 px`.
-- **UI:** Kept the density toggle label stable while updating its pressed state, announced that the settings button opens a dialog, and removed the hidden About debug toggle from keyboard navigation.
-- **UI:** Fixed empty file sizes to show `0 B` and rounded fractional byte counts.
-- **Security:** Limited crash recovery to the destination archive and its numbered volumes. Recovery records referring to other files are refused.
-- **Security:** Refused updater downloads larger than `1 GiB` instead of buffering them.
-- **Security:** Updated the Windows updater to `zip` `9`, fixing `RUSTSEC-2026-0367`, `RUSTSEC-2026-0368`, `RUSTSEC-2026-0369`, and `RUSTSEC-2026-0429`.
-- **PKG:** Updated packages, including bundled 7-Zip to `26.06`.
-  - macOS uses a universal helper assembled from the official Apple Silicon and Intel downloads, with each half copied byte for byte. Build checks reject downloads with the wrong architecture.
+- **Windows:** Opening several archives in Browse shows only the first.
+- **Windows:** Replace on FAT and exFAT volumes is not verified.
+- **Large archives:** Extracting 100,000 or more files can take several minutes. Convert cannot read archive listings larger than `64 MiB`.
+- **macOS:** On a Mac that has never seen Zstandard archives, setting Zinnia as the default for `.zst` may not stick. Use Finder's Get Info.
+- **Recovery:** If a published file changed or a replaced original could not be restored, it stays where it is. If the destination drive was disconnected, reconnect it before accepting. Hidden `.zinnia-replaced-` originals may need to be restored.
 
 ### FULL CHANGELOG:
 

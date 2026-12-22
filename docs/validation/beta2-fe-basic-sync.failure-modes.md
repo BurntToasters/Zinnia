@@ -252,7 +252,9 @@ Settings switched from Power to Basic.
 Fix: restore the Basic view the user left (`resumeBasicView` in `basic/sync.ts`).
 Extract and Browse fall back to Home when there are no inputs. Compress and
 Home are always kept. Clicking the Basic button while already in Basic still
-goes Home, as before. The Power mode is not changed on return.
+goes Home, as before. The mode follows the restored view, because a Basic run
+checks it. Keeping the last Power tab left Extract and Compress on a progress
+panel without a job (`stable-final.failure-modes.md`, B1). Home keeps the mode.
 
 Ways the fix could fail or regress:
 
@@ -265,8 +267,9 @@ Ways the fix could fail or regress:
    covered by review. Same helper.
 5. Clicking the Basic button while in Basic stops going Home. Test: none in
    E2E, covered by review. The branch is unchanged.
-6. Returning to Basic changes the Power mode. The restore does not call
-   `setMode`. Test: none in E2E, covered by review.
+6. Returning to Basic writes the working context to disk. The restore sets the
+   mode with `persist: false`. Test: `specs/stable-final-app.spec.js` runs
+   Extract and Compress after the return.
 
 ## Low: drops during a run keep the current rejection
 
