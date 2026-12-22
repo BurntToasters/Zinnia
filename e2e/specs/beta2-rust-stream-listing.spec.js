@@ -30,6 +30,7 @@ const BROWSE_LIST_CAP_BYTES = 64 * MIB;
 const LONG_NAME_LENGTH = 200;
 const LONG_NAME_ENTRIES = 50_000;
 const BROWSE_ENTRIES = 250_000;
+const BROWSE_SCRIPT_TIMEOUT_MS = 240_000;
 const DROPPED_LISTING_KEY =
   /^(?:CRC|Created|Accessed|Host OS|Characteristics|Comment|Offset|Volume Index|Version) = /;
 
@@ -180,7 +181,16 @@ describe("beta2 rust streamed listing", function () {
     const firstMember = "big-000001.txt";
     const fullCountText = `of ${await formatCount(BROWSE_ENTRIES)} entries`;
     const started = Date.now();
-    await openBrowseArchive(archive, firstMember, 240_000);
+    // applyIncomingPaths runs in one WebDriver script and waits for the whole
+    // 250,000-entry listing, so the script timeout must cover the browse wait.
+    // The mocha timeout of this suite (30 minutes) is well above it.
+    const previousTimeouts = await browser.getTimeouts();
+    await browser.setTimeout({ script: BROWSE_SCRIPT_TIMEOUT_MS });
+    try {
+      await openBrowseArchive(archive, firstMember, 240_000);
+    } finally {
+      await browser.setTimeout({ script: previousTimeouts.script });
+    }
     const diagnostics = await uiDiagnostics();
     let lastNotice = "";
     await browser.waitUntil(

@@ -89,7 +89,8 @@ export function wireGlobalKeyboardEvents(): void {
       }
       if (!$("selective-overlay").hidden) {
         markKeyHandled(e);
-        closeSelectiveExtractModal();
+        // A run owns the modal until it closes it itself.
+        if (!state.running) closeSelectiveExtractModal();
         return;
       }
       if (!$("command-preview-overlay").hidden) {

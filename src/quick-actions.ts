@@ -145,6 +145,13 @@ async function runQuickAction(
       await runAction();
       return true;
     case "extract-test-then-extract": {
+      // The test covers one archive, but the extract step runs every input.
+      if (state.inputs.length > 1) {
+        setQuickActionFeedback(
+          "Test, then extract works with one archive at a time. Choose one archive.",
+        );
+        return false;
+      }
       const passwordField = $<HTMLInputElement>("extract-password");
       const password = passwordField.value;
       const result = await testArchive();

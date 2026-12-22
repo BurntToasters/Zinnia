@@ -117,7 +117,15 @@ function routeAddRuns(archive: string, runs: string[][]): void {
       }));
     }
     if (command === "probe_7z") return undefined;
-    if (command === "archive_output_selection_token") return "a".repeat(64);
+    if (command === "archive_output_selection_token") {
+      return {
+        token: "a".repeat(64),
+        basePresent: true,
+        affectedCount: 1,
+        extraCount: 0,
+        extraPreview: [],
+      };
+    }
     if (command === "run_7z") {
       const args = decodeRun7zInvokePayload(payload).args;
       runs.push(args);

@@ -1,9 +1,11 @@
+import { invoke } from "@tauri-apps/api/core";
 import { state } from "./state";
 import {
   devLog,
   log,
   renderInputs,
   setMode,
+  setStatus,
   getMode,
   getWorkspaceMode,
   setBrowsePasswordFieldVisible,
@@ -36,12 +38,37 @@ export interface IncomingPathOptions {
   autoStart?: boolean;
 }
 
+type AutoStartPlan = {
+  inputs: string[];
+  destination: string;
+  workspace: ReturnType<typeof getWorkspaceMode>;
+  destinationFields: { id: string; value: string }[];
+};
+
 /**
  * Inputs and destination of the last batch this module started by itself. A
  * following batch that carries the same inputs replaces them instead of
- * extracting the same archives again.
+ * extracting the same archives again. Set when the run starts, so a batch that
+ * was listed but abandoned while waiting does not count.
  */
-let lastAutoStart: { inputs: string[]; destination: string } | null = null;
+let lastAutoStart: AutoStartPlan | null = null;
+
+const BACKEND_IDLE_POLL_MS = 250;
+const WAITING_FOR_BACKEND_STATUS =
+  "Waiting for the current extraction to finish…";
+const DIALOG_BLOCKED_START_TOAST =
+  "The archives are listed but were not extracted because a dialog was open. Choose Extract to start.";
+
+let markBackendWaitBegun: () => void = () => {};
+
+/**
+ * Settles the first time an OS batch has to wait for another window's job. The
+ * window startup waits on this instead of the whole queue, so startup is not
+ * held for the job; the queue keeps waiting and starts its batch later.
+ */
+export const backendWaitStarted = new Promise<void>((resolve) => {
+  markBackendWaitBegun = resolve;
+});
 
 async function allPathsMatch(
   paths: string[],
@@ -205,9 +232,9 @@ export async function applyIncomingPaths(
   // Basic preparation. Keeping this promise pending also preserves file-open FIFO.
   notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
-  let startRun = false;
+  let plan: AutoStartPlan | null = null;
   try {
-    startRun = await applyIncomingPathsUnlocked(
+    plan = await applyIncomingPathsUnlocked(
       paths,
       mode,
       source,
@@ -216,15 +243,170 @@ export async function applyIncomingPaths(
   } finally {
     releaseIncomingPathLock();
   }
-  // Start in the same synchronous step as the release, so no other handoff can
-  // change the inputs between the two. The run sets `running` before its first
-  // await. This promise does not wait for the run, so the OS queue is not held
-  // behind a password or destination prompt.
-  if (startRun) {
+  if (plan) await startWhenBackendIdle(plan, source);
+}
+
+/** Whether the backend runs a job. Rejects when the backend cannot answer. */
+export async function probeBackendRunning(): Promise<boolean> {
+  return invoke<boolean>("is_7z_running");
+}
+
+/** A rejected poll counts as idle: the run itself reports the real problem. */
+async function backendIsIdle(): Promise<boolean> {
+  try {
+    return !(await probeBackendRunning());
+  } catch {
+    return true;
+  }
+}
+
+function autoStartPlanStillHolds(
+  plan: AutoStartPlan,
+  watch: AutoStartWatch,
+): boolean {
+  return (
+    activeAutoStartPlan === plan &&
+    !watch.invalidated &&
+    !state.running &&
+    !state.operationPreparing &&
+    getMode() === "extract" &&
+    getWorkspaceMode() === plan.workspace &&
+    sameInputs(state.inputs, plan.inputs) &&
+    plannedDestinationFieldsStillHold(plan)
+  );
+}
+
+type AutoStartWatch = {
+  invalidated: boolean;
+  stop: () => void;
+};
+
+/** Only the newest pending plan may dispatch; older waits keep their own watch. */
+let activeAutoStartPlan: AutoStartPlan | null = null;
+
+/**
+ * Invalidate a waiting plan on an explicit user action even when the value is
+ * restored before the next poll. Programmatic autofill assigns field values
+ * without events, so only real input/change events and mode/workspace attribute
+ * changes reach this watch.
+ */
+function startAutoStartWatch(): AutoStartWatch {
+  const watch: AutoStartWatch = {
+    invalidated: false,
+    stop: () => {},
+  };
+  const invalidate = () => {
+    watch.invalidated = true;
+  };
+  const onDestinationEvent = (event: Event) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement &&
+      EXTRACT_DESTINATION_FIELD_IDS.includes(target.id)
+    ) {
+      invalidate();
+    }
+  };
+  document.addEventListener("input", onDestinationEvent, true);
+  document.addEventListener("change", onDestinationEvent, true);
+  let observer: MutationObserver | null = null;
+  const app = document.getElementById("app");
+  if (app) {
+    observer = new MutationObserver(invalidate);
+    observer.observe(app, {
+      attributes: true,
+      attributeFilter: ["data-mode", "data-workspace-mode"],
+    });
+  }
+  watch.stop = () => {
+    document.removeEventListener("input", onDestinationEvent, true);
+    document.removeEventListener("change", onDestinationEvent, true);
+    observer?.disconnect();
+  };
+  return watch;
+}
+
+/**
+ * The fields still hold the values the plan was formed with. A picker assigns
+ * `.value` directly, so a snapshot comparison catches it without an event.
+ */
+function plannedDestinationFieldsStillHold(plan: AutoStartPlan): boolean {
+  for (const snapshot of plan.destinationFields) {
+    const field = document.getElementById(
+      snapshot.id,
+    ) as HTMLInputElement | null;
+    if (field?.value !== snapshot.value) return false;
+  }
+  // A field that appeared after planning must not carry a different value.
+  for (const id of EXTRACT_DESTINATION_FIELD_IDS) {
+    if (plan.destinationFields.some((snapshot) => snapshot.id === id)) continue;
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field && field.value !== plan.destination) return false;
+  }
+  return true;
+}
+
+/**
+ * Another window's job holds the backend, and this window cannot see it in its
+ * own state, so the run would be refused. Wait until the backend is idle, then
+ * check and start in one synchronous step: no await between the last check and
+ * the start, so no other handoff can change the inputs in between. The promise
+ * stays pending during the wait, which keeps the OS queue from handing over the
+ * next batch before this one has started. It does not wait for the run, so the
+ * queue is not held behind a password or destination prompt. The run sets
+ * `running` before its first await.
+ */
+async function startWhenBackendIdle(
+  plan: AutoStartPlan,
+  source: string,
+): Promise<void> {
+  let waiting = false;
+  const watch = startAutoStartWatch();
+  activeAutoStartPlan = plan;
+  try {
+    for (;;) {
+      const idle = await backendIsIdle();
+      if (!autoStartPlanStillHolds(plan, watch)) return;
+      if (idle) break;
+      if (!waiting) {
+        waiting = true;
+        setStatus(WAITING_FOR_BACKEND_STATUS);
+        // The status line is hidden in Basic, so the wait is also announced here.
+        showToast(WAITING_FOR_BACKEND_STATUS, "info", 5000);
+        markBackendWaitBegun();
+      }
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, BACKEND_IDLE_POLL_MS),
+      );
+    }
+    if (isBlockingModalOpen()) {
+      // Only a start dropped for the dialog is announced; changed inputs stay silent.
+      if (autoStartPlanStillHolds(plan, watch)) {
+        showToast(DIALOG_BLOCKED_START_TOAST, "info", 5000);
+      }
+      return;
+    }
+    // Recheck the exact plan after the last awaited probe, with no await before
+    // the start, so a destination edit cannot slip into this interval.
+    if (!autoStartPlanStillHolds(plan, watch)) return;
+    clearWaitingStatus(waiting);
+    waiting = false;
+    lastAutoStart = plan;
     void startAutoExtract().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       log(`Could not start the extraction from ${source}: ${msg}`, "error");
     });
+  } finally {
+    watch.stop();
+    if (activeAutoStartPlan === plan) activeAutoStartPlan = null;
+    clearWaitingStatus(waiting);
+  }
+}
+
+/** A running job or Basic preparation owns the status line; leave it alone. */
+function clearWaitingStatus(waiting: boolean): void {
+  if (waiting && !state.running && !state.operationPreparing) {
+    setStatus("Idle");
   }
 }
 
@@ -311,15 +493,15 @@ function canAutoStartBatch(
 }
 
 /**
- * Applies the handoff to the inputs and the UI. Returns true when the caller
- * must start the extraction, after the lock is released.
+ * Applies the handoff to the inputs and the UI. Returns the batch the caller
+ * must start, after the lock is released and the backend is idle.
  */
 async function applyIncomingPathsUnlocked(
   paths: string[],
   mode: string,
   source: string,
   autoStart: boolean,
-): Promise<boolean> {
+): Promise<AutoStartPlan | null> {
   if (mode === "compress") {
     // Append only within an existing compress session; otherwise drop leftovers
     // from extract/browse before merging the new handoff.
@@ -334,7 +516,7 @@ async function applyIncomingPathsUnlocked(
     if (getWorkspaceMode() === "basic") {
       setBasicView("compress");
     }
-    return false;
+    return null;
   }
 
   let allArchives: boolean | null;
@@ -362,7 +544,7 @@ async function applyIncomingPathsUnlocked(
       "error",
       5000,
     );
-    return false;
+    return null;
   }
   const shouldAutoBrowse =
     mode !== "extract" && paths.length === 1 && allArchives;
@@ -409,13 +591,20 @@ async function applyIncomingPathsUnlocked(
     setBrowsePasswordFieldVisible(false);
   }
   // The limit is an aggregate rule: a capped batch is filled, never started.
-  let startAfterRelease = false;
+  let plan: AutoStartPlan | null = null;
   if (startRun && rejected === 0) {
     const destination = derivedExtractDestination(state.inputs);
     if (destination) {
       setExtractDestinationFields(destination);
-      lastAutoStart = { inputs: [...state.inputs], destination };
-      startAfterRelease = true;
+      plan = {
+        inputs: [...state.inputs],
+        destination,
+        workspace: getWorkspaceMode(),
+        destinationFields: EXTRACT_DESTINATION_FIELD_IDS.flatMap((id) => {
+          const field = document.getElementById(id) as HTMLInputElement | null;
+          return field ? [{ id, value: field.value }] : [];
+        }),
+      };
     }
   }
   renderInputs();
@@ -433,5 +622,5 @@ async function applyIncomingPathsUnlocked(
   if (shouldAutoBrowse) {
     void browseArchive();
   }
-  return startAfterRelease;
+  return plan;
 }

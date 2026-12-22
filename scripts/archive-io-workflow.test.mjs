@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -31,6 +33,11 @@ import {
 } from "./archive-io-policy.mjs";
 import { resolveBetaBaseline } from "./resolve-archive-io-baseline.mjs";
 import { syncChangelogForVersion } from "./sync-version-helpers.js";
+import { validateChangelogForVersion } from "./validate-changelog-version.js";
+import {
+  checkArchiveIoStructure,
+  STRUCTURAL_SOURCE_PATHS,
+} from "../bench/archive-io/structural-check.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file) => readFileSync(join(ROOT, file), "utf8");
@@ -80,6 +87,8 @@ async function assertProcessStopped(pid) {
 // - deleted source files disappear from a path allowlist that omits deletions;
 // - allowed manifests hide dependency, script, feature, or build-policy edits;
 // - release notes hide edits outside the new stable section;
+// - stable changelog sync leaves or strips the Beta callout inconsistently with both validators;
+// - callout removal changes unrelated alerts, historical notes, or table links;
 // - a baseline JSON exists but comes from a different commit or has no matching measurements;
 // - timeout fires while abort cleanup waits, then late operation success wins;
 // - a benchmark resolves after its wall-clock deadline inside a callback before the overdue timer runs;
@@ -359,13 +368,28 @@ test("stable metadata policy rejects behavior hidden in allowed manifests", () =
   );
 });
 
-test("stable metadata policy confines changelog edits to the new release section", () => {
+const STABLE_CHANGELOG_FIXTURE = (() => {
   const baseVersion = "1.2.3-beta.2";
   const headVersion = "1.2.3";
+  const betaCallout = "> [!NOTE]\n> 🅱️ This is a Beta build.\n\n";
+  const placeholder = "- **Fix:** (add release notes)";
   const baseContent = [
+    "> [!NOTE]",
+    "> 🅱️ This is a Beta build.",
+    "",
     "# ⬇️ Downloads",
-    "https://example.invalid/releases/download/v1.2.3-beta.2/app",
-    "> macOS downloads require macOS 26 or later.",
+    "",
+    "| Windows |",
+    "| --- |",
+    "| [x64](https://example.invalid/releases/download/v1.2.3-beta.2/Zinnia-Windows-x64.exe) |",
+    "",
+    "> macOS downloads require a supported macOS version.",
+    "",
+    "> [!IMPORTANT]",
+    "> Example signature notice.",
+    "",
+    "### Support",
+    "",
     "Zinnia! A cross platform 7Z gui frontend built on Tauri V2!",
     "",
     "## Changes in `v1.2.3-beta.2:`",
@@ -376,12 +400,30 @@ test("stable metadata policy confines changelog edits to the new release section
     "",
     "- Historical notes.",
     "",
+    "## Changes in `v1.2.1:`",
+    "",
+    "- Older historical notes.",
+    "",
   ].join("\n");
   const synchronized = syncChangelogForVersion(baseContent, headVersion);
   const headContent = synchronized.replace(
-    "- **Fix:** (add release notes)",
+    placeholder,
     "- **Fix:** Final stable notes.",
   );
+  return {
+    baseVersion,
+    headVersion,
+    betaCallout,
+    placeholder,
+    baseContent,
+    synchronized,
+    headContent,
+  };
+})();
+
+test("stable metadata policy confines changelog edits to the new release section", () => {
+  const { baseVersion, headVersion, baseContent, headContent } =
+    STABLE_CHANGELOG_FIXTURE;
   const check = (content) =>
     validateStableMetadataFile({
       path: "CHANGELOG.md",
@@ -398,7 +440,13 @@ test("stable metadata policy confines changelog edits to the new release section
     /outside/,
   );
   assert.throws(
-    () => check(headContent.replace("macOS 26", "macOS 25")),
+    () =>
+      check(
+        headContent.replace(
+          "supported macOS version",
+          "different macOS version",
+        ),
+      ),
     /outside/,
   );
   assert.throws(
@@ -410,6 +458,126 @@ test("stable metadata policy confines changelog edits to the new release section
         ),
       ),
     /section/,
+  );
+});
+
+test("stable changelog sync removes only the real Beta callout through both validators", () => {
+  const {
+    baseVersion,
+    headVersion,
+    betaCallout,
+    placeholder,
+    baseContent,
+    synchronized,
+    headContent,
+  } = STABLE_CHANGELOG_FIXTURE;
+  assert.ok(baseContent.startsWith(betaCallout));
+
+  const betaSynced = syncChangelogForVersion(baseContent, baseVersion);
+  assert.ok(betaSynced.startsWith(betaCallout));
+  assert.deepEqual(validateChangelogForVersion(betaSynced, baseVersion), []);
+
+  assert.ok(synchronized.startsWith("# ⬇️ Downloads"));
+  assert.doesNotMatch(synchronized, /This is a Beta build/);
+  assert.equal(
+    syncChangelogForVersion(synchronized, headVersion),
+    synchronized,
+  );
+  assert.match(synchronized, /> \[!IMPORTANT\]\n> Example signature notice\./);
+  assert.match(
+    synchronized,
+    /> macOS downloads require a supported macOS version\./,
+  );
+  assert.match(
+    synchronized,
+    /https:\/\/example\.invalid\/releases\/download\/v1\.2\.3\/Zinnia-Windows-x64\.exe/,
+  );
+  assert.doesNotMatch(
+    synchronized,
+    /\/releases\/download\/v\d+\.\d+\.\d+-beta\.\d+\//,
+  );
+
+  const historicalHeading = "## Changes in `v1.2.3-beta.2:`";
+  for (const heading of [
+    historicalHeading,
+    "## Changes in `v1.2.2:`",
+    "## Changes in `v1.2.1:`",
+  ]) {
+    assert.ok(synchronized.includes(heading));
+  }
+  const historicalStart = baseContent.indexOf(historicalHeading);
+  assert.ok(synchronized.endsWith(baseContent.slice(historicalStart)));
+
+  assert.ok(synchronized.includes(placeholder));
+  assert.deepEqual(validateChangelogForVersion(headContent, headVersion), []);
+
+  const validate = (content) =>
+    validateStableMetadataFile({
+      path: "CHANGELOG.md",
+      baseContent,
+      headContent: content,
+      baseVersion,
+      headVersion,
+    });
+  assert.doesNotThrow(() => validate(headContent));
+
+  const withCalloutRetained = betaCallout + headContent;
+  assert.match(
+    validateChangelogForVersion(withCalloutRetained, headVersion).join("\n"),
+    /Beta callout/,
+  );
+  assert.throws(() => validate(withCalloutRetained), /outside/);
+
+  const historicalNote = headContent
+    .slice(headContent.indexOf(historicalHeading))
+    .match(/^- .+$/m)?.[0];
+  assert.ok(historicalNote);
+  const historicalEdited = headContent.replace(
+    historicalNote,
+    "- **Fix:** Unrelated historical edit.",
+  );
+  assert.throws(() => validate(historicalEdited), /outside/);
+  assert.throws(
+    () =>
+      validate(
+        headContent.replace(
+          "- Older historical notes.",
+          "- Edited older historical notes.",
+        ),
+      ),
+    /outside/,
+  );
+
+  const footerEdited = `${headContent}Unrelated footer.\n`;
+  assert.throws(() => validate(footerEdited), /outside/);
+
+  const staleLinks = headContent.replaceAll(
+    `/releases/download/v${headVersion}/`,
+    `/releases/download/v${headVersion}-beta.99/`,
+  );
+  assert.notEqual(staleLinks, headContent);
+  assert.match(
+    validateChangelogForVersion(staleLinks, headVersion).join("\n"),
+    /prerelease download URLs/,
+  );
+  assert.throws(() => validate(staleLinks), /outside/);
+
+  const modifiedHeading = "> 🅱️ This is a Beta build. Extra line.";
+  const modifiedSynced = syncChangelogForVersion(
+    baseContent.replace(betaCallout, `> [!NOTE]\n${modifiedHeading}\n\n`),
+    headVersion,
+  );
+  assert.ok(modifiedSynced.startsWith(`> [!NOTE]\n${modifiedHeading}\n\n`));
+
+  const historicalCalloutBase = baseContent
+    .slice(betaCallout.length)
+    .replace(historicalHeading, `${betaCallout}${historicalHeading}`);
+  const historicalCalloutSynced = syncChangelogForVersion(
+    historicalCalloutBase,
+    headVersion,
+  );
+  assert.ok(
+    historicalCalloutSynced.includes(`${betaCallout}${historicalHeading}`),
   );
 });
 
@@ -1547,4 +1715,78 @@ test("unsupported compatibility capabilities are explicit non-timing rows", () =
   assert.match(benchmark, /unavailableCompatibilityReport\(\s*"custom-acl"/s);
   assert.match(benchmark, /status: "not-available"/);
   assert.match(benchmark, /target\/trend rollups/);
+});
+
+// Structural gate failure modes recorded before checker repair:
+// - a removed streaming manifest limit leaves oversized archives reportable;
+// - forced recursion sends regular-file compression inputs through the tree probe.
+function copyStructuralSources(t) {
+  const directory = mkdtempSync(join(tmpdir(), "zinnia-structural-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const relative of STRUCTURAL_SOURCE_PATHS) {
+    const target = join(directory, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(ROOT, relative), target);
+  }
+  return directory;
+}
+
+function structuralCheck(root, name) {
+  return checkArchiveIoStructure(root).find((item) => item.name === name);
+}
+
+test("structural gate rejects a streaming manifest without its entry bound", (t) => {
+  const root = copyStructuralSources(t);
+  const file = join(root, "src-tauri/src/process/staging/slt.rs");
+  const original = readFileSync(file, "utf8");
+  const mutated = original.replace(
+    "if self.summary.entry_count > self.limits.max_entries {",
+    "if false {",
+  );
+  assert.notEqual(mutated, original, "fixture must remove the entry bound");
+  writeFileSync(file, mutated);
+  assert.equal(
+    structuralCheck(
+      root,
+      "manifest preflight returns bounded bytes/count/path/link summary",
+    )?.ok,
+    false,
+  );
+});
+
+test("structural gate rejects forced recursion for regular-file compression inputs", (t) => {
+  const root = copyStructuralSources(t);
+  const file = join(root, "src-tauri/src/process/commands/run.rs");
+  const original = readFileSync(file, "utf8");
+  const mutated = original.replace(
+    "let mut needs_recursive_probe = false;",
+    "let mut needs_recursive_probe = true;",
+  );
+  assert.notEqual(mutated, original, "fixture must force the recursive probe");
+  writeFileSync(file, mutated);
+  assert.equal(
+    structuralCheck(
+      root,
+      "compression preflight can classify regular-file inputs",
+    )?.ok,
+    false,
+  );
+});
+
+test("Windows check-only job prepares shell stubs before Cargo", () => {
+  const workflow = read(".github/workflows/ci.yml");
+  const start = workflow.indexOf("  e2e-runner-windows:");
+  const end = workflow.indexOf("\n  archive-io-benchmark:", start);
+  assert.ok(start >= 0 && end > start, "Windows runner job must exist");
+  const job = workflow.slice(start, end);
+  const prepare = job.indexOf("npm run prepare:win-shell-stubs");
+  const cargo = job.indexOf(
+    "cargo check --locked --manifest-path src-tauri/Cargo.toml",
+  );
+  assert.ok(prepare >= 0, "check-only job must prepare shell resources");
+  assert.ok(
+    cargo > prepare,
+    "stub resources must exist before the check-only Cargo step",
+  );
+  assert.match(job, /ACL schema drift gate/);
 });

@@ -274,6 +274,9 @@ fn defer_exit_while_operation_finishes(
 }
 
 fn main() {
+    #[cfg(unix)]
+    fs_secure::raise_nofile_soft_limit();
+    platform::take_restart_marker();
     let (initial_paths, initial_mode) = collect_cli_context();
 
     let mut builder = tauri::Builder::default()
@@ -293,6 +296,11 @@ fn main() {
     {
         if production_integrations_enabled() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+                // The restarted process forwards its replayed argv here while
+                // this process is still on its way out.
+                if platform::restart_requested() {
+                    return;
+                }
                 // Relative paths belong to the sender's working directory.
                 let argv = launch::resolve_open_args_against_cwd(argv, &cwd);
                 // Invalidate extract warm-idle before the deferred main-thread

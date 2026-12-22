@@ -7,10 +7,13 @@ import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   applyIncomingPaths,
   cancelInputModal,
+  confirmDialogTitles,
   confirmInputModal,
   dismissToasts,
+  queueConfirmResult,
   queueDialogResult,
   startPowerExtract,
+  switchToBasicWorkspace,
   switchToPowerWorkspace,
   waitForArchiveIdle,
   waitForE2eHook,
@@ -208,6 +211,50 @@ async function openInBrowse(archive, member) {
     { timeout: 30_000, timeoutMsg: `browse did not list ${member}` },
   );
   await waitForArchiveIdle();
+}
+
+async function countBasicInputs() {
+  return browser.execute(
+    () =>
+      document.querySelectorAll("#basic-input-list .basic-file-item").length,
+  );
+}
+
+/**
+ * Start a Basic compress session from exactly the listed sources. A prior
+ * compress session would otherwise append, and two inputs with one basename
+ * are refused before the native Save handoff runs.
+ */
+async function prepareBasicCompress(files) {
+  await switchToBasicWorkspace();
+  await waitForArchiveIdle();
+  await browser.execute(() => {
+    document.getElementById("basic-clear-inputs")?.click();
+  });
+  await browser.waitUntil(async () => (await countBasicInputs()) === 0, {
+    timeout: 30_000,
+    timeoutMsg: "Basic inputs did not clear",
+  });
+  await applyIncomingPaths(files, "compress");
+  await browser.waitUntil(
+    async () => (await countBasicInputs()) === files.length,
+    {
+      timeout: 30_000,
+      timeoutMsg: "Basic did not show exactly the selected sources",
+    },
+  );
+  assert.equal(
+    await countBasicInputs(),
+    files.length,
+    "Basic selection does not match the native Save handoff",
+  );
+  await browser.execute(() => {
+    const field = document.getElementById("basic-output-path");
+    if (field) {
+      field.value = "";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
 }
 
 describe("beta.5 release safeguards", () => {
@@ -890,6 +937,279 @@ describe("beta.5 release safeguards", () => {
       scenario: "zipcrypto-update-refused",
       uiRefused: true,
       ipcRefused: (ipc.error ?? ipc.result?.stderr ?? "").slice(0, 200),
+    });
+  });
+
+  it("keeps split volumes only after the app confirms them, even when native Save approved the base", async function () {
+    this.timeout(300_000);
+    const work = path.join(ROOT, "volume-consent-create");
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.mkdirSync(work, { recursive: true });
+    const payload = path.join(work, "payload.txt");
+    fs.writeFileSync(payload, PAYLOAD);
+    const splitSource = path.join(work, "big.bin");
+    fs.writeFileSync(splitSource, Buffer.alloc(1_100_000, 0x41));
+    const base = path.join(work, "bundle.7z");
+    run7z(
+      requireHostSidecar(),
+      ["a", "-t7z", "-mx=0", "-v1m", base, "--", "big.bin"],
+      { cwd: work },
+    );
+    const volumes = fs
+      .readdirSync(work)
+      .filter((name) => /^bundle\.7z\.\d{3}$/.test(name))
+      .sort()
+      .map((name) => path.join(work, name));
+    assert.ok(
+      volumes.length >= 2,
+      `split fixture produced ${volumes.join(", ") || "no volumes"}`,
+    );
+    assert.equal(fs.existsSync(base), false, "split fixture kept a base file");
+    const unrelated = base + ".2024";
+    fs.writeFileSync(unrelated, "unrelated numeric file\n");
+    const tracked = [...volumes, unrelated, payload];
+    const before = Object.fromEntries(
+      tracked.map((file) => [path.basename(file), sha256File(file)]),
+    );
+
+    await prepareBasicCompress([payload]);
+
+    const titlesBeforeCancel = (await confirmDialogTitles()).length;
+    await queueDialogResult(base);
+    await queueConfirmResult(false);
+    await browser.execute(() => {
+      document.getElementById("basic-run-compress")?.click();
+    });
+    await browser.waitUntil(
+      async () => (await confirmDialogTitles()).length > titlesBeforeCancel,
+      {
+        timeout: 60_000,
+        timeoutMsg: "the app did not ask about the extra volumes",
+      },
+    );
+    await waitForArchiveIdle();
+    assert.equal(fs.existsSync(base), false, "cancel created the base archive");
+    let cancelledHashesMatch = true;
+    for (const file of tracked) {
+      const unchanged = sha256File(file) === before[path.basename(file)];
+      cancelledHashesMatch &&= unchanged;
+      assert.ok(unchanged, `cancel changed ${path.basename(file)}`);
+    }
+
+    const newTitles = (await confirmDialogTitles()).slice(titlesBeforeCancel);
+    assert.ok(
+      newTitles.includes("Replace archive volumes"),
+      `volume prompt title missing: ${newTitles.join(", ")}`,
+    );
+
+    // A declined run keeps the approved name in the field. Clear it so the
+    // second attempt exercises the native Save path again.
+    await browser.execute(() => {
+      const field = document.getElementById("basic-output-path");
+      if (field) {
+        field.value = "";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await queueDialogResult(base);
+    await queueConfirmResult(true);
+    await browser.execute(() => {
+      document.getElementById("basic-run-compress")?.click();
+    });
+    await browser.waitUntil(() => fs.existsSync(base), {
+      timeout: 120_000,
+      interval: 250,
+      timeoutMsg: "confirmed create did not publish the base archive",
+    });
+    await waitForArchiveIdle();
+    for (const volume of volumes) {
+      assert.equal(
+        fs.existsSync(volume),
+        false,
+        `confirmed create kept ${path.basename(volume)}`,
+      );
+    }
+    assert.equal(
+      sha256File(unrelated),
+      before[path.basename(unrelated)],
+      "an unrelated .2024 file was removed with the volume family",
+    );
+    assert.equal(
+      sha256File(payload),
+      before[path.basename(payload)],
+      "create changed a selected input",
+    );
+    assert.ok(listArchive(base).includes("payload.txt"));
+    assert.deepEqual(
+      findLeftovers(work).filter((name) => name.startsWith(".zinnia-")),
+      [],
+      "create left stage files",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "volume-consent-create", {
+      scenario: "volume-consent-create",
+      platform: process.platform,
+      promptTitles: newTitles,
+      cancelledHashesMatch,
+      volumesRemovedAfterConfirm: volumes.map(
+        (volume) => !fs.existsSync(volume),
+      ),
+      unrelatedHashPreserved:
+        sha256File(unrelated) === before["bundle.7z.2024"],
+      before,
+      after: Object.fromEntries(
+        [base, unrelated, payload].map((file) => [
+          path.basename(file),
+          sha256File(file),
+        ]),
+      ),
+    });
+  });
+
+  it("does not ask again for a single file the native Save approved", async function () {
+    this.timeout(180_000);
+    const work = path.join(ROOT, "volume-consent-single");
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.mkdirSync(work, { recursive: true });
+    const payload = path.join(work, "payload.txt");
+    fs.writeFileSync(payload, PAYLOAD);
+    fs.writeFileSync(path.join(work, "stale.txt"), "old member\n");
+    const archive = path.join(work, "single.7z");
+    run7z(requireHostSidecar(), ["a", "-t7z", archive, "--", "stale.txt"], {
+      cwd: work,
+    });
+
+    await prepareBasicCompress([payload]);
+    const archiveBefore = sha256File(archive);
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await queueDialogResult(archive);
+    await browser.execute(() => {
+      document.getElementById("basic-run-compress")?.click();
+    });
+    await browser.waitUntil(
+      () => {
+        try {
+          return sha256File(archive) !== archiveBefore;
+        } catch {
+          return false;
+        }
+      },
+      {
+        timeout: 120_000,
+        interval: 250,
+        timeoutMsg: "single-file create did not replace the archive",
+      },
+    );
+    await waitForArchiveIdle();
+    const titlesAfter = (await confirmDialogTitles()).length;
+
+    assert.equal(
+      titlesAfter,
+      titlesBefore,
+      "a native-approved single file was asked about twice",
+    );
+    const listing = listArchive(archive);
+    assert.match(
+      listing,
+      /^Path = payload\.txt$/m,
+      "the confirmed create did not publish payload.txt",
+    );
+    assert.doesNotMatch(
+      listing,
+      /^Path = stale\.txt$/m,
+      "the confirmed create did not replace the old archive",
+    );
+    writeEvidence(EVIDENCE_DIR, "volume-consent-single-file", {
+      scenario: "volume-consent-single-file",
+      selectedSources: 1,
+      promptTitlesAdded: titlesAfter - titlesBefore,
+      replacedContent: sha256File(archive) !== archiveBefore,
+      archiveSha256: sha256File(archive),
+    });
+  });
+
+  it("refuses converting a split source onto its own volume base", async function () {
+    this.timeout(300_000);
+    const work = path.join(ROOT, "volume-consent-convert");
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.mkdirSync(work, { recursive: true });
+    const big = path.join(work, "big.bin");
+    fs.writeFileSync(big, Buffer.alloc(1_100_000, 0x42));
+    const base = path.join(work, "source.7z");
+    run7z(
+      requireHostSidecar(),
+      ["a", "-t7z", "-mx=0", "-v1m", base, "--", "big.bin"],
+      { cwd: work },
+    );
+    const volumes = fs
+      .readdirSync(work)
+      .filter((name) => /^source\.7z\.\d{3}$/.test(name))
+      .sort()
+      .map((name) => path.join(work, name));
+    assert.ok(
+      volumes.length >= 2,
+      `split source produced ${volumes.join(", ") || "no volumes"}`,
+    );
+    const before = Object.fromEntries(
+      volumes.map((file) => [path.basename(file), sha256File(file)]),
+    );
+
+    await openInBrowse(volumes[0], "big.bin");
+    await queueDialogResult(base);
+    const titlesBefore = (await confirmDialogTitles()).length;
+    await browser.execute(() => {
+      document.getElementById("browse-convert")?.click();
+    });
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () => document.getElementById("convert-overlay")?.hidden === false,
+        ),
+      { timeout: 60_000, timeoutMsg: "convert dialog did not open" },
+    );
+    await queueConfirmResult(true);
+    await browser.execute(() => {
+      document.getElementById("convert-submit")?.click();
+    });
+    await waitForToastContaining(
+      "source archive",
+      "converting a split source onto its own base was not refused",
+    );
+    await waitForArchiveIdle();
+
+    assert.equal(
+      fs.existsSync(base),
+      false,
+      "refused convert created the base",
+    );
+    for (const volume of volumes) {
+      assert.equal(
+        sha256File(volume),
+        before[path.basename(volume)],
+        `refused convert changed ${path.basename(volume)}`,
+      );
+    }
+    assert.deepEqual(
+      findLeftovers(work).filter((name) => name.startsWith(".zinnia-")),
+      [],
+      "refused convert left stage files",
+    );
+    const newTitles = (await confirmDialogTitles()).slice(titlesBefore);
+    assert.ok(
+      newTitles.length > 0,
+      "the app did not confirm the source volume family",
+    );
+
+    writeEvidence(EVIDENCE_DIR, "volume-consent-convert", {
+      scenario: "volume-consent-convert",
+      platform: process.platform,
+      promptTitles: newTitles,
+      refused: true,
+      baseAbsent: !fs.existsSync(base),
+      before,
+      after: Object.fromEntries(
+        volumes.map((file) => [path.basename(file), sha256File(file)]),
+      ),
     });
   });
 

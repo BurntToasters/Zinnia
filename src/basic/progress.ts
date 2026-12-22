@@ -3,8 +3,9 @@ import {
   isSevenZipRunInFlight,
   takeCompletionIncomplete,
   takeCompletionNotices,
+  takeCompletionWarning,
 } from "../archive/runtime";
-import { completionWithNotices } from "../utils";
+import { completionWithNotices, takeCompletionTitle } from "../utils";
 import { readSplitSize } from "../archive";
 import { state } from "../state";
 import { log, getWorkspaceMode, getMode, triggerIconRefresh } from "../ui";
@@ -139,12 +140,19 @@ export function showBasicCompletion(
 }
 
 /** A user-requested stop. Neutral tone: it is not a failure. */
-function showBasicCancelled(section: "compress" | "extract"): void {
+function showBasicCancelled(
+  section: "compress" | "extract",
+  detail?: string,
+): void {
+  const notice = detail?.trim() ?? "";
   renderBasicCompletion(
     section,
     "cancelled",
     "Cancelled",
-    "The operation was stopped before it finished.",
+    completionWithNotices(
+      "The operation was stopped before it finished.",
+      notice ? [notice] : [],
+    ),
   );
 }
 
@@ -556,6 +564,7 @@ function splitVolumesApply(): boolean {
 export function updateBasicStatus(text: string, errorDetail?: string): void {
   if (getWorkspaceMode() !== "basic") return;
 
+  const failureTitle = takeCompletionTitle();
   const section = resolveBasicProgressSection();
   if (section === "browse") {
     const runningLike =
@@ -626,28 +635,56 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     // success sentence in the same message. They never change the title.
     const noticeLines = takeCompletionNotices();
     const leftOut = takeCompletionIncomplete();
+    const warningLine = takeCompletionWarning();
     if (partialSummary) {
       renderBasicCompletion(
         section,
         "partial",
         "Extraction incomplete",
-        completionWithNotices(partialSummary, noticeLines),
+        completionWithNotices(partialSummary, [
+          ...(warningLine ? [warningLine] : []),
+          ...noticeLines,
+        ]),
         pathLabel,
       );
-    } else if (leftOut && section === "compress") {
-      // The archive exists and stays reachable, but it is not the whole
-      // selection. The completion stays until the user dismisses it.
+    } else if (leftOut) {
+      // Extraction may have published some files, and the archive exists and
+      // stays reachable, but neither is the whole selection. The completion
+      // stays until the user dismisses it.
+      const extracting = section === "extract";
       renderBasicCompletion(
         section,
         "partial",
-        "Archive incomplete",
+        extracting ? "Extraction incomplete" : "Archive incomplete",
         completionWithNotices(
-          "Archive created with items left out.",
-          noticeLines,
+          extracting
+            ? "Extraction finished with items left out."
+            : "Archive created with items left out.",
+          [...(warningLine ? [warningLine] : []), ...noticeLines],
         ),
         pathLabel,
       );
-      if (pathLabel) rememberRecentArchive(pathLabel);
+      if (extracting) {
+        if (state.inputs[0]) rememberRecentArchive(state.inputs[0]);
+      } else if (pathLabel) {
+        rememberRecentArchive(pathLabel);
+      }
+    } else if (warningLine) {
+      const extracting = section === "extract";
+      showBasicCompletion(
+        section,
+        true,
+        extracting
+          ? "Extraction complete with warnings"
+          : "Archive created with warnings",
+        completionWithNotices(warningLine, noticeLines),
+        pathLabel,
+      );
+      if (extracting) {
+        if (state.inputs[0]) rememberRecentArchive(state.inputs[0]);
+      } else if (pathLabel) {
+        rememberRecentArchive(pathLabel);
+      }
     } else {
       showBasicCompletion(
         section,
@@ -675,10 +712,15 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       detail =
         "Something went wrong. The archive tool did not give a clear reason. Try again.";
     }
-    showBasicCompletion(section, false, "Operation failed", detail);
+    if (failureTitle) {
+      // Some archives of a batch were extracted, so Open folder stays useful.
+      renderBasicCompletion(section, "partial", failureTitle, detail);
+    } else {
+      showBasicCompletion(section, false, "Operation failed", detail);
+    }
   } else if (text === "Cancelled") {
     hideBasicProgress(section);
-    showBasicCancelled(section);
+    showBasicCancelled(section, errorDetail);
   } else if (text !== "Running" && text !== "Idle" && text.trim()) {
     // Mid-run notes such as "Cancelling..." go on the detail line.
     setBasicProgressDetail(section, { file: text });

@@ -412,7 +412,13 @@ async function extractArgs(
             [],
             selectedPaths,
           )
-        : buildExtractArgsFor(archive),
+        : buildExtractArgsFor(
+            archive,
+            [],
+            request.password ?? "",
+            destination,
+            "keep-both",
+          ),
   );
 }
 

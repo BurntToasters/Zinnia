@@ -70,19 +70,55 @@ pub(crate) fn preflight_timeout_error(label: &str, timeout: std::time::Duration)
 /// 7-Zip exclusions for extract only. Finder-made ZIPs carry `__MACOSX/._x`
 /// AppleDouble members, which on FAT/exFAT would rewrite the metadata of a
 /// co-extracted `x`; `.DS_Store` is never wanted in the output.
+///
+/// Extract always runs with `-spd`, which turns wildcards off for every switch,
+/// so `._*` needs `-xrw` to be a pattern. The two other names are literal.
 pub(crate) const EXTRACT_FINDER_METADATA_EXCLUSIONS: [&str; 3] =
-    ["-xr!__MACOSX", "-xr!._*", "-xr!.DS_Store"];
+    ["-xr!__MACOSX", "-xrw!._*", "-xr!.DS_Store"];
 
-/// True for a member that extract skips: a `__MACOSX` path component, a
-/// basename starting with `._`, or a `.DS_Store` basename.
+const FINDER_METADATA_EXAMPLE_LIMIT: usize = 5;
+
+/// Member paths after the archive in an extraction command. An empty list
+/// means the whole archive; otherwise the filter reports only members the
+/// selection would reach.
+pub(crate) fn extract_member_selection(args: &[String]) -> Vec<String> {
+    let Some(separator) = args.iter().position(|arg| arg == "--") else {
+        return Vec::new();
+    };
+    args.iter().skip(separator + 2).cloned().collect()
+}
+
+/// True for a member that extract skips: any path component that is `__MACOSX`
+/// or `.DS_Store` or starts with `._`. 7-Zip drops everything below a matching
+/// folder, and matches the two literal names case-sensitively off Windows, so
+/// this must not claim a member that 7-Zip would write. A `\` separates
+/// components only on Windows; elsewhere it is part of a file name.
 pub(crate) fn extract_member_is_finder_metadata(path: &str) -> bool {
-    let mut has_macosx = false;
-    let mut basename = "";
-    for component in path.split(['/', '\\']).filter(|part| !part.is_empty()) {
-        has_macosx |= component.eq_ignore_ascii_case("__MACOSX");
-        basename = component;
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    path.split(separators)
+        .filter(|part| !part.is_empty())
+        .any(|component| {
+            component == "__MACOSX" || component == ".DS_Store" || component.starts_with("._")
+        })
+}
+
+/// The omission-notice classifier. Windows 7-Zip matches the two literal
+/// exclusions case-insensitively, so a lowercase `__macosx` or `.ds_store` is
+/// left out there too. The quota classifier above stays conservative (those
+/// names keep their budget) and POSIX keeps its case-sensitive result.
+fn extract_member_is_reported_finder_metadata(path: &str) -> bool {
+    if extract_member_is_finder_metadata(path) {
+        return true;
     }
-    has_macosx || basename.starts_with("._") || basename.eq_ignore_ascii_case(".DS_Store")
+    if !cfg!(windows) {
+        return false;
+    }
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .any(|component| {
+            component.eq_ignore_ascii_case("__MACOSX")
+                || component.eq_ignore_ascii_case(".DS_Store")
+        })
 }
 
 /// Build `7z l -slt -ba` args from an extract command, copying switches that
@@ -192,6 +228,32 @@ fn member_key(path: &str) -> String {
         .to_lowercase()
 }
 
+/// Match extraction selectors the way 7-Zip does: case-sensitive off Windows,
+/// and a `\` is a separator only on Windows.
+fn selection_key(path: &str) -> String {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let normalized = path
+        .split(separators)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if cfg!(windows) {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+/// True for the first `Attributes` token when it is a plain 7-Zip flag string
+/// (ASCII letters, digits, `_` or `.`) with an uppercase `L`, which 7-Zip prints
+/// for a Windows reparse point.
+fn attribute_token_has_reparse_marker(token: &str) -> bool {
+    token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+        && token.contains('L')
+}
+
 /// True for a 10-character `ls`-style mode string whose type is a symlink,
 /// as 7-Zip prints for archive members that carry Unix attributes.
 fn unix_mode_is_symlink(mode: &str) -> bool {
@@ -279,6 +341,9 @@ pub(crate) struct SltManifestParser {
     summary: ArchiveManifestSummary,
     current_member: Option<String>,
     current_member_excluded: bool,
+    /// Normalized keys selected for a selective extraction. `None` extracts
+    /// the whole archive.
+    selected_members: Option<std::collections::HashSet<String>>,
     /// Normalized key of the current member, for the member-below-link rule.
     current_member_key: Option<String>,
     /// Normalized keys of the members that are symbolic links so far.
@@ -309,11 +374,38 @@ impl SltManifestParser {
             summary: ArchiveManifestSummary::default(),
             current_member: None,
             current_member_excluded: false,
+            selected_members: None,
             current_member_key: None,
             link_members: std::collections::HashSet::new(),
             pathless: PathlessRecord::default(),
             warnings: WarningScan::default(),
         }
+    }
+
+    /// Limit the omission count and the declared-size budget to members the
+    /// extraction selectors reach. Empty selectors mean a full extraction.
+    pub(crate) fn set_selected_members(&mut self, selected: &[String]) {
+        self.selected_members = (!selected.is_empty()).then(|| {
+            selected
+                .iter()
+                .map(|path| selection_key(path))
+                .collect::<std::collections::HashSet<_>>()
+        });
+    }
+
+    /// A member is selected when its own key or one of its parent folder keys
+    /// was selected. Parent keys are looked up in a set, so the scan stays
+    /// linear in listing depth rather than selected-member count.
+    fn member_is_in_selection(&self, path: &str) -> bool {
+        let Some(selected) = self.selected_members.as_ref() else {
+            return true;
+        };
+        let key = selection_key(path);
+        if selected.contains(&key) {
+            return true;
+        }
+        key.match_indices('/')
+            .any(|(index, _)| selected.contains(&key[..index]))
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
@@ -484,6 +576,18 @@ impl SltManifestParser {
             // consume the entry/path budgets nor contribute declared bytes.
             // Their path is still checked: a listing must stay fail-closed.
             self.current_member_excluded = extract_member_is_finder_metadata(path);
+            if extract_member_is_reported_finder_metadata(path) && self.member_is_in_selection(path)
+            {
+                // The name filter hides ordinary data too. Count every member
+                // this extraction would leave out, but keep the count out of
+                // the quota counters above. On Windows the reporting classifier
+                // also sees case variants that the budget classifier keeps.
+                self.summary.finder_metadata_count =
+                    self.summary.finder_metadata_count.saturating_add(1);
+                if self.summary.finder_metadata_examples.len() < FINDER_METADATA_EXAMPLE_LIMIT {
+                    self.summary.finder_metadata_examples.push(path.to_string());
+                }
+            }
             if !self.current_member_excluded {
                 self.summary.entry_count = self.summary.entry_count.saturating_add(1);
                 if self.summary.entry_count > self.limits.max_entries {
@@ -514,12 +618,29 @@ impl SltManifestParser {
             }
             return Ok(());
         }
-        // ZIP keeps a symlink's target in the member data, so the listing has no
-        // `Symbolic Link =` line, only a Unix `l` mode as the last `Attributes`
-        // token. Flag it so extraction keeps link-bearing staging and scans;
-        // `-snld10` and staged-tree validation still judge the target.
+        // A Windows reparse point (7z or ZIP) prints `L` in the first `Attributes`
+        // token and no Unix mode, and 7-Zip still creates a symlink for it. Flag
+        // the link only: the member is not recorded as a link, because cloud
+        // placeholder folders carry the same marker and their children are plain.
         if let Some(attributes) = line.strip_prefix("Attributes = ") {
             if attributes
+                .split_whitespace()
+                .next()
+                .is_some_and(attribute_token_has_reparse_marker)
+            {
+                self.summary.has_symbolic_links = true;
+            }
+        }
+        // ZIP keeps a symlink's target in the member data, so the listing has no
+        // `Symbolic Link =` line, only a Unix `l` mode as the last `Attributes`
+        // token. TAR listings print the same mode on `Mode =`. Flag both so
+        // extraction keeps link-bearing staging and scans; `-snld10` and
+        // staged-tree validation still judge the target.
+        if let Some(mode) = line
+            .strip_prefix("Attributes = ")
+            .or_else(|| line.strip_prefix("Mode = "))
+        {
+            if mode
                 .split_whitespace()
                 .next_back()
                 .is_some_and(unix_mode_is_symlink)
@@ -531,19 +652,21 @@ impl SltManifestParser {
         }
         // An absolute or escaping symbolic-link target is not refused here. 7-Zip
         // skips the escaping ones and the staged-link scrub removes both kinds
-        // after extraction, so the link must still be scanned.
+        // after extraction, so the link must still be scanned. An empty field is
+        // ordinary TAR noise, not a link; the Mode line above still flags actual
+        // symlink members.
         if let Some(target) = line.strip_prefix("Symbolic Link = ") {
-            self.summary.has_symbolic_links = true;
             if !target.is_empty() {
+                self.summary.has_symbolic_links = true;
                 self.record_member_link();
             }
             return Ok(());
         }
         if let Some(target) = line.strip_prefix("Hard Link = ") {
-            self.summary.has_hard_links = true;
             if target.is_empty() {
                 return Ok(());
             }
+            self.summary.has_hard_links = true;
             if self.current_member.is_none() {
                 return Err(
                     "Could not associate an archive hard-link target with a member path."
@@ -562,16 +685,24 @@ impl SltManifestParser {
                 let size = size.parse::<u64>().map_err(|_| {
                     "Archive listing contains an invalid declared member size.".to_string()
                 })?;
-                self.summary.declared_bytes = self
-                    .summary
-                    .declared_bytes
-                    .checked_add(size)
-                    .ok_or_else(|| {
-                        "Archive declared size overflowed its safety counter.".to_string()
-                    })?;
-                if let Some(limit) = self.declared_limit {
-                    if self.summary.declared_bytes > limit.max_bytes {
-                        return Err(declared_size_error(limit, self.summary.declared_bytes));
+                // Only members this extraction writes add to the budget. The parse
+                // above still runs for every member.
+                let selected = self
+                    .current_member
+                    .as_deref()
+                    .is_some_and(|path| self.member_is_in_selection(path));
+                if selected {
+                    self.summary.declared_bytes = self
+                        .summary
+                        .declared_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| {
+                            "Archive declared size overflowed its safety counter.".to_string()
+                        })?;
+                    if let Some(limit) = self.declared_limit {
+                        if self.summary.declared_bytes > limit.max_bytes {
+                            return Err(declared_size_error(limit, self.summary.declared_bytes));
+                        }
                     }
                 }
             }
@@ -931,6 +1062,7 @@ pub(crate) async fn assert_extract_archive_members_safe_with_summary(
     let declared_limit =
         max_declared_bytes.map(|max_bytes| declared_size_limit(&archive_path, args, max_bytes));
     let mut listing = SltManifestParser::new(&archive, declared_limit);
+    listing.set_selected_members(&extract_member_selection(args));
     let collected = collect_registered_preflight(
         app,
         state,
@@ -955,7 +1087,23 @@ pub(crate) async fn assert_extract_archive_members_safe_with_summary(
     {
         manifest.declared_size_untrusted = true;
     }
+    // Name suffixes can lie. A single-stream archive under a container-like name
+    // can carry a forged size, so the content decides too; an unreadable file
+    // fails closed.
+    if content_declares_untrusted_size(&archive_path) {
+        manifest.declared_size_untrusted = true;
+    }
     Ok((archive_path, identity, manifest))
+}
+
+/// True when the archive content is a single-stream format (gzip, bzip2, xz or
+/// zstd), or when the content cannot be read. Either way the listed sizes are
+/// not trusted and the live scans stay on.
+fn content_declares_untrusted_size(archive_path: &std::path::Path) -> bool {
+    match crate::archive_detect::content_signature_family(archive_path) {
+        Ok(family) => matches!(family, Some("gzip" | "bzip2" | "xz" | "zstd")),
+        Err(_) => true,
+    }
 }
 
 pub(crate) const UPDATE_PASSWORD_REQUIRED: &str =
@@ -1845,6 +1993,85 @@ mod streaming_listing_tests {
     }
 
     #[test]
+    fn empty_tar_link_fields_do_not_mark_links() {
+        let listing = "Path = payload.txt\nSize = 3\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\nPath = docs/readme.txt\nSize = 19\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/bundle.tar", None)
+            .expect("ordinary TAR members parse");
+        assert_eq!(summary.entry_count, 2);
+        assert!(
+            !summary.has_symbolic_links,
+            "empty Symbolic Link fields are not links"
+        );
+        assert!(
+            !summary.has_hard_links,
+            "empty Hard Link fields are not links"
+        );
+        assert!(!summary.has_links());
+    }
+
+    #[test]
+    fn nonempty_link_targets_still_flag_links_including_whitespace() {
+        let listing = "Path = sym\nSize = 0\nMode = -rw-r--r--\nSymbolic Link = payload.txt\nHard Link = \n\nPath = hard\nSize = 0\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = payload.txt\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/links.tar", None)
+            .expect("real link targets parse");
+        assert!(summary.has_symbolic_links);
+        assert!(summary.has_hard_links);
+
+        // The prefix consumes one space, so the target here is one space.
+        let symbolic = "Path = ws\nSize = 0\nMode = -rw-r--r--\nSymbolic Link =  \n";
+        let summary = parse_slt_archive_manifest(symbolic, "/tmp/ws.tar", None)
+            .expect("a whitespace symbolic target parses");
+        assert!(
+            summary.has_symbolic_links,
+            "a whitespace symbolic target is nonempty"
+        );
+
+        let hard = "Path = wh\nSize = 0\nMode = -rw-r--r--\nHard Link =  \n";
+        #[cfg(not(windows))]
+        {
+            let summary = parse_slt_archive_manifest(hard, "/tmp/wh.tar", None)
+                .expect("a whitespace hard-link target parses");
+            assert!(
+                summary.has_hard_links,
+                "a whitespace hard-link target is nonempty"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let error = parse_slt_archive_manifest(hard, "/tmp/wh.tar", None)
+                .expect_err("Win32 rejects an all-space hard-link target");
+            assert!(error.contains("unsafe link target"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unix_symlink_mode_markers_still_flag_links() {
+        let attributes = "Path = a\nSize = 0\nAttributes = A_ lrwxrwxrwx\nSymbolic Link = \n\n";
+        assert!(
+            parse_slt_archive_manifest(attributes, "/tmp/attributes.zip", None)
+                .expect("ZIP-style mode parses")
+                .has_symbolic_links
+        );
+        let tar_mode = "Path = m\nSize = 0\nMode = lrwxrwxrwx\nSymbolic Link = \n\n";
+        assert!(
+            parse_slt_archive_manifest(tar_mode, "/tmp/mode.tar", None)
+                .expect("TAR Mode parses")
+                .has_symbolic_links,
+            "a TAR Mode symlink marker must flag the member"
+        );
+        assert!(
+            !parse_slt_archive_manifest(
+                "Path = f\nSize = 1\nMode = -rw-r--r--\nSymbolic Link = \nHard Link = \n\n",
+                "/tmp/plain.tar",
+                None
+            )
+            .expect("plain TAR Mode parses")
+            .has_links(),
+            "a regular TAR Mode is not a link"
+        );
+    }
+
+    #[test]
     fn slt_symlink_absolute_is_not_refused_but_flags_links() {
         let listing = "Path = d/abs\nSymbolic Link = /etc/hosts\nSize = 0\n\n";
         let summary = parse_slt_archive_manifest(listing, "/tmp/links.7z", None)
@@ -1938,6 +2165,104 @@ mod streaming_listing_tests {
     }
 
     #[test]
+    fn finder_metadata_scan_counts_all_names_with_bounded_examples_without_budget_inflation() {
+        let mut listing = String::new();
+        for index in 0..7 {
+            listing.push_str(&format!("Path = project/._{index}\nSize = 100\n\n"));
+        }
+        listing.push_str("Path = project/readme.txt\nSize = 3\n\n");
+        listing.push_str("Path = __MACOSX/info\nSize = 400\n\n");
+
+        let mut parser = SltManifestParser::new(ARCHIVE, None);
+        parser.push(listing.as_bytes());
+        let summary = parser.finish().expect("listing is accepted");
+
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.declared_bytes, 3);
+        assert_eq!(summary.path_bytes, "project/readme.txt".len() as u64);
+        assert_eq!(summary.finder_metadata_count, 8);
+        assert_eq!(
+            summary.finder_metadata_examples,
+            [
+                "project/._0",
+                "project/._1",
+                "project/._2",
+                "project/._3",
+                "project/._4"
+            ]
+        );
+    }
+
+    #[test]
+    fn finder_metadata_scan_scopes_to_a_selected_folder_and_exact_member() {
+        const LISTING: &str = "Path = project/keep.txt\nSize = 1\n\n\
+            Path = project/._config\nSize = 2\n\n\
+            Path = project/._preferences/theme\nSize = 3\n\n\
+            Path = other/._unrelated\nSize = 4\n\n\
+            Path = __MACOSX/d/x\nSize = 5\n\n";
+
+        let mut folder = SltManifestParser::new(ARCHIVE, None);
+        folder.set_selected_members(&["project".to_string()]);
+        folder.push(LISTING.as_bytes());
+        let summary = folder.finish().expect("folder selection is accepted");
+        assert_eq!(summary.finder_metadata_count, 2);
+        assert_eq!(
+            summary.finder_metadata_examples,
+            ["project/._config", "project/._preferences/theme"]
+        );
+
+        let mut exact = SltManifestParser::new(ARCHIVE, None);
+        exact.set_selected_members(&["project/._config".to_string()]);
+        exact.push(LISTING.as_bytes());
+        let summary = exact.finish().expect("exact selection is accepted");
+        assert_eq!(summary.finder_metadata_count, 1);
+        assert_eq!(summary.finder_metadata_examples, ["project/._config"]);
+    }
+
+    #[test]
+    fn finder_metadata_scan_does_not_report_unselected_members() {
+        const LISTING: &str = "Path = project/keep.txt\nSize = 1\n\n\
+            Path = project/._config\nSize = 2\n\n\
+            Path = other/._unrelated\nSize = 3\n\n";
+
+        let mut parser = SltManifestParser::new(ARCHIVE, None);
+        parser.set_selected_members(&["project/keep.txt".to_string()]);
+        parser.push(LISTING.as_bytes());
+        let summary = parser.finish().expect("selection is accepted");
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.finder_metadata_count, 0);
+        assert!(summary.finder_metadata_examples.is_empty());
+    }
+
+    #[test]
+    fn finder_metadata_scan_reads_extraction_selection_after_the_archive() {
+        let args = [
+            "x",
+            "-o/out",
+            "--",
+            "archive.7z",
+            "project",
+            "docs/._config",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        assert_eq!(
+            extract_member_selection(&args),
+            ["project".to_string(), "docs/._config".to_string()]
+        );
+        assert!(
+            extract_member_selection(&["x", "--", "archive.7z"].map(str::to_string)).is_empty()
+        );
+    }
+
+    #[test]
+    fn finder_metadata_filtered_escape_still_refuses_the_archive() {
+        let error = parse_slt_archive_manifest("Path = ../._evil\nSize = 1\n\n", ARCHIVE, None)
+            .expect_err("an escaping filtered member still fails closed");
+        assert!(error.contains("could escape"), "{error}");
+    }
+
+    #[test]
     fn streaming_limits_default_to_extract_constants() {
         let limits = ListingLimits::default();
         assert_eq!(
@@ -1957,5 +2282,226 @@ mod streaming_listing_tests {
         assert!(limits.max_total_bytes >= 4_000_000_000);
         assert!(MEMBER_LIST_LIMIT_MESSAGE.contains("Nothing was extracted."));
         assert!(!MEMBER_LIST_LIMIT_MESSAGE.contains("256 MiB"));
+    }
+}
+
+#[cfg(test)]
+mod beta6_listing_tests {
+    use super::*;
+
+    const ARCHIVE: &str = "/tmp/beta6-listing.7z";
+
+    fn parse_selected(
+        listing: &str,
+        selected: &[&str],
+        max_bytes: Option<u64>,
+        limits: ListingLimits,
+    ) -> Result<ArchiveManifestSummary, String> {
+        let declared_limit = max_bytes.map(|max_bytes| DeclaredSizeLimit {
+            max_bytes,
+            cause: DeclaredSizeCause::FreeSpace { free_bytes: None },
+        });
+        let mut parser = SltManifestParser::with_limits(ARCHIVE, declared_limit, limits);
+        let selected: Vec<String> = selected.iter().map(|path| path.to_string()).collect();
+        parser.set_selected_members(&selected);
+        parser.push(listing.as_bytes());
+        parser.finish()
+    }
+
+    struct ContentTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ContentTempDir {
+        fn new() -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "zinnia-beta6-listing-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos(),
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, bytes).expect("content file");
+            path
+        }
+    }
+
+    impl Drop for ContentTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn attributes_reparse_marker_flags_a_link_without_a_unix_mode() {
+        let listing = "Path = link.txt\nSize = 0\nAttributes = AL\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/reparse.7z", None)
+            .expect("reparse marker parses");
+        assert!(summary.has_symbolic_links);
+        assert!(summary.has_links());
+    }
+
+    #[test]
+    fn attributes_reparse_marker_does_not_mark_children_below_a_link() {
+        let listing = "Path = placeholder\nSize = 0\nAttributes = AL\n\nPath = placeholder/child.txt\nSize = 3\nAttributes = A\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/placeholder.zip", None)
+            .expect("placeholder folder parses");
+        assert_eq!(summary.entry_count, 2);
+        assert!(!summary.member_below_link);
+    }
+
+    #[test]
+    fn attributes_without_a_reparse_marker_do_not_flag_links() {
+        for attributes in [
+            "A",
+            "D_ drwxr-xr-x",
+            "A_ -rw-r--r--",
+            "",
+            "al",
+            "A-L",
+            "\u{c4}L",
+        ] {
+            let listing = format!("Path = f.txt\nSize = 1\nAttributes = {attributes}\n\n");
+            let summary = parse_slt_archive_manifest(&listing, "/tmp/plain.zip", None)
+                .expect("ordinary attributes parse");
+            assert!(!summary.has_links(), "attributes {attributes:?}");
+        }
+    }
+
+    #[test]
+    fn mode_line_keeps_only_the_unix_mode_rule() {
+        let listing = "Path = m\nSize = 0\nMode = AL\n\n";
+        let summary =
+            parse_slt_archive_manifest(listing, "/tmp/mode.tar", None).expect("mode parses");
+        assert!(!summary.has_links());
+    }
+
+    #[test]
+    fn selected_small_file_ignores_unselected_member_sizes() {
+        let listing = "Path = keep.bin\nSize = 5\n\nPath = huge.bin\nSize = 1000000000000\n\n";
+        let summary = parse_selected(listing, &["keep.bin"], Some(100), ListingLimits::default())
+            .expect("the selected file fits");
+        assert_eq!(summary.declared_bytes, 5);
+        assert_eq!(summary.entry_count, 2);
+    }
+
+    #[test]
+    fn selected_folder_counts_its_children_only() {
+        let listing = "Path = project\nSize = 0\n\nPath = project/a.bin\nSize = 40\n\nPath = project/sub/b.bin\nSize = 50\n\nPath = other.bin\nSize = 1000000\n\n";
+        let summary = parse_selected(listing, &["project"], Some(100), ListingLimits::default())
+            .expect("the selected folder fits");
+        assert_eq!(summary.declared_bytes, 90);
+        assert!(
+            parse_selected(listing, &["project"], Some(80), ListingLimits::default())
+                .expect_err("selected children count")
+                .contains("Not enough free space")
+        );
+    }
+
+    #[test]
+    fn nothing_selected_counts_every_member() {
+        let listing = "Path = a.bin\nSize = 40\n\nPath = b.bin\nSize = 50\n\n";
+        let summary =
+            parse_selected(listing, &[], None, ListingLimits::default()).expect("no limit");
+        assert_eq!(summary.declared_bytes, 90);
+        assert!(
+            parse_selected(listing, &[], Some(80), ListingLimits::default())
+                .expect_err("every member counts")
+                .contains("Not enough free space")
+        );
+    }
+
+    #[test]
+    fn unselected_members_still_fail_on_invalid_size_and_entry_cap() {
+        let bad_size = "Path = keep.bin\nSize = 1\n\nPath = other.bin\nSize = lots\n\n";
+        assert_eq!(
+            parse_selected(bad_size, &["keep.bin"], None, ListingLimits::default())
+                .expect_err("invalid size on an unselected member"),
+            "Archive listing contains an invalid declared member size."
+        );
+        let listing = "Path = keep.bin\nSize = 1\n\nPath = other.bin\nSize = 1\n\n";
+        let capped = ListingLimits {
+            max_entries: 1,
+            ..ListingLimits::default()
+        };
+        assert_eq!(
+            parse_selected(listing, &["keep.bin"], None, capped)
+                .expect_err("entry cap counts unselected members"),
+            "Archive exceeds the safety limit of 1 entries."
+        );
+        let path_capped = ListingLimits {
+            max_path_bytes: 3,
+            ..ListingLimits::default()
+        };
+        assert!(parse_selected(listing, &["keep.bin"], None, path_capped)
+            .expect_err("path bytes count unselected members")
+            .contains("aggregate path-name safety limit"));
+    }
+
+    #[test]
+    fn selection_spelling_variants_count_the_same_members() {
+        let listing = "Path = project/a.bin\nSize = 40\n\nPath = project/b.bin\nSize = 50\n\n";
+        for spelling in ["project", "./project", "project/", "./project/"] {
+            let summary = parse_selected(listing, &[spelling], Some(100), ListingLimits::default())
+                .expect("the selected folder fits");
+            assert_eq!(summary.declared_bytes, 90, "selector {spelling:?}");
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_flags_single_stream_content_under_any_name() {
+        let dir = ContentTempDir::new();
+        let cases: [(&str, &[u8]); 4] = [
+            ("payload.bin", &[0x1F, 0x8B, 0x08, 0x00]),
+            ("payload.gz.001", b"BZh9"),
+            ("payload.xz.bin", &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]),
+            ("payload.dat", &[0x28, 0xB5, 0x2F, 0xFD]),
+        ];
+        for (name, magic) in cases {
+            let path = dir.write(name, magic);
+            assert!(content_declares_untrusted_size(&path), "{name}");
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_ignores_container_content() {
+        let dir = ContentTempDir::new();
+        let zip = dir.write("zip-under-bin.bin", b"PK\x03\x04rest");
+        let sevenz = dir.write("7z-under-gz.gz.001", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+        let empty = dir.write("empty.bin", b"");
+        let text = dir.write("notes.bin", b"hello");
+        for path in [zip, sevenz, empty, text] {
+            assert!(
+                !content_declares_untrusted_size(&path),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_fails_closed_when_unreadable() {
+        let dir = ContentTempDir::new();
+        assert!(content_declares_untrusted_size(
+            &dir.path.join("missing.bin")
+        ));
+        std::fs::create_dir_all(dir.path.join("folder")).expect("folder");
+        assert!(content_declares_untrusted_size(&dir.path.join("folder")));
+        #[cfg(unix)]
+        {
+            let target = dir.write("target.bin", b"PK\x03\x04");
+            let link = dir.path.join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(content_declares_untrusted_size(&link));
+        }
     }
 }

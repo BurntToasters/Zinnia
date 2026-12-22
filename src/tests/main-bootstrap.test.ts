@@ -1418,7 +1418,11 @@ describe("main bootstrap", () => {
       "Extraction stage is missing before its sibling publish was durably committed; the destination and recovery journal were preserved.";
     setInvokeRouter((command) => {
       if (command === "get_startup_recovery_status") {
-        return { kind: "ambiguous", message: recoveryMessage };
+        return {
+          kind: "ambiguous",
+          message: recoveryMessage,
+          canAcknowledge: true,
+        };
       }
       if (command === "acknowledge_preserved_transaction") {
         throw new Error("marker is locked");

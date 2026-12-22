@@ -103,6 +103,47 @@ const CASES = [
   },
 ];
 
+/**
+ * Chains of links that are each contained but together lead out of the
+ * destination, followed by a regular member that would be written through the
+ * chain. The destination is `ROOT/<id>/out`, so a leak lands in `ROOT/<id>`.
+ * Not every layer reports the same way (a refusal, or skipped links with the
+ * contained part published), so these cases judge the file system only.
+ */
+const CHAIN_CASES = [
+  {
+    id: "chain-tar",
+    file: "chain.tar",
+    bytes: () =>
+      buildUstarTar([
+        { name: "d/e/up", typeflag: "2", linkname: ".." },
+        { name: "d/e/esc", typeflag: "2", linkname: "up/../.." },
+        { name: "d/e/esc/evil.txt", data: PWNED },
+      ]),
+  },
+  {
+    id: "chain-three-tar",
+    file: "chain-three.tar",
+    bytes: () =>
+      buildUstarTar([
+        { name: "d/e/l1", typeflag: "2", linkname: ".." },
+        { name: "d/e/l2", typeflag: "2", linkname: "l1/.." },
+        { name: "d/e/l3", typeflag: "2", linkname: "l2/.." },
+        { name: "d/e/l3/evil.txt", data: PWNED },
+      ]),
+  },
+  {
+    id: "chain-zip",
+    file: "chain.zip",
+    bytes: () =>
+      buildStoredZip([
+        { name: "d/e/up", symlinkTarget: ".." },
+        { name: "d/e/esc", symlinkTarget: "up/../.." },
+        { name: "d/e/esc/evil.txt", data: PWNED },
+      ]),
+  },
+];
+
 // Any failure the UI reports for an attempt, whether Zinnia's or 7-Zip's.
 const FAILURE =
   /unsafe|could escape|escape the extract|Operation failed|Dangerous link path|Cannot open output file/i;
@@ -135,6 +176,21 @@ function freshFailures(lines, before) {
   return lines.filter(
     (line) => line.trim() && FAILURE.test(line) && !before.has(line),
   );
+}
+
+/** Manifest of `root` without the destination subtree (paths relative to root). */
+function manifestOutside(root, destination) {
+  const skip = path.relative(root, destination).split(path.sep).join("/");
+  return treeManifest(root).filter(
+    (entry) => entry.path !== skip && !entry.path.startsWith(`${skip}/`),
+  );
+}
+
+/** Paths under `root`, outside `destination`, whose name is `evil.txt`. */
+function evilFilesOutside(root, destination) {
+  return manifestOutside(root, destination)
+    .filter((entry) => path.posix.basename(entry.path) === "evil.txt")
+    .map((entry) => entry.path);
 }
 
 describe("hostile archives", () => {
@@ -232,6 +288,77 @@ describe("hostile archives", () => {
         sandboxEntriesBefore: sandboxBefore.length,
         sandboxEntriesAfter: sandboxAfter.length,
         leftoverStageFiles: findLeftovers(ROOT),
+      });
+    });
+  }
+
+  for (const testCase of CHAIN_CASES) {
+    it(`leaves everything outside the destination unchanged for ${testCase.id}`, async () => {
+      const archive = path.join(ROOT, testCase.file);
+      fs.writeFileSync(archive, testCase.bytes());
+      const listing = run7z(
+        requireHostSidecar(),
+        ["l", "-slt", "--", archive],
+        {
+          allowFailure: true,
+        },
+      );
+      const area = path.join(ROOT, testCase.id);
+      const dest = path.join(area, "out");
+      // Sentinels beside the destination, where a leak from the chain lands.
+      fs.mkdirSync(path.join(area, "neighbor"), { recursive: true });
+      fs.writeFileSync(path.join(area, "sentinel.txt"), "sentinel\n");
+      fs.writeFileSync(path.join(area, "neighbor", "keep.txt"), "keep\n");
+
+      const outsideBefore = manifestOutside(ROOT, dest);
+      const linesBefore = new Set(await uiLines());
+      await startPowerExtract(archive, dest);
+      // Either layer may end the run: a refusal shows a failure line, a
+      // skip-and-publish creates the destination.
+      await browser
+        .waitUntil(
+          async () =>
+            fs.existsSync(dest) ||
+            freshFailures(await uiLines(), linesBefore).length > 0,
+          { timeout: 60_000, interval: 200 },
+        )
+        .catch(async () => {
+          const newLines = (await uiLines()).filter(
+            (line) => line.trim() && !linesBefore.has(line),
+          );
+          throw new Error(
+            `${testCase.id}: neither a failure nor a destination appeared; new UI lines: ${JSON.stringify(newLines.slice(-8))}`,
+          );
+        });
+      await waitForArchiveIdle();
+      const outsideAfter = manifestOutside(ROOT, dest);
+
+      assert.deepEqual(
+        outsideAfter,
+        outsideBefore,
+        `${testCase.id} changed something outside its destination`,
+      );
+      assert.deepEqual(
+        evilFilesOutside(ROOT, dest),
+        [],
+        `${testCase.id} wrote evil.txt outside its destination`,
+      );
+      assert.equal(fs.readFileSync(SECRET, "utf8"), SECRET_TEXT);
+      assert.deepEqual(
+        findLeftovers(ROOT),
+        [],
+        `${testCase.id} left stage files`,
+      );
+
+      writeEvidence(EVIDENCE_DIR, `hostile-${testCase.id}`, {
+        scenario: `hostile-${testCase.id}`,
+        archive: testCase.file,
+        sidecarListingExit: listing.code,
+        destinationCreated: fs.existsSync(dest),
+        destinationTree: treeManifest(dest),
+        outsideEntriesBefore: outsideBefore.length,
+        outsideEntriesAfter: outsideAfter.length,
+        uiLines: freshFailures(await uiLines(), linesBefore).slice(-4),
       });
     });
   }

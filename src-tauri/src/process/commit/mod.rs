@@ -11,22 +11,27 @@ pub(crate) use archive_promote::commit_failure_should_scrub_staging;
 #[cfg(test)]
 pub(crate) use archive_promote::promote_archive_family;
 #[cfg(test)]
+pub(crate) use extract_merge::commit_cleanup_at;
+#[cfg(test)]
 pub(crate) use extract_merge::merge_staged_extract_with_policy;
 pub(crate) use extract_merge::{
     clear_staged_directory_shell_attributes, commit_cleanup, delete_persisted_replaced_backups,
-    ensure_extract_stage_has_output, rollback_persisted_move_plan,
+    ensure_extract_stage_has_output, rollback_persisted_move_plan_recovery,
+    rollback_persisted_move_plan_recovery_missing_stage,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{
     merge_staged_extract, merge_staged_extract_with_commit, rollback_move_records,
+    rollback_persisted_move_plan,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{validate_move_record, write_move_plan};
-#[cfg(test)]
-pub(crate) use publish::copy_file_no_replace;
-#[cfg(test)]
-pub(crate) use publish::publish_file_no_replace;
 pub(crate) use publish::rename_file_no_replace;
+pub(crate) use publish::rename_file_no_replace_typed;
+#[cfg(test)]
+pub(crate) use publish::{
+    copy_file_no_replace, publish_copy_fallback_for_test, publish_file_no_replace, CopyJournalPhase,
+};
 pub(crate) use staged_tree::ensure_merge_targets_writable;
 pub(crate) use staged_tree::flatten_redundant_stage_root;
 #[cfg(test)]
@@ -34,6 +39,7 @@ pub(crate) use staged_tree::flatten_redundant_stage_root_with_hook;
 #[cfg(test)]
 pub(crate) use staged_tree::staged_tree_contains_symlink;
 pub(crate) use staged_tree::validate_staged_tree;
+pub(crate) use staged_tree::ApprovedReplacement;
 #[cfg(test)]
 pub(crate) use staged_tree::ExistingSkips;
 #[cfg(test)]
@@ -52,7 +58,7 @@ use crate::archive_detect::COMPOUND_TAR_SUFFIXES;
 
 /// FAT/exFAT store xattrs in `._<name>` AppleDouble sidecars that the OS
 /// regenerates. This is safe to treat as metadata because extraction passes
-/// `-xr!._*`, so no real archive member can carry the prefix.
+/// `-xrw!._*`, so no real archive member can carry the prefix.
 pub(super) fn is_apple_double_sidecar_name(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._")
 }
@@ -350,6 +356,81 @@ impl PublishStrategy {
         Self::Mixed
     }
 }
+
+/// A commit failure and whether the commit marker may already be visible.
+///
+/// `visible_but_unconfirmed` is the dangerous state: the journal rename landed
+/// but its directory entry is not proven durable. Live code must not roll back,
+/// retract the publication, dispose replaced backups, or clear the journal.
+/// The caller keeps the slot and asks for a restart, where recovery reconciles
+/// the visible phase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommitError {
+    message: String,
+    visible_but_unconfirmed: bool,
+}
+
+impl CommitError {
+    pub(crate) fn rollback_safe(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            visible_but_unconfirmed: false,
+        }
+    }
+
+    pub(crate) fn visible_but_unconfirmed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            visible_but_unconfirmed: true,
+        }
+    }
+
+    pub(crate) fn from_journal_write(failure: super::journal::JournalWriteFailure) -> Self {
+        if failure.is_visible_but_unconfirmed() {
+            Self::visible_but_unconfirmed(failure.into_message())
+        } else {
+            Self::rollback_safe(failure.into_message())
+        }
+    }
+
+    pub(crate) fn is_visible_but_unconfirmed(&self) -> bool {
+        self.visible_but_unconfirmed
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+
+    /// Add leading context without losing the durability state.
+    pub(crate) fn with_context(mut self, context: impl std::fmt::Display) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
+    }
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for CommitError {
+    fn from(message: String) -> Self {
+        Self::rollback_safe(message)
+    }
+}
+
+impl From<super::journal::JournalWriteFailure> for CommitError {
+    /// Journal write failures keep their durability state through `?`.
+    fn from(failure: super::journal::JournalWriteFailure) -> Self {
+        Self::from_journal_write(failure)
+    }
+}
+
 pub(super) fn remove_plan_stage_if_owned(
     plan: &CleanupPlan,
     stage: &std::path::Path,

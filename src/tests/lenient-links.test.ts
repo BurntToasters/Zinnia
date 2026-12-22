@@ -61,6 +61,21 @@ describe("describeRunNotices", () => {
       }),
     ).toEqual(["Skipped 1 link that points outside the archive: abs."]);
   });
+
+  it("keeps finder omissions alongside skipped links", () => {
+    expect(
+      describeRunNotices({
+        ...BASE,
+        notices: [
+          { kind: "finder-metadata-skipped", count: 2, examples: ["p/._a"] },
+          skipNotice(1, ["d/abs"]),
+        ],
+      }),
+    ).toEqual([
+      "Left out 2 items that match the Finder metadata exclusion: p/._a and 1 more.",
+      "Skipped 1 link that points outside the archive: abs.",
+    ]);
+  });
 });
 
 describe("batch skip notices", () => {

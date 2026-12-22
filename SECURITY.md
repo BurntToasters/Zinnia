@@ -40,12 +40,23 @@ operations:
 - Create/update writes to a sibling staging basename. Only a successful process
   promotes the complete output family, including split volumes.
 - Extraction writes to a private staging directory. A new destination, or any
-  archive that contains links, stages beside the destination. A link-free
-  archive extracted into an existing folder stages in a hidden child of that
-  folder so output inherits its ACL; only finished, validated entries are moved
-  into place. Before extraction, Zinnia copies the
-  complete input volume family into a private, recovery-tracked snapshot. When the folder beside the archive has
-  no room for that copy, the snapshot goes to the app cache.
+  archive that contains links, normally stages beside the destination. When the
+  destination is a drive or mounted-volume root and no same-volume parent can
+  hold a sibling stage, Zinnia creates the empty stage inside the destination
+  during preparation. No payload enters it until the member manifest, including
+  the compound inner TAR pass, proves the archive link-free. A missing manifest
+  is not proof, and a link-bearing archive is refused before extraction with a
+  message to choose a folder on the drive. A link-free archive extracted into an
+  existing folder stages in a hidden child of that folder so output inherits its
+  ACL; only finished, validated entries are moved into place. Before extraction,
+  Zinnia copies the complete input volume family into a private,
+  recovery-tracked snapshot. When the folder beside the archive has no room for
+  that copy, the snapshot goes to the app cache.
+  On macOS, an APFS clone inherits the source archive's BSD user flags. If the
+  source is immutable (`uchg`) or append-only (`uappnd`), Zinnia clears only
+  those two user flags on the private clone through its no-follow descriptor,
+  then sets mode 0600. The user archive keeps its bytes, mode and flags.
+  Root-owned system flags are not cleared.
   Member listing and extraction both use that same snapshot, so an ordinary
   source-file replacement cannot change what is extracted after preflight.
   Zinnia lists members (`7z l -slt`) and refuses unsafe `Path =` fields and hard
@@ -105,6 +116,16 @@ operations:
   link, when nothing with content is left, or when a refusal cannot be matched.
   Hard links with an absolute or escaping target, hard links that alias a file
   outside the stage, and special files still refuse the whole archive.
+- Extract always passes `-spd`, which turns wildcard matching off for every
+  switch. The Finder metadata exclusions therefore use `-xrw!._*` with
+  wildcards forced for that one switch, plus the literal `-xr!__MACOSX` and
+  `-xr!.DS_Store`. AppleDouble sidecars, `__MACOSX` folders and `.DS_Store`
+  files stay out of the output. The accounting predicate uses the same literal,
+  case-sensitive rules the tested 7-Zip applies on macOS; on Windows a
+  differently cased name may be counted although 7-Zip skips it, which errs
+  toward refusal. On macOS, when a compound TAR's outer stage is scanned for
+  the inner TAR, a paired `._name` sidecar is ignored only when its real `name`
+  sibling exists as a regular file; an orphan remains a candidate.
 - On Windows extract, Zinnia preserves the source archive's Mark-of-the-Web in
   its private snapshot and injects 7-Zip `-snz` so `Zone.Identifier` propagates
   onto extracted files (SmartScreen / Office Protected View). A zip downloaded
@@ -135,11 +156,26 @@ operations:
   The only choice that replaces an existing file is Replace. It moves each old
   regular file or link aside to a hidden `.zinnia-replaced-<32 hex>` name,
   replaces only a like-for-like entry, and keeps the old file until the whole
-  extraction is committed. Replace records its state in journal format 2. If the
-  run fails or stops, recovery puts the old files back before the next operation.
-  A backup that cannot be deleted after a committed run is reported once. The
-  next start or extraction tries once more. If that fails too, the backup stays
-  under its hidden name, and only the log names its path.
+  extraction is committed. Replace records its state in journal format 2. A
+  durable commit marker is never rolled back: a committed extraction keeps the
+  published bytes and removes only identity-matched backups and sidecars. If an
+  uncommitted run fails or stops, startup
+  recovery rolls back what it can before the next operation. A record whose
+  published target changed, whose staged and published copies are both missing,
+  or whose replaced original backup is missing is kept and reported as a
+  conflict instead of being rolled back. A verified replaced original is
+  restored; when the published target changed, the original stays under its
+  hidden name and both paths are named. A backup whose identity changed, a
+  missing identity needed to
+  classify a target, malformed plans, unsafe paths and real I/O errors remain
+  hard failures. The banner names examples, and per-conflict details are logged.
+  Accepting clears the recovery marker only and never changes files. If a
+  format 2 journal's destination is unreachable, the user is told to reconnect
+  the drive and reopen Zinnia before accepting, because originals may be waiting
+  under `.zinnia-replaced-` names. A backup that cannot be deleted after a
+  committed run is reported once. The next start or extraction tries once more.
+  If that fails too, the backup stays under its hidden name, and only the log
+  names its path.
 - The backend rewrites the overwrite switch. Whatever policy the user chose, 7-Zip
   receives `-aou`, and Zinnia makes the skip and replace decisions itself.
 - Archives are typed by their content. Before list or test, the backend reads the

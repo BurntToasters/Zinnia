@@ -18,12 +18,17 @@ import {
   setCheckbox,
   setInputValue,
   setSelectValue,
+  uiDiagnostics,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
-import { writeEvidence } from "../helpers/recovery-harness.js";
+import {
+  sha256File,
+  treeManifest,
+  writeEvidence,
+} from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const PAYLOAD = process.env.ZINNIA_E2E_PAYLOAD;
@@ -39,6 +44,8 @@ const ADD_TAB_PASSWORD = "ZinniaE2e-AddTab";
 // Small enough to finish in seconds; large enough for 7-Zip to report percent.
 const LARGE_BYTES = 16 * 1024 * 1024;
 const PROGRESS_BUDGET_MS = 90_000;
+const OBSERVED_PROGRESS_LINE_LIMIT = 80;
+const OBSERVED_PERCENT_LINE_LIMIT = 100;
 
 /** Encrypted 7z (content only, names visible) with one member, hello.txt. */
 function makeEncryptedSource(name) {
@@ -164,26 +171,98 @@ async function titlesSince(count) {
 }
 
 /**
- * Samples the Power progress line until `done()` is true or the budget ends.
- * A failed read is skipped so one slow WebDriver call cannot end the sample.
+ * Install a fresh observer on #progress before clicking the operation. Only
+ * real text mutations while the line is visible are recorded; stale text from
+ * an earlier run is never seeded.
  */
-async function sampleProgressUntil(
-  done,
-  { budgetMs = PROGRESS_BUDGET_MS, stopAfterPercent = false } = {},
-) {
-  const seen = new Set();
-  const deadline = Date.now() + budgetMs;
-  while (!done() && Date.now() < deadline) {
-    const text = await domText("#progress").catch(() => null);
-    if (text && text.trim()) seen.add(text.trim());
-    if (stopAfterPercent && percentLinesOf(seen).length > 0) break;
-    await browser.pause(100);
-  }
-  return seen;
+async function startProgressWatch() {
+  await browser.execute(
+    (lineLimit, percentLimit) => {
+      const progress = document.getElementById("progress");
+      if (!progress) throw new Error("missing #progress");
+      window.__auditProgressWatch?.observer?.disconnect();
+      delete window.__auditProgressWatch;
+      const state = {
+        observer: null,
+        lines: [],
+        percentLines: [],
+        seen: 0,
+      };
+      let lastLine = "";
+      const record = (mutations) => {
+        if (progress.hidden) return;
+        const textChanged = mutations.some(
+          (mutation) =>
+            mutation.type === "childList" || mutation.type === "characterData",
+        );
+        if (!textChanged) return;
+        const text = (progress.textContent ?? "").trim();
+        if (!text || text === lastLine) return;
+        lastLine = text;
+        state.seen += 1;
+        if (state.lines.length < lineLimit) state.lines.push(text);
+        if (/\d+%/.test(text) && state.percentLines.length < percentLimit) {
+          state.percentLines.push(text);
+        }
+      };
+      const observer = new MutationObserver(record);
+      observer.observe(progress, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["hidden"],
+      });
+      state.observer = observer;
+      window.__auditProgressWatch = state;
+    },
+    OBSERVED_PROGRESS_LINE_LIMIT,
+    OBSERVED_PERCENT_LINE_LIMIT,
+  );
 }
 
-function percentLinesOf(seen) {
-  return [...seen].filter((line) => /\d+%/.test(line));
+async function stopProgressWatch() {
+  return browser.execute(() => {
+    const state = window.__auditProgressWatch;
+    if (!state) return { lines: [], percentLines: [], seen: 0 };
+    state.observer?.disconnect();
+    const observed = {
+      lines: [...state.lines],
+      percentLines: [...state.percentLines],
+      seen: state.seen,
+    };
+    delete window.__auditProgressWatch;
+    return observed;
+  });
+}
+
+async function waitForObservedProgress(timeout, timeoutMsg) {
+  await browser.waitUntil(
+    () => browser.execute(() => (window.__auditProgressWatch?.seen ?? 0) > 0),
+    { timeout, interval: 50, timeoutMsg },
+  );
+}
+
+/** Run an action with a fresh progress observer and always clean it up. */
+async function withProgressWatch(action) {
+  await startProgressWatch();
+  let observed = null;
+  try {
+    await action();
+    observed = await stopProgressWatch();
+    return observed;
+  } catch (error) {
+    observed = await stopProgressWatch().catch(() => null);
+    const diagnostics = await uiDiagnostics().catch(() => "unavailable");
+    const detail = `progress observed: ${JSON.stringify(observed)}\nui diagnostics: ${diagnostics}`;
+    if (error instanceof Error) {
+      error.message = `${error.message}\n${detail}`;
+      throw error;
+    }
+    throw new Error(`${String(error)}\n${detail}`);
+  } finally {
+    await stopProgressWatch().catch(() => undefined);
+  }
 }
 
 function makePlainSource(name, payload, archiveName) {
@@ -193,6 +272,42 @@ function makePlainSource(name, payload, archiveName) {
   fs.writeFileSync(path.join(dir, "hello.txt"), payload);
   const archive = path.join(dir, archiveName);
   run7z(sidecar, ["a", "-t7z", "-y", archive, "--", "hello.txt"], {
+    cwd: dir,
+  });
+  return archive;
+}
+
+/** A valid minimal AppleDouble sidecar with one 32-byte Finder Info entry. */
+function appleDoubleSidecar() {
+  const bytes = Buffer.alloc(38 + 32);
+  bytes.writeUInt32BE(0x00051607, 0);
+  bytes.writeUInt32BE(0x00020000, 4);
+  bytes.writeUInt16BE(1, 24);
+  bytes.writeUInt32BE(9, 26);
+  bytes.writeUInt32BE(38, 30);
+  bytes.writeUInt32BE(32, 34);
+  return bytes;
+}
+
+/**
+ * A 7z with ordinary data under Finder-shaped names. The extract phase leaves
+ * four members out: `._config`, `._photo.jpg`, the explicit `._preferences`
+ * directory record, and `._preferences/theme`. Recompressing the children
+ * would silently produce an incomplete archive.
+ */
+function makeFinderMixedSource(name) {
+  const dir = path.join(ROOT, name);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(dir, "project/._preferences"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "project/readme.txt"), PAYLOAD);
+  fs.writeFileSync(path.join(dir, "project/._config"), "ordinary config\n");
+  fs.writeFileSync(
+    path.join(dir, "project/._preferences/theme"),
+    "ordinary theme\n",
+  );
+  fs.writeFileSync(path.join(dir, "project/._photo.jpg"), appleDoubleSidecar());
+  const archive = path.join(dir, "mixed.7z");
+  run7z(sidecar, ["a", "-t7z", "-y", archive, "--", "project"], {
     cwd: dir,
   });
   return archive;
@@ -383,6 +498,60 @@ describe("audit convert and add-files flows", function () {
     });
   });
 
+  it("refuses to recompress an extraction that left Finder metadata out", async () => {
+    const archive = makeFinderMixedSource("finder-refusal");
+    const dest = path.join(ROOT, "finder-refusal", "converted.7z");
+    const sourceSha256Before = sha256File(archive);
+    await openBrowseArchive(archive, "project/readme.txt");
+
+    await clickBrowseConvert();
+    await waitForConvertDialog();
+    await queueDialogResult(dest);
+    await submitConvertDialog();
+    await waitForConvertDialogClosed();
+    await waitForArchiveIdle();
+    const toasts = await waitForToastContaining(
+      "Convert stopped before recompressing",
+      "convert did not refuse the incomplete extract",
+    );
+
+    const sourceSha256After = sha256File(archive);
+    assert.equal(
+      fs.existsSync(dest),
+      false,
+      "an incomplete convert wrote a destination archive",
+    );
+    assert.equal(
+      sourceSha256After,
+      sourceSha256Before,
+      "the refusal changed the source archive",
+    );
+    assert.ok(
+      toasts.some((line) =>
+        line.includes(
+          "Left out 4 items that match the Finder metadata exclusion",
+        ),
+      ),
+      `omission was not named: ${JSON.stringify(toasts.slice(-8))}`,
+    );
+    assert.ok(
+      toasts.some((line) =>
+        line.includes("The source and destination were left unchanged."),
+      ),
+      `refusal did not promise preservation: ${JSON.stringify(toasts.slice(-8))}`,
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-convert-finder-refusal", {
+      scenario: "audit-convert-finder-refusal",
+      archive,
+      dest,
+      sourceSha256Before,
+      sourceSha256After,
+      destinationExists: fs.existsSync(dest),
+      destinationTree: treeManifest(dest),
+      visibleToasts: toasts.slice(-8),
+    });
+  });
+
   it("keeps the typed password on a split-size error and writes an encrypted 7z", async () => {
     const archive = makeEncryptedSource("encrypted-out");
     const dest = path.join(ROOT, "encrypted-out", "secret-encrypted.7z");
@@ -551,15 +720,22 @@ describe("audit convert and add-files flows", function () {
     await setSelectValue("#convert-format", "zip");
     await setInputValue("#convert-password", ZIP_PASSWORD);
     await queueDialogResult(dest);
-    await submitConvertDialog();
 
-    const seen = await sampleProgressUntil(() => fs.existsSync(dest));
+    const observed = await withProgressWatch(async () => {
+      await submitConvertDialog();
+      await browser.waitUntil(() => fs.existsSync(dest), {
+        timeout: PROGRESS_BUDGET_MS,
+        interval: 100,
+        timeoutMsg: `progress convert did not write ${dest}`,
+      });
+      await waitForArchiveIdle();
+    });
+
     assert.ok(fs.existsSync(dest), `progress convert did not write ${dest}`);
-    await waitForArchiveIdle();
-    const percentLines = percentLinesOf(seen);
+    const percentLines = observed.percentLines;
     assert.ok(
       percentLines.length > 0,
-      `no percent shown during convert: ${JSON.stringify([...seen].slice(0, 10))}`,
+      `no percent shown during convert: ${JSON.stringify(observed.lines.slice(0, 10))}`,
     );
 
     writeEvidence(EVIDENCE_DIR, "audit-convert-progress", {
@@ -568,6 +744,7 @@ describe("audit convert and add-files flows", function () {
       dest,
       percentSamples: percentLines.length,
       sampleLine: percentLines[0] ?? null,
+      observedLines: observed.lines.slice(0, 40),
     });
   });
 
@@ -586,24 +763,27 @@ describe("audit convert and add-files flows", function () {
 
     await openBrowseArchive(archive, "hello.txt");
     await queueDialogResult([extra]);
-    await browser.execute(() => {
-      document.getElementById("browse-add-files")?.click();
-    });
 
-    const seen = await sampleProgressUntil(() => false, {
-      stopAfterPercent: true,
+    const observed = await withProgressWatch(async () => {
+      await browser.execute(() => {
+        document.getElementById("browse-add-files")?.click();
+      });
+      await waitForObservedProgress(
+        PROGRESS_BUDGET_MS,
+        "Add files did not show progress after click",
+      );
+      await waitForArchiveIdle();
     });
-    await waitForArchiveIdle();
     const listing = listWithoutPassword(archive).stdout;
     assert.match(
       listing,
       /big-add\.bin/,
       "Add files did not update the archive",
     );
-    const percentLines = percentLinesOf(seen);
+    const percentLines = observed.percentLines;
     assert.ok(
       percentLines.length > 0,
-      `no percent shown during Add files: ${JSON.stringify([...seen].slice(0, 10))}`,
+      `no percent shown during Add files: ${JSON.stringify(observed.lines.slice(0, 10))}`,
     );
 
     writeEvidence(EVIDENCE_DIR, "audit-add-files-progress", {
@@ -611,6 +791,7 @@ describe("audit convert and add-files flows", function () {
       archive,
       percentSamples: percentLines.length,
       sampleLine: percentLines[0] ?? null,
+      observedLines: observed.lines.slice(0, 40),
     });
   });
 });

@@ -1,3 +1,5 @@
+import { isStableReleaseVersion } from "./release-policy.cjs";
+
 /**
  * Keep the root crate's version in Cargo.lock aligned with Cargo.toml.
  * Cargo rewrites this on the next build; leaving it stale dirties the tree
@@ -219,6 +221,8 @@ export function updatePlistStringValue(plist, key, value) {
 
 const CHANGELOG_INTRO_ANCHOR =
   "Zinnia! A cross platform 7Z gui frontend built on Tauri V2!\n\n";
+const BETA_TOP_CALLOUT =
+  /^> \[!NOTE\]\r?\n> 🅱️ This is a Beta build\.\r?\n\r?\n/;
 
 /** Align CHANGELOG download URLs and section heading with package.json version. */
 export function syncChangelogForVersion(changelog, version) {
@@ -239,6 +243,12 @@ export function syncChangelogForVersion(changelog, version) {
     `/releases/download/${tag}/`,
   );
   let updated = before + syncedTable + after;
+
+  if (isStableReleaseVersion(version)) {
+    // Only the exact top beta-only callout is stable-invalid; preserve any
+    // modified, extra, or non-top callout text unchanged for validators.
+    updated = updated.replace(BETA_TOP_CALLOUT, "");
+  }
 
   if (!updated.includes(sectionHeading)) {
     if (!updated.includes(CHANGELOG_INTRO_ANCHOR)) {

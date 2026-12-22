@@ -15,6 +15,8 @@ pub use unix::apply_parent_directory_mode;
 pub(crate) use unix::copy_macos_quarantine_xattr;
 #[cfg(unix)]
 pub(crate) use unix::folder_refuses_new_entries;
+#[cfg(unix)]
+pub(crate) use unix::raise_nofile_soft_limit;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",

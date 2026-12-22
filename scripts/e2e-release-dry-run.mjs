@@ -71,6 +71,8 @@ function releaseNotesHaveChangelogAndFooter(body, changelog) {
 const TAG = `v${VERSION}`;
 const STABLE_VERSION = "0.6.2";
 const STABLE_TAG = `v${STABLE_VERSION}`;
+const PREVIOUS_BETA_VERSION = "0.6.2-beta.1";
+const PREVIOUS_BETA_TAG = `v${PREVIOUS_BETA_VERSION}`;
 const REPO_PATH = "/repos/BurntToasters/zinnia";
 const RELEASES_PATH = `${REPO_PATH}/releases`;
 const STEP_TIMEOUT_MS = 240_000;
@@ -219,6 +221,55 @@ function liveAssets(server, release) {
   return assets;
 }
 
+// Byte-for-byte fingerprint of a release's assets, used to prove the previous
+// feed survives a refused validation or a pre-swap promotion failure.
+function releaseAssetSnapshot(server, release) {
+  if (!release) return "no-release";
+  return JSON.stringify(
+    [...liveAssets(server, release).entries()].sort(([left], [right]) =>
+      left.localeCompare(right),
+    ),
+  );
+}
+
+function latestStableRelease(ctx) {
+  return ctx.server.findRelease((release) => release.tag_name === STABLE_TAG);
+}
+
+function betaManifestVersions(server, release, names) {
+  return names.map((name) => {
+    const asset = release ? server.findAsset(release.id, name) : null;
+    if (!asset) return null;
+    try {
+      return JSON.parse(asset.bytes.toString("utf8")).version;
+    } catch {
+      return "invalid-json";
+    }
+  });
+}
+
+function feedArtifactNames(server, release, names) {
+  const artifacts = new Set();
+  for (const name of names) {
+    const asset = release ? server.findAsset(release.id, name) : null;
+    if (!asset) continue;
+    const manifest = JSON.parse(asset.bytes.toString("utf8"));
+    for (const entry of Object.values(manifest.platforms ?? {})) {
+      artifacts.add(
+        decodeURIComponent(new URL(entry.url).pathname.split("/").pop()),
+      );
+    }
+  }
+  return artifacts;
+}
+
+function isFeedTransactionAsset(name) {
+  return (
+    name === "zinnia-beta-manifest-sync-lock" ||
+    /^(?:default\.)?zinnia-(?:pending|previous|rollback)-/.test(name)
+  );
+}
+
 class DryRunContext {
   constructor(id, gpg, key, pubkey) {
     this.id = id;
@@ -353,7 +404,7 @@ class DryRunContext {
 
   // Creates the fixture repository: base commit, release commit, pushed to a
   // local bare origin, with a published latest-stable release seeded.
-  createRepository({ changelog } = {}) {
+  createRepository({ changelog, seedPreviousBetaFeed = false } = {}) {
     fs.mkdirSync(this.root, { recursive: true });
     fs.cpSync(SCRIPTS_DIR, path.join(this.root, "scripts"), {
       recursive: true,
@@ -392,6 +443,38 @@ class DryRunContext {
       "zinnia-rollback-0123456789abcdef-latest-stale.json",
       Buffer.from("{}\n"),
     );
+    if (seedPreviousBetaFeed) {
+      // A real previous beta feed: every beta manifest still points at the
+      // older published tag, so replacing any feed entry before the new tag is
+      // public would advertise a version whose assets anonymous clients cannot
+      // download.
+      const previousSignature = Buffer.from(
+        "previous beta feed signature\n",
+      ).toString("base64");
+      for (const name of requiredDraftBetaManifestNames()) {
+        this.server.seedAsset(
+          stable.id,
+          name,
+          Buffer.from(
+            `${JSON.stringify(
+              {
+                version: PREVIOUS_BETA_VERSION,
+                notes: "previous beta feed",
+                pub_date: "2026-01-01T00:00:00Z",
+                platforms: {
+                  "linux-x86_64": {
+                    url: `https://github.com/BurntToasters/zinnia/releases/download/${PREVIOUS_BETA_TAG}/${name}`,
+                    signature: previousSignature,
+                  },
+                },
+              },
+              null,
+              2,
+            )}\n`,
+          ),
+        );
+      }
+    }
   }
 
   // Mirrors release:prepare: record the quality-gate proof, then write the
@@ -480,6 +563,24 @@ class DryRunContext {
     );
   }
 
+  syncBetaManifests() {
+    return this.runScript(
+      "release:sync-beta-manifests (gpg-sign.js --sync-beta-manifests)",
+      "scripts/gpg-sign.js",
+      ["--sync-beta-manifests"],
+    );
+  }
+
+  // Anonymous public read of a tagged asset. Draft releases must 404 here even
+  // though the authenticated API can still list and download their assets.
+  async publicTagAssetStatus(tag, name) {
+    const response = await fetch(
+      `${this.server.baseUrl}${REPO_PATH}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`,
+    );
+    await response.arrayBuffer();
+    return response.status;
+  }
+
   verifyDraft({ artifacts = true } = {}) {
     return this.runScript(
       "release:verify:draft (verify-release-draft.js)",
@@ -530,8 +631,8 @@ function assertNoUnhandledRoutes(ctx) {
   );
 }
 
-async function createStandardFixture(ctx) {
-  ctx.createRepository();
+async function createStandardFixture(ctx, options = {}) {
+  ctx.createRepository(options);
   ctx.prepareReleaseSession();
   ctx.writeArtifacts();
 }
@@ -550,7 +651,10 @@ async function draftAndUpload(ctx) {
 }
 
 async function scenarioHappyPathBeta(ctx) {
-  await createStandardFixture(ctx);
+  await createStandardFixture(ctx, { seedPreviousBetaFeed: true });
+  const stable = latestStableRelease(ctx);
+  const previousFeed = releaseAssetSnapshot(ctx.server, stable);
+  const betaManifests = requiredDraftBetaManifestNames();
   const preflight = await ctx.runScript(
     "release:preflight (release-preflight.js)",
     "scripts/release-preflight.js",
@@ -561,6 +665,7 @@ async function scenarioHappyPathBeta(ctx) {
     preflight.stderrTail,
   );
 
+  const draftMark = ctx.mark();
   await draftAndUpload(ctx);
   const changelogText = fs.readFileSync(
     path.join(ctx.root, "CHANGELOG.md"),
@@ -615,28 +720,26 @@ async function scenarioHappyPathBeta(ctx) {
     finalNames.join("\n") === [...new Set(uploadedNames)].sort().join("\n"),
     `uploaded=${uploadedNames.length} final=${finalNames.length}`,
   );
-  const stableRelease = ctx.server.findRelease(
-    (r) => r.tag_name === STABLE_TAG,
-  );
-  const stableAssets = stableRelease
-    ? liveAssets(ctx.server, stableRelease)
-    : new Map();
-  const betaManifests = requiredDraftBetaManifestNames();
+  const draftFeedWrites = ctx
+    .requestsSince(draftMark)
+    .filter(
+      (request) =>
+        isWrite(request) &&
+        (request.releaseId === stable.id ||
+          stable.assetIds.includes(request.assetId)),
+    );
   ctx.check(
-    "beta updater manifests are synced onto the latest stable release",
-    betaManifests.every((name) => stableAssets.has(name)),
-    `synced=${[...stableAssets.keys()].filter((n) => /-beta-/.test(n)).length}/${betaManifests.length}`,
+    "signing uploads only to the draft and leaves the previous live beta feed byte-identical",
+    draftFeedWrites.length === 0 &&
+      releaseAssetSnapshot(ctx.server, stable) === previousFeed &&
+      betaManifestVersions(ctx.server, stable, betaManifests).every(
+        (version) => version === PREVIOUS_BETA_VERSION,
+      ),
+    `feed writes=${draftFeedWrites.length}`,
   );
   ctx.check(
-    "the beta-manifest sync lock is released",
-    !stableAssets.has("zinnia-beta-manifest-sync-lock"),
-  );
-  ctx.check(
-    "the sync removes orphaned transaction assets from the latest stable release",
-    ![...stableAssets.keys()].some((name) =>
-      /^(?:default\.)?zinnia-(?:pending|previous|rollback)-/.test(name),
-    ),
-    [...stableAssets.keys()].filter((n) => n.startsWith("zinnia-")).join(","),
+    "anonymous clients cannot download a draft asset",
+    (await ctx.publicTagAssetStatus(TAG, EXE_PUBLIC_NAME)) === 404,
   );
 
   const verify = await ctx.verifyDraft({ artifacts: true });
@@ -645,6 +748,7 @@ async function scenarioHappyPathBeta(ctx) {
     verify.exitCode === 0,
     verify.stderrTail,
   );
+  const publishMark = ctx.mark();
   const publish = await ctx.publish();
   ctx.check(
     "release:publish exits 0",
@@ -673,6 +777,54 @@ async function scenarioHappyPathBeta(ctx) {
       ctx.server.tags.get(TAG) === ctx.shaB,
     `tag=${ctx.server.tags.get(TAG)} head=${ctx.shaB}`,
   );
+  const stableAssets = liveAssets(ctx.server, stable);
+  ctx.check(
+    "the published beta replaces the complete live beta feed",
+    betaManifests.every(
+      (name) =>
+        stableAssets.has(name) &&
+        betaManifestVersions(ctx.server, stable, [name])[0] === VERSION,
+    ),
+    `feed=${betaManifests.filter((name) => stableAssets.has(name)).length}/${betaManifests.length}`,
+  );
+  ctx.check(
+    "the beta-manifest sync lock is released",
+    !stableAssets.has("zinnia-beta-manifest-sync-lock"),
+  );
+  ctx.check(
+    "the sync removes orphaned transaction assets from the latest stable release",
+    ![...stableAssets.keys()].some((name) =>
+      /^(?:default\.)?zinnia-(?:pending|previous|rollback)-/.test(name),
+    ),
+    [...stableAssets.keys()].filter((n) => n.startsWith("zinnia-")).join(","),
+  );
+  const publishWindow = ctx.requestsSince(publishMark);
+  const publishedAt = publishWindow.findIndex(
+    (request) =>
+      request.method === "PATCH" &&
+      request.path === `${RELEASES_PATH}/${draft?.id}` &&
+      request.body?.draft === false,
+  );
+  const firstPublicTagReadAt = publishWindow.findIndex(
+    (request) =>
+      request.download &&
+      request.status === 200 &&
+      request.path.includes(`/releases/download/${TAG}/`),
+  );
+  const firstFeedWriteAt = publishWindow.findIndex(
+    (request) =>
+      isWrite(request) &&
+      (request.releaseId === stable.id ||
+        stable.assetIds.includes(request.assetId)),
+  );
+  ctx.check(
+    "publish, public tagged-asset proof, then feed promotion happen in that order",
+    publishedAt >= 0 &&
+      firstPublicTagReadAt > publishedAt &&
+      firstFeedWriteAt > firstPublicTagReadAt,
+    `publish=${publishedAt} public=${firstPublicTagReadAt} feed=${firstFeedWriteAt}`,
+  );
+
   const live = await ctx.verifyPublished();
   ctx.check(
     "release:verify:published (validate-updater-live.js) exits 0",
@@ -690,19 +842,12 @@ async function scenarioHappyPathBeta(ctx) {
     liveFeedReads.length === requiredDraftBetaManifestNames().length,
     `feed reads=${liveFeedReads.length}`,
   );
-  const feedArtifactNames = new Set();
-  const stableForFeed = ctx.server.findRelease(
-    (r) => r.tag_name === STABLE_TAG,
+  const stableForFeed = latestStableRelease(ctx);
+  const feedArtifacts = feedArtifactNames(
+    ctx.server,
+    stableForFeed,
+    requiredDraftBetaManifestNames(),
   );
-  for (const name of requiredDraftBetaManifestNames()) {
-    const asset = ctx.server.findAsset(stableForFeed.id, name);
-    const manifest = JSON.parse(asset.bytes.toString("utf8"));
-    for (const entry of Object.values(manifest.platforms)) {
-      feedArtifactNames.add(
-        decodeURIComponent(new URL(entry.url).pathname.split("/").pop()),
-      );
-    }
-  }
   const downloadedArtifacts = new Set(
     ctx.server.requests
       .filter(
@@ -713,17 +858,17 @@ async function scenarioHappyPathBeta(ctx) {
       )
       .map((request) => request.assetName),
   );
-  const missingDownloads = [...feedArtifactNames].filter(
+  const missingDownloads = [...feedArtifacts].filter(
     (name) => !downloadedArtifacts.has(name),
   );
   ctx.check(
     "every artifact the live beta feed references is downloaded from the tag",
-    missingDownloads.length === 0 && feedArtifactNames.size > 0,
-    `feed=${feedArtifactNames.size} missing=${missingDownloads.join(",")}`,
+    missingDownloads.length === 0 && feedArtifacts.size > 0,
+    `feed=${feedArtifacts.size} missing=${missingDownloads.join(",")}`,
   );
   const calls = ctx.cargoVerifierCalls();
   ctx.check(
-    "updater signatures verify on every pass (gpg-sign, verify, publish, live check)",
+    "updater signatures verify on every pass (gpg-sign, verify, publish, sync, live check)",
     calls.length >= 4 &&
       calls.every((call) => call.results.every((r) => r.ok)) &&
       calls.slice(0, 3).every((call) => call.pairs === UPDATER_SOURCES.length),
@@ -1059,7 +1204,10 @@ async function scenarioSignatureAssetMismatch(ctx) {
 }
 
 async function scenarioUpdaterArtifactTampered(ctx) {
-  await createStandardFixture(ctx);
+  await createStandardFixture(ctx, { seedPreviousBetaFeed: true });
+  const stable = latestStableRelease(ctx);
+  const previousFeed = releaseAssetSnapshot(ctx.server, stable);
+  const stableAssetIds = new Set(stable.assetIds);
   await draftAndUpload(ctx);
   const draft = ctx.draftRelease();
   ctx.server.mutateAssetBytes(
@@ -1097,6 +1245,202 @@ async function scenarioUpdaterArtifactTampered(ctx) {
         (request) =>
           !(request.method === "PATCH" && request.body?.draft === false),
       ),
+  );
+  ctx.check(
+    "failed validation leaves the previous beta feed byte-identical",
+    releaseAssetSnapshot(ctx.server, stable) === previousFeed,
+  );
+  const feedMutations = ctx
+    .requestsSince(mark)
+    .filter(
+      (request) =>
+        isWrite(request) &&
+        (request.releaseId === stable.id ||
+          stableAssetIds.has(request.assetId)),
+    );
+  ctx.check(
+    "failed validation writes nothing to the latest stable release",
+    feedMutations.length === 0,
+    feedMutations
+      .map((request) => `${request.method} ${request.path}`)
+      .join("; "),
+  );
+  ctx.check(
+    "failed validation leaves no sync lock behind",
+    !liveAssets(ctx.server, stable).has("zinnia-beta-manifest-sync-lock"),
+  );
+}
+
+// Failure inventory for deferred beta feed promotion:
+//   1. signing while the tag is a draft must not write the live feed;
+//   2. a draft tag asset must not be anonymously downloadable;
+//   3. draft verification failure must publish nothing and leave the previous feed;
+//   4. publication must wait for anonymous proof that tagged manifests and their
+//      artifacts download before promoting any feed entry;
+//   5. a staging-upload failure during promotion must leave the previous feed,
+//      remove the lock and staging assets, and keep the release published;
+//   6. retrying must use the feed-only entry point (no second publish) and
+//      converge on the complete new feed;
+//   7. every URL the promoted feed advertises must resolve to the new tag.
+async function scenarioBetaFeedSyncFailureRetry(ctx) {
+  await createStandardFixture(ctx, { seedPreviousBetaFeed: true });
+  const stable = latestStableRelease(ctx);
+  const previousFeed = releaseAssetSnapshot(ctx.server, stable);
+  const stableAssetIds = new Set(stable.assetIds);
+  const transactionAssetsBefore = new Set(
+    [...liveAssets(ctx.server, stable).keys()].filter(isFeedTransactionAsset),
+  );
+  const betaManifests = requiredDraftBetaManifestNames();
+  await draftAndUpload(ctx);
+  const verify = await ctx.verifyDraft({ artifacts: true });
+  ctx.check(
+    "draft verifies before publishing",
+    verify.exitCode === 0,
+    verify.stderrTail,
+  );
+
+  ctx.server.addFault({
+    method: "POST",
+    pathIncludes: "/assets",
+    nameStartsWith: "zinnia-pending-",
+    status: 500,
+  });
+  const publishMark = ctx.mark();
+  const publish = await ctx.publish();
+  ctx.check(
+    "release:publish reports the failed feed promotion (exit 1)",
+    publish.exitCode === 1,
+    `exit=${publish.exitCode}`,
+  );
+  ctx.check(
+    "the failure keeps the no-republish and feed-only retry advice without promising an unchanged feed",
+    publish.stderrTail.includes("The release is public") &&
+      publish.stderrTail.includes("Do not republish") &&
+      publish.stderrTail.includes("partially changed or blocked") &&
+      publish.stderrTail.includes("npm run release:sync-beta-manifests") &&
+      !publish.stderrTail.includes("previous beta feed is unchanged"),
+    publish.stderrTail.slice(-700),
+  );
+  const publishWindow = ctx.requestsSince(publishMark);
+  const publishedAt = publishWindow.findIndex(
+    (request) =>
+      request.method === "PATCH" &&
+      request.body?.draft === false &&
+      request.path.startsWith(`${RELEASES_PATH}/`),
+  );
+  const firstPublicTagReadAt = publishWindow.findIndex(
+    (request) =>
+      request.download &&
+      request.status === 200 &&
+      request.path.includes(`/releases/download/${TAG}/`),
+  );
+  const firstFeedWriteAt = publishWindow.findIndex(
+    (request) =>
+      isWrite(request) &&
+      (request.releaseId === stable.id || stableAssetIds.has(request.assetId)),
+  );
+  ctx.check(
+    "the failed run still published before proving public downloads and writing the feed",
+    publishedAt >= 0 &&
+      firstPublicTagReadAt > publishedAt &&
+      firstFeedWriteAt > firstPublicTagReadAt,
+    `publish=${publishedAt} public=${firstPublicTagReadAt} feed=${firstFeedWriteAt}`,
+  );
+  const published = ctx.server.findRelease(
+    (release) => release.tag_name === TAG,
+  );
+  ctx.check(
+    "the verified release remains published at the release commit",
+    Boolean(published) &&
+      !published.draft &&
+      ctx.server.tags.get(TAG) === ctx.shaB,
+    `draft=${published?.draft} tag=${ctx.server.tags.get(TAG)}`,
+  );
+  ctx.check(
+    "the previous beta feed is byte-identical after the failed promotion",
+    releaseAssetSnapshot(ctx.server, stable) === previousFeed,
+  );
+  const liveMutations = ctx.server.requests.filter(
+    (request) =>
+      (request.method === "PATCH" || request.method === "DELETE") &&
+      stableAssetIds.has(request.assetId),
+  );
+  ctx.check(
+    "no live feed asset is renamed or deleted before the staged upload succeeds",
+    liveMutations.length === 0,
+    liveMutations
+      .map((request) => `${request.method} ${request.assetId}`)
+      .join("; "),
+  );
+  const afterFailure = liveAssets(ctx.server, stable);
+  const leaked = [...afterFailure.keys()].filter(
+    (name) =>
+      isFeedTransactionAsset(name) && !transactionAssetsBefore.has(name),
+  );
+  ctx.check(
+    "the failed promotion adds no lock or staging asset",
+    leaked.length === 0,
+    leaked.join(","),
+  );
+
+  ctx.server.clearFaults();
+  const retryMark = ctx.mark();
+  const retry = await ctx.syncBetaManifests();
+  ctx.check(
+    "feed-only retry exits 0 without republishing",
+    retry.exitCode === 0,
+    retry.stderrTail,
+  );
+  const retryPatches = ctx
+    .requestsSince(retryMark)
+    .filter(
+      (request) => request.method === "PATCH" && request.body?.draft === false,
+    );
+  ctx.check(
+    "the retry sends no publish request",
+    retryPatches.length === 0,
+    `publish requests=${retryPatches.length}`,
+  );
+  const refreshed = liveAssets(ctx.server, stable);
+  const versions = betaManifestVersions(ctx.server, stable, betaManifests);
+  ctx.check(
+    "retry promotes the complete beta feed from the published tag",
+    betaManifests.every((name) => refreshed.has(name)) &&
+      versions.every((version) => version === VERSION),
+    `feed=${versions.filter((version) => version === VERSION).length}/${betaManifests.length}`,
+  );
+  ctx.check(
+    "retry leaves no lock or staging asset behind",
+    ![...refreshed.keys()].some(isFeedTransactionAsset),
+    [...refreshed.keys()].filter(isFeedTransactionAsset).join(","),
+  );
+  const advertised = feedArtifactNames(ctx.server, stable, betaManifests);
+  const retryDownloads = new Set(
+    ctx
+      .requestsSince(retryMark)
+      .filter(
+        (request) =>
+          request.download &&
+          request.status === 200 &&
+          request.path.includes(`/releases/download/${TAG}/`),
+      )
+      .map((request) => request.assetName),
+  );
+  const unresolved = [...advertised].filter(
+    (name) => !retryDownloads.has(name),
+  );
+  ctx.check(
+    "every URL the promoted feed advertises resolves to a tagged artifact",
+    advertised.size > 0 && unresolved.length === 0,
+    `advertised=${advertised.size} unresolved=${unresolved.join(",")}`,
+  );
+  const publishedCount = ctx.server.requests.filter(
+    (request) => request.method === "PATCH" && request.body?.draft === false,
+  ).length;
+  ctx.check(
+    "recovery publishes the release exactly once",
+    publishedCount === 1,
+    `publishes=${publishedCount}`,
   );
 }
 
@@ -1450,7 +1794,7 @@ async function scenarioPreflightAllowsDirtyTree(ctx) {
 const SCENARIOS = [
   {
     id: "happy-path-beta",
-    title: "Happy path: draft, upload, verify, publish a beta",
+    title: "Happy path: draft, upload, verify, publish, promote the beta feed",
     run: scenarioHappyPathBeta,
   },
   {
@@ -1486,8 +1830,15 @@ const SCENARIOS = [
   },
   {
     id: "updater-artifact-tampered",
-    title: "Installer bytes differ from their signature: refuse",
+    title:
+      "Installer bytes differ from their signature: refuse and keep the previous feed",
     run: scenarioUpdaterArtifactTampered,
+  },
+  {
+    id: "beta-feed-sync-failure-retry",
+    title:
+      "Feed promotion fails after publish: old feed survives, feed-only retry",
+    run: scenarioBetaFeedSyncFailureRetry,
   },
   {
     id: "draft-targets-other-commit",

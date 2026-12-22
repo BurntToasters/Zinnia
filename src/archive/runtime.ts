@@ -29,6 +29,8 @@ import { formatEta, type ProgressUpdate } from "../progress-update";
 import { debugLog, isDebugEnabled } from "../debug-mode";
 import {
   invokeRun7z as invokeRun7zRequest,
+  type ReplaceConsent,
+  type Run7zRequest,
   type RunResult,
 } from "./backend-ipc";
 import { showToast } from "../toast";
@@ -54,18 +56,23 @@ export {
 
 let completionNotices: string[] = [];
 let completionIncomplete = false;
+let completionWarning: string | null = null;
 
 /**
  * Lines for the Basic completion message of the run that is ending. Basic
  * completion reads them once when the run reports Done. `incomplete` is set
  * when a create left items out, so the completion says so in its title.
+ * `warning` is a separate sentence for a published accepted warning so Basic
+ * renders a warning title/message instead of clean-success copy.
  */
 export function setCompletionNotices(
   lines: string[],
   incomplete = false,
+  warning: string | null = null,
 ): void {
   completionNotices = lines;
   completionIncomplete = incomplete;
+  completionWarning = warning;
 }
 
 export function takeCompletionNotices(): string[] {
@@ -78,6 +85,12 @@ export function takeCompletionIncomplete(): boolean {
   const incomplete = completionIncomplete;
   completionIncomplete = false;
   return incomplete;
+}
+
+export function takeCompletionWarning(): string | null {
+  const warning = completionWarning;
+  completionWarning = null;
+  return warning;
 }
 
 const OUTPUT_TRUNCATION_LIMIT_MIB = 10;
@@ -206,6 +219,9 @@ export function logTruncationNotice(result: Run7zResult): void {
   );
 }
 
+/** Exact backend text when a second archive operation is refused. */
+const BACKEND_BUSY_MESSAGE = "Another archive operation is already running.";
+
 export async function ensureRuntimeReady(): Promise<boolean> {
   try {
     runtimeProbePromise ??= withTimeout(
@@ -218,6 +234,18 @@ export async function ensureRuntimeReady(): Promise<boolean> {
   } catch (err) {
     runtimeProbePromise = null;
     const msg = err instanceof Error ? err.message : String(err);
+    // The backend refuses the probe while another window's job holds it. The
+    // runtime is fine then, so it must not be reported as broken.
+    if (msg.includes(BACKEND_BUSY_MESSAGE)) {
+      log(`7-Zip runtime check skipped: ${msg}`);
+      hideProgress();
+      showToast(
+        "Another archive operation is already running. Try again when it finishes.",
+        "info",
+        5000,
+      );
+      return false;
+    }
     log(`7-Zip runtime check failed: ${msg}`, "error");
     setStatus("Missing runtime dependency", 3000);
     hideProgress();
@@ -250,15 +278,18 @@ export async function invokeGuardedRun7z(
   args: string[],
   expectedArchiveIdentity?: string,
   markOfTheWebSource?: string,
+  replaceConsent?: ReplaceConsent,
 ): Promise<Run7zResult> {
   sevenZipRunInFlight = true;
   try {
-    const result = await invokeRun7zRequest<unknown>({
+    const request: Run7zRequest = {
       args,
       ...(expectedArchiveIdentity ? { expectedArchiveIdentity } : {}),
       ...(markOfTheWebSource ? { markOfTheWebSource } : {}),
       ...(isDebugEnabled() ? { includeIoDiagnostics: true } : {}),
-    });
+      ...(replaceConsent ? { replaceConsent } : {}),
+    };
+    const result = await invokeRun7zRequest<unknown>(request);
     assertRunResult(result);
     const typedResult = result as Run7zResult;
     if (isDebugEnabled() && typedResult.ioDiagnostics) {
@@ -321,6 +352,11 @@ type PasswordRetryOptions = {
    * earlier archive, not typed by the user for this archive.
    */
   passwordIsCarried?: boolean;
+  /**
+   * Replace approval captured before the run. It is fixed for every attempt,
+   * including a password retry or a skip, and is never recalculated here.
+   */
+  replaceConsent?: ReplaceConsent;
 };
 
 const PASSWORD_PROMPT_TITLE = "Password required";
@@ -370,10 +406,16 @@ async function invokeRunForPasswordRetry(
   args: string[],
   expectedArchiveIdentity: string | undefined,
   convertPasswordRejection: boolean,
+  replaceConsent: ReplaceConsent | undefined,
   passwordAlreadySent = false,
 ): Promise<Run7zResult> {
   try {
-    return await invokeGuardedRun7z(args, expectedArchiveIdentity);
+    return await invokeGuardedRun7z(
+      args,
+      expectedArchiveIdentity,
+      undefined,
+      replaceConsent,
+    );
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     // Header-encrypted archives can fail backend member-safety listing before
@@ -427,6 +469,7 @@ export async function runWithPasswordRetry(
     effectiveArgs,
     expectedArchiveIdentity,
     retryForMissingPassword,
+    options.replaceConsent,
   );
   while (
     retryForMissingPassword &&
@@ -480,6 +523,7 @@ export async function runWithPasswordRetry(
       withPassword(args, outcome.value),
       expectedArchiveIdentity,
       true,
+      options.replaceConsent,
       true,
     );
     passwordSent = true;

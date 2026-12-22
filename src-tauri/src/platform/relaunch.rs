@@ -6,6 +6,8 @@
 
 #[cfg(any(target_os = "macos", test))]
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `$1` is the old PID and `$2` the bundle path; nothing is interpolated.
 /// The poll is bounded (600 x 0.1 s) so a stuck process cannot hang the helper.
@@ -97,6 +99,79 @@ fn relaunch_through_helper(_app: &tauri::AppHandle) -> bool {
     false
 }
 
+/// Environment variable that tells the restarted process its launch arguments
+/// are a replay. Its value is `<old pid>:<unix seconds>`.
+const RESTART_MARKER_ENV: &str = "ZINNIA_RESTART_REPLAY";
+
+/// A restart spawns the new process within moments of setting the marker.
+const RESTART_MARKER_MAX_AGE_SECS: u64 = 60;
+
+static LAUNCH_ARGS_REPLAYED: AtomicBool = AtomicBool::new(false);
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn parse_decimal(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// True when `marker` was written by a restart of another process a moment ago.
+fn restart_marker_is_fresh(marker: Option<&str>, own_pid: u32, now_secs: u64) -> bool {
+    let Some((pid, written_at)) = marker.and_then(|value| value.split_once(':')) else {
+        return false;
+    };
+    let (Some(pid), Some(written_at)) = (parse_decimal(pid), parse_decimal(written_at)) else {
+        return false;
+    };
+    pid != u64::from(own_pid) && now_secs.abs_diff(written_at) <= RESTART_MARKER_MAX_AGE_SECS
+}
+
+/// A replayed launch behaves as if started with no arguments (argv[0] only).
+fn launch_args_after_restart(replayed: bool, args: Vec<String>) -> Vec<String> {
+    if replayed {
+        args.into_iter().take(1).collect()
+    } else {
+        args
+    }
+}
+
+/// Call first in `main`, before any thread or child process exists. Removing
+/// the variable keeps children and later restarts from inheriting it.
+pub(crate) fn take_restart_marker() {
+    let marker = std::env::var(RESTART_MARKER_ENV).ok();
+    std::env::remove_var(RESTART_MARKER_ENV);
+    let fresh = restart_marker_is_fresh(marker.as_deref(), std::process::id(), unix_now_secs());
+    LAUNCH_ARGS_REPLAYED.store(fresh, Ordering::SeqCst);
+}
+
+/// Applies the restart decision to the launch argv. Only launch readers call
+/// this; single-instance forwards and OS open events are never filtered.
+pub(crate) fn launch_args_for_this_process(args: Vec<String>) -> Vec<String> {
+    launch_args_after_restart(LAUNCH_ARGS_REPLAYED.load(Ordering::SeqCst), args)
+}
+
+/// True once `request_restart()` was called. The process is on its way out,
+/// and the restarted process may forward the replayed argv to it.
+pub(crate) fn restart_requested() -> bool {
+    RESTART_REQUESTED.load(Ordering::SeqCst)
+}
+
+fn request_restart_without_replayed_args(app: &tauri::AppHandle) {
+    RESTART_REQUESTED.store(true, Ordering::SeqCst);
+    std::env::set_var(
+        RESTART_MARKER_ENV,
+        format!("{}:{}", std::process::id(), unix_now_secs()),
+    );
+    app.request_restart();
+}
+
 #[tauri::command]
 pub fn relaunch_app(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -112,15 +187,104 @@ pub fn relaunch_app(app: tauri::AppHandle) -> Result<(), String> {
         }
     }
     if !relaunch_through_helper(&app) {
-        app.request_restart();
+        request_restart_without_replayed_args(&app);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bundle_root_for_exe, RELAUNCH_HELPER_SCRIPT};
+    use super::{
+        bundle_root_for_exe, launch_args_after_restart, restart_marker_is_fresh,
+        RELAUNCH_HELPER_SCRIPT,
+    };
     use std::path::{Path, PathBuf};
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn restart_marker_absent_is_not_fresh() {
+        assert!(!restart_marker_is_fresh(None, 200, 1_000));
+    }
+
+    #[test]
+    fn restart_marker_from_old_pid_within_window_is_fresh() {
+        assert!(restart_marker_is_fresh(Some("100:1000"), 200, 1_000));
+        assert!(restart_marker_is_fresh(Some("100:970"), 200, 1_000));
+        assert!(restart_marker_is_fresh(Some("100:941"), 200, 1_000));
+    }
+
+    #[test]
+    fn restart_marker_malformed_values_are_rejected() {
+        for value in [
+            "",
+            "1",
+            "100",
+            "100:",
+            ":1000",
+            "a:1000",
+            "100:b",
+            "100:1000:5",
+            "-1:1000",
+            "100:-5",
+            " 100:1000",
+            "100:1000 ",
+        ] {
+            assert!(
+                !restart_marker_is_fresh(Some(value), 200, 1_000),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_marker_stale_value_is_rejected() {
+        assert!(!restart_marker_is_fresh(Some("100:900"), 200, 1_000));
+        assert!(!restart_marker_is_fresh(Some("100:939"), 200, 1_000));
+    }
+
+    #[test]
+    fn restart_marker_with_own_pid_is_rejected() {
+        assert!(!restart_marker_is_fresh(Some("200:1000"), 200, 1_000));
+    }
+
+    #[test]
+    fn restart_marker_small_clock_step_is_tolerated_but_far_future_is_not() {
+        assert!(restart_marker_is_fresh(Some("100:1020"), 200, 1_000));
+        assert!(!restart_marker_is_fresh(Some("100:5000"), 200, 1_000));
+    }
+
+    #[test]
+    fn replayed_launch_drops_every_argument_but_argv0() {
+        let replayed = argv(&[
+            "zinnia",
+            "--extract",
+            "/tmp/a.zip",
+            "--compress",
+            "/tmp/b",
+            "--zinnia-shell-handoff",
+            "/tmp/handoff",
+            "/tmp/c.7z",
+        ]);
+        assert_eq!(launch_args_after_restart(true, replayed), argv(&["zinnia"]));
+    }
+
+    #[test]
+    fn normal_launch_keeps_every_argument() {
+        let original = argv(&["zinnia", "--extract", "/tmp/a.zip", "/tmp/b.7z"]);
+        assert_eq!(launch_args_after_restart(false, original.clone()), original);
+    }
+
+    #[test]
+    fn replayed_launch_without_arguments_stays_empty() {
+        assert_eq!(
+            launch_args_after_restart(true, argv(&["zinnia"])),
+            argv(&["zinnia"])
+        );
+        assert!(launch_args_after_restart(true, Vec::new()).is_empty());
+    }
 
     #[test]
     fn bundle_root_found_for_installed_executable() {

@@ -1353,12 +1353,15 @@ async function syncBetaManifestsToLatestStable(
     );
   }
 
-  if (!latestStable?.id || !latestStable?.upload_url) return;
-  if (latestStable.id === currentReleaseId) {
-    console.warn(
-      "  ! syncBetaManifests: latest stable is the current release; sync skipped. Publish a stable release before running beta builds.",
+  if (!latestStable?.id || !latestStable?.upload_url) {
+    throw new Error(
+      "Could not resolve a usable latest stable release for beta manifest sync: /releases/latest returned no id or upload_url.",
     );
-    return;
+  }
+  if (latestStable.id === currentReleaseId) {
+    throw new Error(
+      "Latest stable release is the current release; refusing to sync beta manifests onto itself. Publish a stable release before running beta builds, or mark this release as a prerelease.",
+    );
   }
 
   await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
@@ -1688,14 +1691,17 @@ async function main() {
     });
     console.log(`  ^ ${path.basename(f)}`);
   }
-  // Beta clients poll /releases/latest for latest-*-beta-*.json. Sync those
-  // manifests onto the latest *stable* release during every beta sign upload,
-  // including while this tag is still a draft. That is intentional: each
-  // release:*:continue VM should publish its platform feed as soon as it
-  // signs, preserving the established automatic beta-feed behavior.
-  // Keep release:sync-beta-manifests for recovery/re-sync only.
+  // Beta clients poll /releases/latest for latest-*-beta-*.json, but those
+  // manifests point at this tag. While the release is a draft its assets are
+  // invisible to anonymous clients, so promoting the feed here would advertise
+  // downloads that 404. release:publish verifies the complete draft, makes it
+  // public, proves the public tagged downloads, and only then runs the existing
+  // verified post-publish sync. Keep release:sync-beta-manifests for a
+  // feed-only retry after a failed promotion; never update the live feed here.
   if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(everything, release.id);
+    console.log(
+      "  Beta feed unchanged: run npm run release:publish to verify the draft, publish it, prove the public tag assets, and promote the complete beta feed.",
+    );
   }
 
   console.log(

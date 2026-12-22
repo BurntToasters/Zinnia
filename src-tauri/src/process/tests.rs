@@ -26,6 +26,7 @@ use super::commands::{
     read_command_stream, settle_archive_finalization, settle_preparation_failure,
 };
 use super::commit::copy_file_no_replace;
+use super::journal::RecoveryKind;
 use super::*;
 
 fn temp_root(prefix: &str) -> std::path::PathBuf {
@@ -424,10 +425,12 @@ fn existing_destination_extract_stage_relocation_rolls_back_on_journal_failure()
 
     let error =
         super::commands::relocate_extract_stage_inside_destination_with_journal(&mut plan, |_| {
-            Err("journal write failed".to_string())
+            Err(super::journal::JournalWriteFailure::not_published(
+                "journal write failed",
+            ))
         })
         .expect_err("journal failure must roll relocation back");
-    assert_eq!(error, "journal write failed");
+    assert_eq!(error.message(), "journal write failed");
     assert_eq!(
         plan.staged_extract,
         Some((old_stage.clone(), destination.clone()))
@@ -443,6 +446,85 @@ fn existing_destination_extract_stage_relocation_rolls_back_on_journal_failure()
     );
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+// The destination root has no usable sibling parent, as with a Windows drive
+// root or a mount point under a root-owned /Volumes. Sibling creation is
+// refused here, so preparation must reuse the already validated destination
+// and place the empty stage inside it. The link-free manifest gate runs in
+// `run_7z_inner`; this test covers placement, ownership, and journal shape.
+#[cfg(unix)]
+#[test]
+fn volume_root_extract_staging_falls_back_inside_when_sibling_parent_denies() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Root can create a child of mode 0500, so this case cannot be forced.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let root = temp_root("zinnia-volume-root-staging");
+    let volume = root.join("volume");
+    std::fs::create_dir_all(&volume).expect("volume root");
+    let archive_root = temp_root("zinnia-volume-root-archive");
+    std::fs::create_dir_all(&archive_root).expect("archive root");
+    let archive = archive_root.join("payload.7z");
+    std::fs::write(&archive, b"archive").expect("archive file");
+    let identity = extract_identity(&archive);
+    let args = vec![
+        "x".to_string(),
+        format!("-o{}", volume.display()),
+        "-aou".to_string(),
+        "--".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+
+    let parent_permissions = std::fs::metadata(&root)
+        .expect("root metadata")
+        .permissions();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))
+        .expect("deny a sibling stage");
+    let prepared = prepare_cleanup_plan(&args, None, Some(&identity));
+    std::fs::set_permissions(&root, parent_permissions).expect("restore parent mode");
+
+    let plan = prepared.expect("a refused sibling parent must fall back inside");
+    let (stage, destination) = plan.staged_extract.clone().expect("extraction stage");
+    assert_eq!(
+        stage.parent(),
+        Some(destination.as_path()),
+        "the stage must live inside the volume root"
+    );
+    assert_eq!(
+        ExtractStagePlacement::from_paths(&stage, &destination).expect("supported placement"),
+        ExtractStagePlacement::InsideDestination,
+        "the journal must record inside placement"
+    );
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("volume parent entries")
+            .all(|entry| !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-")),
+        "no sibling stage may remain beside the volume root"
+    );
+
+    if let Some(input_stage) = plan
+        .staged_input_archive
+        .as_ref()
+        .and_then(|path| path.parent())
+    {
+        crate::process::release_snapshot_handles(input_stage);
+    }
+    rollback_cleanup(&plan).expect("rollback the inside stage");
+    assert!(
+        !stage.exists(),
+        "rollback must remove the inside stage without residue"
+    );
+    let _ = std::fs::remove_dir_all(&archive_root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2355,6 +2437,8 @@ fn manifest_summary_classifies_bytes_entries_paths_and_links() {
         has_hard_links: false,
         declared_size_untrusted: false,
         member_below_link: false,
+        finder_metadata_count: 0,
+        finder_metadata_examples: Vec::new(),
     };
     assert_eq!(plain.declared_bytes, 12);
     assert_eq!(plain.entry_count, 2);
@@ -2525,13 +2609,15 @@ fn existing_archive_is_untouched_after_staged_rollback() {
     std::fs::create_dir_all(&root).expect("test directory");
     let target = root.join("output.7z");
     std::fs::write(&target, b"original").expect("test archive");
+    let input = root.join("input.txt");
+    std::fs::write(&input, b"selected input").expect("selected input");
 
     let args = vec![
         "a".to_string(),
         "-t7z".to_string(),
         target.to_string_lossy().to_string(),
         "--".to_string(),
-        "input.txt".to_string(),
+        input.to_string_lossy().to_string(),
     ];
     let plan =
         prepare_cleanup_plan(&args, None, Some(&output_identity(&target))).expect("cleanup plan");
@@ -4194,6 +4280,16 @@ fn publish_no_replace_never_deletes_a_destination_it_did_not_create() {
     assert!(publish_file_no_replace(&source, &target).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"concurrent");
     assert_eq!(std::fs::read(&source).unwrap(), b"staged");
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "failed copy fallback must remove its hidden publish temp"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5068,7 +5164,7 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
         archive_phase: None,
     };
 
-    let error = recover_missing_extract_stage(&journal)
+    let error = recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
         .expect_err("an in-progress missing sibling stage must remain ambiguous");
     assert!(error.contains("preserved"), "unexpected error: {error}");
     assert!(!stage.exists());
@@ -5076,6 +5172,64 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
         std::fs::read(destination.join("new.txt")).expect("preserved destination"),
         b"new"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
+    let root = temp_root("zinnia-recovery-deleted-published");
+    let destination = root.join("destination");
+    let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let gone = destination.join("gone.txt");
+    let probe = destination.join("probe.txt");
+    std::fs::write(&probe, b"published").expect("published probe");
+    let published =
+        super::journal::path_identity_with_fingerprint(&probe).expect("publish identity");
+    std::fs::remove_file(&probe).expect("simulate the published file");
+    let plan = vec![MoveRecord {
+        source: stage.join("gone.txt"),
+        target: gone.clone(),
+        publish_temp: None,
+        publish_identity: Some(published),
+        replaced: None,
+    }];
+    let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    std::fs::remove_dir(&stage).expect("the user removed the stage");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(plan_identity),
+        move_identity_log_identity: None,
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::InProgress),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("write the real journal");
+
+    let failure = super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
+        .expect_err("a deleted published file is a typed conflict");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    assert!(failure.message.contains("gone.txt"), "{}", failure.message);
+    assert!(!gone.exists(), "the deleted user file must not reappear");
+    assert!(move_plan_path(&stage).exists(), "the plan stays for Accept");
+    assert!(journal_path.exists(), "the marker must stay until Accept");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5190,7 +5344,7 @@ fn missing_new_destination_stage_preserves_an_identity_mismatch() {
     };
 
     assert!(
-        recover_missing_extract_stage(&journal).is_err(),
+        recover_missing_extract_stage(&journal, &root.join("active-transaction.json")).is_err(),
         "replacement destination must not be recognized as the published stage"
     );
     assert_eq!(
@@ -5230,11 +5384,196 @@ fn missing_committed_extract_stage_preserves_the_destination() {
         archive_phase: None,
     };
 
-    recover_missing_extract_stage(&journal).expect("committed cleanup-only recovery");
+    recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
+        .expect("committed cleanup-only recovery");
     assert_eq!(
         std::fs::read(destination.join("published.txt")).expect("preserved output"),
         b"published"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn committed_missing_stage_move_plan_recovery_keeps_published_bytes() {
+    let root = temp_root("zinnia-committed-missing-stage-plan");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).expect("destination");
+    let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&stage).expect("stage");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let target = destination.join("hello.txt");
+    let backup = destination.join(format!(".zinnia-replaced-{}", "a".repeat(32)));
+    std::fs::write(&target, b"new bytes").expect("published file");
+    std::fs::write(&backup, b"old bytes").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let plan = vec![MoveRecord {
+        source: stage.join("hello.txt"),
+        target: target.clone(),
+        publish_temp: None,
+        publish_identity: Some(
+            super::journal::path_identity_with_fingerprint(&target).expect("target identity"),
+        ),
+        replaced: Some(super::journal::ReplacedFile {
+            backup: backup.clone(),
+            identity: backup_identity,
+            empty: false,
+            old_name: None,
+        }),
+    }];
+    let move_plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let move_identity_log_identity = create_test_identity_log(&stage, b"");
+    std::fs::remove_dir(&stage).expect("the committed stage is empty");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(move_plan_identity),
+        move_identity_log_identity: Some(move_identity_log_identity),
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::Committed),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("journal");
+
+    recover_missing_extract_stage(&journal, &journal_path)
+        .expect("committed recovery keeps the published bytes");
+
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "a committed publish must not be rolled back by a surviving plan"
+    );
+    assert!(
+        !backup.exists(),
+        "the old backup is removed after the commit"
+    );
+    assert!(!move_plan_path(&stage).exists(), "the move plan is removed");
+    assert!(
+        !move_identity_log_path(&stage).exists(),
+        "the identity log is removed"
+    );
+    assert!(!journal_path.exists(), "the recovery journal is cleared");
+    assert!(!stage.exists(), "the missing stage stays absent");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Root ignores directory permissions, so this case needs a normal user.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let root = temp_root("zinnia-committed-missing-stage-plan-retry");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&destination).expect("destination");
+    let stage = destination.join(".zinnia-extract-fedcba9876543210fedcba9876543210");
+    std::fs::create_dir(&stage).expect("stage");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let target = destination.join("hello.txt");
+    let backup = destination.join(format!(".zinnia-replaced-{}", "b".repeat(32)));
+    std::fs::write(&target, b"new bytes").expect("published file");
+    std::fs::write(&backup, b"old bytes").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let plan = vec![MoveRecord {
+        source: stage.join("hello.txt"),
+        target: target.clone(),
+        publish_temp: None,
+        publish_identity: Some(
+            super::journal::path_identity_with_fingerprint(&target).expect("target identity"),
+        ),
+        replaced: Some(super::journal::ReplacedFile {
+            backup: backup.clone(),
+            identity: backup_identity,
+            empty: false,
+            old_name: None,
+        }),
+    }];
+    let move_plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let move_identity_log_identity = create_test_identity_log(&stage, b"");
+    std::fs::remove_dir(&stage).expect("the committed stage is empty");
+    let journal_path = root.join("active-transaction.json");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: Some(move_plan_identity),
+        move_identity_log_identity: Some(move_identity_log_identity),
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(stage_identity),
+        extract_phase: Some(ExtractJournalPhase::Committed),
+        archive_phase: None,
+    };
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("journal");
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
+        .expect("lock the destination");
+    recover_missing_extract_stage(&journal, &journal_path)
+        .expect("the first backup deletion failure is kept for the next attempt");
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "the first failed cleanup must not roll back committed bytes"
+    );
+    assert!(backup.exists(), "the backup is kept for the next attempt");
+    assert!(
+        move_plan_path(&stage).exists(),
+        "the plan is kept for the next attempt"
+    );
+    let kept = super::journal::read_cleanup_journal_at(&journal_path)
+        .expect("retained journal reads")
+        .expect("the journal is retained once");
+    assert!(
+        kept.backups_kept_once,
+        "the first backup deletion failure is recorded"
+    );
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
+        .expect("unlock the destination");
+    recover_missing_extract_stage(&kept, &journal_path).expect("the second attempt finishes");
+    assert_eq!(
+        std::fs::read(&target).expect("published file"),
+        b"new bytes",
+        "the retry must keep the committed bytes"
+    );
+    assert!(!backup.exists(), "the retry removes the old backup");
+    assert!(
+        !move_plan_path(&stage).exists(),
+        "the retry removes the plan"
+    );
+    assert!(!journal_path.exists(), "the retry clears the journal");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5422,7 +5761,10 @@ fn archive_journal_rollback_refuses_family_paths_outside_the_destination() {
     for outside in [&victim, &sibling_volume_of_other, &nested_victim] {
         let error = rollback_archive_journal(&journal_for(outside.clone()))
             .expect_err("a family path that is not the destination must be refused");
-        assert!(error.contains("destination"), "unexpected error: {error}");
+        assert!(
+            format!("{error}").contains("destination"),
+            "unexpected error: {error}"
+        );
         assert!(
             outside.is_file(),
             "recovery deleted {} from a journal that does not own it",
@@ -5605,12 +5947,16 @@ fn archive_journal_rollback_preserves_legacy_backup_without_identity() {
         next_archive_identities: vec![Some(
             super::journal::regular_file_identity_with_fingerprint(&destination).unwrap(),
         )],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
     assert!(!archive_journal_is_committed(&journal));
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("legacy backup identity is required");
+    assert!(
+        error.to_string().contains("invalid backup identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -5694,12 +6040,16 @@ fn archive_journal_rollback_rejects_same_inode_rewritten_backup() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("rewritten backup must be preserved");
+    assert!(
+        error.to_string().contains("changed") || error.to_string().contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker rewrite");
     let _ = std::fs::remove_dir_all(root);
@@ -5741,12 +6091,16 @@ fn archive_journal_rollback_rejects_replaced_backup() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("replaced backup must be preserved");
+    assert!(
+        error.to_string().contains("changed") || error.to_string().contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-partial");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker replacement");
     std::fs::remove_file(retained_backup).expect("release retained backup");
@@ -5784,12 +6138,17 @@ fn committed_archive_cleanup_rejects_replaced_backup() {
         next_archive_identities: vec![Some(
             super::journal::regular_file_identity_with_fingerprint(&destination).unwrap(),
         )],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
     };
 
-    assert!(cleanup_committed_archive_journal(&journal).is_err());
+    let error = cleanup_committed_archive_journal(&journal)
+        .expect_err("replaced backup must be preserved during committed cleanup");
+    assert!(
+        error.contains("changed") || error.contains("preserved"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-committed");
     assert_eq!(std::fs::read(&backup).unwrap(), b"attacker replacement");
     assert!(stage.is_dir());
@@ -5873,11 +6232,18 @@ fn archive_journal_rollback_preserves_published_volume_without_identity() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![None],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal)
+        .expect_err("unrecorded published identity must be preserved");
+    assert!(
+        error
+            .to_string()
+            .contains("published identity was not recorded"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-unrecorded");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -5965,11 +6331,15 @@ fn archive_journal_rollback_preserves_a_replacement_output() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
-    assert!(rollback_archive_journal(&journal).is_err());
+    let error = rollback_archive_journal(&journal).expect_err("user replacement must be preserved");
+    assert!(
+        error.to_string().contains("preserved") || error.to_string().contains("identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user replacement");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6007,19 +6377,23 @@ fn archive_journal_rollback_preserves_an_output_modified_in_place() {
         previous_archive_identities: vec![Some(backup_identity)],
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(published_identity)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect_err("modified output must be preserved");
+    let error = rollback_archive_journal(&journal).expect_err("modified output must be preserved");
+    assert!(
+        error.to_string().contains("preserved") || error.to_string().contains("identity"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user edit");
     assert_eq!(std::fs::read(&backup).unwrap(), b"old");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn archive_journal_rollback_retracts_unfingerprinted_matching_output() {
+fn archive_journal_rollback_preserves_unfingerprinted_matching_output() {
     let root = temp_root("zinnia-journal-unfingerprinted-retract");
     let stage = root.join(".zinnia-archive-abc");
     let destination = root.join("out.7z");
@@ -6046,10 +6420,16 @@ fn archive_journal_rollback_retracts_unfingerprinted_matching_output() {
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect("matching inode can be retracted");
+    let error = rollback_archive_journal(&journal)
+        .expect_err("unfingerprinted visible output must be preserved");
     assert!(
-        !destination.exists(),
-        "copy-fallback output should be removed"
+        error.to_string().contains("fingerprint"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("unproven output preserved"),
+        b"published",
+        "a matching inode without a content fingerprint is not proof of ownership"
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -6082,13 +6462,325 @@ fn archive_journal_rollback_preserves_replaced_unfingerprinted_output() {
         previous_archive_identities: Vec::new(),
         next_archive_family: vec![destination.clone()],
         next_archive_identities: vec![Some(identity_only)],
-        extract_stage_identity: None,
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
 
-    rollback_archive_journal(&journal).expect_err("replaced inode must be preserved");
+    let error = rollback_archive_journal(&journal)
+        .expect_err("replaced unfingerprinted output must be preserved");
+    assert!(
+        error.to_string().contains("fingerprint"),
+        "unexpected error: {error}"
+    );
     assert_eq!(std::fs::read(&destination).unwrap(), b"user replacement");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_copy_fallback_publishes_through_stage_with_fingerprint_before_rename() {
+    use super::commit::CopyJournalPhase;
+
+    let root = temp_root("zinnia-archive-copy-fallback");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let destination = root.join("out.7z");
+    std::fs::write(&source, b"new archive bytes").expect("staged archive");
+
+    let mut created = None;
+    let mut copied = None;
+    let mut temp_path = None;
+    super::commit::publish_copy_fallback_for_test(
+        &source,
+        &destination,
+        &stage,
+        |path, identity, phase| {
+            match phase {
+                CopyJournalPhase::Created => {
+                    created = Some(identity.clone());
+                    temp_path = Some(path.to_path_buf());
+                    assert!(
+                        path.starts_with(&stage),
+                        "copy temp must live in the owned stage: {}",
+                        path.display()
+                    );
+                    assert!(
+                        path.is_file(),
+                        "copy temp must exist at the pre-copy callback"
+                    );
+                    assert!(
+                        !destination.exists(),
+                        "target must stay absent while the copy is written"
+                    );
+                }
+                CopyJournalPhase::Copied => {
+                    copied = Some(identity.clone());
+                    assert!(
+                        !destination.exists(),
+                        "target must stay absent until after the copied identity is journaled"
+                    );
+                    assert!(
+                        path.is_file(),
+                        "copy temp must still exist before the visible rename"
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+    .expect("copy fallback publishes");
+    assert!(created.is_some());
+    let copied = copied.expect("copied identity callback");
+    assert!(
+        copied.fingerprint().is_some(),
+        "copied identity must be fingerprinted before the visible rename"
+    );
+    let published =
+        super::journal::regular_file_identity_with_fingerprint(&destination).expect("published");
+    assert_eq!(
+        copied.fingerprint(),
+        published.fingerprint(),
+        "persisted pre-rename content fingerprint must match the visible archive"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("published archive"),
+        b"new archive bytes"
+    );
+    let temp_path = temp_path.expect("copy temp path");
+    assert!(!temp_path.exists(), "the rename consumed the copy temp");
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no untracked publish temp may remain beside the target"
+    );
+    assert!(
+        std::fs::read_dir(&stage)
+            .expect("stage entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no publish temp may remain in the stage after rename"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_copy_fallback_crash_preserves_edited_same_inode_output() {
+    use super::commit::CopyJournalPhase;
+
+    let root = temp_root("zinnia-archive-copy-fallback-crash");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let destination = root.join("out.7z");
+    let backup = archive_backup_path(&stage, 0);
+    std::fs::write(&source, vec![b'A'; 32]).expect("staged archive");
+    std::fs::write(&backup, b"original archive").expect("original backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+
+    let mut copied = None;
+    super::commit::publish_copy_fallback_for_test(
+        &source,
+        &destination,
+        &stage,
+        |_, identity, phase| {
+            if phase == CopyJournalPhase::Copied {
+                copied = Some(identity.clone());
+            }
+            Ok(())
+        },
+    )
+    .expect("copy fallback publish");
+    let copied_identity = copied.expect("copied identity persisted before rename");
+    assert!(
+        copied_identity.fingerprint().is_some(),
+        "the pre-rename copied identity must carry a content fingerprint"
+    );
+    // Simulate a crash immediately after rename before the post-rename stable-ID
+    // correction: the journal still holds the pre-rename copied identity.
+    let target_before_edit =
+        super::journal::regular_file_identity(&destination).expect("target identity");
+    assert!(
+        super::journal::file_identities_match(&target_before_edit, &copied_identity),
+        "the test needs an unchanged stable identity across the rename"
+    );
+    std::fs::write(&destination, vec![b'B'; 32]).expect("same-inode user edit");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: true,
+        extract_stage_placement: None,
+        move_plan_sidecar: false,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: vec![destination.clone()],
+        previous_archive_identities: vec![Some(backup_identity)],
+        next_archive_family: vec![destination.clone()],
+        next_archive_identities: vec![Some(copied_identity)],
+        extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
+        extract_phase: None,
+        archive_phase: Some(ArchiveJournalPhase::InProgress),
+    };
+
+    let error =
+        rollback_archive_journal(&journal).expect_err("same-inode edited output must be preserved");
+    assert!(
+        error.to_string().contains("did not match"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&destination).expect("edited output"),
+        vec![b'B'; 32]
+    );
+    assert_eq!(
+        std::fs::read(&backup).expect("original backup"),
+        b"original archive"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn interrupted_copy_fallback_stage_cleanup_removes_hidden_temp_and_restores_backup() {
+    let root = temp_root("zinnia-archive-copy-interrupted-cleanup");
+    std::fs::create_dir_all(&root).expect("root");
+    let stage = root.join(".zinnia-archive-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let source = stage.join("out.7z");
+    let hidden_temp = stage.join(format!(".zinnia-publish-{}", "e".repeat(32)));
+    let destination = root.join("out.7z");
+    let backup = archive_backup_path(&stage, 0);
+    std::fs::write(&source, b"staged archive").expect("staged source");
+    std::fs::write(&hidden_temp, b"partial copied bytes").expect("interrupted copy temp");
+    std::fs::write(&backup, b"original archive").expect("backup");
+    let backup_identity =
+        super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+    let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+    let journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        stage: stage.clone(),
+        destination: destination.clone(),
+        archive: true,
+        extract_stage_placement: None,
+        move_plan_sidecar: false,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: vec![destination.clone()],
+        previous_archive_identities: vec![Some(backup_identity)],
+        next_archive_family: vec![destination.clone()],
+        next_archive_identities: vec![None],
+        extract_stage_identity: Some(stage_identity.clone()),
+        extract_phase: None,
+        archive_phase: Some(ArchiveJournalPhase::InProgress),
+    };
+
+    rollback_archive_journal(&journal).expect("backup restored after interrupted copy");
+    assert_eq!(
+        std::fs::read(&destination).expect("restored original"),
+        b"original archive"
+    );
+    assert!(!backup.exists(), "the verified backup was restored");
+    super::journal::cleanup_transaction_artifacts(
+        &stage,
+        Some(&stage_identity),
+        None,
+        None,
+        &journal.previous_archive_identities,
+    )
+    .expect("owned stage cleanup removes the interrupted copy temp");
+    assert!(!stage.exists());
+    assert!(
+        std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zinnia-publish-")),
+        "no untracked publish temp may remain after interrupted copy recovery"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_stage_recovery_backup_probe_fails_closed() {
+    let root = temp_root("zinnia-archive-backup-probe");
+    std::fs::create_dir_all(&root).expect("root");
+    let missing_parent = root.join("missing").join(".zinnia-archive-abc");
+    assert!(
+        archive_stage_has_recovery_backups(&missing_parent),
+        "a missing stage parent cannot prove there are no recovery backups"
+    );
+    let file_parent = root.join("not-a-directory");
+    std::fs::write(&file_parent, b"file parent").expect("file parent");
+    let stage_under_file = file_parent.join(".zinnia-archive-abc");
+    assert!(
+        archive_stage_has_recovery_backups(&stage_under_file),
+        "an unreadable stage parent must fail closed"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn archive_journal_publish_record_requires_content_fingerprint() {
+    let (root, journal_path, journal) =
+        partial_archive_journal_fixture("zinnia-archive-publish-no-fingerprint");
+    let original_bytes = serde_json::to_vec(&journal).expect("journal json");
+    std::fs::write(&journal_path, &original_bytes).expect("write journal");
+    let stage = journal.stage.clone();
+    let destination = journal.destination.clone();
+    let plan = CleanupPlan {
+        staged_extract: None,
+        staged_archive: Some((stage.join("out.7z"), destination.clone())),
+        expected_archive_family: Vec::new(),
+        staged_input_archive: None,
+        snapshot_strategy: None,
+        cache_dir: None,
+        stage_identities: vec![(
+            stage,
+            super::journal::path_identity(&journal.stage).expect("stage identity"),
+        )],
+        max_extract_bytes: None,
+        min_free_bytes: None,
+        extract_destination_preexisting: true,
+    };
+    let raw_identity =
+        super::journal::regular_file_identity(&destination).expect("raw destination identity");
+    assert!(
+        raw_identity.fingerprint().is_none(),
+        "test fixture needs an unfingerprinted identity"
+    );
+    let failure = super::journal::record_archive_journal_published_at(
+        &journal_path,
+        &plan,
+        &destination,
+        &raw_identity,
+    )
+    .expect_err("new archive publish records require a content fingerprint");
+    assert!(
+        failure.message().contains("fingerprint"),
+        "unexpected failure: {failure}"
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).expect("journal preserved"),
+        original_bytes,
+        "a rejected publish record must not rewrite the journal"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -6740,7 +7432,7 @@ fn committed_missing_stage_cleans_matching_sidecars_but_preserves_replacement() 
 }
 
 #[test]
-fn orphan_cleanup_removes_authenticated_sidecars_with_stage_present_or_missing() {
+fn orphan_cleanup_preserves_authenticated_sidecars_without_disposition() {
     for (suffix, remove_stage) in [
         ("0123456789abcdef0123456789abcdef", false),
         ("fedcba9876543210fedcba9876543210", true),
@@ -6772,10 +7464,27 @@ fn orphan_cleanup_removes_authenticated_sidecars_with_stage_present_or_missing()
         }
 
         cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
-        assert!(!stage.exists());
-        assert!(!move_plan_path(&stage).exists());
-        assert!(!move_identity_log_path(&stage).exists());
-        assert!(read_pending_stages(&cache).unwrap().is_empty());
+        if remove_stage {
+            assert!(
+                !stage.exists(),
+                "an externally missing stage must not be recreated"
+            );
+        } else {
+            assert!(stage.is_dir(), "the sidecar-bearing stage is preserved");
+        }
+        assert!(
+            move_plan_path(&stage).is_file(),
+            "an authenticated sidecar without a finished journal is preserved"
+        );
+        assert!(
+            move_identity_log_path(&stage).is_file(),
+            "an authenticated identity log without a finished journal is preserved"
+        );
+        assert_eq!(
+            read_pending_stages(&cache).unwrap(),
+            vec![stage.to_string_lossy().to_string()],
+            "the evidence-bearing pending record is preserved"
+        );
         let _ = std::fs::remove_dir_all(cache);
     }
 }
@@ -6805,10 +7514,26 @@ fn orphan_archive_backups_require_complete_matching_identity_set() {
         )
         .expect("record backup identity");
     }
-    cleanup_orphan_stages_at(&cache).expect("matching backup cleanup");
-    assert!(!matching_stage.exists());
-    assert!(!archive_backup_path(&matching_stage, 0).exists());
-    assert!(!archive_backup_path(&matching_stage, 1).exists());
+    cleanup_orphan_stages_at(&cache).expect("orphan archive backup pass");
+    assert!(
+        matching_stage.is_dir(),
+        "an orphaned stage bearing original archive backups is preserved"
+    );
+    assert_eq!(
+        std::fs::read(archive_backup_path(&matching_stage, 0)).expect("backup zero"),
+        b"backup-0",
+        "original backup zero is preserved even with a matching identity"
+    );
+    assert_eq!(
+        std::fs::read(archive_backup_path(&matching_stage, 1)).expect("backup one"),
+        b"backup-1",
+        "original backup one is preserved even with a matching identity"
+    );
+    assert_eq!(
+        read_pending_stages(&cache).unwrap(),
+        vec![matching_stage.to_string_lossy().to_string()],
+        "the backup-bearing pending record is preserved"
+    );
 
     let replaced_stage = cache.join(".zinnia-archive-fedcba9876543210fedcba9876543210");
     std::fs::create_dir(&replaced_stage).expect("replaced stage");
@@ -6849,7 +7574,10 @@ fn orphan_archive_backups_require_complete_matching_identity_set() {
     assert!(replaced_stage.is_dir());
     assert_eq!(
         read_pending_stages(&cache).unwrap(),
-        vec![replaced_stage.to_string_lossy().to_string()]
+        vec![
+            matching_stage.to_string_lossy().to_string(),
+            replaced_stage.to_string_lossy().to_string(),
+        ]
     );
     let _ = std::fs::remove_dir_all(cache);
 }
@@ -7445,6 +8173,258 @@ fn acknowledgment_gate_accepts_newer_journal_without_file_access() {
     assert!(!super::recovery::journal_may_be_acknowledged(&ordinary).expect("ordinary gate"));
 }
 
+fn sibling_ack_journal(
+    stage: &std::path::Path,
+    destination: &std::path::Path,
+    identity: FileIdentity,
+) -> CleanupJournal {
+    CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: current_journal_format_version(),
+        stage: stage.to_path_buf(),
+        destination: destination.to_path_buf(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::Sibling),
+        move_plan_sidecar: true,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: Some(identity),
+        extract_phase: Some(ExtractJournalPhase::InProgress),
+        archive_phase: None,
+    }
+}
+
+#[test]
+fn acknowledgment_gate_honors_matching_and_changed_sibling_identity() {
+    let root = temp_root("zinnia-ack-sibling-gate");
+    std::fs::create_dir_all(&root).expect("root");
+    let destination = root.join("destination");
+    let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&destination).expect("destination");
+    let journal = sibling_ack_journal(
+        &stage,
+        &destination,
+        super::journal::path_identity(&destination).expect("destination identity"),
+    );
+    assert!(
+        super::recovery::journal_may_be_acknowledged(&journal).expect("matching sibling"),
+        "a matching sibling destination must remain acknowledgeable"
+    );
+
+    let original = root.join("original-destination");
+    std::fs::rename(&destination, &original).expect("move original destination aside");
+    std::fs::create_dir(&destination).expect("replacement destination");
+    assert!(
+        !super::recovery::journal_may_be_acknowledged(&journal).expect("changed sibling"),
+        "a changed destination identity must not authorize acknowledgment"
+    );
+
+    std::fs::remove_dir(&destination).expect("remove replacement");
+    std::fs::rename(&original, &destination).expect("restore original destination");
+    assert!(
+        super::recovery::journal_may_be_acknowledged(&journal).expect("restored sibling"),
+        "the original identity is eligible again"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_stage_sibling_matching_destination_is_acknowledgeable() {
+    let root = temp_root("zinnia-ack-sibling-matching");
+    std::fs::create_dir_all(&root).expect("root");
+    let destination = root.join("destination");
+    let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&destination).expect("published destination");
+    std::fs::write(destination.join("kept.txt"), b"kept").expect("destination marker");
+    let journal = sibling_ack_journal(
+        &stage,
+        &destination,
+        super::journal::path_identity(&destination).expect("destination identity"),
+    );
+
+    let failure = super::recovery::recover_missing_extract_stage_outcome(
+        &journal,
+        &root.join("active-transaction.json"),
+    )
+    .expect_err("a matching sibling keeps the journal for explicit Accept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    assert!(matches!(failure.kind, RecoveryKind::Ambiguous));
+    assert!(
+        failure.message.contains("Accept"),
+        "matching guidance must offer the action: {}",
+        failure.message
+    );
+    assert_eq!(
+        std::fs::read(destination.join("kept.txt")).expect("kept bytes"),
+        b"kept"
+    );
+    assert!(!stage.exists(), "recovery must not recreate the stage");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_stage_sibling_changed_destination_is_blocked() {
+    let root = temp_root("zinnia-ack-sibling-changed");
+    std::fs::create_dir_all(&root).expect("root");
+    let destination = root.join("destination");
+    let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&stage).expect("original stage");
+    let identity = super::journal::path_identity(&stage).expect("stage identity");
+    std::fs::rename(&stage, &destination).expect("simulate whole-stage publish");
+    std::fs::remove_dir(&destination).expect("remove published destination");
+    std::fs::create_dir(&destination).expect("replacement destination");
+    std::fs::write(destination.join("replacement.txt"), b"replacement")
+        .expect("replacement marker");
+    let journal_path = root.join("active-transaction.json");
+    let journal = sibling_ack_journal(&stage, &destination, identity);
+    std::fs::write(
+        &journal_path,
+        serde_json::to_vec(&journal).expect("journal json"),
+    )
+    .expect("write journal");
+
+    let failure = super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
+        .expect_err("a changed sibling destination cannot be accepted");
+    assert!(!failure.can_acknowledge, "{}", failure.message);
+    assert!(matches!(failure.kind, RecoveryKind::Ambiguous));
+    assert!(
+        failure.message.contains("cannot be accepted") || failure.message.contains("Restore"),
+        "blocked guidance must explain the missing action: {}",
+        failure.message
+    );
+    assert_eq!(
+        std::fs::read(destination.join("replacement.txt")).expect("replacement bytes"),
+        b"replacement"
+    );
+    assert!(
+        journal_path.exists(),
+        "the blocked journal must be preserved"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn in_progress_log_without_plan_blocks_ack_even_with_matching_sibling() {
+    let root = temp_root("zinnia-ack-log-only");
+    std::fs::create_dir_all(&root).expect("root");
+    let destination = root.join("destination");
+    let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&destination).expect("destination");
+    std::fs::write(destination.join("kept.txt"), b"kept").expect("destination marker");
+    std::fs::write(
+        super::journal::move_identity_log_path(&stage),
+        b"{\"index\":0}\n",
+    )
+    .expect("identity log without plan");
+    let journal = sibling_ack_journal(
+        &stage,
+        &destination,
+        super::journal::path_identity(&destination).expect("destination identity"),
+    );
+    assert!(
+        !super::recovery::journal_may_be_acknowledged(&journal).expect("log-only gate"),
+        "an unauthenticated in-progress log must never be acknowledgeable"
+    );
+
+    let failure = super::recovery::recover_missing_extract_stage_outcome(
+        &journal,
+        &root.join("active-transaction.json"),
+    )
+    .expect_err("the unexplained log stays hard");
+    assert!(!failure.can_acknowledge, "{}", failure.message);
+    assert!(matches!(failure.kind, RecoveryKind::Error));
+    assert!(
+        failure.message.contains("identity log"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        super::journal::move_identity_log_path(&stage).exists(),
+        "the unexplained log must be preserved"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn invalid_rollback_phase_is_not_acknowledgeable() {
+    let destination = std::path::PathBuf::from("root/destination");
+    let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
+    let mut journal = CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version: current_journal_format_version(),
+        stage,
+        destination,
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+        move_plan_sidecar: true,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: None,
+        extract_phase: Some(ExtractJournalPhase::RolledBack),
+        archive_phase: None,
+    };
+    assert!(
+        !super::recovery::journal_may_be_acknowledged(&journal)
+            .expect("format 1 rolled-back phase is inconsistent"),
+        "rolled_back in format 1 must not become a legacy escape"
+    );
+    journal.format_version = super::journal::CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION;
+    journal.extract_phase = Some(ExtractJournalPhase::InProgress);
+    assert!(
+        !super::recovery::journal_may_be_acknowledged(&journal)
+            .expect("format 3 with the wrong phase is inconsistent"),
+        "format 3 without rolled_back must not be acknowledgeable"
+    );
+    assert!(matches!(
+        super::journal::check_journal_format_supported(&journal),
+        Err(RecoveryFailure {
+            kind: RecoveryKind::Error,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn newer_and_older_formats_remain_acknowledgeable() {
+    let missing = std::path::PathBuf::from("missing-root/destination");
+    let journal = |format_version: u32| CleanupJournal {
+        backups_kept_once: false,
+        child_process: None,
+        format_version,
+        stage: missing.join(".zinnia-extract-0123456789abcdef0123456789abcdef"),
+        destination: missing.clone(),
+        archive: false,
+        extract_stage_placement: Some(ExtractStagePlacement::Sibling),
+        move_plan_sidecar: true,
+        move_plan_identity: None,
+        move_identity_log_identity: None,
+        previous_archive_family: Vec::new(),
+        previous_archive_identities: Vec::new(),
+        next_archive_family: Vec::new(),
+        next_archive_identities: Vec::new(),
+        extract_stage_identity: None,
+        extract_phase: Some(ExtractJournalPhase::InProgress),
+        archive_phase: None,
+    };
+    for version in [0, newer_journal_format_version()] {
+        assert!(
+            super::recovery::journal_may_be_acknowledged(&journal(version))
+                .expect("version escape"),
+            "journal format {version} must keep its escape"
+        );
+    }
+}
+
 #[test]
 fn acknowledgment_reader_returns_newer_journal_for_clearing_only() {
     let (root, path, journal) = partial_archive_journal_fixture("zinnia-format-ack-reader");
@@ -7545,14 +8525,7 @@ fn zip_regular_dir_and_dos_members_are_not_links() {
 
 #[test]
 fn attribute_tokens_that_are_not_unix_modes_are_not_links() {
-    for attributes in [
-        "l",
-        "lrwx",
-        "lrwxrwxrwxx",
-        "-lrwxrwxrwx",
-        "AL",
-        "lzzzzzzzzz",
-    ] {
+    for attributes in ["l", "lrwx", "lrwxrwxrwxx", "-lrwxrwxrwx", "lzzzzzzzzz"] {
         let slt = format!("Path = item\nAttributes = {attributes}\nSize = 1\n");
         assert!(
             !slt_manifest_has_links(&slt, "/tmp/a.zip").expect("parse"),
@@ -7773,6 +8746,498 @@ fn dangerous_link_skip_ignores_member_listing_lines() {
     let stderr = dangerous_stderr(&["d/esc : ../../../../etc/passwd"]);
     let stdout = format!("- d/warning-notes.txt\n- d/cannot open me.txt\n{LINK_SUMMARY_STDOUT}");
     assert!(crate::output::dangerous_link_skip_candidates(2, true, &stdout, &stderr).is_some());
+}
+
+// Finder metadata (F1) and member names that look like messages (F2). Failure
+// inventory: docs/validation/lenient-links.failure-modes.md (F1, F2).
+
+/// Minimal ustar writer: `(name, link target, data)`. A link target makes the
+/// entry a symbolic link.
+#[cfg(unix)]
+fn ustar_with_symlinks(entries: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+    fn octal(field: &mut [u8], value: u64) {
+        let text = format!("{:0width$o}", value, width = field.len() - 1);
+        field[..text.len()].copy_from_slice(text.as_bytes());
+        field[field.len() - 1] = 0;
+    }
+    let mut out = Vec::new();
+    for (name, link, data) in entries {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        octal(&mut header[100..108], 0o644);
+        octal(&mut header[108..116], 0);
+        octal(&mut header[116..124], 0);
+        octal(
+            &mut header[124..136],
+            if link.is_some() { 0 } else { data.len() as u64 },
+        );
+        octal(&mut header[136..148], 0);
+        header[148..156].fill(b' ');
+        header[156] = if link.is_some() { b'2' } else { b'0' };
+        if let Some(target) = link {
+            header[157..157 + target.len()].copy_from_slice(target.as_bytes());
+        }
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        if link.is_none() {
+            out.extend_from_slice(data);
+            out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+/// The argument list production gives 7-Zip for an extract: validated, hardened,
+/// link switches applied, and the stage and exclusions rewritten in.
+fn production_extract_args(
+    archive: &std::path::Path,
+    destination: &std::path::Path,
+    stage: &std::path::Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "x".to_string(),
+        "-aou".to_string(),
+        "-bb1".to_string(),
+        "-bsp1".to_string(),
+        format!("-o{}", destination.display()),
+        "--".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+    crate::validation::validate_run_7z_args(&args).expect("valid extract arguments");
+    super::commands::harden_7z_args(&mut args);
+    super::commands::apply_backend_link_switches(&mut args);
+    super::staging::rewrite_extract_output(&mut args, stage).expect("rewrite output");
+    args
+}
+
+/// Every entry under `root` (files and folders) as `/`-joined relative paths.
+fn entries_below(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("below root")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(relative);
+            if std::fs::symlink_metadata(&path).expect("metadata").is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn run_bundled_7z(binary: &std::path::Path, args: &[String]) -> std::process::Output {
+    std::process::Command::new(binary)
+        .args(args)
+        .output()
+        .expect("run 7z")
+}
+
+fn zip_of(
+    binary: &std::path::Path,
+    source: &std::path::Path,
+    archive: &std::path::Path,
+    inputs: &[&str],
+) {
+    let mut args = vec!["a".to_string(), "-tzip".to_string()];
+    args.push(archive.to_string_lossy().into_owned());
+    args.extend(inputs.iter().map(|input| (*input).to_string()));
+    let created = std::process::Command::new(binary)
+        .current_dir(source)
+        .args(&args)
+        .output()
+        .expect("create zip");
+    assert!(
+        created.status.success(),
+        "7z create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+}
+
+fn put_file(root: &std::path::Path, relative: &str, data: &[u8]) {
+    let path = root.join(relative);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("parent dirs");
+    std::fs::write(path, data).expect("write member");
+}
+
+/// A ZIP with Finder metadata in every shape the exclusions must handle.
+fn finder_metadata_zip(binary: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
+    let source = root.join("source");
+    for (name, data) in [
+        ("a.txt", "a"),
+        ("._a.txt", "meta-a"),
+        ("sub/c.txt", "c"),
+        ("sub/._b", "meta-b"),
+        ("sub/k._z", "not a sidecar"),
+        ("._dir/x.txt", "below an AppleDouble folder"),
+        ("sub/._dir/y.txt", "below an AppleDouble folder"),
+        ("__MACOSX/d/x", "macosx"),
+        (".DS_Store", "store"),
+        ("sub/.DS_Store/y", "below a store folder"),
+    ] {
+        put_file(&source, name, data.as_bytes());
+    }
+    let archive = root.join("finder.zip");
+    zip_of(
+        binary,
+        &source,
+        &archive,
+        &["a.txt", "._a.txt", "sub", "._dir", "__MACOSX", ".DS_Store"],
+    );
+    archive
+}
+
+#[test]
+fn finder_metadata_exclusions_force_wildcards_for_appledouble_only() {
+    // `-spd` is always on, so the `._*` pattern needs `w`; the two literal names
+    // must stay literal.
+    assert_eq!(
+        super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS,
+        ["-xr!__MACOSX", "-xrw!._*", "-xr!.DS_Store"]
+    );
+}
+
+#[test]
+fn finder_metadata_rewrite_inserts_each_exclusion_once_before_separator() {
+    let mut args = ["x", "-o/tmp/out", "-aou", "--", "archive.7z"]
+        .map(str::to_string)
+        .to_vec();
+    super::staging::rewrite_extract_output(
+        &mut args,
+        std::path::Path::new("/tmp/ancestor/.zinnia-extract-abc"),
+    )
+    .expect("rewrite");
+    let separator = args.iter().position(|arg| arg == "--").expect("separator");
+    for switch in super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS {
+        assert_eq!(
+            args.iter().filter(|arg| *arg == switch).count(),
+            1,
+            "{switch}"
+        );
+        assert!(args.iter().position(|arg| arg == switch).unwrap() < separator);
+    }
+    assert_eq!(args[1], "-o/tmp/ancestor/.zinnia-extract-abc");
+    assert_eq!(args.len(), 5 + 3);
+    assert_eq!(args[separator + 1], "archive.7z");
+}
+
+#[test]
+fn finder_metadata_switches_pass_argument_validation() {
+    let mut args = vec![
+        "x".to_string(),
+        "-aou".to_string(),
+        "-o/tmp/out".to_string(),
+    ];
+    args.extend(super::staging::EXTRACT_FINDER_METADATA_EXCLUSIONS.map(str::to_string));
+    args.extend(["--".to_string(), "archive.zip".to_string()]);
+    crate::validation::validate_run_7z_args(&args).expect("exclusions pass validation");
+}
+
+#[test]
+fn finder_metadata_member_rules_agree_with_extraction() {
+    use super::staging::extract_member_is_finder_metadata as skipped;
+    for excluded in [
+        "._a.txt",
+        "sub/._b",
+        "p/q/._",
+        "__MACOSX/d/x",
+        "a/__MACOSX",
+        ".DS_Store",
+        "e/.DS_Store",
+        // 7-Zip drops everything below a folder that matches.
+        "._dir/x.txt",
+        "p/._dir/y.txt",
+        ".DS_Store/y",
+    ] {
+        assert!(skipped(excluded), "{excluded} is skipped by extract");
+    }
+    for kept in [
+        "a.txt",
+        "sub/k._z",
+        "a._b/x",
+        "_./x",
+        "dir/.DS_Store.txt",
+        "__MACOSX2/x",
+        // 7-Zip matches these two names case-sensitively off Windows, so a
+        // different case is extracted there and has to be counted. On Windows
+        // counting it is an over-count, the safe direction.
+        "__macosx/x",
+        "e/.ds_store",
+    ] {
+        assert!(!skipped(kept), "{kept} is extracted");
+    }
+    // A backslash is a separator only on Windows; elsewhere it is one name.
+    assert_eq!(skipped(r"x\._y"), cfg!(windows));
+    assert_eq!(skipped(r"p\__MACOSX"), cfg!(windows));
+}
+
+#[test]
+fn finder_metadata_excluded_members_use_no_budget() {
+    let listing = "Path = a.txt\nSize = 3\n\n\
+        Path = ._a.txt\nSize = 4000\n\n\
+        Path = sub/._b\nSize = 5000\n\n\
+        Path = ._dir/x.txt\nSize = 7000\n\n\
+        Path = __MACOSX/d/x\nSize = 9000\n\n";
+    let mut parser = super::staging::SltManifestParser::new("finder.zip", None);
+    parser.push(listing.as_bytes());
+    let summary = parser.finish().expect("listing is accepted");
+    assert_eq!(summary.entry_count, 1);
+    assert_eq!(summary.declared_bytes, 3);
+    assert_eq!(summary.path_bytes, "a.txt".len() as u64);
+}
+
+#[test]
+fn finder_metadata_real_7z_skips_appledouble_with_spd() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-metadata");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = finder_metadata_zip(&binary, &root);
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    assert!(
+        args.iter().any(|arg| arg == "-spd"),
+        "production forces -spd: {args:?}"
+    );
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(
+        extract.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    let expected: std::collections::BTreeSet<String> = ["a.txt", "sub", "sub/c.txt", "sub/k._z"]
+        .map(str::to_string)
+        .into();
+    assert_eq!(entries_below(&stage), expected);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finder_metadata_real_7z_listing_matches_extracted_entries() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-accounting");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = finder_metadata_zip(&binary, &root);
+    let list_args: Vec<String> = ["l", "-slt", "-ba", "-spd", "--"]
+        .map(str::to_string)
+        .into_iter()
+        .chain([archive.to_string_lossy().into_owned()])
+        .collect();
+    let listing = run_bundled_7z(&binary, &list_args);
+    assert!(listing.status.success(), "listing failed");
+    let mut parser = super::staging::SltManifestParser::new(&archive.to_string_lossy(), None);
+    parser.push(&listing.stdout);
+    let counted = parser.finish().expect("listing parses");
+
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(extract.status.success(), "extract failed");
+    let extracted = entries_below(&stage);
+    let extracted_bytes: u64 = extracted
+        .iter()
+        .filter_map(|relative| std::fs::metadata(stage.join(relative)).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum();
+    // Neither counter may be below what was written.
+    assert_eq!(counted.entry_count, extracted.len() as u64, "{extracted:?}");
+    assert_eq!(counted.declared_bytes, extracted_bytes);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn finder_metadata_real_7z_matches_names_case_sensitively() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-case");
+    let source = root.join("source");
+    put_file(&source, "__macosx/x", b"lower");
+    put_file(&source, "e/.ds_store", b"lower");
+    put_file(&source, "ok", b"ok");
+    let archive = root.join("case.zip");
+    zip_of(&binary, &source, &archive, &["__macosx", "e", "ok"]);
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    assert!(extract.status.success(), "extract failed");
+    let extracted = entries_below(&stage);
+    for name in ["__macosx/x", "e/.ds_store", "ok"] {
+        assert!(extracted.contains(name), "{name} extracted: {extracted:?}");
+    }
+    let mut parser = super::staging::SltManifestParser::new("case.zip", None);
+    let listing = run_bundled_7z(
+        &binary,
+        &["l", "-slt", "-ba", "-spd", "--"]
+            .map(str::to_string)
+            .into_iter()
+            .chain([archive.to_string_lossy().into_owned()])
+            .collect::<Vec<_>>(),
+    );
+    parser.push(&listing.stdout);
+    assert_eq!(
+        parser.finish().expect("listing").entry_count,
+        extracted.len() as u64
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finder_metadata_compound_tar_inner_extract_skips_appledouble() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-finder-tgz");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).expect("source");
+    let tar = ustar_archive(&[
+        ("a.txt", b"a"),
+        ("._a.txt", b"meta"),
+        ("sub/c.txt", b"c"),
+        ("sub/._b", b"meta"),
+        ("__MACOSX/._a.txt", b"meta"),
+        (".DS_Store", b"store"),
+    ]);
+    std::fs::write(source.join("bundle.tar"), tar).expect("write inner tar");
+    let bundle = root.join("bundle.tgz");
+    let gzip = std::process::Command::new(&binary)
+        .current_dir(&source)
+        .args(["a", "-tgzip"])
+        .arg(&bundle)
+        .arg("bundle.tar")
+        .output()
+        .expect("gzip the tar");
+    assert!(gzip.status.success(), "gzip failed");
+
+    // Outer step: unpack the single TAR. It takes no exclusions.
+    let outer_stage = root.join("outer");
+    std::fs::create_dir_all(&outer_stage).expect("outer stage");
+    let outer_args = compound_tar_outer_extract_args(&bundle, &outer_stage, &[]);
+    assert!(
+        !outer_args.iter().any(|arg| arg.starts_with("-xr")),
+        "the outer step must not exclude: {outer_args:?}"
+    );
+    let outer = run_bundled_7z(&binary, &outer_args);
+    assert!(outer.status.success(), "outer step failed");
+    let inner_tar = find_named_file(&outer_stage, "bundle.tar").expect("inner tar");
+
+    // Inner step: the run that writes the files uses the production arguments.
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&inner_tar, &root.join("out"), &stage);
+    let inner = run_bundled_7z(&binary, &args);
+    assert!(
+        inner.status.success(),
+        "inner step failed: {}",
+        String::from_utf8_lossy(&inner.stderr)
+    );
+    let expected: std::collections::BTreeSet<String> =
+        ["a.txt", "sub", "sub/c.txt"].map(str::to_string).into();
+    assert_eq!(entries_below(&stage), expected);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_7z_skipped_link_accepts_member_names_that_look_like_messages() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-skip-message-names");
+    std::fs::create_dir_all(&root).expect("root");
+    let archive = root.join("names.tar");
+    std::fs::write(
+        &archive,
+        ustar_with_symlinks(&[
+            ("d/ok.txt", None, b"ok\n"),
+            ("d/warnings.py", None, b"print(1)\n"),
+            ("d/Errors: x", None, b"e\n"),
+            ("d/esc", Some("../../../../etc/passwd"), b""),
+        ]),
+    )
+    .expect("write tar");
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    let stdout = String::from_utf8_lossy(&extract.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&extract.stderr).into_owned();
+    assert_eq!(extract.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("\u{8}- d/warnings.py"),
+        "the member line is glued behind progress: {stdout:?}"
+    );
+    assert!(stage.join("d/warnings.py").is_file());
+    assert!(stage.join("d/Errors: x").is_file());
+    let refusals = crate::output::dangerous_link_skip_candidates(2, true, &stdout, &stderr)
+        .expect("a member name is not a message");
+    assert_eq!(refusals, vec!["d/esc : ../../../../etc/passwd".to_string()]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_7z_metadata_warning_accepts_member_names_that_look_like_messages() {
+    let Some(binary) = bundled_7z_test_binary() else {
+        eprintln!("skipping: bundled 7z binary not found (run npm run prepare:7z)");
+        return;
+    };
+    let root = temp_root("zinnia-tail-member-names");
+    let source = root.join("source");
+    put_file(&source, "d/warnings.py", b"print(1)\n");
+    put_file(&source, "d/Errors: x", b"e\n");
+    let archive = root.join("tail.zip");
+    zip_of(&binary, &source, &archive, &["d"]);
+    // Bytes after the end record are a known metadata-only warning.
+    let mut bytes = std::fs::read(&archive).expect("read zip");
+    bytes.extend_from_slice(b"TRAILING-BYTES");
+    std::fs::write(&archive, bytes).expect("append tail");
+    let stage = root.join("stage");
+    std::fs::create_dir_all(&stage).expect("stage");
+    let args = production_extract_args(&archive, &root.join("out"), &stage);
+    let extract = run_bundled_7z(&binary, &args);
+    let stdout = String::from_utf8_lossy(&extract.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&extract.stderr).into_owned();
+    assert!(
+        stdout.contains("There are data after the end of archive"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("\u{8}- d/warnings.py"),
+        "the member line is glued behind progress: {stdout:?}"
+    );
+    assert!(
+        super::commands::extract_warning_is_metadata_only(&stdout, &stderr),
+        "member names must not make the metadata warning a refusal: {stdout:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -9516,6 +10981,492 @@ fn smart_unwrap_exfat_owner_carries_sidecar() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// R06: transaction-critical writes must distinguish "the rename never
+/// happened" from "the rename is visible but its directory entry is not proven
+/// durable". A visible-but-unconfirmed committed marker must never authorize
+/// rollback, scrub, backup disposal, or journal clearing by live code.
+mod journal_durability_tests {
+    use super::journal::{
+        mark_archive_journal_committed_at, mark_extract_journal_committed_at,
+        read_cleanup_journal_at, record_extract_move_plan_identity_at, register_pending_stage,
+        write_cleanup_journal_at, ArchiveJournalPhase, ExtractJournalPhase, JournalWriteFailure,
+    };
+    use super::recovery::recover_journal_path_at;
+    use super::*;
+    use crate::settings_store::{arm_write_fault, clear_write_faults_for, WriteFault};
+
+    fn stage_name(purpose: &str) -> String {
+        format!(
+            ".zinnia-{purpose}-{}",
+            random_token().expect("random token")
+        )
+    }
+
+    fn extraction_plan(
+        stage: &std::path::Path,
+        destination: &std::path::Path,
+        cache: &std::path::Path,
+    ) -> CleanupPlan {
+        CleanupPlan {
+            staged_extract: Some((stage.to_path_buf(), destination.to_path_buf())),
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: Some(cache.to_path_buf()),
+            stage_identities: vec![(
+                stage.to_path_buf(),
+                super::journal::path_identity(stage).expect("stage identity"),
+            )],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: destination.is_dir(),
+        }
+    }
+
+    fn assert_readded_after_rename(failure: &JournalWriteFailure) {
+        assert!(
+            failure.is_visible_but_unconfirmed(),
+            "expected a visible-but-unconfirmed failure: {failure}"
+        );
+    }
+
+    #[test]
+    fn journal_registration_pre_rename_failure_keeps_old_journal_bytes() {
+        let root = temp_root("zinnia-journal-registration-pre-rename");
+        std::fs::create_dir_all(&root).expect("root");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let journal_path = cache.join("active-transaction.json");
+        let first_stage = root.join(stage_name("extract"));
+        std::fs::create_dir_all(&first_stage).expect("first stage");
+        let first_plan = extraction_plan(&first_stage, &root.join("out-a"), &cache);
+        write_cleanup_journal_at(&journal_path, &first_plan, false)
+            .expect("first registration is durable");
+        let old_bytes = std::fs::read(&journal_path).expect("old journal");
+
+        let second_stage = root.join(stage_name("extract"));
+        std::fs::create_dir_all(&second_stage).expect("second stage");
+        register_pending_stage(
+            &cache,
+            &second_stage,
+            &super::journal::path_identity(&second_stage).expect("identity"),
+        )
+        .expect("pending registration");
+        let second_plan = extraction_plan(&second_stage, &root.join("out-b"), &cache);
+        arm_write_fault(&journal_path, WriteFault::FileSync, 1);
+        let failure = write_cleanup_journal_at(&journal_path, &second_plan, false)
+            .expect_err("a pre-rename failure must be reported");
+        assert!(!failure.is_visible_but_unconfirmed(), "{failure}");
+        clear_write_faults_for(&journal_path);
+
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal readable"),
+            old_bytes,
+            "the previous journal must be byte-identical after a pre-rename failure"
+        );
+        assert!(second_stage.is_dir(), "the owned stage must be retained");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_registration_visible_failure_retains_ownership_and_recovers() {
+        let root = temp_root("zinnia-journal-registration-visible");
+        std::fs::create_dir_all(&root).expect("root");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let journal_path = cache.join("active-transaction.json");
+        let stage = root.join(stage_name("extract"));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("pending registration");
+        let destination = root.join("out");
+        let plan = extraction_plan(&stage, &destination, &cache);
+
+        arm_write_fault(&journal_path, WriteFault::ParentSync, 8);
+        let failure = write_cleanup_journal_at(&journal_path, &plan, false)
+            .expect_err("a real directory sync failure must be reported");
+        assert_readded_after_rename(&failure);
+        clear_write_faults_for(&journal_path);
+
+        assert!(stage.is_dir(), "the stage must be retained for recovery");
+        assert!(
+            read_pending_stages(&cache)
+                .expect("pending registry")
+                .iter()
+                .any(|path| std::path::Path::new(path) == stage),
+            "pending ownership must survive a visible-but-unconfirmed registration"
+        );
+        let visible = read_cleanup_journal_at(&journal_path)
+            .expect("journal readable")
+            .expect("the new registration is visible");
+        assert_eq!(visible.extract_phase, Some(ExtractJournalPhase::InProgress));
+        assert_eq!(visible.stage, stage);
+
+        recover_journal_path_at(&journal_path).expect("first restart recovers the registration");
+        assert!(!journal_path.exists(), "recovery cleared the journal");
+        assert!(!stage.exists(), "recovery removed the owned stage");
+        assert!(!destination.exists(), "recovery published nothing");
+        cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
+        assert!(
+            read_pending_stages(&cache)
+                .expect("pending registry")
+                .is_empty(),
+            "orphan cleanup removed the recovered stage registration"
+        );
+        recover_journal_path_at(&journal_path).expect("second restart is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_identity_seal_visible_failure_does_not_abandon_owned_stage() {
+        let root = temp_root("zinnia-journal-seal-visible");
+        std::fs::create_dir_all(&root).expect("root");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let journal_path = cache.join("active-transaction.json");
+        let stage = root.join(stage_name("extract"));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let destination = root.join("out");
+        let plan = extraction_plan(&stage, &destination, &cache);
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("pending registration");
+        write_cleanup_journal_at(&journal_path, &plan, false).expect("registration");
+
+        let artifact = root.join("move-plan-sidecar");
+        std::fs::write(&artifact, b"[]").expect("artifact");
+        let artifact_identity =
+            super::journal::path_identity_with_fingerprint(&artifact).expect("artifact identity");
+
+        let before_seal = std::fs::read(&journal_path).expect("journal bytes");
+        arm_write_fault(&journal_path, WriteFault::FileSync, 1);
+        let failure =
+            record_extract_move_plan_identity_at(&journal_path, &plan, &artifact_identity)
+                .expect_err("a pre-rename seal failure must be reported");
+        assert!(!failure.is_visible_but_unconfirmed(), "{failure}");
+        clear_write_faults_for(&journal_path);
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes"),
+            before_seal,
+            "a pre-rename seal failure leaves the journal without the identity"
+        );
+
+        arm_write_fault(&journal_path, WriteFault::ParentSync, 8);
+        let failure =
+            record_extract_move_plan_identity_at(&journal_path, &plan, &artifact_identity)
+                .expect_err("a real directory sync failure must be reported");
+        assert_readded_after_rename(&failure);
+        clear_write_faults_for(&journal_path);
+
+        let visible = read_cleanup_journal_at(&journal_path)
+            .expect("journal readable")
+            .expect("journal present");
+        assert_eq!(
+            visible.move_plan_identity.as_ref(),
+            Some(&artifact_identity),
+            "the visible seal names the artifact that exists on disk"
+        );
+        assert!(stage.is_dir(), "the owned stage must not be abandoned");
+        assert!(
+            !destination.exists(),
+            "sealing must never publish or delete after a failed flush"
+        );
+
+        recover_journal_path_at(&journal_path).expect("recovery converges the seal");
+        assert!(!journal_path.exists());
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn extraction_commit_fixture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        CleanupPlan,
+    ) {
+        let root = temp_root(name);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("destination");
+        std::fs::write(destination.join("keep.txt"), b"old").expect("old target");
+        let stage = destination.join(stage_name("extract"));
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::write(stage.join("keep.txt"), b"new").expect("new target");
+        let plan = extraction_plan(&stage, &destination, &cache);
+        register_pending_stage(
+            &cache,
+            &stage,
+            plan.stage_identity(&stage).expect("stage identity"),
+        )
+        .expect("pending registration");
+        (root, cache, destination, plan)
+    }
+
+    fn replaced_backup(destination: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(destination)
+            .expect("destination readable")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".zinnia-replaced-"))
+            })
+            .expect("a replaced-file backup must be retained")
+    }
+
+    #[test]
+    fn journal_extract_commit_marker_visible_failure_keeps_backups_then_recovers() {
+        let (root, cache, destination, plan) =
+            extraction_commit_fixture("zinnia-extract-commit-visible");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, true).expect("registration");
+
+        arm_write_fault(&journal_path, WriteFault::ParentSyncOnCommitMarker, 8);
+        let error =
+            super::commit::commit_cleanup_at(&journal_path, &plan, ExistingPolicy::Replace, &[])
+                .expect_err("a real directory sync failure at the commit point must be reported");
+        clear_write_faults_for(&journal_path);
+
+        assert!(error.is_visible_but_unconfirmed(), "{error}");
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("published file"),
+            b"new",
+            "live code must not roll back a visible marker"
+        );
+        let backup = replaced_backup(&destination);
+        assert_eq!(
+            std::fs::read(&backup).expect("retained backup"),
+            b"old",
+            "live code must not dispose a replaced backup"
+        );
+        let journal = read_cleanup_journal_at(&journal_path)
+            .expect("journal readable")
+            .expect("journal retained");
+        assert_eq!(journal.extract_phase, Some(ExtractJournalPhase::Committed));
+        assert!(plan.staged_extract.as_ref().expect("stage").0.is_dir());
+
+        recover_journal_path_at(&journal_path).expect("first restart finishes the committed merge");
+        assert!(
+            !journal_path.exists(),
+            "committed recovery cleared the journal"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("published file"),
+            b"new"
+        );
+        assert!(!backup.exists(), "committed recovery removed the backup");
+        assert!(
+            !plan.staged_extract.as_ref().expect("stage").0.exists(),
+            "committed recovery removed the stage"
+        );
+        recover_journal_path_at(&journal_path).expect("second restart is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_extract_commit_marker_lost_control_rolls_back_on_restart() {
+        let (root, cache, destination, plan) =
+            extraction_commit_fixture("zinnia-extract-commit-lost");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, true).expect("registration");
+
+        arm_write_fault(&journal_path, WriteFault::ParentSyncOnCommitMarker, 8);
+        super::commit::commit_cleanup_at(&journal_path, &plan, ExistingPolicy::Replace, &[])
+            .expect_err("marker write is unconfirmed");
+        clear_write_faults_for(&journal_path);
+
+        // Simulate the other crash outcome: the visible rename was never durable,
+        // so the next launch reads the marker's previous in-progress phase.
+        let mut journal: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&journal_path).expect("journal readable"),
+        )
+        .expect("journal json");
+        journal["extract_phase"] = serde_json::json!("in_progress");
+        std::fs::write(&journal_path, journal.to_string()).expect("rewrite journal phase");
+
+        recover_journal_path_at(&journal_path).expect("restart rolls the uncommitted merge back");
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("restored target"),
+            b"old",
+            "the old file is restored when the commit marker did not survive"
+        );
+        assert!(!journal_path.exists());
+        assert!(
+            std::fs::read_dir(&destination)
+                .expect("destination readable")
+                .filter_map(|entry| entry.ok())
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".zinnia-replaced-")),
+            "recovery disposed no user file"
+        );
+        recover_journal_path_at(&journal_path).expect("second restart is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn archive_commit_fixture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        CleanupPlan,
+    ) {
+        let root = temp_root(name);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let stage = root.join(stage_name("archive"));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let staged = stage.join("out.7z");
+        std::fs::write(&staged, b"new archive").expect("staged archive");
+        let destination = root.join("out.7z");
+        std::fs::write(&destination, b"old archive").expect("old archive");
+        let expected = super::commit::archive_destination_family_snapshot(&destination)
+            .expect("destination family");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("pending registration");
+        let plan = CleanupPlan {
+            staged_extract: None,
+            staged_archive: Some((staged, destination.clone())),
+            expected_archive_family: expected,
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: Some(cache.clone()),
+            stage_identities: vec![(
+                stage.clone(),
+                super::journal::path_identity(&stage).expect("stage identity"),
+            )],
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: true,
+        };
+        (root, cache, stage, destination, plan)
+    }
+
+    #[test]
+    fn journal_archive_commit_marker_visible_failure_keeps_backups_then_recovers() {
+        let (root, cache, stage, destination, plan) =
+            archive_commit_fixture("zinnia-archive-commit-visible");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, false).expect("registration");
+        let backup = super::commit::archive_backup_path(&stage, 0);
+
+        arm_write_fault(&journal_path, WriteFault::ParentSyncOnCommitMarker, 8);
+        let error =
+            super::commit::commit_cleanup_at(&journal_path, &plan, ExistingPolicy::KeepBoth, &[])
+                .expect_err("a real directory sync failure at the commit point must be reported");
+        clear_write_faults_for(&journal_path);
+
+        assert!(error.is_visible_but_unconfirmed(), "{error}");
+        assert_eq!(
+            std::fs::read(&destination).expect("published archive"),
+            b"new archive",
+            "live code must not retract a visible committed publication"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("retained backup"),
+            b"old archive",
+            "live code must not restore or delete the old family"
+        );
+        let journal = read_cleanup_journal_at(&journal_path)
+            .expect("journal readable")
+            .expect("journal retained");
+        assert_eq!(journal.archive_phase, Some(ArchiveJournalPhase::Committed));
+        assert!(stage.is_dir());
+
+        recover_journal_path_at(&journal_path)
+            .expect("first restart finishes the committed publish");
+        assert!(!journal_path.exists());
+        assert_eq!(
+            std::fs::read(&destination).expect("published archive"),
+            b"new archive"
+        );
+        assert!(!backup.exists(), "committed recovery removed the backup");
+        assert!(!stage.exists(), "committed recovery removed the stage");
+        recover_journal_path_at(&journal_path).expect("second restart is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_archive_commit_marker_lost_control_restores_old_family() {
+        let (root, cache, _stage, destination, plan) =
+            archive_commit_fixture("zinnia-archive-commit-lost");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, false).expect("registration");
+
+        arm_write_fault(&journal_path, WriteFault::ParentSyncOnCommitMarker, 8);
+        super::commit::commit_cleanup_at(&journal_path, &plan, ExistingPolicy::KeepBoth, &[])
+            .expect_err("marker write is unconfirmed");
+        clear_write_faults_for(&journal_path);
+        assert_eq!(
+            std::fs::read(&destination).expect("published archive"),
+            b"new archive"
+        );
+
+        let mut journal: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&journal_path).expect("journal readable"),
+        )
+        .expect("journal json");
+        journal["archive_phase"] = serde_json::json!("in_progress");
+        std::fs::write(&journal_path, journal.to_string()).expect("rewrite journal phase");
+
+        recover_journal_path_at(&journal_path).expect("restart restores the old archive family");
+        assert_eq!(
+            std::fs::read(&destination).expect("restored archive"),
+            b"old archive"
+        );
+        assert!(!journal_path.exists());
+        recover_journal_path_at(&journal_path).expect("second restart is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_committed_marker_write_is_not_visible_for_pre_rename_failure() {
+        let (root, cache, _destination, plan) =
+            extraction_commit_fixture("zinnia-commit-pre-rename");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, true).expect("registration");
+        let before = std::fs::read(&journal_path).expect("journal bytes");
+
+        arm_write_fault(&journal_path, WriteFault::FileSync, 1);
+        let failure = mark_extract_journal_committed_at(&journal_path, &plan)
+            .expect_err("a pre-rename failure must be reported");
+        assert!(!failure.is_visible_but_unconfirmed(), "{failure}");
+        clear_write_faults_for(&journal_path);
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes"),
+            before,
+            "a pre-rename failure leaves the in-progress phase"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_archive_commit_pre_rename_failure_keeps_in_progress_phase() {
+        let (root, cache, _stage, _destination, plan) =
+            archive_commit_fixture("zinnia-archive-commit-pre-rename");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, false).expect("registration");
+
+        arm_write_fault(&journal_path, WriteFault::FileSync, 1);
+        let failure = mark_archive_journal_committed_at(&journal_path, &plan)
+            .expect_err("a pre-rename failure must be reported");
+        assert!(!failure.is_visible_but_unconfirmed(), "{failure}");
+        clear_write_faults_for(&journal_path);
+        let journal = read_cleanup_journal_at(&journal_path)
+            .expect("journal readable")
+            .expect("journal retained");
+        assert_eq!(journal.archive_phase, Some(ArchiveJournalPhase::InProgress));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// Keep-both names, the Skip policy, and the notice that reports skipped items.
 mod existing_files {
     use super::*;
@@ -10079,6 +12030,1005 @@ mod existing_files {
         assert_eq!(
             std::fs::read(destination.join("d/l")).expect("file"),
             b"old"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// R09/R10: a rollback-complete checkpoint, cleanup resumed by verified
+/// identities, and a missing-stage rollback that never recreates the stale
+/// stage. Every check drives the production path-based journal loader,
+/// rollback and cleanup; each recovery is run twice.
+mod rollback_checkpoint_tests {
+    use super::journal::{
+        mark_extract_journal_rolled_back_at, read_cleanup_journal_at,
+        CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION,
+    };
+    use super::recovery::recover_journal_path_at;
+    use super::*;
+
+    fn write_journal(path: &std::path::Path, journal: &CleanupJournal) {
+        std::fs::write(path, serde_json::to_vec(journal).expect("journal json"))
+            .expect("write journal");
+    }
+
+    fn journal_for(
+        stage: &std::path::Path,
+        destination: &std::path::Path,
+        stage_identity: super::journal::FileIdentity,
+        plan_identity: Option<super::journal::FileIdentity>,
+        log_identity: Option<super::journal::FileIdentity>,
+        format_version: u32,
+    ) -> CleanupJournal {
+        CleanupJournal {
+            backups_kept_once: false,
+            child_process: None,
+            format_version,
+            stage: stage.to_path_buf(),
+            destination: destination.to_path_buf(),
+            archive: false,
+            extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
+            move_plan_sidecar: true,
+            move_plan_identity: plan_identity,
+            move_identity_log_identity: log_identity,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(stage_identity),
+            extract_phase: Some(ExtractJournalPhase::InProgress),
+            archive_phase: None,
+        }
+    }
+
+    fn published_direct(
+        staged: &std::path::Path,
+        destination: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> MoveRecord {
+        let target = destination.join(name);
+        std::fs::create_dir_all(target.parent().expect("target parent")).expect("target parent");
+        std::fs::write(&target, bytes).expect("published bytes");
+        let published =
+            super::journal::path_identity_with_fingerprint(&target).expect("publish identity");
+        MoveRecord {
+            source: staged.join(name),
+            target,
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: None,
+        }
+    }
+
+    #[test]
+    fn rollback_checkpoint_survives_an_interrupted_cleanup() {
+        let root = temp_root("zinnia-rollback-checkpoint-interrupted");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let record = published_direct(&stage, &destination, "published.txt", b"published\n");
+        let plan = vec![record];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+
+        // Cleanup fails after the rollback and checkpoint because an unexpected
+        // backup artifact is present. This leaves the same on-disk state as a
+        // crash between the two unlinks, with the checkpoint observable.
+        let blocker = stage.with_file_name(format!(
+            "{}.backup-0",
+            stage.file_name().expect("stage name").to_string_lossy()
+        ));
+        std::fs::write(&blocker, b"not owned").expect("blocker");
+        recover_journal_path_at(&journal_path).expect_err("cleanup fails closed");
+        assert!(
+            !destination.join("published.txt").exists(),
+            "the verified publication was retracted"
+        );
+        let checkpoint = read_cleanup_journal_at(&journal_path)
+            .expect("journal reads")
+            .expect("checkpoint retained");
+        assert_eq!(
+            checkpoint.extract_phase,
+            Some(ExtractJournalPhase::RolledBack)
+        );
+        assert_eq!(
+            checkpoint.format_version,
+            CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+        );
+        assert_eq!(checkpoint.stage, stage);
+        assert!(stage.is_dir());
+
+        std::fs::remove_file(&blocker).expect("clear the interruption");
+        recover_journal_path_at(&journal_path).expect("cleanup resumes");
+        assert!(!journal_path.exists(), "the checkpoint was cleared");
+        assert!(!stage.exists(), "the owned stage was removed");
+        assert!(!move_plan_path(&stage).exists());
+        assert!(!move_identity_log_path(&stage).exists());
+        assert!(!destination.join("published.txt").exists());
+        recover_journal_path_at(&journal_path).expect("a third launch is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_checkpoint_cleans_partial_sidecar_states() {
+        for (stage_present, plan_present, log_present) in [
+            (true, true, true),
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let root = temp_root(&format!(
+                "zinnia-rollback-checkpoint-{stage_present}-{plan_present}-{log_present}"
+            ));
+            let destination = root.join("out");
+            let stage = destination.join(format!(
+                ".zinnia-extract-{}",
+                random_token().expect("token")
+            ));
+            std::fs::create_dir_all(&stage).expect("stage");
+            std::fs::write(destination.join("keep.txt"), b"keep\n").expect("keep control");
+            let plan_identity = write_move_plan(&stage, &[]).expect("move plan");
+            let log_identity = create_test_identity_log(&stage, b"");
+            let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+            let journal_path = root.join("active-transaction.json");
+            let journal = journal_for(
+                &stage,
+                &destination,
+                stage_identity,
+                Some(plan_identity),
+                Some(log_identity),
+                super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            );
+            write_journal(&journal_path, &journal);
+            mark_extract_journal_rolled_back_at(&journal_path, &journal)
+                .expect("production checkpoint");
+            if !plan_present {
+                std::fs::remove_file(move_plan_path(&stage)).expect("remove plan");
+            }
+            if !log_present {
+                std::fs::remove_file(move_identity_log_path(&stage)).expect("remove log");
+            }
+            if !stage_present {
+                std::fs::remove_dir(&stage).expect("remove stage");
+            }
+
+            recover_journal_path_at(&journal_path).expect("cleanup converges");
+            assert!(!journal_path.exists(), "journal cleared");
+            assert!(!stage.exists(), "stage removed");
+            assert!(!move_plan_path(&stage).exists());
+            assert!(!move_identity_log_path(&stage).exists());
+            assert_eq!(
+                std::fs::read(destination.join("keep.txt")).expect("keep"),
+                b"keep\n",
+                "cleanup never touches an unowned destination file"
+            );
+            recover_journal_path_at(&journal_path).expect("second launch is a no-op");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn uncommitted_log_without_plan_still_refuses_recovery() {
+        let root = temp_root("zinnia-log-without-plan");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            None,
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("an uncommitted log without its plan must refuse");
+        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains("without an authenticated move plan"),
+            "{}",
+            failure.message
+        );
+        assert!(journal_path.exists());
+        assert!(stage.is_dir());
+        assert!(move_identity_log_path(&stage).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_uncommitted_log_without_plan_still_refuses() {
+        let root = temp_root("zinnia-missing-stage-log-without-plan");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            None,
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a missing stage does not authenticate a lone log");
+        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains("without an authenticated move plan"),
+            "{}",
+            failure.message
+        );
+        assert!(journal_path.exists());
+        assert!(move_identity_log_path(&stage).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_checkpoint_refuses_a_changed_journal() {
+        let root = temp_root("zinnia-checkpoint-changed-journal");
+        let destination = root.join("out");
+        let stage_a = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        let stage_b = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage_a).expect("stage a");
+        std::fs::create_dir_all(&stage_b).expect("stage b");
+        let journal_path = root.join("active-transaction.json");
+        let journal_a = journal_for(
+            &stage_a,
+            &destination,
+            super::journal::path_identity(&stage_a).expect("stage a identity"),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        let journal_b = journal_for(
+            &stage_b,
+            &destination,
+            super::journal::path_identity(&stage_b).expect("stage b identity"),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal_b);
+        let before = std::fs::read(&journal_path).expect("journal bytes");
+
+        let failure = mark_extract_journal_rolled_back_at(&journal_path, &journal_a)
+            .expect_err("a changed journal must not be overwritten");
+        assert!(!failure.is_visible_but_unconfirmed(), "{failure}");
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes"),
+            before,
+            "the changed journal is preserved byte for byte"
+        );
+        let visible = read_cleanup_journal_at(&journal_path)
+            .expect("journal reads")
+            .expect("journal present");
+        assert_eq!(visible.extract_phase, Some(ExtractJournalPhase::InProgress));
+        assert_eq!(visible.stage, stage_b);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_retracts_verified_direct_outputs() {
+        let root = temp_root("zinnia-missing-stage-direct");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let plan = vec![published_direct(
+            &stage,
+            &destination,
+            "root.txt",
+            b"published\n",
+        )];
+        std::fs::write(destination.join("keep.txt"), b"keep\n").expect("keep control");
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        recover_journal_path_at(&journal_path).expect("direct rollback");
+        assert!(!destination.join("root.txt").exists());
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("keep"),
+            b"keep\n"
+        );
+        assert!(
+            !stage.exists(),
+            "recovery must not recreate the stale stage"
+        );
+        assert!(!journal_path.exists());
+        assert!(!move_plan_path(&stage).exists());
+        assert!(!move_identity_log_path(&stage).exists());
+        recover_journal_path_at(&journal_path).expect("second launch is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Windows publishes nested records through a target-local copy, so a
+    /// nested direct rename is only a supported recovery shape on Unix.
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_stage_retracts_a_nested_direct_output() {
+        let root = temp_root("zinnia-missing-stage-nested");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let plan = vec![published_direct(
+            &stage,
+            &destination,
+            "sub/deep.txt",
+            b"nested\n",
+        )];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        recover_journal_path_at(&journal_path).expect("nested direct rollback");
+        assert!(!destination.join("sub").join("deep.txt").exists());
+        assert!(
+            !stage.exists(),
+            "recovery must not recreate the stale stage"
+        );
+        assert!(!journal_path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_retracts_verified_target_local_output() {
+        let root = temp_root("zinnia-missing-stage-target-local");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let published = published_direct(&stage, &destination, "copy.txt", b"published copy\n");
+        let temp_only = destination.join(format!(".zinnia-publish-{}", "d".repeat(32)));
+        std::fs::write(&temp_only, b"temp copy\n").expect("publish temp");
+        let temp_identity =
+            super::journal::path_identity_with_fingerprint(&temp_only).expect("temp identity");
+        let plan = vec![
+            MoveRecord {
+                publish_temp: Some(destination.join(format!(".zinnia-publish-{}", "c".repeat(32)))),
+                ..published
+            },
+            MoveRecord {
+                source: stage.join("temp-target.txt"),
+                target: destination.join("temp-target.txt"),
+                publish_temp: Some(temp_only.clone()),
+                publish_identity: Some(temp_identity),
+                replaced: None,
+            },
+        ];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        recover_journal_path_at(&journal_path).expect("target-local rollback");
+        assert!(!destination.join("copy.txt").exists());
+        assert!(!temp_only.exists());
+        assert!(!destination.join("temp-target.txt").exists());
+        assert!(
+            !stage.exists(),
+            "recovery must not recreate the stale stage"
+        );
+        assert!(!journal_path.exists());
+        recover_journal_path_at(&journal_path).expect("second launch is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_restores_a_verified_replaced_original() {
+        let root = temp_root("zinnia-missing-stage-replace");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let target = destination.join("doc.txt");
+        std::fs::write(&target, b"published new\n").expect("published target");
+        let published =
+            super::journal::path_identity_with_fingerprint(&target).expect("publish identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "e".repeat(32)));
+        std::fs::write(&backup, b"old contents\n").expect("old backup");
+        let old_identity =
+            super::journal::path_identity_with_fingerprint(&backup).expect("old identity");
+        let plan = vec![MoveRecord {
+            source: stage.join("doc.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(super::journal::ReplacedFile {
+                backup: backup.clone(),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        }];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        recover_journal_path_at(&journal_path).expect("replace rollback");
+        assert_eq!(
+            std::fs::read(&target).expect("restored original"),
+            b"old contents\n"
+        );
+        assert!(!backup.exists(), "the verified original was restored");
+        assert!(
+            !stage.exists(),
+            "recovery must not recreate the stale stage"
+        );
+        assert!(!journal_path.exists());
+        recover_journal_path_at(&journal_path).expect("second launch is a no-op");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_preserves_a_changed_published_file() {
+        let root = temp_root("zinnia-missing-stage-changed");
+        let destination = root.join("out");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let record = published_direct(&stage, &destination, "edited.txt", b"published\n");
+        std::fs::write(destination.join("edited.txt"), b"user edit\n").expect("same-length edit");
+        let plan = vec![record];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = create_test_identity_log(&stage, b"");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        let journal_path = root.join("active-transaction.json");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            stage_identity,
+            Some(plan_identity),
+            Some(log_identity),
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        let failure =
+            recover_journal_path_at(&journal_path).expect_err("the user edit is a typed conflict");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure.message.contains("edited.txt"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            std::fs::read(destination.join("edited.txt")).expect("kept edit"),
+            b"user edit\n"
+        );
+        assert!(
+            !stage.exists(),
+            "recovery must not recreate the stale stage"
+        );
+        assert!(journal_path.exists(), "the marker stays for Accept");
+        assert!(move_plan_path(&stage).exists(), "the plan stays for Accept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An archive journal whose stage is recorded beside `destination`. The
+    /// stage identity comes from a directory that is removed again, so the
+    /// stage is NotFound unless the test recreates it.
+    fn archive_journal_with_removed_stage(
+        root: &std::path::Path,
+        destination: &std::path::Path,
+        phase: ArchiveJournalPhase,
+    ) -> (std::path::PathBuf, CleanupJournal) {
+        let stage = root.join(format!(".zinnia-archive-{}", "a".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage for identity");
+        let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
+        std::fs::remove_dir(&stage).expect("remove stage for identity");
+        let journal = CleanupJournal {
+            backups_kept_once: false,
+            child_process: None,
+            format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            stage: stage.clone(),
+            destination: destination.to_path_buf(),
+            archive: true,
+            extract_stage_placement: None,
+            move_plan_sidecar: false,
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: vec![destination.to_path_buf()],
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(stage_identity),
+            extract_phase: None,
+            archive_phase: Some(phase),
+        };
+        (stage, journal)
+    }
+
+    #[test]
+    fn archive_stage_parent_missing_in_progress_is_acknowledgeable_and_keeps_journal() {
+        let root = temp_root("zinnia-archive-parent-missing");
+        let drive = root.join("drive");
+        std::fs::create_dir_all(&drive).expect("drive folder");
+        let destination = drive.join("out.7z");
+        let (stage, journal) = archive_journal_with_removed_stage(
+            &drive,
+            &destination,
+            ArchiveJournalPhase::InProgress,
+        );
+        let journal_path = root.join("active-transaction.json");
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir_all(&drive).expect("unplug the drive folder");
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a missing parent folder must not be a hard error");
+        assert_eq!(failure.kind, RecoveryKind::Ambiguous, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure.message.contains("Reconnect the drive"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("reopen Zinnia"),
+            "{}",
+            failure.message
+        );
+        let name = stage.file_name().expect("stage name").to_string_lossy();
+        assert!(
+            failure.message.contains(&format!("{name}.backup-N")),
+            "{}",
+            failure.message
+        );
+        assert!(journal_path.exists(), "the journal stays for Accept");
+        assert!(root.is_dir(), "nothing else was touched");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn archive_stage_parent_missing_committed_is_acknowledgeable_and_keeps_journal() {
+        let root = temp_root("zinnia-archive-parent-missing-committed");
+        let drive = root.join("drive");
+        std::fs::create_dir_all(&drive).expect("drive folder");
+        let destination = drive.join("out.7z");
+        let (_stage, journal) = archive_journal_with_removed_stage(
+            &drive,
+            &destination,
+            ArchiveJournalPhase::Committed,
+        );
+        let journal_path = root.join("active-transaction.json");
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir_all(&drive).expect("unplug the drive folder");
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a committed archive with a missing parent is acknowledgeable");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure.message.contains("Reconnect the drive"),
+            "{}",
+            failure.message
+        );
+        assert!(journal_path.exists(), "the journal stays for Accept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn archive_stage_missing_with_parent_present_still_clears_journal() {
+        let root = temp_root("zinnia-archive-parent-present");
+        let destination = root.join("out.7z");
+        let (_stage, journal) = archive_journal_with_removed_stage(
+            &root,
+            &destination,
+            ArchiveJournalPhase::InProgress,
+        );
+        let journal_path = root.join("active-transaction.json");
+        write_journal(&journal_path, &journal);
+
+        recover_journal_path_at(&journal_path)
+            .expect("a missing stage with its parent present keeps the existing rollback");
+        assert!(!journal_path.exists(), "the recovered journal is cleared");
+        assert!(!destination.exists(), "no output was published");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn archive_identity_change_acknowledgment_names_backup_location() {
+        let root = temp_root("zinnia-archive-identity-change");
+        std::fs::create_dir_all(&root).expect("root");
+        let destination = root.join("out.7z");
+        let stage = root.join(format!(".zinnia-archive-{}", "a".repeat(32)));
+        let other = root.join(format!(".zinnia-archive-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&other).expect("other");
+        let mut journal = archive_journal_with_removed_stage(
+            &root,
+            &destination,
+            ArchiveJournalPhase::InProgress,
+        )
+        .1;
+        // The helper removes its identity stage, so the live stage is made after it.
+        std::fs::create_dir_all(&stage).expect("stage");
+        journal.extract_stage_identity =
+            Some(super::journal::path_identity(&other).expect("other"));
+        let journal_path = root.join("active-transaction.json");
+        write_journal(&journal_path, &journal);
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a changed stage identity is acknowledgeable");
+        assert_eq!(failure.kind, RecoveryKind::Ambiguous, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains(&format!(".zinnia-archive-{}.backup-N", "a".repeat(32))),
+            "{}",
+            failure.message
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replace_extract_identity_change_names_waiting_originals() {
+        let root = temp_root("zinnia-extract-identity-change");
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let stage = destination.join(format!(".zinnia-extract-{}", "a".repeat(32)));
+        let other = root.join(format!(".zinnia-extract-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::create_dir_all(&other).expect("other");
+        let other_identity = super::journal::path_identity(&other).expect("other identity");
+        let journal_path = root.join("active-transaction.json");
+
+        let replace = journal_for(
+            &stage,
+            &destination,
+            other_identity.clone(),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &replace);
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a changed Replace stage is acknowledgeable");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure.message.contains(".zinnia-replaced-"),
+            "{}",
+            failure.message
+        );
+
+        let plain = journal_for(
+            &stage,
+            &destination,
+            other_identity,
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &plain);
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a changed plain stage is acknowledgeable");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            !failure.message.contains(".zinnia-replaced-"),
+            "{}",
+            failure.message
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An in-progress sibling extraction whose stage is `stage` and whose move
+    /// plan file exists without a recorded identity.
+    fn unrecorded_plan_fixture(
+        root: &std::path::Path,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("destination");
+        let stage = destination.join(format!(
+            ".zinnia-extract-{}",
+            random_token().expect("token")
+        ));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let plan = move_plan_path(&stage);
+        std::fs::write(&plan, b"{\"unrecorded\":true}\n").expect("unrecorded plan");
+        let journal_path = root.join("active-transaction.json");
+        (destination, stage, plan, journal_path)
+    }
+
+    fn assert_sidecar_is_acknowledgeable(
+        failure: &super::journal::RecoveryFailure,
+        plan: &std::path::Path,
+        journal_path: &std::path::Path,
+    ) {
+        assert_eq!(failure.kind, RecoveryKind::Ambiguous, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert!(
+            failure
+                .message
+                .contains("nothing from that extraction was published"),
+            "{}",
+            failure.message
+        );
+        assert!(plan.exists(), "the sidecar is never deleted");
+        assert!(journal_path.exists(), "the journal stays for Accept");
+    }
+
+    #[test]
+    fn inprogress_plan_without_identity_is_acknowledgeable_and_untouched() {
+        let root = temp_root("zinnia-plan-unrecorded");
+        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let journal = journal_for(
+            &stage,
+            &destination,
+            super::journal::path_identity(&stage).expect("stage identity"),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a plan written before its identity is acknowledgeable");
+        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
+        assert!(stage.is_dir(), "the stage is kept for Accept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_stage_inprogress_plan_without_identity_is_acknowledgeable() {
+        let root = temp_root("zinnia-plan-unrecorded-missing-stage");
+        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let journal = journal_for(
+            &stage,
+            &destination,
+            super::journal::path_identity(&stage).expect("stage identity"),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("external stage removal");
+
+        let failure =
+            super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
+                .expect_err("a missing stage with an unrecorded plan is acknowledgeable");
+        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inprogress_plan_identity_without_log_identity_is_acknowledgeable() {
+        let root = temp_root("zinnia-log-unrecorded");
+        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let plan_identity =
+            super::journal::regular_file_identity_with_fingerprint(&plan).expect("plan identity");
+        let _log_identity = create_test_identity_log(&stage, b"");
+        let journal = journal_for(
+            &stage,
+            &destination,
+            super::journal::path_identity(&stage).expect("stage identity"),
+            Some(plan_identity),
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        write_journal(&journal_path, &journal);
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a log written before its identity is acknowledgeable");
+        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
+        assert!(move_identity_log_path(&stage).exists(), "the log is kept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn committed_plan_without_identity_still_fails_hard() {
+        let root = temp_root("zinnia-committed-plan-unrecorded");
+        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let mut journal = journal_for(
+            &stage,
+            &destination,
+            super::journal::path_identity(&stage).expect("stage identity"),
+            None,
+            None,
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+        );
+        journal.extract_phase = Some(ExtractJournalPhase::Committed);
+        write_journal(&journal_path, &journal);
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("a committed publish cannot be accepted over an unauthenticated plan");
+        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(plan.exists(), "the plan is preserved");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sibling extraction over a pre-existing destination that holds a user
+    /// file. `phase` and `present_stage` select the crash state under test.
+    fn sibling_destination_fixture(
+        root: &std::path::Path,
+        phase: ExtractJournalPhase,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        CleanupJournal,
+    ) {
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("destination");
+        std::fs::write(destination.join("keep.txt"), b"user file\n").expect("user file");
+        let stage = root.join(format!(".zinnia-extract-{}", "c".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("sibling stage");
+        let journal_path = root.join("active-transaction.json");
+        // The rollback-complete phase exists only in format 3; every other
+        // phase is written by the format 1 writer.
+        let format_version = if phase == ExtractJournalPhase::RolledBack {
+            CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+        } else {
+            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION
+        };
+        let mut journal = journal_for(
+            &stage,
+            &destination,
+            super::journal::path_identity(&stage).expect("stage identity"),
+            None,
+            None,
+            format_version,
+        );
+        journal.extract_stage_placement = Some(ExtractStagePlacement::Sibling);
+        journal.extract_phase = Some(phase);
+        (destination, stage, journal_path, journal)
+    }
+
+    #[test]
+    fn rolled_back_sibling_checkpoint_recovers_cleanly() {
+        let root = temp_root("zinnia-checkpoint-sibling-present");
+        let (destination, stage, journal_path, journal) =
+            sibling_destination_fixture(&root, ExtractJournalPhase::RolledBack);
+        write_journal(&journal_path, &journal);
+
+        recover_journal_path_at(&journal_path)
+            .expect("a rolled-back checkpoint with a sibling stage recovers");
+        assert!(!stage.exists(), "the owned stage is removed");
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("user file"),
+            b"user file\n",
+            "the pre-existing destination is untouched"
+        );
+        assert!(!journal_path.exists(), "the recovered journal is cleared");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rolled_back_sibling_checkpoint_missing_stage_recovers_cleanly() {
+        let root = temp_root("zinnia-checkpoint-sibling-missing");
+        let (destination, stage, journal_path, journal) =
+            sibling_destination_fixture(&root, ExtractJournalPhase::RolledBack);
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("crash after the stage was deleted");
+
+        recover_journal_path_at(&journal_path)
+            .expect("a rolled-back checkpoint with a missing stage recovers");
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("user file"),
+            b"user file\n",
+            "the pre-existing destination is untouched"
+        );
+        assert!(!journal_path.exists(), "the recovered journal is cleared");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn in_progress_sibling_missing_stage_existing_destination_still_refuses() {
+        let root = temp_root("zinnia-checkpoint-control");
+        let (destination, stage, journal_path, journal) =
+            sibling_destination_fixture(&root, ExtractJournalPhase::InProgress);
+        write_journal(&journal_path, &journal);
+        std::fs::remove_dir(&stage).expect("crash before any checkpoint");
+
+        let failure = recover_journal_path_at(&journal_path)
+            .expect_err("without a checkpoint the sibling state stays refused");
+        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(journal_path.exists(), "the journal is preserved");
+        assert_eq!(
+            std::fs::read(destination.join("keep.txt")).expect("user file"),
+            b"user file\n"
         );
         let _ = std::fs::remove_dir_all(root);
     }

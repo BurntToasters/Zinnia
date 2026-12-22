@@ -38,32 +38,56 @@ pub fn clear_extract_window_bindings(app: &tauri::AppHandle, label: &str) {
         }
     }
 }
-#[tauri::command(async)]
-pub fn inspect_extract_destination(
+#[tauri::command]
+pub async fn inspect_extract_destination(
     app: tauri::AppHandle,
     window: tauri::Window,
     path: String,
     archive: Option<String>,
-) -> Result<crate::path_safety::ExtractDestinationStatus, String> {
+    include_identity: Option<bool>,
+    replace_inputs: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     if path.is_empty() {
         return Err("Choose a destination folder.".to_string());
     }
     if path.len() > 8192 || path.contains('\0') {
         return Err("A destination path is invalid or exceeds its byte limit.".to_string());
     }
+    let include_identity = include_identity.unwrap_or(false);
+    let restricted = super::is_extract_window_label(window.label());
+    // Replace consent is never issued to a restricted quick-extract window, and
+    // inputs are only meaningful together with `includeIdentity`.
+    crate::process::validate_inspection_options(
+        include_identity,
+        restricted,
+        replace_inputs.as_deref(),
+    )?;
     let requested = std::path::PathBuf::from(&path);
-    if super::is_extract_window_label(window.label()) {
+    if restricted {
         super::open_path::assert_extract_bound_destination(&app, window.label(), &requested)?;
     }
-    // Only the archive's own folder may be a link; see destination_for_archive_folder.
-    let checked = match archive.as_deref() {
-        Some(archive) => crate::path_safety::destination_for_archive_folder(
-            &requested,
-            std::path::Path::new(archive),
-        ),
-        None => requested,
-    };
-    crate::path_safety::classify_extract_destination(&checked)
+    // Family and destination identity reads can walk large selections; keep
+    // them off the main thread. The plain status API and window restrictions
+    // are unchanged.
+    tokio::task::spawn_blocking(move || {
+        // Only the archive's own folder may be a link; see destination_for_archive_folder.
+        let checked = match archive.as_deref() {
+            Some(archive) => crate::path_safety::destination_for_archive_folder(
+                &requested,
+                std::path::Path::new(archive),
+            ),
+            None => requested,
+        };
+        let status = crate::path_safety::classify_extract_destination(&checked)?;
+        crate::process::inspection_payload(
+            status,
+            include_identity,
+            &checked,
+            replace_inputs.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("Destination inspection worker failed: {error}"))?
 }
 
 #[tauri::command]

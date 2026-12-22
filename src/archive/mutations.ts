@@ -3,6 +3,10 @@ import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { confirmWithE2eQueue, takeE2eDialogResult } from "../e2e-dialog";
 import {
   $,
+  ACCEPTED_ARCHIVE_WARNING,
+  ACCEPTED_METADATA_WARNING,
+  completionWithNotices,
+  isAcceptedWarningResult,
   parseThreads,
   pluralize,
   releaseFocusTrap,
@@ -34,6 +38,12 @@ import { promptPassword } from "../prompt-modal";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import { validateArchiveOutputExtension } from "./args";
+import {
+  ARCHIVE_VOLUME_CONFIRM_TITLE,
+  convertVolumeConfirmationText,
+  inspectArchiveOutputSelection,
+  type ArchiveOutputSelection,
+} from "./output-selection";
 import { browseArchive, browsedArchivePasswordFor } from "./inspection";
 import { getCachedArchiveInfo } from "./browse-selective-helpers";
 import { sanitizeCommandArgsForPreview } from "./preview";
@@ -52,6 +62,7 @@ import {
   userFacing7zErrorDetail,
   userFacingBackendError,
 } from "../error-hints";
+import { finderMetadataOmittedCount } from "../utils";
 import { basename } from "../path-display";
 import { looksLikeWindowsPath } from "../extract-path";
 import type { ArchiveInfo } from "../browse-model";
@@ -63,34 +74,39 @@ type MutationDialogLease<T> = {
   release: () => void;
 };
 
-async function runMutationDialog<T>(
+type MutationSession = {
+  mode: ReturnType<typeof getMode>;
+  inputs: string;
+};
+
+function captureMutationSession(): MutationSession {
+  return { mode: getMode(), inputs: JSON.stringify(state.inputs) };
+}
+
+function mutationSessionIsCurrent(session: MutationSession): boolean {
+  return (
+    !state.running &&
+    !state.operationPreparing &&
+    getMode() === session.mode &&
+    JSON.stringify(state.inputs) === session.inputs
+  );
+}
+
+/**
+ * Shows a dialog while the caller already holds the input mutation lock and
+ * the `mutationDialogOpen` guard. Releases the caller's lease on every error,
+ * cancellation or stale-session outcome; a valid result stays leased until
+ * the caller hands it off or releases it.
+ */
+async function showMutationDialog<T>(
   dialog: () => Promise<T>,
+  isCurrent: () => boolean,
+  release: () => void,
 ): Promise<MutationDialogLease<T> | null> {
-  if (mutationDialogOpen || isIncomingPathBusy()) return null;
-  mutationDialogOpen = true;
-  let locked = false;
   let leased = false;
-  const release = () => {
-    if (locked) {
-      locked = false;
-      releaseIncomingPathLock();
-    }
-    mutationDialogOpen = false;
-  };
   try {
-    await acquireIncomingPathLock();
-    locked = true;
-    const mode = getMode();
-    const inputs = JSON.stringify(state.inputs);
     const value = await dialog();
-    if (
-      state.running ||
-      state.operationPreparing ||
-      getMode() !== mode ||
-      JSON.stringify(state.inputs) !== inputs
-    ) {
-      return null;
-    }
+    if (!isCurrent()) return null;
     leased = true;
     return { value, release };
   } catch (err) {
@@ -100,6 +116,43 @@ async function runMutationDialog<T>(
     return null;
   } finally {
     if (!leased) release();
+  }
+}
+
+async function runMutationDialog<T>(
+  dialog: () => Promise<T>,
+): Promise<MutationDialogLease<T> | null> {
+  if (mutationDialogOpen || isIncomingPathBusy()) return null;
+  mutationDialogOpen = true;
+  let locked = false;
+  let released = false;
+  let result: MutationDialogLease<T> | null = null;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (locked) {
+      locked = false;
+      releaseIncomingPathLock();
+    }
+    mutationDialogOpen = false;
+  };
+  try {
+    await acquireIncomingPathLock();
+    locked = true;
+    const session = captureMutationSession();
+    result = await showMutationDialog(
+      dialog,
+      () => mutationSessionIsCurrent(session),
+      release,
+    );
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log(`Could not open archive mutation dialog: ${msg}`, "error");
+    setStatus("Could not open the file dialog", 3000);
+    return null;
+  } finally {
+    if (!result) release();
   }
 }
 
@@ -194,10 +247,8 @@ export async function addFilesToArchive(): Promise<void> {
     if (!validation?.identity) {
       throw new Error("Could not capture a stable archive identity.");
     }
-    const outputSelectionToken = await invoke<string>(
-      "archive_output_selection_token",
-      { path: archive },
-    );
+    const outputSelectionToken = (await inspectArchiveOutputSelection(archive))
+      .token;
     if (!outputSelectionToken || outputSelectionToken === "absent") {
       throw new Error(
         "Archive output disappeared after it was selected; choose the current file again.",
@@ -274,18 +325,28 @@ export async function addFilesToArchive(): Promise<void> {
     if (isDebugEnabled()) {
       debugLog(`Added ${pluralize(files.length, "file")} to archive.`);
     }
-    showToast(
-      `Added ${files.length} file${files.length === 1 ? "" : "s"} to the archive.`,
-      "success",
-    );
-    // Sticky so the list of skipped folders is not lost, as in runSingleOperation.
+    const acceptedWarning = isAcceptedWarningResult(result);
+    const warningLine = acceptedWarning ? ACCEPTED_ARCHIVE_WARNING : null;
     const noticeLines = describeRunNotices(result);
+    if (warningLine) log(warningLine);
     for (const line of noticeLines) log(line);
+    const addedMessage = `Added ${files.length} file${files.length === 1 ? "" : "s"} to the archive.`;
+    const successText = warningLine
+      ? completionWithNotices(addedMessage, [warningLine])
+      : addedMessage;
+    if (warningLine) showToast(successText, "success", 0);
+    else showToast(successText, "success");
+    // Sticky so the list of skipped folders is not lost, as in runSingleOperation.
     if (noticeLines.length > 0) {
       showToast(noticeLines.join(" "), "info", 0);
     }
     refreshAfterRun = true;
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return;
+    }
     const raw = errorMessage(err);
     log(`Error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Add files threw: ${raw}`);
@@ -317,6 +378,7 @@ type ConvertChoice = {
   splitSize: string;
   storeTimestamps: boolean;
   dest: string;
+  outputSelection: ArchiveOutputSelection;
 };
 
 const CONVERT_EXTENSIONS: Record<string, string> = {
@@ -572,6 +634,26 @@ function askConvertOptions(
           );
           return;
         }
+        // One snapshot supplies both the consent preview and the token the
+        // recompression carries. Extra volumes need their own confirmation
+        // because the save dialog approved only the base name.
+        const outputSelection = await inspectArchiveOutputSelection(dest);
+        if (outputSelection.extraCount > 0) {
+          const proceed = await confirmWithE2eQueue(
+            () =>
+              confirm(convertVolumeConfirmationText(dest, outputSelection), {
+                title: ARCHIVE_VOLUME_CONFIRM_TITLE,
+                kind: "warning",
+                okLabel: "Replace",
+                cancelLabel: "Cancel",
+              }),
+            ARCHIVE_VOLUME_CONFIRM_TITLE,
+          );
+          if (settled || !proceed) {
+            if (!settled) finish(null);
+            return;
+          }
+        }
         finish({
           format,
           password: normalized.password,
@@ -579,6 +661,7 @@ function askConvertOptions(
           splitSize,
           storeTimestamps: timestampsCheckbox.checked,
           dest,
+          outputSelection,
         });
       } catch (err) {
         showError(`Could not convert: ${errorMessage(err)}`);
@@ -664,24 +747,50 @@ async function sourcePasswordFor(archive: string): Promise<string> {
 async function sourceArchiveInfo(
   archive: string,
   identity: string,
+  isCurrent: () => boolean = () => true,
 ): Promise<ArchiveInfo | null> {
   const cached = getCachedArchiveInfo(archive);
   if (cached && state.browseArchiveIdentityByPath.get(archive) === identity) {
-    return cached;
+    return isCurrent() ? cached : null;
   }
-  return browseArchive(identity);
+  if (!isCurrent()) return null;
+  const info = await browseArchive(identity);
+  return isCurrent() ? info : null;
 }
 
 export async function convertArchive(): Promise<void> {
-  if (state.running) return;
+  if (mutationDialogOpen || isIncomingPathBusy()) return;
   const archive = state.inputs[0];
   if (!archive) {
     showToast("Open an archive first to convert it.", "info");
     return;
   }
 
-  let sourceEncrypted: boolean;
-  let sourceIdentity: string;
+  let lockHeld = false;
+  let dialogHeld = false;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (dialogHeld) {
+      dialogHeld = false;
+      mutationDialogOpen = false;
+    }
+    if (lockHeld) {
+      lockHeld = false;
+      releaseIncomingPathLock();
+    }
+  };
+
+  await acquireIncomingPathLock();
+  lockHeld = true;
+  const session = captureMutationSession();
+  const sessionIsCurrent = () =>
+    mutationSessionIsCurrent(session) && state.inputs[0] === archive;
+
+  let sourceEncrypted = false;
+  let sourceIdentity = "";
+  let setupReady = false;
   try {
     const [validation] = await ensureArchivePaths(
       [archive],
@@ -689,11 +798,17 @@ export async function convertArchive(): Promise<void> {
       undefined,
       true,
     );
+    if (!sessionIsCurrent()) return;
     if (!validation?.identity) {
       throw new Error("Could not capture a stable archive identity.");
     }
     sourceIdentity = validation.identity;
-    const info = await sourceArchiveInfo(archive, sourceIdentity);
+    const info = await sourceArchiveInfo(
+      archive,
+      sourceIdentity,
+      sessionIsCurrent,
+    );
+    if (!sessionIsCurrent()) return;
     if (!info) {
       // Browse has already said why. A cancel is not an error to repeat.
       if (!state.cancelRequested) {
@@ -706,7 +821,9 @@ export async function convertArchive(): Promise<void> {
       return;
     }
     sourceEncrypted = info.encrypted;
+    setupReady = true;
   } catch (err) {
+    if (!sessionIsCurrent()) return;
     const raw = errorMessage(err);
     log(`Conversion setup failed: ${raw}`, "error");
     const msg = userFacingBackendError(raw);
@@ -716,46 +833,32 @@ export async function convertArchive(): Promise<void> {
       0,
     );
     return;
+  } finally {
+    if (!setupReady) release();
   }
 
-  const picked = await runMutationDialog(() =>
-    askConvertOptions(archive, sourceEncrypted),
+  mutationDialogOpen = true;
+  dialogHeld = true;
+  const picked = await showMutationDialog(
+    () => askConvertOptions(archive, sourceEncrypted),
+    sessionIsCurrent,
+    release,
   );
-  if (!picked) return;
+  if (!picked) {
+    release();
+    return;
+  }
   const choice = picked.value;
   if (!choice) {
-    picked.release();
+    release();
     return;
   }
-  const { format, dest } = choice;
-
-  // Snapshot before the long extract so a file created in that window cannot
-  // be mistaken for an intentional overwrite target at recompress time.
-  let outputSelectionToken: string;
-  try {
-    outputSelectionToken = await invoke<string>(
-      "archive_output_selection_token",
-      {
-        path: dest,
-      },
-    );
-  } catch (err) {
-    picked.release();
-    const raw = errorMessage(err);
-    log(`Conversion setup failed: ${raw}`, "error");
-    const msg = userFacingBackendError(raw);
-    showToast(
-      `Conversion setup failed: ${truncateForDialog(msg, 1000)}`,
-      "error",
-      0,
-    );
-    return;
-  }
+  const { format, dest, outputSelection } = choice;
 
   state.cancelRequested = false;
   state.batchCancelled = false;
   setRunning(true);
-  picked.release();
+  release();
   let tempDir: string | null = null;
   // Password fields are cleared only once 7-Zip has started for this run.
   let sevenZipStarted = false;
@@ -810,10 +913,12 @@ export async function convertArchive(): Promise<void> {
       return;
     }
     logCommandResult(extract.stdout, extract.stderr, extract.code);
+    const extractAcceptedWarning = isAcceptedWarningResult(extract);
     // Links skipped during the extract step are not in the new archive, so the
     // conversion reports them with its success message.
     const extractNotices = describeRunNotices(extract);
     for (const line of extractNotices) log(line);
+    if (extractAcceptedWarning) log(ACCEPTED_METADATA_WARNING);
     if (extract.code !== 0) {
       setStatus(
         "Error",
@@ -825,6 +930,12 @@ export async function convertArchive(): Promise<void> {
       }
       showOperationError(extract.code, extract.stdout, extract.stderr);
       return;
+    }
+    const finderOmitted = finderMetadataOmittedCount(extract);
+    if (finderOmitted > 0) {
+      throw new Error(
+        `Convert stopped before recompressing because the extracted tree is incomplete. ${extractNotices.join(" ")} The source and destination were left unchanged.`,
+      );
     }
 
     setStatus("Recompressing");
@@ -867,7 +978,7 @@ export async function convertArchive(): Promise<void> {
     debugLogCommand(compress);
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
-      return invokeGuardedRun7z(compress, outputSelectionToken, archive);
+      return invokeGuardedRun7z(compress, outputSelection.token, archive);
     });
     if (state.cancelRequested && result.code !== 0) {
       setStatus("Cancelled", 2000);
@@ -887,14 +998,23 @@ export async function convertArchive(): Promise<void> {
       return;
     }
 
-    setStatus("Done", 2000);
+    const compressAcceptedWarning = isAcceptedWarningResult(result);
+    const compressNotices = describeRunNotices(result);
+    for (const line of compressNotices) log(line);
+    if (compressAcceptedWarning) log(ACCEPTED_METADATA_WARNING);
+    const acceptedWarning = extractAcceptedWarning || compressAcceptedWarning;
+    setStatus(acceptedWarning ? "Done with warnings" : "Done", 2000);
     if (isDebugEnabled()) {
       debugLog(`Converted archive to ${format.toUpperCase()}.`);
     }
     const convertedMessage = `Converted archive to ${format.toUpperCase()}.`;
-    if (extractNotices.length > 0) {
+    const noticeLines = [...extractNotices, ...compressNotices];
+    const toastLines = acceptedWarning
+      ? [...noticeLines, "Finished with warnings. Check the converted archive."]
+      : noticeLines;
+    if (toastLines.length > 0) {
       showToast(
-        `${convertedMessage} ${extractNotices.join(" ")}`,
+        completionWithNotices(convertedMessage, toastLines),
         "success",
         0,
       );
@@ -902,6 +1022,11 @@ export async function convertArchive(): Promise<void> {
       showToast(convertedMessage, "success");
     }
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return;
+    }
     const raw = errorMessage(err);
     log(`Error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Convert threw: ${raw}`);

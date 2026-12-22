@@ -704,8 +704,8 @@ const LOCATIONS = [
     kind: "ext",
     extract: listExtract({
       within: {
-        anchor: /pub\(crate\) fn archive_input_family\(/,
-        label: "fn archive_input_family",
+        anchor: /fn resolve_archive_input_family\(/,
+        label: "fn resolve_archive_input_family",
       },
       // rustfmt may break the line after `=`, so accept any whitespace.
       anchor: /const KNOWN_ARCHIVE_SUFFIXES: &\[&str\] =\s/,

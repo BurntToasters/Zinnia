@@ -234,12 +234,20 @@ pub(crate) fn staged_tree_usage(
     Ok((files, bytes))
 }
 
+/// Free space the poll keeps above the reserve for transient 7-Zip writes. It
+/// scales with the extract budget so a small volume is not stopped by the
+/// first poll: preparation accepts any free space above the reserve, and the
+/// budget never exceeds that free space, so `max_bytes / 8` always leaves room.
+fn transient_free_space_headroom(max_bytes: u64) -> u64 {
+    (64 * 1024 * 1024u64).min(max_bytes / 8)
+}
+
 pub(crate) async fn monitor_extract_quota_with_manifest(
     app: tauri::AppHandle,
     staged: std::path::PathBuf,
     max_bytes: u64,
     min_free_bytes: u64,
-    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut finished: tauri::async_runtime::Receiver<()>,
     manifest: Option<ArchiveManifestSummary>,
 ) {
     // A trusted SLT manifest already bounds member bytes, entries, and path
@@ -256,13 +264,18 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
     let mut next_tree_scan = std::time::Instant::now();
     let mut poll_delay = std::time::Duration::from_millis(250);
     let mut first_poll = true;
-    const TRANSIENT_FREE_SPACE_HEADROOM: u64 = 64 * 1024 * 1024;
-    while !finished.load(std::sync::atomic::Ordering::Relaxed) {
-        if !first_poll {
-            tokio::time::sleep(poll_delay).await;
+    let headroom = transient_free_space_headroom(max_bytes);
+    while !finished.is_closed() {
+        // Channel close means the child finished; it only interrupts this idle wait.
+        if !first_poll
+            && tokio::time::timeout(poll_delay, finished.recv())
+                .await
+                .is_ok()
+        {
+            break;
         }
         first_poll = false;
-        if finished.load(std::sync::atomic::Ordering::Relaxed) {
+        if finished.is_closed() {
             break;
         }
 
@@ -273,8 +286,7 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
         let free_space = tokio::task::spawn_blocking(move || free_space_for_path(&free_path)).await;
         let low_space_reason = match free_space {
             Ok(Ok(Some(bytes)))
-                if bytes
-                    <= min_free_bytes.saturating_add(TRANSIENT_FREE_SPACE_HEADROOM) =>
+                if bytes <= min_free_bytes.saturating_add(headroom) =>
             {
                 Some(format!(
                     "Extraction stopped near its free-space reserve ({:.1} GiB plus transient headroom).",
@@ -377,6 +389,41 @@ mod tests {
     use super::available_space_for_path;
     #[cfg(unix)]
     use super::staged_tree_usage;
+    use super::transient_free_space_headroom;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn transient_headroom_is_zero_at_zero_budget() {
+        assert_eq!(transient_free_space_headroom(0), 0);
+    }
+
+    #[test]
+    fn transient_headroom_is_an_eighth_of_a_small_budget() {
+        assert_eq!(transient_free_space_headroom(36 * MIB), 36 * MIB / 8);
+    }
+
+    #[test]
+    fn transient_headroom_keeps_64_mib_on_large_budgets() {
+        assert_eq!(transient_free_space_headroom(512 * MIB), 64 * MIB);
+        assert_eq!(transient_free_space_headroom(u64::MAX), 64 * MIB);
+    }
+
+    #[test]
+    fn accepted_small_volume_is_not_stopped_on_first_poll() {
+        for free_mib in 65..=128u64 {
+            let free = free_mib * MIB;
+            let reserve = crate::process::extract_disk_reserve_bytes(free);
+            // Preparation accepts free space above the reserve, and the budget
+            // is never more than the free space left above that reserve.
+            let budget = free - reserve;
+            let stop_at = reserve.saturating_add(transient_free_space_headroom(budget));
+            assert!(
+                stop_at < free,
+                "free {free_mib} MiB would stop at {stop_at} bytes"
+            );
+        }
+    }
 
     fn temp_root() -> std::path::PathBuf {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

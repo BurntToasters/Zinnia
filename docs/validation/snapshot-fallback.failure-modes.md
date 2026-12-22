@@ -186,3 +186,113 @@ against the unchanged production code, before any production edit.
   only. A real full disk mid-copy is not forced in any test.
 - The reserve counts toward "needed", so a folder with free space just above
   the file size can still be refused. This is the existing reserve rule.
+
+## Q09: a locked archive (beta 6)
+
+This section was written before the tests and the production change. It covers
+an archive whose own BSD user flags include `uchg` (immutable) or `uappnd`
+(append-only). `fclonefileat` copies `st_flags`, so the private APFS snapshot
+inherited those flags. The clone then refused `chmod` (the private 0600 mode
+never landed) and `unlink`, so extraction failed and a locked stage could
+remain.
+
+Files: `src-tauri/src/process/archive_snapshot/copy.rs` (clear the two user
+lock flags on the private clone), `src-tauri/src/process/archive_snapshot.rs`
+(macOS tests), `e2e/specs/stable-locked-archive.spec.js` (GUI proof).
+
+Facts the design rests on, read from the current code:
+
+- `try_clone_snapshot_file` calls `fclonefileat(source_fd, AT_FDCWD, dest, 0)`
+  and the kernel copies mode and `st_flags` from the user archive.
+- The clone path then runs `set_permissions(destination, 0o600)` and a
+  best-effort file sync before it reports `SnapshotStrategy::CowClone`.
+- `remove_partial_snapshot` removes a failed clone with
+  `fs_secure::remove_file_for_cleanup`, which refuses links and calls
+  `std::fs::remove_file`.
+- `cleanup_stage` removes the whole stage with
+  `journal::remove_directory_if_matches`, which quarantines the directory and
+  removes its contents.
+- `UF_IMMUTABLE` (0x2) and `UF_APPEND` (0x4) are user flags. The owner may
+  clear them with `fchflags`. `SF_IMMUTABLE` and `SF_APPEND` are system flags
+  and need root, so they are out of scope.
+
+## F1: immutable archive (`uchg`)
+
+1. The private clone inherits `UF_IMMUTABLE` and `chmod` fails with EPERM.
+   Covered by `locked_archive_snapshot_clears_only_the_two_lock_flags` (macOS).
+   On the unchanged code staging stops with "Operation not permitted".
+2. After the two flags are cleared on the clone descriptor, the clone is
+   chmod 0600 and removable. Covered by the same test.
+3. Other user flags are preserved: a source marked `uchg,hidden` yields a clone
+   that keeps `UF_HIDDEN` and loses only `UF_IMMUTABLE`. Covered by the same
+   test.
+4. The user archive keeps its bytes, mode and flags. Covered by the same test.
+5. E2E case 1 extracts a `uchg` 7z, matches the payload hash, finds the source
+   hash and flags unchanged, finds no `.zinnia-` entry beside the archive or in
+   the cache, and finds no recovery state.
+
+## F2: append-only archive (`uappnd`)
+
+1. The clone inherits `UF_APPEND` and the same `chmod` failure follows. Covered
+   by the same Rust test, which runs both flags.
+2. E2E case 2 extracts a `uappnd` 7z and checks the source, residue and
+   recovery like case 1.
+
+## F3: failure after the clone
+
+1. A cancellation observed after volume 1 of a split family reaches the
+   rollback with a private clone that inherited `uchg`. The rollback removes
+   that clone. Covered by
+   `locked_archive_snapshot_failure_cleanup_leaves_no_stage` (macOS), which
+   cancels only once the first volume's `.zinnia-` clone exists.
+2. No `.zinnia-` entry remains beside the source and both source volumes keep
+   their bytes and flags. Covered by the same test.
+3. E2E case 3 extracts a damaged `uchg` 7z. The run fails with a 7-Zip CRC
+   error after staging, publishes no payload, leaves no `.zinnia-` entry, and
+   keeps the source intact.
+
+## F4: scope and safety
+
+1. Only the private clone is changed, through its open descriptor. The user
+   archive is never passed to `chmod` or `chflags`. Covered by the source
+   assertions in the Rust tests and in every E2E case.
+2. The clone is opened with `O_NOFOLLOW` and the flags and mode are changed
+   with `fchflags`/`fchmod` on that descriptor, so no path swap can retarget
+   the change. Reviewed: `fclonefileat` creates a new regular file at a stage
+   path inside a private stage.
+3. Generic cleanup is not loosened. A regular file with `uchg` still refuses
+   `remove_file_for_cleanup`. Covered by
+   `generic_cleanup_still_refuses_a_locked_regular_file` (macOS).
+4. Platforms other than macOS keep their existing snapshot code. The new
+   branch is behind `#[cfg(target_os = "macos")]`. Reviewed, not run on
+   Windows or Linux here.
+
+## Baseline on unchanged code
+
+Recorded after writing the tests and before any production edit.
+
+- Rust `locked_archive_snapshot_clears_only_the_two_lock_flags` fails at
+  staging with "Could not snapshot archive input ...: Operation not permitted
+  (os error 1); partial snapshot cleanup also failed: Operation not permitted
+  (os error 1); preparation cleanup also failed: Operation not permitted".
+- Rust `locked_archive_snapshot_failure_cleanup_leaves_no_stage` expects
+  "Archive operation was cancelled during input snapshot." and gets the same
+  snapshot, partial-cleanup and preparation-cleanup failure text.
+- E2E case 1 fails the same way and retains the operation slot: "preparation
+  ownership was retained and the operation slot was not released." Case 2 then
+  refuses with "Another archive operation is already running." and case 3 times
+  out waiting for an outcome. The fixture and the failure are proven; after the
+  fix the cases run in order.
+- `npm run test:e2e -- --only=stable-locked-archive` on this Mac. The runner
+  artifact records the failed suite: `coverage/e2e/result.json`.
+
+## Uncertain (Q09)
+
+- A user archive with `SF_IMMUTABLE` or `SF_APPEND` set by root is not
+  handled. The clone keeps those flags and refuses `chmod` and `unlink`, so the
+  stage is preserved. Those flags need root to set, so no non-root test can
+  cover them.
+- The Rust clone test skips itself when the filesystem does not clone. On this
+  Mac it ran as `CowClone`. The E2E case covers APFS only, which is the beta 6
+  macOS target.
+- Windows and Linux were not run for this change. The new code is macOS only.

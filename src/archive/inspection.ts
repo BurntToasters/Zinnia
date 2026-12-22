@@ -1,4 +1,4 @@
-import { $ } from "../utils";
+import { $, completionWithNotices, isAcceptedWarningResult } from "../utils";
 import {
   state,
   cacheBrowseInfo,
@@ -29,6 +29,7 @@ import {
 } from "./browse-ui";
 import {
   clearPasswordFields,
+  describeRunNotices,
   ensureRuntimeReady,
   logCommandResult,
   logTruncationNotice,
@@ -191,13 +192,13 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     logCommandResult(result.stdout, result.stderr, result.code);
     logTruncationNotice(result);
 
-    if (result.code === 0 && result.warning_code) {
+    if (isAcceptedWarningResult(result)) {
       setStatus("Integrity test passed with warnings", 3000);
       log(
         `Archive integrity test: PASSED WITH WARNINGS (warning_code ${result.warning_code})`,
       );
       showToast(
-        `Archive integrity test reported warnings (exit code ${result.warning_code}) and is not considered a clean pass.`,
+        `Archive integrity test reported warnings (warning code ${result.warning_code}) and is not considered a clean pass.`,
         "error",
         0,
       );
@@ -243,6 +244,12 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     );
     return "failed";
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      hideProgress();
+      log("Operation cancelled by user");
+      return "cancelled";
+    }
     const raw = err instanceof Error ? err.message : String(err);
     log(`Test error: ${raw}`, "error");
     const msg = userFacingBackendError(raw);
@@ -405,6 +412,7 @@ export async function browseArchive(
       throw error;
     }
     const info = parseArchiveListing(result.stdout);
+    const acceptedWarning = isAcceptedWarningResult(result);
     clearBrowseCache(archive);
     cacheBrowseInfo(archive, info);
     cacheBrowseIdentity(archive, afterListingIdentity);
@@ -419,7 +427,20 @@ export async function browseArchive(
       passwordCarry.value ? "unlocked" : info.encrypted ? "listed" : false,
     );
     renderBrowseTable(info, archive);
-    setStatus(`${info.entries.length} entries listed`, 3000);
+    if (acceptedWarning) {
+      const warningMessage =
+        "Archive listed with warnings. Check the archive contents.";
+      const noticeLines = describeRunNotices(result);
+      log(warningMessage);
+      for (const line of noticeLines) log(line);
+      showToast(completionWithNotices(warningMessage, noticeLines), "info", 0);
+    }
+    setStatus(
+      acceptedWarning
+        ? `${info.entries.length} entries listed with warnings`
+        : `${info.entries.length} entries listed`,
+      3000,
+    );
     if (isDebugEnabled()) {
       debugLog(
         `Browse finished: ${info.entries.length} entries (encrypted=${info.encrypted}).`,
@@ -427,6 +448,11 @@ export async function browseArchive(
     }
     return info;
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return null;
+    }
     const raw = err instanceof Error ? err.message : String(err);
     log(`Browse error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Browse error: ${raw}`);

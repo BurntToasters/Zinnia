@@ -50,11 +50,24 @@ export function currentExistingFilePolicy(): ExistingFilePolicy {
   return value;
 }
 
+/**
+ * Replace is destructive and approved for one extraction attempt. Reset the
+ * Power control to Keep both after the attempt; Skip and Basic are untouched.
+ */
+export function resetReplacePolicyAfterExtraction(): void {
+  if (getWorkspaceMode() !== "power") return;
+  const select = document.getElementById(
+    "extract-existing-policy",
+  ) as HTMLSelectElement | null;
+  if (select?.value === "replace") select.value = "keep-both";
+}
+
 export function buildExtractArgsFor(
   archive: string,
   selectedPaths: string[] = [],
   passwordOverride?: string,
   destinationOverride?: string,
+  policyOverride?: ExistingFilePolicy,
 ): string[] {
   const dest = destinationOverride ?? $<HTMLInputElement>("extract-path").value;
   const password =
@@ -66,13 +79,20 @@ export function buildExtractArgsFor(
 
   if (!dest) throw new Error("Choose a destination folder.");
 
+  // A run only gets Replace through the policy it resolved before publishing.
+  // Basic always keeps both, and the live select is never re-read here.
+  const policy =
+    getWorkspaceMode() === "basic"
+      ? "keep-both"
+      : (policyOverride ?? currentExistingFilePolicy());
+
   return buildSelectiveExtractArgs(
     archive,
     dest,
     password,
     extraArgs,
     selectedPaths,
-    OVERWRITE_SWITCH_FOR_POLICY[currentExistingFilePolicy()],
+    OVERWRITE_SWITCH_FOR_POLICY[policy],
   );
 }
 

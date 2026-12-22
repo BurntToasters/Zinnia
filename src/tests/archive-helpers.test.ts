@@ -605,6 +605,62 @@ describe("run_7z I/O diagnostics", () => {
   });
 });
 
+describe("run_7z Replace approval", () => {
+  const CONSENT = {
+    destinationToken: "d".repeat(64),
+    inputToken: "e".repeat(64),
+    inputs: ["/in/a.7z", "/in/b.zip"],
+  };
+
+  it("sends the approval with the archive identity request", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue({ stdout: "", stderr: "", code: 0 });
+
+    await invokeGuardedRun7z(
+      ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+      "identity-a",
+      undefined,
+      CONSENT,
+    );
+
+    const payload = invokeMock.mock.calls[0]?.[1] as { requestJson: string };
+    expect(JSON.parse(payload.requestJson)).toEqual({
+      args: ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+      expectedArchiveIdentity: "identity-a",
+      replaceConsent: CONSENT,
+    });
+  });
+
+  it("omits the approval when no caller supplied one", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue({ stdout: "", stderr: "", code: 0 });
+
+    await invokeGuardedRun7z(["x", "-o/out", "-aou", "--", "/in/a.7z"]);
+
+    const payload = invokeMock.mock.calls[0]?.[1] as { requestJson: string };
+    expect(JSON.parse(payload.requestJson)).not.toHaveProperty(
+      "replaceConsent",
+    );
+  });
+
+  it("rejects an approval with a malformed input list before invoking", async () => {
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockReset();
+
+    await expect(
+      invokeGuardedRun7z(
+        ["x", "-o/out", "-aoa", "--", "/in/a.7z"],
+        "identity-a",
+        undefined,
+        { ...CONSENT, inputs: [] },
+      ),
+    ).rejects.toThrow(/approval/i);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("formatBatchEta", () => {
   it("returns empty before progress or at completion", () => {
     expect(formatBatchEta(0, 0)).toBe("");

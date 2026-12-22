@@ -594,6 +594,10 @@ async function handleBasicExtractActionOnce(
     "basic-extract-path",
   ) as HTMLInputElement | null;
   let output: string | null = basicExtractPath?.value ?? null;
+  // The value autofill wrote is not a choice of the user's. Only a typed value
+  // or the folder picker marks the destination as chosen.
+  const derivedDestination =
+    Boolean(output) && output === state.lastAutoExtractDestination;
   if (!output) {
     const queued = takeE2eDialogResult();
     const queuedPath =
@@ -643,7 +647,7 @@ async function handleBasicExtractActionOnce(
     }
   }
 
-  chooseBasicExtractDestination(output);
+  if (!derivedDestination) chooseBasicExtractDestination(output);
 
   setMode("extract");
   const restorePowerOnlyFields = syncBasicBeforeRun();

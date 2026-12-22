@@ -604,3 +604,99 @@ describe("P05 batch password labels: carried and typed passwords", () => {
     });
   });
 });
+
+describe("R01/R03 Replace approval across password retries", () => {
+  const DESTINATION_TOKEN = "c".repeat(64);
+  const INPUT_TOKEN = "b".repeat(64);
+  const CONSENT = {
+    destinationToken: DESTINATION_TOKEN,
+    inputToken: INPUT_TOKEN,
+    inputs: ["/in/a.7z"],
+  };
+  const ARGS = ["x", "-o/out", "-aoa", "--", "/in/a.7z"];
+
+  function requestJson(payload: unknown): Record<string, unknown> {
+    const json = (payload as { requestJson?: unknown } | undefined)
+      ?.requestJson;
+    if (typeof json !== "string") throw new Error("missing requestJson");
+    return JSON.parse(json) as Record<string, unknown>;
+  }
+
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(promptPassword).mockReset();
+    vi.mocked(promptPassword).mockResolvedValue({ kind: "cancel" });
+  });
+
+  it("sends the same approval on the first call and every password retry", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock
+      .mockRejectedValueOnce(new Error(WRONG_PASSWORD_HEADER))
+      .mockResolvedValueOnce({ stdout: "", stderr: "", code: 0 });
+    promptMock.mockResolvedValueOnce({ kind: "submit", value: "right" });
+
+    const result = await runWithPasswordRetry(
+      ARGS,
+      true,
+      "Extract",
+      "identity-a",
+      undefined,
+      { replaceConsent: CONSENT },
+    );
+
+    expect(result.code).toBe(0);
+    const requests = invokeMock.mock.calls.map(([, payload]) =>
+      requestJson(payload),
+    );
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      expect(request.replaceConsent).toEqual(CONSENT);
+      expect(request.args).toContain("-aoa");
+    }
+    expect(requests[1].args).toEqual([
+      "x",
+      "-o/out",
+      "-aoa",
+      "-pright",
+      "--",
+      "/in/a.7z",
+    ]);
+  });
+
+  it("keeps the approval fixed when the password prompt skips the archive", async () => {
+    const invokeMock = vi.mocked(invoke);
+    const promptMock = vi.mocked(promptPassword);
+    invokeMock.mockRejectedValueOnce(new Error(ENTER_PASSWORD_HEADER));
+    promptMock.mockResolvedValueOnce({ kind: "skip" });
+
+    const result = await runWithPasswordRetry(
+      ARGS,
+      true,
+      "Extract",
+      "identity-a",
+      { value: "" },
+      { allowSkip: true, batch: true, replaceConsent: CONSENT },
+    );
+
+    expect(result.skipped).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(requestJson(invokeMock.mock.calls[0]?.[1]).replaceConsent).toEqual(
+      CONSENT,
+    );
+  });
+
+  it("rejects a malformed approval before invoking the backend", async () => {
+    const invokeMock = vi.mocked(invoke);
+    await expect(
+      runWithPasswordRetry(ARGS, true, "Extract", "identity-a", undefined, {
+        replaceConsent: {
+          destinationToken: "C".repeat(64),
+          inputToken: INPUT_TOKEN,
+          inputs: ["/in/a.7z"],
+        },
+      }),
+    ).rejects.toThrow(/approval/i);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});

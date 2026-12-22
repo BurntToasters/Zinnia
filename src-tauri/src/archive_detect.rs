@@ -188,6 +188,16 @@ fn read_probe_bytes(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>,
     read_probe_bytes_from_open_file(&mut file, max_bytes)
 }
 
+/// Family named by the content's magic bytes, read from a bounded prefix through
+/// the no-follow open. Errors when the file cannot be opened or read, so callers
+/// can fail closed.
+pub(crate) fn content_signature_family(
+    path: &std::path::Path,
+) -> Result<Option<&'static str>, String> {
+    read_probe_bytes(path, ARCHIVE_SIGNATURE_SCAN_BYTES)
+        .map(|bytes| detect_archive_signature(&bytes))
+}
+
 /// ZIP self-extracting archives may contain an arbitrary executable preamble,
 /// so the first local-file header is not necessarily near byte zero. Validate
 /// the mandatory end-of-central-directory record from the tail instead.

@@ -358,6 +358,7 @@ const INPUTS_SKIPPED = "inputs-skipped";
 const EXISTING_SKIPPED = "existing-skipped";
 const EXISTING_REPLACED = "existing-replaced";
 const REPLACED_BACKUP_KEPT = "replaced-backup-kept";
+const FINDER_METADATA_SKIPPED = "finder-metadata-skipped";
 const NOTICE_NAMES_SHOWN = 3;
 export const NOTHING_EXTRACTED_MESSAGE =
   "Nothing extracted. All files already exist.";
@@ -508,6 +509,49 @@ function describeReplacedBackupKeptNotice(notice: unknown): string | null {
   return `${head}. Zinnia tries again at the next start or extraction.`;
 }
 
+/**
+ * True when 7-Zip's Finder metadata exclusion drops this member path. The
+ * backend is authoritative; this mirrors its names for selection feedback.
+ */
+export function isFinderMetadataMember(path: string): boolean {
+  const windows =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  return path
+    .split(windows ? /[\\/]/ : /\//)
+    .filter((part) => part.length > 0)
+    .some((part) => {
+      // Windows 7-Zip matches the two literal exclusions case-insensitively.
+      // The backend's omission count is authoritative; this is selection UI.
+      const literal = windows
+        ? part.toLowerCase() === "__macosx" ||
+          part.toLowerCase() === ".ds_store"
+        : part === "__MACOSX" || part === ".DS_Store";
+      return literal || part.startsWith("._");
+    });
+}
+
+/** Members the name filter left out; the paths are shown in full. */
+function parseFinderMetadataNotice(
+  notice: unknown,
+): { count: number; names: string[] } | null {
+  return parseCountedNotice(notice, FINDER_METADATA_SKIPPED, (item) => item);
+}
+
+function describeFinderMetadataNotice(notice: unknown): string | null {
+  const parsed = parseFinderMetadataNotice(notice);
+  if (!parsed) return null;
+  const { count, names } = parsed;
+  const head =
+    count === 1
+      ? "Left out 1 item that matches the Finder metadata exclusion"
+      : `Left out ${count} items that match the Finder metadata exclusion`;
+  if (names.length === 0) return `${head}.`;
+  const shown = names.slice(0, NOTICE_NAMES_SHOWN);
+  const more = count - shown.length;
+  if (more > 0) return `${head}: ${shown.join(", ")} and ${more} more.`;
+  return `${head}: ${joinNames(shown)}.`;
+}
+
 function describeExistingReplacedNotice(notice: unknown): string | null {
   const parsed = parseExistingReplacedNotice(notice);
   if (!parsed) return null;
@@ -527,7 +571,8 @@ function describeRunNotice(notice: unknown): string | null {
     describeInputsSkippedNotice(notice) ??
     describeExistingSkippedNotice(notice) ??
     describeExistingReplacedNotice(notice) ??
-    describeReplacedBackupKeptNotice(notice)
+    describeReplacedBackupKeptNotice(notice) ??
+    describeFinderMetadataNotice(notice)
   );
 }
 
@@ -553,12 +598,62 @@ export function batchSkipNotice(count: number): string {
   return `Skipped ${count} ${verb} outside the archives in this batch. See the log for each archive.`;
 }
 
-/** A completion message: the lead sentence, then each notice, space-separated. */
+/** One completion message: the lead sentence, then each notice, space-separated. */
 export function completionWithNotices(lead: string, notices: string[]): string {
   return [lead, ...notices]
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
     .join(" ");
+}
+
+/** Shown for a published extract whose backend accepted a metadata warning. */
+export const ACCEPTED_METADATA_WARNING =
+  "Finished with warnings. Check the extracted files.";
+
+/** Shown for a published Add/Compress whose backend accepted a warning. */
+export const ACCEPTED_ARCHIVE_WARNING =
+  "Finished with warnings. Check the archive.";
+
+/**
+ * True only when the backend published the result with an accepted
+ * metadata-only warning. Raw exit code 1 is always a refusal, even if a
+ * warning_code field accompanies it.
+ */
+export function isAcceptedWarningResult(result: {
+  code?: unknown;
+  warning_code?: unknown;
+}): boolean {
+  return (
+    result.code === 0 &&
+    typeof result.warning_code === "number" &&
+    Number.isFinite(result.warning_code) &&
+    result.warning_code !== 0
+  );
+}
+
+/** One batch sentence for successful archives that finished with warnings. */
+export function acceptedWarningBatchNotice(count: number): string {
+  const noun =
+    count === 1
+      ? "1 archive finished with warnings"
+      : `${count} archives finished with warnings`;
+  return `${noun}. Check the extracted files.`;
+}
+
+let completionTitle = "";
+
+/**
+ * Title for the Basic failure completion of the status call that follows.
+ * The next Basic status update takes it, so it cannot reach a later run.
+ */
+export function setCompletionTitle(title: string): void {
+  completionTitle = title;
+}
+
+export function takeCompletionTitle(): string {
+  const title = completionTitle;
+  completionTitle = "";
+  return title;
 }
 
 /**
@@ -609,6 +704,30 @@ export function existingSkippedCount(result: object): number {
   return total;
 }
 
+/** Members the Finder metadata name filter left out of a run. */
+export function finderMetadataOmittedCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total += parseFinderMetadataNotice(notice)?.count ?? 0;
+  }
+  return total;
+}
+
+/** Old copies of replaced files that a run could not delete, summed over its notices. */
+export function retainedBackupCount(result: object): number {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return 0;
+  let total = 0;
+  for (const notice of notices) {
+    total +=
+      parseCountedNotice(notice, REPLACED_BACKUP_KEPT, (item) => item)?.count ??
+      0;
+  }
+  return total;
+}
+
 /** The batch sentence for files that were skipped because they already exist. */
 export function batchExistingSkipNotice(count: number): string {
   const head =
@@ -627,19 +746,100 @@ export function batchExistingReplaceNotice(count: number): string {
   return `${head}. See the log for each archive.`;
 }
 
-/** The one sticky toast for a batch: the link, skip and replace sentences that apply. */
+/** The batch sentence for retained old copies of replaced files. */
+export function batchRetainedBackupNotice(count: number): string {
+  const head =
+    count === 1
+      ? "Could not delete the old copy of 1 replaced file in this batch"
+      : `Could not delete the old copies of ${count} replaced files in this batch`;
+  // Past tense only: a later job in the same batch may have completed the retry.
+  return `${head}. See the log for each archive.`;
+}
+
+/** The skipped-link sentence for Basic, which has no visible log. */
+export function basicBatchLinkNotice(count: number): string {
+  const verb = count === 1 ? "link that points" : "links that point";
+  return `Skipped ${count} ${verb} outside the archives in this batch.`;
+}
+
+/** The Finder metadata omission sentence for a Power batch. */
+export function batchFinderMetadataNotice(count: number): string {
+  const noun = count === 1 ? "item that matches" : "items that match";
+  return `Left out ${count} ${noun} the Finder metadata exclusion in this batch. See the log for each archive.`;
+}
+
+/** The Finder metadata omission sentence for Basic, which has no visible log. */
+export function basicBatchFinderMetadataNotice(count: number): string {
+  const noun = count === 1 ? "item that matches" : "items that match";
+  return `Left out ${count} ${noun} the Finder metadata exclusion in this batch.`;
+}
+
+/** Typed totals of the notices a batch collected from its archives. */
+export interface BatchNoticeSummary {
+  skippedLinks: number;
+  existingSkipped: number;
+  existingReplaced: number;
+  retainedBackups: number;
+  finderMetadata: number;
+}
+
+export function emptyBatchNoticeSummary(): BatchNoticeSummary {
+  return {
+    skippedLinks: 0,
+    existingSkipped: 0,
+    existingReplaced: 0,
+    retainedBackups: 0,
+    finderMetadata: 0,
+  };
+}
+
+/** Add one archive result's notice counts to the batch total. */
+export function addRunNoticeCounts(
+  summary: BatchNoticeSummary,
+  result: object,
+): void {
+  summary.skippedLinks += skippedLinkCount(result);
+  summary.existingSkipped += existingSkippedCount(result);
+  summary.existingReplaced += existingReplacedCount(result);
+  summary.retainedBackups += retainedBackupCount(result);
+  summary.finderMetadata += finderMetadataOmittedCount(result);
+}
+
+/** The one sticky toast for a batch: every notice sentence that applies. */
+export function batchNoticeToastText(summary: BatchNoticeSummary): string {
+  return [
+    summary.skippedLinks > 0 ? batchSkipNotice(summary.skippedLinks) : "",
+    summary.existingSkipped > 0
+      ? batchExistingSkipNotice(summary.existingSkipped)
+      : "",
+    summary.existingReplaced > 0
+      ? batchExistingReplaceNotice(summary.existingReplaced)
+      : "",
+    summary.retainedBackups > 0
+      ? batchRetainedBackupNotice(summary.retainedBackups)
+      : "",
+    summary.finderMetadata > 0
+      ? batchFinderMetadataNotice(summary.finderMetadata)
+      : "",
+  ]
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+/** The one sticky toast for a batch: the link, skip, replace and retained sentences that apply. */
 export function batchSkipToastText(
   links: number,
   existing: number,
   replaced = 0,
+  retainedBackups = 0,
 ): string {
-  return [
-    links > 0 ? batchSkipNotice(links) : "",
-    existing > 0 ? batchExistingSkipNotice(existing) : "",
-    replaced > 0 ? batchExistingReplaceNotice(replaced) : "",
-  ]
-    .filter((part) => part.length > 0)
-    .join(" ");
+  return batchNoticeToastText({
+    skippedLinks: links,
+    existingSkipped: existing,
+    existingReplaced: replaced,
+    retainedBackups,
+    finderMetadata: 0,
+  });
 }
 
 /** Links skipped as pointing outside the archive, summed over one run's notices. */

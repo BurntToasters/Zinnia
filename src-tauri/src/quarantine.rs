@@ -202,6 +202,15 @@ pub(crate) struct ValidatedMotwSource {
     identity: crate::process::FileIdentity,
 }
 
+impl ValidatedMotwSource {
+    /// The exact validated source. Convert also uses this to refuse an output
+    /// family that overlaps its own source family; that check is independent of
+    /// copying the marker later.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
 pub(crate) fn validated_mark_of_the_web_source(raw: &str) -> Result<ValidatedMotwSource, String> {
     let path = validated_regular_file(raw, "download-marker source")?;
     let file = crate::path_safety::open_regular_file_nofollow(&path)?;

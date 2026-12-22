@@ -109,11 +109,16 @@ pub(crate) fn enqueue_pending_batch(
     paths: Vec<String>,
     mode: String,
 ) -> bool {
-    // Deduplicate before capacity accounting. Shell integrations can resend a
-    // batch after an activation race; a duplicate-only retry consumes no queue
-    // space and must remain an accepted no-op.
+    // Deduplicate before capacity accounting, but only against queued paths of
+    // the same mode and within this batch. Shell integrations can resend a batch
+    // after an activation race; a same-mode duplicate-only retry consumes no
+    // queue space and must remain an accepted no-op. The same path under another
+    // mode (for example extract, then compress) is a separate request and is
+    // kept. Capacity counts every queued path of every mode.
+    let queued: usize = queue.iter().map(|item| item.paths.len()).sum();
     let mut known: std::collections::HashSet<String> = queue
         .iter()
+        .filter(|item| item.mode == mode)
         .flat_map(|item| item.paths.iter().cloned())
         .collect();
     let paths: Vec<String> = paths
@@ -123,8 +128,7 @@ pub(crate) fn enqueue_pending_batch(
     if paths.is_empty() {
         return true;
     }
-    let total_paths = known.len() - paths.len();
-    if total_paths + paths.len() > MAX_PENDING_PATHS {
+    if queued + paths.len() > MAX_PENDING_PATHS {
         return false;
     }
     if let Some(last) = queue.last_mut() {
@@ -684,9 +688,12 @@ fn cli_argv_lossy() -> Vec<String> {
     // `std::env::args()` panics on non-UTF-8 argv. Unix filenames may contain
     // arbitrary bytes; lossy conversion keeps startup alive and still opens
     // the vast majority of real paths.
-    std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
+    // A restarted process replays the old arguments; those are not a request.
+    crate::platform::launch_args_for_this_process(
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    )
 }
 
 fn resolve_cli_argv_against_current_dir(argv: Vec<String>) -> Vec<String> {
@@ -880,6 +887,86 @@ mod pending_batch_tests {
         ));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].paths.len(), MAX_PENDING_PATHS);
+    }
+
+    #[test]
+    fn a_path_queued_under_another_mode_is_kept_for_its_own_mode() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        let shared = vec!["/archives/shared.zip".to_string()];
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            shared.clone(),
+            "extract".to_string()
+        ));
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            shared.clone(),
+            "compress".to_string()
+        ));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].mode, "extract");
+        assert_eq!(queue[0].paths, shared);
+        assert_eq!(queue[1].mode, "compress");
+        assert_eq!(queue[1].paths, shared);
+    }
+
+    #[test]
+    fn a_repeat_of_a_same_mode_path_in_an_earlier_payload_is_ignored() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            paths("first", 1),
+            "extract".to_string()
+        ));
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            paths("other", 1),
+            "compress".to_string()
+        ));
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            paths("first", 1),
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn a_batch_with_a_repeated_path_queues_it_once() {
+        let mut queue: Vec<OpenPathsPayload> = Vec::new();
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            vec![
+                "/archives/twice.zip".to_string(),
+                "/archives/twice.zip".to_string(),
+            ],
+            "extract".to_string()
+        ));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].paths, vec!["/archives/twice.zip".to_string()]);
+    }
+
+    #[test]
+    fn capacity_counts_every_queued_path_across_modes() {
+        let mut queue = vec![OpenPathsPayload {
+            paths: paths("shared", MAX_PENDING_PATHS - 1),
+            mode: "extract".to_string(),
+        }];
+        // The same path under another mode is a second queued entry, so it
+        // uses capacity instead of being dropped as a duplicate.
+        assert!(enqueue_pending_batch(
+            &mut queue,
+            paths("shared", 1),
+            "compress".to_string()
+        ));
+        assert!(!enqueue_pending_batch(
+            &mut queue,
+            paths("overflow", 1),
+            "compress".to_string()
+        ));
+        let queued: usize = queue.iter().map(|item| item.paths.len()).sum();
+        assert_eq!(queued, MAX_PENDING_PATHS);
     }
 
     #[test]

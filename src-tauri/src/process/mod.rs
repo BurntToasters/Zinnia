@@ -27,6 +27,8 @@ pub use commands::{
     archive_output_selection_token, cancel_7z, is_7z_running, is_non_running_kill_error,
     parse_7z_version, probe_7z, run_7z,
 };
+// Replace-consent helpers shared with the extract-window inspection command.
+pub(crate) use commands::replace::{inspection_payload, validate_inspection_options};
 #[allow(unused_imports)]
 pub use journal::cleanup_orphan_stages;
 pub(crate) use journal::RecoveryFailure;
@@ -151,6 +153,9 @@ pub(crate) const NOTICE_EXISTING_SKIPPED: &str = "existing-skipped";
 pub(crate) const NOTICE_EXISTING_REPLACED: &str = "existing-replaced";
 /// Stable kind for old copies of replaced files that could not be deleted after the commit.
 pub(crate) const NOTICE_REPLACED_BACKUP_KEPT: &str = "replaced-backup-kept";
+/// Stable kind for members left out because their name matches the Finder
+/// metadata exclusion. The names are filtered, but ordinary data can use them.
+pub(crate) const NOTICE_FINDER_METADATA_SKIPPED: &str = "finder-metadata-skipped";
 const NOTICE_EXAMPLE_LIMIT: usize = 5;
 
 /// A user-facing note on a run that still succeeded. The frontend maps `kind`
@@ -252,6 +257,21 @@ impl RunNotice {
             published: None,
         }
     }
+
+    /// Extracted members the name filter left out. `examples` are archive
+    /// member paths, bounded by the manifest scan.
+    pub(crate) fn finder_metadata_skipped(count: u64, examples: &[String]) -> Self {
+        Self {
+            kind: NOTICE_FINDER_METADATA_SKIPPED.to_string(),
+            count,
+            examples: examples
+                .iter()
+                .take(NOTICE_EXAMPLE_LIMIT)
+                .map(|example| crate::output::strip_control_chars(example))
+                .collect(),
+            published: None,
+        }
+    }
 }
 
 impl RunResult {
@@ -339,6 +359,13 @@ pub(crate) struct ArchiveManifestSummary {
     /// A listed member sits below a symbolic-link member that a later scrub may
     /// remove. Its 7-Zip output could then be published under the stage.
     pub(crate) member_below_link: bool,
+    /// Members the Finder metadata name filter leaves out of this extraction.
+    /// Kept separate from the quota counters: their names and declared bytes
+    /// are not extracted, so charging them to `entry_count` or `declared_bytes`
+    /// would inflate the safety budgets.
+    pub(crate) finder_metadata_count: u64,
+    /// At most five filtered member paths for the completion notice.
+    pub(crate) finder_metadata_examples: Vec<String>,
 }
 
 impl ArchiveManifestSummary {

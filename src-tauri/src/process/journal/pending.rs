@@ -6,10 +6,23 @@ use crate::process::CleanupPlan;
 
 use super::cleanup_journal::{
     cleanup_transaction_artifacts, move_identity_log_path, move_plan_path,
-    read_bounded_nofollow_text, read_cleanup_journal_at, ExtractJournalPhase,
+    read_bounded_nofollow_text, read_cleanup_journal_at, CleanupJournal,
 };
 use super::identity::{ensure_path_identity, file_identities_match, FileIdentity};
 use super::MAX_PENDING_STAGES_BYTES;
+
+/// Serializes the pending-registry read-modify-write in register/unregister.
+/// Read-only compound Browse/Test can touch snapshots without RECOVERY_LOCK
+/// while Accept is unregistering its acknowledged stage; without this mutex
+/// one side can resurrect an acknowledged record or drop a live snapshot.
+static PENDING_STAGES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_pending_stages() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    PENDING_STAGES_LOCK
+        .lock()
+        .map_err(|_| "Pending-stage registry lock is unavailable.".to_string())
+}
+
 pub(crate) fn pending_stages_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
     cache_dir.join("pending-stages.json")
 }
@@ -111,7 +124,13 @@ fn write_pending_stage_records(
         if json.len() as u64 > MAX_PENDING_STAGES_BYTES {
             return Err("Pending-stage registry exceeds its byte safety limit.".to_string());
         }
-        crate::settings_store::atomic_write_text(&path, &json)
+        // A visible-but-unconfirmed registry update is still not proof that the
+        // stage registration survives a power loss. Report it: the registration
+        // caller may remove a freshly created empty stage through its checked
+        // identity, and any record that remains is stale ownership that startup
+        // cleanup verifies before deleting anything.
+        crate::settings_store::atomic_write_text_transactional(&path, &json)
+            .map_err(|failure| failure.into_message())
     }
 }
 
@@ -128,6 +147,7 @@ pub(crate) fn register_pending_stage(
     })?;
     let key = stage.to_string_lossy().to_string();
     let identity = identity.clone();
+    let _guard = lock_pending_stages()?;
     let mut stages = read_pending_stage_records(cache_dir)?;
     if let Some(existing) = stages.iter_mut().find(|record| record.path() == key) {
         *existing = PendingStageRecord {
@@ -245,6 +265,7 @@ pub(crate) fn unregister_pending_stage(
     cache_dir: &std::path::Path,
     stage: &std::path::Path,
 ) -> Result<(), String> {
+    let _guard = lock_pending_stages()?;
     let key = stage.to_string_lossy().to_string();
     let mut stages = read_pending_stage_records(cache_dir)?;
     let before = stages.len();
@@ -375,23 +396,29 @@ pub(crate) fn cleanup_orphan_stages_at(cache_dir: &std::path::Path) -> Result<()
     cleanup_orphan_stages_in(cache_dir)
 }
 
-/// True when the active journal is a committed extraction that still names
-/// `stage`: its backups could not all be deleted, and the stage holds the plan
-/// that names them. Orphan cleanup must leave that stage for the next attempt.
-pub(crate) fn stage_named_by_retained_journal(
-    cache_dir: &std::path::Path,
+/// True when the readable active journal names `stage`. Orphan cleanup leaves
+/// every journal-named stage for recovery, including committed phases;
+/// `recover_loaded_journal` alone checks durable disposition, placement,
+/// family, child, and artifact provenance before any disposal.
+fn stage_named_by_active_journal(
+    journal: Option<&CleanupJournal>,
     stage: &std::path::Path,
 ) -> bool {
-    let Ok(Some(journal)) = read_cleanup_journal_at(&cache_dir.join("active-transaction.json"))
-    else {
-        return false;
-    };
-    !journal.archive
-        && journal.extract_phase == Some(ExtractJournalPhase::Committed)
-        && journal.stage == stage
+    journal.is_some_and(|journal| journal.stage == stage)
+}
+
+/// Pending records prove artifact identity, never transaction disposition.
+/// Sidecars and archive backups can carry the only remaining recovery evidence
+/// or the user's original files, so absent recovery proof they stay together
+/// with the record that names them.
+fn pending_record_has_evidence(record: &PendingStageRecord) -> bool {
+    record.move_plan_identity.is_some()
+        || record.move_identity_log_identity.is_some()
+        || !record.archive_backup_identities.is_empty()
 }
 
 fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
+    let active_journal = read_cleanup_journal_at(&cache_dir.join("active-transaction.json"))?;
     let stages = read_pending_stage_records(cache_dir)?;
     if stages.is_empty() {
         return Ok(());
@@ -403,9 +430,23 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if !is_safe_stage_dir_name(name) || stage_named_by_retained_journal(cache_dir, &path) {
+        if !is_safe_stage_dir_name(name)
+            || stage_named_by_active_journal(active_journal.as_ref(), &path)
+        {
             remaining.push(stage);
             continue;
+        }
+        if pending_record_has_evidence(&stage) {
+            match transaction_artifacts_present(&path) {
+                Ok(false) => {
+                    // No files remain for this stale identity record.
+                    continue;
+                }
+                Ok(true) | Err(_) => {
+                    remaining.push(stage);
+                    continue;
+                }
+            }
         }
         let cleanup = cleanup_transaction_artifacts(
             &path,
@@ -445,7 +486,7 @@ pub(crate) fn is_safe_stage_dir_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod retained_stage_tests {
-    use super::stage_named_by_retained_journal;
+    use super::*;
 
     #[test]
     fn retained_journal_keeps_its_stage_from_orphan_cleanup() {
@@ -454,10 +495,15 @@ mod retained_stage_tests {
             crate::process::staging::random_token().expect("random test token")
         ));
         std::fs::create_dir_all(&cache).expect("cache");
-        let stage = cache.join(format!(".zinnia-extract-{}", "p".repeat(32)));
+        let stage = cache.join(format!(".zinnia-extract-{}", "1".repeat(32)));
         std::fs::create_dir_all(&stage).expect("stage");
-        let other = cache.join(format!(".zinnia-extract-{}", "q".repeat(32)));
+        let other = cache.join(format!(".zinnia-extract-{}", "2".repeat(32)));
+        std::fs::create_dir_all(&other).expect("other stage");
         let stage_identity = crate::process::journal::path_identity(&stage).expect("identity");
+        let other_identity =
+            crate::process::journal::path_identity(&other).expect("other identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("register stage");
+        register_pending_stage(&cache, &other, &other_identity).expect("register other stage");
         let journal = serde_json::json!({
             "format_version": 1,
             "stage": stage,
@@ -475,10 +521,173 @@ mod retained_stage_tests {
         });
         std::fs::write(cache.join("active-transaction.json"), journal.to_string())
             .expect("journal");
-        assert!(stage_named_by_retained_journal(&cache, &stage));
-        assert!(!stage_named_by_retained_journal(&cache, &other));
-        std::fs::remove_file(cache.join("active-transaction.json")).expect("remove journal");
-        assert!(!stage_named_by_retained_journal(&cache, &stage));
+
+        cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
+
+        assert!(
+            stage.is_dir(),
+            "a stage named by the active journal stays for recovery"
+        );
+        assert!(
+            !other.exists(),
+            "an unrelated harmless stage is still cleaned"
+        );
+        assert_eq!(
+            read_pending_stages(&cache).expect("pending registry"),
+            vec![stage.to_string_lossy().to_string()]
+        );
         let _ = std::fs::remove_dir_all(&cache);
+    }
+}
+
+#[cfg(test)]
+mod orphan_disposition_tests {
+    use super::*;
+    use crate::process::commit::{archive_backup_path, write_move_plan};
+    use crate::process::journal::{
+        path_identity, read_pending_stages, regular_file_identity_with_fingerprint,
+    };
+
+    fn temp_cache(prefix: &str) -> std::path::PathBuf {
+        let cache = std::env::temp_dir().join(format!(
+            "{prefix}-{}",
+            crate::process::staging::random_token().expect("random test token")
+        ));
+        std::fs::create_dir_all(&cache).expect("cache");
+        cache
+    }
+
+    fn write_archive_journal(
+        cache: &std::path::Path,
+        stage: &std::path::Path,
+        stage_identity: &FileIdentity,
+        phase: &str,
+    ) {
+        let journal = serde_json::json!({
+            "format_version": 1,
+            "stage": stage.to_string_lossy(),
+            "destination": cache.join("out.7z").to_string_lossy(),
+            "archive": true,
+            "previous_archive_family": [],
+            "extract_stage_identity": stage_identity,
+            "archive_phase": phase
+        });
+        std::fs::write(
+            cache.join("active-transaction.json"),
+            serde_json::to_vec(&journal).expect("journal json"),
+        )
+        .expect("write journal");
+    }
+
+    #[test]
+    fn orphan_cleanup_removes_harmless_stage_without_journal() {
+        let cache = temp_cache("zinnia-orphan-harmless-stage");
+        let stage = cache.join(format!(".zinnia-extract-{}", "d".repeat(32)));
+        std::fs::create_dir(&stage).expect("stage");
+        std::fs::write(stage.join("staged.txt"), b"staged output").expect("staged output");
+        let stage_identity = path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("register stage");
+
+        cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
+
+        assert!(
+            !stage.exists(),
+            "a genuinely harmless abandoned stage is still cleaned"
+        );
+        assert!(
+            read_pending_stages(&cache)
+                .expect("pending registry")
+                .is_empty(),
+            "the cleaned stage record is removed"
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn orphan_cleanup_drops_stale_evidence_record_when_artifacts_absent() {
+        let cache = temp_cache("zinnia-orphan-stale-evidence");
+        let stage = cache.join(format!(".zinnia-extract-{}", "e".repeat(32)));
+        std::fs::create_dir(&stage).expect("stage");
+        let stage_identity = path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("register stage");
+        let plan_identity = write_move_plan(&stage, &[]).expect("move plan");
+        record_pending_move_plan_identity(&cache, &stage, &stage_identity, &plan_identity)
+            .expect("record plan");
+        std::fs::remove_file(move_plan_path(&stage)).expect("remove plan");
+        std::fs::remove_dir(&stage).expect("remove stage");
+
+        cleanup_orphan_stages_at(&cache).expect("orphan cleanup");
+
+        assert!(
+            read_pending_stages(&cache)
+                .expect("pending registry")
+                .is_empty(),
+            "a stale record with no files left is dropped"
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn orphan_cleanup_defers_committed_archive_backups_to_recovery() {
+        let cache = temp_cache("zinnia-orphan-committed-archive");
+        let stage = cache.join(format!(".zinnia-archive-{}", "f".repeat(32)));
+        std::fs::create_dir(&stage).expect("stage");
+        let stage_identity = path_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, &stage_identity).expect("register stage");
+        let backup = archive_backup_path(&stage, 0);
+        std::fs::write(&backup, b"old archive\n").expect("backup");
+        let backup_identity =
+            regular_file_identity_with_fingerprint(&backup).expect("backup identity");
+        record_pending_archive_backup_identity(
+            &cache,
+            &stage,
+            &stage_identity,
+            0,
+            1,
+            &backup_identity,
+        )
+        .expect("record backup");
+
+        write_archive_journal(&cache, &stage, &stage_identity, "in_progress");
+        cleanup_orphan_stages_at(&cache).expect("in-progress orphan pass");
+        assert_eq!(
+            std::fs::read(&backup).expect("backup under in-progress journal"),
+            b"old archive\n",
+            "an in-progress journal never authorizes backup disposal"
+        );
+        assert!(stage.is_dir());
+
+        write_archive_journal(&cache, &stage, &stage_identity, "committed");
+        cleanup_orphan_stages_at(&cache).expect("committed orphan pass defers to recovery");
+        assert_eq!(
+            std::fs::read(&backup).expect("backup under committed journal"),
+            b"old archive\n",
+            "orphan cleanup never disposes backups even with a committed marker"
+        );
+        assert!(
+            stage.is_dir(),
+            "a stage named by the active marker stays for recovery"
+        );
+        assert_eq!(
+            read_pending_stages(&cache).expect("pending registry"),
+            vec![stage.to_string_lossy().to_string()],
+            "the marker-named pending record is preserved"
+        );
+
+        std::fs::write(cache.join("active-transaction.json"), b"not a journal")
+            .expect("unreadable marker");
+        let error = cleanup_orphan_stages_at(&cache)
+            .expect_err("an unreadable marker must propagate without a sweep");
+        assert!(error.contains("parse"), "unexpected error: {error}");
+        assert_eq!(
+            std::fs::read(&backup).expect("backup under unreadable marker"),
+            b"old archive\n"
+        );
+        assert!(stage.is_dir());
+        assert_eq!(
+            read_pending_stages(&cache).expect("pending registry"),
+            vec![stage.to_string_lossy().to_string()]
+        );
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

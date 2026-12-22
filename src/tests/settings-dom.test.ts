@@ -1,5 +1,14 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  describe,
+  it,
+  expect,
+  beforeEach,
+  vi,
+} from "vitest";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
 import {
   isPermissionGranted,
   requestPermission,
@@ -15,6 +24,7 @@ import {
   toggleSettingsModal,
   syncQuickExtractWarmIdleControl,
 } from "../settings";
+import { wireSettingsEvents } from "../power-events/settings";
 import { state } from "../state";
 import { SETTING_DEFAULTS } from "../settings-model";
 
@@ -518,5 +528,112 @@ describe("extraction notification permission from Settings", () => {
 
     expect(isPermissionGranted).not.toHaveBeenCalled();
     expect(requestPermission).not.toHaveBeenCalled();
+  });
+});
+
+describe("reset settings while a job runs", () => {
+  const RECENT_KEY = "zinnia.basic.recentArchives";
+  const BUSY_TOAST =
+    "Another archive operation is running. Wait for it to finish, then reset Zinnia.";
+
+  function ensureButton(id: string): void {
+    if (document.getElementById(id)) return;
+    const button = document.createElement("button");
+    button.id = id;
+    document.body.appendChild(button);
+  }
+
+  beforeAll(() => {
+    ensureButton("close-settings");
+    ensureButton("cancel-settings");
+    ensureButton("save-settings");
+    ensureButton("reset-settings");
+    if (!document.getElementById("settings-overlay")) {
+      const overlay = document.createElement("div");
+      overlay.id = "settings-overlay";
+      overlay.hidden = true;
+      document.body.appendChild(overlay);
+    }
+    wireSettingsEvents();
+  });
+
+  beforeEach(() => {
+    document.getElementById("toast-region")?.remove();
+    localStorage.setItem(RECENT_KEY, '["/tmp/kept.7z"]');
+    vi.mocked(ask).mockResolvedValue(true);
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue("");
+  });
+
+  afterEach(() => {
+    localStorage.removeItem(RECENT_KEY);
+    vi.mocked(ask).mockResolvedValue(false);
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue("");
+  });
+
+  /** Answers is_7z_running with `busy`, or rejects when `busy` is an Error. */
+  function routeBackendBusy(busy: boolean | Error): void {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "is_7z_running") {
+        if (busy instanceof Error) throw busy;
+        return busy;
+      }
+      return "";
+    });
+  }
+
+  function commandsCalled(): string[] {
+    return vi.mocked(invoke).mock.calls.map(([command]) => command);
+  }
+
+  function toastText(): string {
+    return document.getElementById("toast-region")?.textContent ?? "";
+  }
+
+  it("refuses to reset while the backend reports a running job and touches nothing", async () => {
+    routeBackendBusy(true);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(toastText()).toContain(BUSY_TOAST));
+
+    expect(commandsCalled()).toEqual(["is_7z_running"]);
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
+    expect(
+      document.querySelector("#toast-region .toast--error")?.textContent,
+    ).toContain(BUSY_TOAST);
+  });
+
+  it("treats a failed busy check as busy", async () => {
+    routeBackendBusy(new Error("backend unavailable"));
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(toastText()).toContain(BUSY_TOAST));
+
+    expect(commandsCalled()).toEqual(["is_7z_running"]);
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
+  });
+
+  it("resets normally when the backend is idle", async () => {
+    routeBackendBusy(false);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(commandsCalled()).toContain("relaunch_app"));
+
+    expect(commandsCalled()).toContain("reset_settings");
+    expect(localStorage.getItem(RECENT_KEY)).toBeNull();
+    expect(toastText()).not.toContain(BUSY_TOAST);
+  });
+
+  it("does not check the backend unless the reset is confirmed", async () => {
+    routeBackendBusy(false);
+    vi.mocked(ask).mockResolvedValue(false);
+
+    document.getElementById("reset-settings")!.click();
+    await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(commandsCalled()).not.toContain("is_7z_running");
+    expect(localStorage.getItem(RECENT_KEY)).toBe('["/tmp/kept.7z"]');
   });
 });

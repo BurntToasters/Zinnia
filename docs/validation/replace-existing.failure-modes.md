@@ -224,11 +224,14 @@ or a rename with no backup.
    written with format 1. Rust test `replace_operations_are_written_as_format_two_and_keep_it_on_rewrite`.
 2. Format 2 rewritten by `encode_cleanup_journal` stays 2. Format 1 stays 1.
    Rust test `replace_operations_are_written_as_format_two_and_keep_it_on_rewrite`.
-3. This build reads 1 and 2 and refuses 0 and 3. Rust test
-   `journal_format_range_is_one_to_two`.
+3. This build reads 1, 2 and the format 3 rollback checkpoint and refuses 0
+   and 4 or more. Rust test `journal_format_range_is_one_to_three`.
 4. An older format 1 build refuses a format 2 journal as newer and keeps it.
    This is a rule of the existing gate (`> supported` is newer) and is not
    testable in this build alone. Stated as a limit.
+5. A format 3 journal is only valid with the explicit rollback-complete
+   (cleanup-only) phase; a mismatch in either direction is refused and kept.
+   Rust test `rollback_checkpoint_requires_format_three_and_its_explicit_phase`.
 
 ## F7: Plan file validation during recovery
 
@@ -248,9 +251,20 @@ or a rename with no backup.
    `replace_success_publishes_new_bytes_and_leaves_no_backup_or_plan`.
 2. The stage removal is unchanged and uses the existing `remove_directory_if_matches`.
    The backups are not in the stage, so the stage cleanup never deletes them.
-3. A stage removed while the plan still names a backup: recovery treats the
-   missing stage with a present plan through the existing rollback path. The
-   committed case cannot occur, because the stage is removed after the plan.
+3. A stage removed while its sibling plan still names a backup: recovery first
+   checks the journal phase. An uncommitted journal uses the existing rollback
+   path. A committed journal must never roll back: it finishes the transaction
+   with `finish_committed_extract`, which removes only identity-matched backups
+   and sidecars, keeps the published bytes, and clears the journal (or retains
+   it once when a backup cannot be deleted). The committed case can occur
+   because the stage and the plan are siblings, so removing the stage on its
+   own leaves the plan behind.
+- Rust tests: `committed_missing_stage_move_plan_recovery_keeps_published_bytes`
+  (new), `committed_missing_stage_move_plan_recovery_retains_journal_once`
+  (new, Unix).
+- E2E: crash case `extract-replace-after-commit-deleted-stage` (new) removes the
+  verified empty stage between launches, keeps the plan, and checks the
+  recovered bytes and the absence of residues in the JSON evidence.
 
 ## F9: Notices and frontend
 
@@ -284,7 +298,9 @@ or a rename with no backup.
    at the validated backup name counts as the old object. This applies in four
    places: the check after the backup rename, the rollback, the crash recovery
    (same rollback code), and the deletion after the commit.
-3. Files with content keep the strict identity check everywhere.
+3. Files with content keep the strict identity check everywhere, and since
+   beta.6 they also carry the R08 content fingerprint, so a same-inode rewrite
+   is rejected by restore and delete.
 4. The deletion of an empty backup does not use the quarantine rename, because
    that rename also changes the inode. It checks the entry is a regular empty
    file, then removes it.
@@ -411,6 +427,23 @@ or a rename with no backup.
    before, and an unreadable sidecar is reported. Test:
    `committed_format_one_extraction_reports_an_unreadable_sidecar`.
 
+## F21: Single-stream archive in another folder (Q04)
+
+1. Under Replace, a batch with a `.gz`, `.bz2`, `.xz` or `.zst` that sits in
+   another folder than the destination wrote into the destination and replaced a
+   file of the same name there without the question. The batch confirm asked
+   about the destination only when the archive's own folder was the destination.
+   Rule: under Replace the destination is inspected and asked about whenever any
+   derived destination equals it, wherever the archive sits.
+2. Several single-stream archives write into the one folder. The prompt counts
+   that folder once: it is named, never counted as "2 folders".
+3. A destination that does not exist yet asks nothing. Keep both and Skip gain
+   no question for the destination.
+- Vitest: describe "batch with single-stream archives" in
+  `extract-destination.test.ts`. E2E: case "a single-stream archive outside the
+  destination asks and a declined confirm keeps the old file" in
+  `stable-replace-existing.spec.js`.
+
 ## Test list (written before the code)
 
 Rust (`commit/extract_merge.rs` batch_merge_tests, `commit/staged_tree.rs`,
@@ -430,7 +463,77 @@ archive; a failure in the middle (read-only subfolder, truncated archive)
 leaves all old bytes; Basic ignores the choice. New crash cases:
 `extract-replace-before-promote`, `extract-replace-after-backup`,
 `extract-replace-mid-promotion`, `extract-replace-mid-batch`,
-`extract-replace-after-commit`, `extract-replace-during-delete`.
+`extract-replace-after-commit`, `extract-replace-after-commit-deleted-stage`,
+`extract-replace-during-delete`.
+
+## R08: Retained Replace backup edited in place (beta.6)
+
+Inventory written before the beta.6 R08 change. A nonempty regular old file was
+recorded by inode/file ID only (`fingerprint: None`). A writer holding the file
+open, or a person editing the retained `.zinnia-replaced-` backup after an
+interrupted commit, changes the only bytes without changing the identity, so
+committed cleanup could delete the edit. The existing failure check used a
+different inode and could not see this.
+
+Rule: a nonempty regular old file gets a content fingerprint (length and
+SHA-256) taken through a held no-follow handle when the plan is made, before it
+can be moved. Restore and delete compare it. An empty old file keeps the exFAT
+kind-and-length rule and a link keeps its entry-identity rule. A legacy record
+without a fingerprint is never silently deleted: it is kept and reported.
+
+Failure inventory:
+1. R08-F1: A backup is rewritten with the same length through a still-open
+   handle (or directly) after the plan. Deletion must keep it and report it.
+   An untouched backup in the same plan must still be deleted.
+2. R08-F2: A same-length rewrite exists when rollback restores the old file.
+   The changed backup must be kept, the published target untouched, and the
+   failure must stay hard rather than restoring the wrong bytes.
+3. R08-F3: A legacy nonempty backup record has no fingerprint. The direct
+   backup check, restore and committed cleanup must refuse to use it; the
+   backup and any visible target are preserved. Beta 6: in startup recovery
+   (`Recovery` and `RecoveryMissingStage`) such a record returns an
+   acknowledgeable `UnprovenReplacedBackup` conflict before anything for that
+   record is touched. The conflict names the target and the backup, says the
+   replaced original is at the backup path, and is counted in the Ambiguous
+   banner, so the app is not locked out. Strict rollback and the committed
+   cleanup check (`backup_is_old_object`) stay hard errors.
+4. R08-F4: The check after the backup rename must accept the unchanged old
+   object and reject the same-length rewrite, so a live Replace fails closed.
+5. R08-F5: An empty old file on exFAT still matches by kind and length, and a
+   link backup still matches by entry identity, without a content hash.
+
+Checks (written before the code): `replace_plan_fingerprints_nonempty_old_files`,
+`committed_replace_keeps_an_edited_backup_and_deletes_an_untouched_control`,
+`retained_edited_backup_survives_two_committed_cleanup_launches`,
+`rollback_keeps_a_same_length_rewritten_replaced_backup`,
+`legacy_nonempty_backup_without_fingerprint_is_never_deleted` in
+`commit/extract_merge.rs`, plus the existing empty-file and link tests. The
+journal-driven E2E crash cases use the same planner, so their backups carry the
+fingerprint.
+
+Outcome (implemented): `replaceable_existing` hashes every nonempty regular old
+file through `open_regular_file_nofollow` and
+`held_regular_file_identity_with_fingerprint`, then rechecks the final name
+identity, so the plan's `ReplacedFile.identity` carries
+`ObjectFingerprint::File { len, sha256 }`. Empty files and links keep the old
+rules. `backup_is_old_object` accepts the unchanged fingerprinted object,
+returns false for a foreign object at the generated name, and reports a
+same-inode rewrite or a legacy nonempty record without a fingerprint as kept.
+Restore classifies the backup through `replaced_backup_state_at`: a nonempty
+regular backup without a fingerprint is refused before any target or temp is
+touched, so the backup and the visible target are both preserved. Empty files
+and links keep their kind and entry-identity rules. Committed deletion goes
+through the fingerprinted quarantine check.
+`committed_replace_keeps_an_edited_backup_and_deletes_an_untouched_control`
+shows the edit surviving while the untouched control is removed;
+`rollback_keeps_a_same_length_rewritten_replaced_backup` shows a hard refusal
+with both the edit and the published target preserved. Existing restore,
+missing-identity, foreign-temp, changed-target and altered-backup fixtures that
+model a proven old file now record its fingerprint; their original control
+intent is unchanged. All listed checks pass under the `replace` and `backup`
+filters. Since beta 6, startup recovery reports a nonempty backup without a
+fingerprint as an acknowledgeable conflict and touches nothing, while strict
+rollback still refuses (see `beta6-merge-recovery.failure-modes.md`).
 
 ## Uncertain (not proven by a test)
 
@@ -457,11 +560,16 @@ leaves all old bytes; Basic ignores the choice. New crash cases:
   existing quarantine helper is reused. Its leftover names are not classified
   as backups and are not deleted by recovery. This is a documented limit.
 - An in-place edit of the old file by another program between the plan and the
-  backup rename. The identity is the inode or file id, not a content hash. The
-  identity check cannot see an edit that keeps the inode. Accepted for large
-  user files, per the design. The backup is kept and restored, so the edit is
-  not lost by Zinnia, but a committed run deletes the backup, which holds the
-  edited bytes. The window is the time between the plan and the commit.
+  backup rename. Before beta.6 only the inode/file ID was recorded, so an edit
+  that kept the inode was invisible. The beta.6 R08 change fingerprints every
+  nonempty regular old file through a held handle at plan time, and both restore
+  and delete verify it. A legacy nonempty backup without a recorded fingerprint
+  is refused by restore and kept with any visible target. Large-file cost is one
+  extra sequential read of the file
+  being replaced; it is not benchmarked here. Empty files and links keep their
+  existing rules. A nonempty old file that cannot be opened for reading now
+  refuses Replace at plan time, because its content cannot be fingerprinted;
+  that is fail-closed rather than a measured limitation.
 - Windows sharing violations and read-only attributes on backup rename and
   delete: not run on this host. Covered by the Windows refusal at plan time and
   by the rollback path, not by a Windows test.

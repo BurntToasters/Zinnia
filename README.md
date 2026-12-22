@@ -174,20 +174,28 @@ native build runs.
   build environment.
   They stage updater manifests, artifacts, checksum files, and detached `.asc`
   signatures in the matching draft GitHub release.
-- Beta `release:*:continue` signing auto-syncs that VM's `latest-*-beta-*.json`
-  manifests onto the latest stable `/releases/latest`, **including while the
-  tag is still a draft**. That is intentional: beta clients poll the live feed,
-  so each platform's updater JSON is published as soon as that VM signs.
-  Use `npm run release:sync-beta-manifests` only for recovery/re-sync after a
-  published beta if needed.
+- Beta signing never promotes the live updater feed. Each signing VM stages its
+  `latest-*-beta-*.json` manifests in the matching draft GitHub release, which
+  anonymous clients cannot download until the release is published.
 - After the draft is complete, run `npm run release:verify:draft` (read-only).
-  After publishing, run `npm run release:verify:published`. It requires the
-  complete standard target matrix for the current stable or beta channel and
-  verifies the exact release version, then downloads referenced updater
-  artifacts and checks their signatures. Stable verification also requires the
-  beta-target endpoints that move final-beta installs onto stable.
+  Publish only through `npm run release:publish`. For a beta it re-verifies the
+  draft, publishes it, anonymously downloads every tagged updater manifest and
+  the artifacts they advertise (checking the updater signatures), and only then
+  promotes the complete `latest-*-beta-*.json` set onto the latest stable
+  release under the existing lock. Stable publishing runs no separate beta-feed
+  promotion. After publishing, run `npm run release:verify:published`. It
+  requires the complete standard target matrix for the current stable or beta
+  channel and verifies the exact release version, then downloads referenced
+  updater artifacts and checks their signatures. Stable verification also
+  requires the beta-target endpoints that move final-beta installs onto stable.
   `REQUIRED_UPDATER_TARGETS` adds intentional optional targets such as Linux
   ARM64 to that required set.
+- If beta feed promotion fails after the release is public, do not republish.
+  The feed transaction restores the previous feed when it can, but a failed
+  rollback, lock release, or cleanup can leave the live feed partially changed
+  or blocked. Fix the cause, inspect the latest stable release, then retry only
+  the feed with `npm run release:sync-beta-manifests`. Remove a stale
+  `zinnia-beta-manifest-sync-lock` asset only when no signer is active.
 - GitHub may temporarily expose an unpublished draft under an `untagged-*`
   identifier. Release scripts accept it only when the draft name and target
   commit match exactly, then set the intended `vX.Y.Z` tag during publication.

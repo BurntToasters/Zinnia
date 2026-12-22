@@ -4,17 +4,23 @@ This runbook covers the final transition from an accepted beta to its stable
 release. In commands below, replace `X.Y.Z` with the stable version and `N`
 with the accepted beta number. Do not use it to bypass a failed candidate or
 `main` gate. Run these commands from the canonical repository. Uncommitted
-files do not block quality-gate proof recording or release scripts. Proof still
-checks the commit, lockfiles, environment, and completion time; it does not
-identify arbitrary workspace edits. Flatpak source export continues to use
-`git archive HEAD`, so local edits are excluded from that bundle.
+files do not block quality-gate proof recording or release scripts, and dirty
+working trees remain intentionally eligible. The proof binds the tested
+working tree through `sourceSha256`, which covers tracked files and untracked
+non-ignored files, including additions, edits, and tracked deletions, while
+excluding generated Tauri schema paths and the proof and session files
+themselves. It also checks the commit, lockfiles, environment, and completion
+time; any later edit to a covered path invalidates the proof. Flatpak source
+export continues to use `git archive HEAD`, so only committed `HEAD` is
+exported and local edits and untracked files are excluded from that bundle.
 The legacy `--require-clean-proof` flag requires proof recording, without a
 clean-working-tree requirement.
 
 ## 1. One-time beta-tag enforcement
 
-The `main` and `beta` branches intentionally have no branch protection. The
-`beta` branch is mutable and may be deleted and recreated. Pull request review,
+The `main` branch requires the `ci-gate` status check (strict; administrators
+are exempt). The `beta` branch has no branch protection, so it is mutable and
+may be deleted and recreated. Pull request review,
 hosted CI, and promotion policy checks are mandatory release-process gates that
 operators must verify; GitHub does not enforce them through branch rules. With
 a GitHub CLI account that has repository administration permission, you can
@@ -55,8 +61,9 @@ beta-tag ruleset is not checked for now.
 For a public repository, verify the repository or organization Actions event
 policy explicitly permits this restricted `pull_request_target` workflow;
 GitHub's default public-repository policy will block that event when enforced.
-Because neither release branch has protection, operators must require the
-appropriate PR reviews and checks before merging. `release:preflight` no longer
+Because `beta` has no branch protection and `main` requires only the `ci-gate`
+status check, operators must require the appropriate PR reviews and checks
+before merging. `release:preflight` no longer
 checks hosted CI status. Operators must confirm a successful hosted push
 `ci-gate` on the exact `main` (stable) or `beta` (beta) HEAD before releasing,
 including when a direct push bypasses the normal review flow.
@@ -110,8 +117,12 @@ gh label create "accepted-beta:vX.Y.Z-beta.N" --color 0E8A16 --description "sha=
 gh pr edit PR_NUMBER --add-label "accepted-beta:vX.Y.Z-beta.N"
 ```
 
-Keep the tag immutable after acceptance. The trusted policy requires exactly
-one `accepted-beta:` label on the promotion PR, an exact branch/version/tag
+Do not begin promotion until burn-in is complete on the exact published
+accepted beta SHA and the latest trusted push run of
+`.github/workflows/ci.yml` on `refs/heads/beta` for that same SHA has a green
+`ci-gate`. Keep the tag immutable after acceptance, whether or not the optional
+ruleset is installed. The trusted policy requires exactly one `accepted-beta:`
+label on the promotion PR, an exact branch/version/tag
 match, the tag at the SHA in that label description, a published non-draft beta
 prerelease for that tag, and a successful trusted hosted `ci-gate` on that exact
 beta SHA from the successful push run of `.github/workflows/ci.yml` on
@@ -124,17 +135,19 @@ except added or modified
 documentation and test files on a strict allowlist. A merge commit ancestry
 relationship is not required; comparison is between the two trees. A
 production, packaging, dependency, workflow, or release-tooling change requires
-another published and accepted beta. The base-owned policy verifies the active
-update/deletion rules and re-resolves the remote tag before it reports success.
-The acceptance label does not replace the independent required PR approval.
-Verify the label and SHA in the PR's audit trail before merge.
+another published and accepted beta. The base-owned policy re-resolves the
+remote tag before it reports success; it does not require the optional beta-tag
+ruleset. The acceptance label does not replace the independent required PR
+approval. Verify the label and SHA in the PR's audit trail before merge.
 
 Do not run `release:preflight` on `next-X.Y.Z`; it deliberately accepts only an
 actual release branch (`beta` for beta versions and `main` for stable versions).
-Open the promotion pull request from `next-X.Y.Z` directly to `main`. Both
-required checks and all GitHub Actions proof jobs for that exact pull-request
-head must be green on every supported runner before merge. Do not treat a
-platform-local release build as a replacement for cross-platform CI. If the
+Open the promotion pull request from `next-X.Y.Z` directly to `main`. The
+trusted `release-policy` check and every required CI check and GitHub Actions
+proof job must be green on the exact promotion PR head before merge. A missing,
+stale or failed `ci-gate` or `release-policy`, incomplete burn-in, or evidence
+from a different SHA blocks promotion, and no stable bypass exists. Do not treat
+a platform-local release build as a replacement for cross-platform CI. If the
 production-tree comparison above finds a runtime change, stop: that runtime
 must be beta-tested before stable promotion. Require all six platform-specific `archive-io-promotion-*`
 release-scale benchmark artifacts for that exact PR head. Each artifact must
@@ -230,6 +243,17 @@ npm run release:linux
 Run `release:linux:arm64` only on the supported ARM64 release environment when
 that artifact is part of the release. Do not use beta recovery overrides for a
 stable release.
+
+Each platform release command finishes with `release:finalize`, which runs
+`release:mirror` and then resets and cleans the git worktree (`git fetch
+origin`, `git reset --hard @{u}`, and `git clean -fd`) after mirroring. That
+discards uncommitted tracked edits and removes untracked files and directories
+after the mirror completes. Preserve uncommitted work elsewhere before
+starting, or run `npm run release:mirror` directly: it is non-destructive to
+the git worktree and does not reset or clean it, though it still removes
+build-only entries under `release/` while mirroring. The dirty-worktree
+allowance in this runbook does not protect uncommitted files from
+`release:finalize`.
 
 The platform release commands and `release:prepare` temporarily skip unpackaged
 GUI E2E on signing VMs. All remaining checks still run, and the quality-gate
@@ -381,6 +405,47 @@ condition.
     archives in one folder and choose Extract with Zinnia on all of them. Pass:
     each archive extracts into its own folder beside the archives without a
     click, and no batch starts twice.
+26. **Per-user association defaults across clean install, update and
+    uninstall (Windows).** On a clean profile, note whether
+    `HKCU\Software\Classes\.zip`, `.7z` and `.tzst` exist, their default value,
+    and any `<ext>_backup` value. Install Zinnia, choose it for the three types,
+    update through the in-app updater, then uninstall. Repeat the same reads
+    after the update and after the uninstall. Pass: when another app owned a
+    type before the install, its default is back after the uninstall and no
+    `<ext>_backup` value remains; when no app owned it, the default is absent
+    after the uninstall and no `<ext>_backup` value remains. After the
+    uninstall, no default names Zinnia's removed class. This check reads only
+    `HKCU\Software\Classes`; do not use UserChoice or the Default Apps picker
+    as evidence.
+27. **Uninstall when a script policy blocks PowerShell (Windows).** On a fresh
+    VM snapshot, set the Group Policy "Turn on Script Execution" to "Allow only
+    signed scripts" and confirm `MachinePolicy` is `AllSigned`. On an install
+    with no Win11 sparse packages, uninstall. Pass: the details show a warning
+    that the unregister script failed, the inline probe finds no package, and
+    the uninstall finishes. Restore the VM snapshot, set the same policy, then
+    install with the packages registered and uninstall. Pass: the uninstall
+    stops with the "could not unregister" prompt and leaves the packages
+    registered. If PowerShell cannot run the probe at all, the uninstall must
+    also stop instead of deleting the shell directory.
+28. **Extraction to a drive root (Windows).** Extract a link-free `.7z` and a
+    link-free `.tar.gz` into `E:\`. Pass: both succeed, the payload appears
+    directly under `E:\`, and no `.zinnia-` stage or journal remains. Extract a
+    TAR with a symbolic link and a TAR with only a hard link into `E:\`. Pass:
+    both are refused with "This archive contains links and cannot be extracted
+    into the top folder of a drive. Choose a folder on the drive.", no payload
+    is published, and no `.zinnia-` stage is left. That text is unchanged for
+    real drive roots. An ordinary folder staged inside itself gets this refusal
+    instead: "This archive contains links and cannot be extracted directly into
+    this folder. Choose or create a subfolder."
+29. **Reset and restart after opening an archive (Windows and Linux).** Open a
+    ZIP so Zinnia starts with it, then use Reset and restart. On Linux also
+    install an update that restarts Zinnia. Pass: the restarted app shows no
+    inputs and starts no extraction or compress.
+30. **Second archive during a long quick extraction (Windows and macOS).** Start
+    a large quick extraction, then open a second archive. Pass: the status says
+    "Waiting for the current extraction to finish…", the second archive starts
+    after the first finishes, and neither "Bundled 7-Zip runtime check failed"
+    nor "Another archive operation is already running." appears.
 
 ## 7. Verify the draft before publishing
 
@@ -408,11 +473,25 @@ The second command must prove the live updater feed and signatures for `X.Y.Z`.
 Verify GitHub shows `vX.Y.Z` as the latest non-prerelease release and that the
 tag resolves to the exact stable `main` commit.
 
+For a beta version, `release:publish` promotes the beta feed only after the
+release is public. It reruns draft verification, flips the release, anonymously
+downloads the published tag's updater manifests and every artifact they
+advertise (checking the updater signatures), and only then swaps the complete
+`latest-*-beta-*.json` set onto the latest stable release under the existing
+lock. Signing uploads the beta manifests to the draft and never promotes the
+live feed. If promotion fails after the release is public, do not republish.
+The feed transaction restores the previous feed when it can, but a failed
+rollback, lock release, or cleanup can leave the live feed partially changed or
+blocked. Fix the cause, inspect the latest stable release, then retry only the
+feed with `npm run release:sync-beta-manifests`. Remove a stale
+`zinnia-beta-manifest-sync-lock` asset only when no signer is active.
+
 ## 9. Post-release checks
 
 Install or update to `X.Y.Z` through each supported distribution path and perform
 a short smoke test of compress, extract, browse, updater, and platform shell
-integration. The `main` and `beta` branches remain intentionally unprotected.
+integration. The `main` branch requires the `ci-gate` status check, and the
+`beta` branch remains unprotected.
 The `beta` branch may be deleted and recreated; immutable beta release tags
 are protected only when the optional tag ruleset is installed.
 

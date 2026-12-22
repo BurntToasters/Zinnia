@@ -4,7 +4,9 @@ use super::extract_window::{
     bump_extract_warm_idle_generation, extract_session_init_script, warm_idle_timer_still_owns,
     EXTRACT_WARM_IDLE_ACTIVE, EXTRACT_WARM_IDLE_GENERATION,
 };
-use super::open_path::{derive_extract_destination_path, normalize_destination_path};
+use super::open_path::{
+    derive_extract_destination_path, normalize_destination_path, repair_windows_trailing_quote,
+};
 use super::open_routing::{
     enqueue_pending_batch, looks_like_archive_path, parse_open_request_args,
     parse_open_request_args_ex, parse_shell_handoff_contents, record_shell_handoff_error,
@@ -697,6 +699,43 @@ fn pending_path_queue_accepts_duplicate_only_requests_at_capacity() {
     ));
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].paths.len(), 4_096);
+}
+
+#[test]
+fn windows_drive_root_quote_becomes_a_backslash() {
+    // Explorer passes "C:\" for a drive root; argv parsing leaves "C:\"" as
+    // the argument. The flag is passed explicitly so this runs on every host.
+    assert_eq!(repair_windows_trailing_quote("C:\"", true), "C:\\");
+    // A folder name with a space: argv parsing leaves the quote after the name.
+    assert_eq!(
+        repair_windows_trailing_quote("D:\\Archive Folder\"", true),
+        "D:\\Archive Folder\\"
+    );
+}
+
+#[test]
+fn trailing_quote_is_kept_off_windows() {
+    assert_eq!(repair_windows_trailing_quote("C:\"", false), "C:\"");
+    assert_eq!(
+        repair_windows_trailing_quote("/tmp/odd\"", false),
+        "/tmp/odd\""
+    );
+}
+
+#[test]
+fn arguments_without_a_trailing_quote_are_unchanged() {
+    for arg in ["C:\\", "C:\\folder", "\"quoted\"middle", "a\"b", ""] {
+        assert_eq!(repair_windows_trailing_quote(arg, true), arg);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn open_path_arg_repairs_a_drive_root_on_windows() {
+    assert_eq!(
+        super::open_path::normalize_open_path_arg("C:\"").as_deref(),
+        Some("C:\\")
+    );
 }
 
 fn temp_base(tag: &str) -> std::path::PathBuf {

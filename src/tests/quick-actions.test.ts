@@ -163,6 +163,38 @@ describe("executeQuickAction", () => {
     expect(mocks.runAction).not.toHaveBeenCalled();
   });
 
+  it("does not run test-then-extract with more than one archive", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    state.inputs = ["/tmp/one.7z", "/tmp/two.7z"];
+
+    await executeQuickAction("extract-test-then-extract");
+
+    expect(mocks.testArchive).not.toHaveBeenCalled();
+    expect(mocks.runAction).not.toHaveBeenCalled();
+    const feedback = document.getElementById("quick-action-feedback");
+    expect(feedback?.hidden).toBe(false);
+    expect(feedback?.textContent).toBe(
+      "Test, then extract works with one archive at a time. Choose one archive.",
+    );
+    expect(state.lastQuickActionByMode.extract).toBeUndefined();
+  });
+
+  it("runs test-then-extract for a single archive as before", async () => {
+    const app = document.getElementById("app") as HTMLElement;
+    app.dataset.mode = "extract";
+    state.inputs = ["/tmp/one.7z"];
+    mocks.testArchive.mockResolvedValueOnce("passed");
+
+    await executeQuickAction("extract-test-then-extract");
+
+    expect(mocks.testArchive).toHaveBeenCalledTimes(1);
+    expect(mocks.runAction).toHaveBeenCalledTimes(1);
+    expect(state.lastQuickActionByMode.extract).toBe(
+      "extract-test-then-extract",
+    );
+  });
+
   it("preserves an extract password only between test and extract", async () => {
     const app = document.getElementById("app") as HTMLElement;
     app.dataset.mode = "extract";

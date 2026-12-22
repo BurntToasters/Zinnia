@@ -32,3 +32,25 @@ E2E proof: `node scripts/e2e-linux-rpm.mjs` on Linux with Node and Rust availabl
 It compiles a disposable executable and invokes the actual installed Tauri CLI
 to bundle beta and stable RPMs. Artifacts and command output remain under
 `coverage/linux-rpm-prerelease/`, with checksums in `result.json`.
+
+## RPM epoch for stable updates
+
+Beta RPM versions are `0.7.0-beta.N`. RPM orders any `0.7.0-beta.N` above
+`0.7.0`, so `rpm -U` refuses the stable `0.7.0` package over an installed beta.
+`src-tauri/tauri.conf.json` sets `bundle.linux.rpm.epoch` to 1 (the key is
+`epoch` under `RpmConfig` in `node_modules/@tauri-apps/cli/config.schema.json`).
+RPM compares the epoch before the version string, so every epoch-1 package
+sorts above every epoch-0 package, including the betas.
+
+The epoch must never be removed or lowered. Removing it, or setting it back to
+0, makes later stable packages sort below installed betas and blocks the
+upgrade. Any future RPM version must keep the epoch at 1 or higher.
+
+Failure modes recorded before this change (see
+`docs/validation/beta6-platform.failure-modes.md`, L1 to L4): the epoch key is
+missing from the shipped config; the epoch is removed or lowered later; the
+E2E fixture does not set the epoch, so the proof does not test the shipped
+setting; the key name is not in the schema and the bundler ignores it.
+
+Proof: `scripts/e2e-linux-rpm.mjs` sets the same epoch in its fixture and, when
+`rpm` is installed, checks that `rpm -qp --qf "%{EPOCH}"` prints 1.

@@ -94,6 +94,7 @@ jobs:
         id: quality-gate
         env:
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
         run: npm run test:all
       - name: Archive I/O structural performance gate
         run: node bench/archive-io/structural-check.mjs
@@ -147,6 +148,8 @@ jobs:
         run: npm run test:e2e-runner
       - name: Windows archive I/O workflow contract tests
         run: npm run test:archive-io-workflow
+      - name: Prepare Windows shell resource stubs
+        run: npm run prepare:win-shell-stubs
       - name: ACL schema drift gate (default vs e2e features)
         shell: pwsh
         run: |
@@ -480,6 +483,7 @@ jobs:
         env:
           # Matches quality-gate; ignored by the Windows and macOS WebViews.
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
         run: npm run test:e2e
       - name: Require exact-commit E2E proof
         shell: bash
@@ -529,6 +533,23 @@ jobs:
       # circular because build VMs cannot publish until this CI passes.
       - name: Published updater feed sanity
         run: npm run validate:updater:live
+
+  # Release builds run the release scripts on Node 24 LTS, while the rest of CI
+  # uses NODE_VERSION. Test the release-script path on Node 24 as well.
+  release-scripts-node24:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "24"
+      - name: Install latest npm 12
+        run: npm install --global npm@${{ env.NPM_VERSION }} --ignore-scripts --min-release-age=3
+      - run: npm ci --ignore-scripts
+      - run: npm run test:cargo-safe-update
 
   # Unsigned compile smoke only: not a release. Signed NSIS/DMG/AppImage stay on build VMs.
   smoke-build:
@@ -704,6 +725,7 @@ jobs:
       - e2e-runner-windows
       - rust-check
       - updater-manifest
+      - release-scripts-node24
       - smoke-build
       - macos-universal-smoke
       - security-audit
@@ -720,6 +742,7 @@ jobs:
           E2E_RUNNER_WINDOWS: ${{ needs.e2e-runner-windows.result }}
           RUST_CHECK: ${{ needs.rust-check.result }}
           UPDATER_MANIFEST: ${{ needs.updater-manifest.result }}
+          RELEASE_SCRIPTS_NODE24: ${{ needs.release-scripts-node24.result }}
           SMOKE_BUILD: ${{ needs.smoke-build.result }}
           MACOS_UNIVERSAL_SMOKE: ${{ needs.macos-universal-smoke.result }}
           SECURITY_AUDIT: ${{ needs.security-audit.result }}
@@ -734,6 +757,7 @@ jobs:
           test "$E2E_RUNNER_WINDOWS" = success
           test "$RUST_CHECK" = success
           test "$UPDATER_MANIFEST" = success
+          test "$RELEASE_SCRIPTS_NODE24" = success
           test "$SMOKE_BUILD" = success
           test "$MACOS_UNIVERSAL_SMOKE" = success
           test "$SECURITY_AUDIT" = success

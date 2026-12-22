@@ -46,6 +46,9 @@ const colors = {
 const defaultTimeoutMs = 300_000;
 const rustTimeoutMs = process.platform === "win32" ? 1_200_000 : 600_000;
 const E2E_AGGREGATE_CLEANUP_GRACE_MS = 60_000;
+// The e2e command pipes every suite; its output exceeds spawnSync's 1 MiB
+// default. Only this command raises the bound.
+const e2eOutputMaxBuffer = 64 * 1024 * 1024;
 
 export function e2eAggregateTimeoutMs(
   env = process.env,
@@ -219,6 +222,9 @@ function runCommand(name, command, args, parser, results, options = {}) {
     windowsHide: true,
     timeout,
     env: options.env ? { ...process.env, ...options.env } : process.env,
+    ...(options.maxBuffer === undefined
+      ? {}
+      : { maxBuffer: options.maxBuffer }),
   });
 
   const stdout = run.stdout || "";
@@ -567,6 +573,7 @@ function main({
     } else {
       runner("e2e", npm, ["run", "test:e2e"], null, results, {
         timeout: e2eAggregateTimeoutMs(),
+        maxBuffer: e2eOutputMaxBuffer,
       });
     }
   } else {

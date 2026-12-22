@@ -5,6 +5,7 @@ import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 type AnyInvoke = (cmd: string, payload?: unknown) => unknown;
 
 function mountExtractDom(): void {
+  document.title = "Zinnia: Extracting";
   document.body.innerHTML = `
     <div id="extract-app" class="extract-app">
       <button id="titlebar-min">Minimize</button>
@@ -742,6 +743,45 @@ describe("extract-window", () => {
     ).toBe("Finished with warnings. Check the extracted files.");
   });
 
+  it("V-metadata-omitted: a success with Finder metadata left out says so and stays open", async () => {
+    vi.useFakeTimers();
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        return {
+          stdout: "",
+          stderr: "",
+          code: 0,
+          notices: [
+            {
+              kind: "finder-metadata-skipped",
+              count: 2,
+              examples: ["project/._config", "project/._preferences/theme"],
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe(
+      "Extraction finished with items left out. Left out 2 items that match the Finder metadata exclusion: project/._config and project/._preferences/theme.",
+    );
+    expect(document.querySelector("h1")?.textContent).toBe(
+      "Extraction finished with items left out",
+    );
+    vi.advanceTimersByTime(5000);
+    await flushAsync();
+    expect(
+      invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
+    ).toBe(false);
+    expect(
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toContain("Left out 2 items");
+  });
+
   it("V-failure-primary-retry: after a failure Retry is the filled button and Close is plain", async () => {
     await setupAndRun(async (cmd) => {
       if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
@@ -825,6 +865,51 @@ describe("extract-window", () => {
         .getElementById("retry-btn")
         ?.classList.contains("btn--recommended"),
     ).toBe(false);
+  });
+
+  it("R6-1 restores the running heading and title when Retry starts", async () => {
+    let runs = 0;
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "run_7z") {
+        runs += 1;
+        return runs === 1
+          ? { stdout: "", stderr: "fatal extraction error", code: 2 }
+          : new Promise(() => {});
+      }
+      return undefined;
+    });
+    const heading = document.querySelector("h1") as HTMLElement;
+    expect(heading.textContent).toBe("Extraction failed");
+    expect(document.title).toBe("Zinnia: Failed");
+
+    (document.getElementById("retry-btn") as HTMLButtonElement).click();
+
+    expect(heading.textContent).toBe("Extracting");
+    expect(document.title).toBe("Zinnia: Extracting");
+  });
+
+  it("R6-2 restores the running heading and title when Choose another folder starts", async () => {
+    let runs = 0;
+    await setupAndRun(async (cmd) => {
+      if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
+      if (cmd === "choose_extract_destination") return "/tmp/other";
+      if (cmd === "run_7z") {
+        runs += 1;
+        return runs === 1
+          ? { stdout: "", stderr: "fatal extraction error", code: 2 }
+          : new Promise(() => {});
+      }
+      return undefined;
+    });
+    const heading = document.querySelector("h1") as HTMLElement;
+    expect(heading.textContent).toBe("Extraction failed");
+
+    (document.getElementById("choose-folder-btn") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(runs).toBe(2));
+
+    expect(heading.textContent).toBe("Extracting");
+    expect(document.title).toBe("Zinnia: Extracting");
   });
 
   it("keeps successful extraction visible until the user acts", async () => {

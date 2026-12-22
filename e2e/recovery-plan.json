@@ -1,5 +1,5 @@
 {
-  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs two unpackaged app launches on one profile: a crash launch with ZINNIA_E2E_CRASH_AT, then a clean relaunch that must recover. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
+  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs a crash launch with ZINNIA_E2E_CRASH_AT and a clean relaunch on one profile; entries with orphanSweepRestart run a third launcher on that same profile after acknowledgment. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
   "crashCases": [
     {
       "id": "extract-after-journal",
@@ -16,11 +16,43 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-before-promote-stage-renamed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "renameStageToMissingDestination": true,
+      "expect": "acknowledgeable-preserved"
+    },
+    {
+      "id": "extract-before-promote-stage-changed",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "absent",
+      "moveStageAsideAndInstallChangedDestination": true,
+      "expect": "ambiguous-blocked"
+    },
+    {
       "id": "extract-mid-promotion",
       "operation": "extract",
       "point": "mid-promotion",
       "destination": "preexisting",
       "expect": "rolled-back"
+    },
+    {
+      "id": "extract-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deleteEmptyStageAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-user-deleted-published",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "deletePublishedItemBetweenLaunches": true,
+      "expect": "acknowledgeable"
     },
     {
       "id": "extract-mid-batch",
@@ -70,6 +102,15 @@
       "expect": "rolled-back"
     },
     {
+      "id": "extract-replace-mid-promotion-deleted-stage",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
       "id": "extract-replace-mid-batch",
       "operation": "extract",
       "point": "mid-batch",
@@ -84,6 +125,15 @@
       "point": "after-commit",
       "destination": "conflict",
       "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-replace-after-commit-deleted-stage",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "deleteEmptyStageAfterCrash": true,
       "expect": "committed"
     },
     {
@@ -116,11 +166,28 @@
       "expect": "rolled-back"
     },
     {
+      "id": "create-mid-promotion-parent-moved",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "moveOutputFolderAwayAfterCrash": true,
+      "expect": "acknowledgeable-output-missing"
+    },
+    {
       "id": "create-after-commit",
       "operation": "create",
       "point": "after-commit",
       "output": "existing",
       "expect": "committed"
+    },
+    {
+      "id": "create-unreadable-acknowledged",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "corruptJournalAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "unreadable-acknowledged"
     }
   ],
   "scenarioSpecs": [
@@ -181,7 +248,9 @@
     "./specs/stable-partial-compress.spec.js",
     "./specs/stable-detected-type.spec.js",
     "./specs/stable-existing-files.spec.js",
-    "./specs/stable-replace-existing.spec.js"
+    "./specs/stable-replace-existing.spec.js",
+    "./specs/stable-locked-archive.spec.js",
+    "./specs/stable-volume-root.spec.js"
   ],
-  "suiteCount": 92
+  "suiteCount": 111
 }

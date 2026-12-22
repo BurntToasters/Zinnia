@@ -10,10 +10,16 @@ import {
 } from "../archive";
 import { chooseExtract } from "../files";
 import { wirePasswordToggle } from "../power-helpers";
+import { state } from "../state";
+
+/** A user close waits while a run owns the modal; the run closes it itself. */
+function closeUnlessRunning(): void {
+  if (!state.running) closeSelectiveExtractModal();
+}
 
 export function wireSelectiveModalEvents(): void {
-  $("close-selective").addEventListener("click", closeSelectiveExtractModal);
-  $("selective-cancel").addEventListener("click", closeSelectiveExtractModal);
+  $("close-selective").addEventListener("click", closeUnlessRunning);
+  $("selective-cancel").addEventListener("click", closeUnlessRunning);
   $("selective-search").addEventListener("input", () => {
     setSelectiveExtractSearch(
       $<HTMLInputElement>("selective-search").value,
@@ -26,7 +32,7 @@ export function wireSelectiveModalEvents(): void {
     void runSelectiveExtractFromModal();
   });
   $("selective-overlay").addEventListener("click", (e) => {
-    if (e.target === e.currentTarget) closeSelectiveExtractModal();
+    if (e.target === e.currentTarget) closeUnlessRunning();
   });
   $("selective-browse-dest").addEventListener("click", async () => {
     await chooseExtract();

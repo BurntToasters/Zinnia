@@ -3,6 +3,11 @@ import {
   describeRunNotices,
   batchExistingSkipNotice,
   batchSkipToastText,
+  batchNoticeToastText,
+  emptyBatchNoticeSummary,
+  addRunNoticeCounts,
+  finderMetadataOmittedCount,
+  isFinderMetadataMember,
   nothingExtractedMessage,
   $,
   parseThreads,
@@ -16,6 +21,15 @@ import {
   trapFocus,
   releaseFocusTrap,
 } from "../utils";
+import {
+  deriveBatchExtractDestinations,
+  deriveExtractDestinationPath,
+  deriveOutputArchivePath,
+  resolveExtractDestinationAutofill,
+  resolveOutputArchiveAutofill,
+  swapArchiveExtension,
+  withArchiveFileName,
+} from "../extract-path";
 
 function setVisibleForFocus(el: HTMLElement, parent: HTMLElement): void {
   Object.defineProperty(el, "offsetParent", {
@@ -599,6 +613,87 @@ describe("existing-skipped notices", () => {
   });
 });
 
+describe("POSIX trailing literal backslash paths", () => {
+  // On POSIX a trailing backslash is part of the directory name, not a separator.
+  const backslashDir = "/tmp/work\\";
+
+  it("joins extract destinations inside a directory whose name ends in a backslash", () => {
+    expect(deriveExtractDestinationPath(`${backslashDir}/example.zip`)).toBe(
+      `${backslashDir}/example`,
+    );
+    expect(deriveExtractDestinationPath(`${backslashDir}/archive.tar.gz`)).toBe(
+      `${backslashDir}/archive`,
+    );
+  });
+
+  it("joins batch extract destinations and keeps the literal backslash folder", () => {
+    expect(
+      deriveBatchExtractDestinations(backslashDir, [
+        "/in/a.7z",
+        "/in/notes.txt.gz",
+      ]),
+    ).toEqual([`${backslashDir}/a`, backslashDir]);
+    expect(
+      resolveExtractDestinationAutofill("", null, `${backslashDir}/a.zip`, [
+        `${backslashDir}/a.zip`,
+        `${backslashDir}/b.zip`,
+      ]),
+    ).toBe(backslashDir);
+  });
+
+  it("keeps a compress folder name ending in a backslash and places output beside it", () => {
+    expect(deriveOutputArchivePath([backslashDir], "7z")).toBe(
+      `${backslashDir}.7z`,
+    );
+    expect(resolveOutputArchiveAutofill("", null, [backslashDir], "gzip")).toBe(
+      `${backslashDir}.gz`,
+    );
+    expect(
+      deriveOutputArchivePath(
+        [`${backslashDir}/a.txt`, `${backslashDir}/b.txt`],
+        "zip",
+      ),
+    ).toBe(`${backslashDir}/work\\.zip`);
+  });
+
+  it("does not double or drop separators when replacing a file name or extension", () => {
+    expect(
+      withArchiveFileName(`${backslashDir}/current.7z`, "/other/derived.zip"),
+    ).toBe(`${backslashDir}/derived.zip`);
+    expect(swapArchiveExtension(`${backslashDir}/report.7z`, "zip")).toBe(
+      `${backslashDir}/report.zip`,
+    );
+  });
+
+  it("preserves trailing separators on POSIX slash paths", () => {
+    expect(deriveOutputArchivePath(["/home/user/folder/"], "7z")).toBe(
+      "/home/user/folder.7z",
+    );
+    expect(
+      deriveBatchExtractDestinations("/out/", ["/in/a.7z", "/in/b.zip"]),
+    ).toEqual(["/out/a", "/out/b"]);
+  });
+
+  it("preserves Windows drive, UNC, and mixed-slash joining", () => {
+    expect(deriveOutputArchivePath(["C:\\docs\\readme.txt"], "zip")).toBe(
+      "C:\\docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs/readme.txt"], "zip")).toBe(
+      "C:/docs/readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:/docs\\readme.txt"], "zip")).toBe(
+      "C:/docs\\readme.txt.zip",
+    );
+    expect(deriveOutputArchivePath(["C:\\docs\\"], "zip")).toBe("C:\\docs.zip");
+    expect(
+      deriveOutputArchivePath(["\\\\server\\share\\folder\\readme.txt"], "zip"),
+    ).toBe("\\\\server\\share\\folder\\readme.txt.zip");
+    expect(deriveExtractDestinationPath("C:/docs\\example.zip")).toBe(
+      "C:/docs\\example",
+    );
+  });
+});
+
 describe("replaced-backup-kept notices", () => {
   const kept = (count: number) => ({
     stdout: "",
@@ -623,5 +718,94 @@ describe("replaced-backup-kept notices", () => {
     expect(describeRunNotices(kept(2))).toEqual([
       "Could not delete the old copies of 2 replaced files. Zinnia tries again at the next start or extraction.",
     ]);
+  });
+});
+
+describe("finder-metadata-skipped notices", () => {
+  const omitted = (count: number, examples: string[]) => ({
+    stdout: "",
+    stderr: "",
+    code: 0,
+    notices: [{ kind: "finder-metadata-skipped", count, examples }],
+  });
+
+  it("names one ordinary member whose name matches the exclusion", () => {
+    expect(describeRunNotices(omitted(1, ["project/._config"]))).toEqual([
+      "Left out 1 item that matches the Finder metadata exclusion: project/._config.",
+    ]);
+  });
+
+  it("shows at most three paths and counts the rest", () => {
+    expect(
+      describeRunNotices(
+        omitted(5, [
+          "project/._config",
+          "project/._preferences/theme",
+          "project/._photo.jpg",
+          "project/.DS_Store",
+          "project/__MACOSX/info",
+        ]),
+      ),
+    ).toEqual([
+      "Left out 5 items that match the Finder metadata exclusion: project/._config, project/._preferences/theme, project/._photo.jpg and 2 more.",
+    ]);
+  });
+
+  it("still gives a meaningful count when the backend sends no examples", () => {
+    expect(describeRunNotices(omitted(2, []))).toEqual([
+      "Left out 2 items that match the Finder metadata exclusion.",
+    ]);
+  });
+
+  it("matches the same member names the extractor excludes", () => {
+    for (const path of [
+      "project/._config",
+      "project/._preferences/theme",
+      "project/__MACOSX/info",
+      "project/.DS_Store",
+    ]) {
+      expect(isFinderMetadataMember(path), path).toBe(true);
+    }
+    for (const path of [
+      "project/keep.txt",
+      "project/k._z",
+      "_./x",
+      "dir/.DS_Store.txt",
+      "project/__MACOSX2/x",
+    ]) {
+      expect(isFinderMetadataMember(path), path).toBe(false);
+    }
+  });
+
+  it("counts finder notices separately and adds them to batch totals", () => {
+    const result = omitted(3, ["a/._x"]);
+    expect(finderMetadataOmittedCount(result)).toBe(3);
+    expect(finderMetadataOmittedCount(omitted(0, []))).toBe(0);
+    expect(
+      finderMetadataOmittedCount({ stdout: "", stderr: "", code: 0 }),
+    ).toBe(0);
+
+    const summary = emptyBatchNoticeSummary();
+    addRunNoticeCounts(summary, result);
+    addRunNoticeCounts(summary, omitted(2, ["b/._y"]));
+    expect(summary.finderMetadata).toBe(5);
+    expect(batchNoticeToastText(summary)).toBe(
+      "Left out 5 items that match the Finder metadata exclusion in this batch. See the log for each archive.",
+    );
+  });
+
+  it("ignores malformed and unknown entries", () => {
+    expect(
+      describeRunNotices({
+        stdout: "",
+        stderr: "",
+        code: 0,
+        notices: [
+          { kind: "finder-metadata-skipped", count: 0, examples: ["x"] },
+          { kind: "finder-metadata-skipped", count: 1.5, examples: ["x"] },
+          { kind: "future-kind", count: 1, examples: ["x"] },
+        ],
+      }),
+    ).toEqual([]);
   });
 });

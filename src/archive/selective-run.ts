@@ -1,5 +1,14 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { $, nothingExtractedMessage, pluralize } from "../utils";
+import {
+  $,
+  ACCEPTED_METADATA_WARNING,
+  completionWithNotices,
+  finderMetadataOmittedCount,
+  isAcceptedWarningResult,
+  isFinderMetadataMember,
+  nothingExtractedMessage,
+  pluralize,
+} from "../utils";
 import { state, clearBrowseCache } from "../state";
 import {
   getWorkspaceMode,
@@ -10,9 +19,13 @@ import {
   setRunning,
 } from "../ui";
 import { ensureArchivePaths } from "../archive-rules";
-import { confirmExtractDestination } from "../extract-destination";
+import { confirmExtractDestinationConsent } from "../extract-destination";
 import { showToast } from "../toast";
-import { buildExtractArgsFor, currentExistingFilePolicy } from "./args";
+import {
+  buildExtractArgsFor,
+  currentExistingFilePolicy,
+  resetReplacePolicyAfterExtraction,
+} from "./args";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import {
@@ -41,6 +54,7 @@ import { confirmWithE2eQueue } from "../e2e-dialog";
 
 export async function runSelectiveExtractFromModal(): Promise<void> {
   if (state.running) return;
+  setCompletionNotices([]);
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -119,17 +133,32 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       );
       if (!extractAll) return;
     }
+    const selectedFinderMetadata = selectedPaths.filter(isFinderMetadataMember);
+    if (
+      selectedPaths.length > 0 &&
+      selectedFinderMetadata.length === selectedPaths.length
+    ) {
+      const shown = selectedFinderMetadata.slice(0, 3).join(", ");
+      const hidden = selectedFinderMetadata.length - 3;
+      closeSelectiveExtractModal();
+      showToast(
+        `Nothing was extracted. ${selectedFinderMetadata.length === 1 ? "The selected item matches" : "The selected items match"} the Finder metadata exclusion Zinnia always applies: ${shown}${hidden > 0 ? ` and ${hidden} more` : ""}.`,
+        "info",
+        0,
+      );
+      setStatus("Nothing extracted", 2000);
+      return;
+    }
     if (state.cancelRequested) {
       setStatus("Cancelled", 2000);
       return;
     }
-    if (
-      !(await confirmExtractDestination(
-        destination,
-        archive,
-        currentExistingFilePolicy(),
-      ))
-    ) {
+    const destinationDecision = await confirmExtractDestinationConsent(
+      destination,
+      archive,
+      currentExistingFilePolicy(),
+    );
+    if (!destinationDecision.proceed) {
       setStatus("Cancelled", 2000);
       return;
     }
@@ -138,6 +167,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       selectedPaths,
       password,
       destination,
+      destinationDecision.policy,
     );
     devLog(`7z ${sanitizeCommandArgsForPreview(args).join(" ")}`);
     debugLogCommand(args);
@@ -159,7 +189,16 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
 
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
-      return runWithPasswordRetry(args, true, "Extract", browsedIdentity);
+      return runWithPasswordRetry(
+        args,
+        true,
+        "Extract",
+        browsedIdentity,
+        undefined,
+        destinationDecision.replaceConsent
+          ? { replaceConsent: destinationDecision.replaceConsent }
+          : undefined,
+      );
     });
     if (state.cancelRequested && result.code !== 0) {
       hideProgress();
@@ -185,24 +224,48 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       hideProgress();
       showOperationError(result.code, result.stdout, result.stderr);
     } else {
+      const acceptedWarning = isAcceptedWarningResult(result);
+      const warningLine = acceptedWarning ? ACCEPTED_METADATA_WARNING : null;
       const noticeLines = describeRunNotices(result);
+      const finderOmitted = finderMetadataOmittedCount(result);
+      if (selectedFinderMetadata.length > 0 && finderOmitted === 0) {
+        noticeLines.push(
+          `Left out ${selectedFinderMetadata.length} selected ${selectedFinderMetadata.length === 1 ? "item" : "items"} that match${selectedFinderMetadata.length === 1 ? "es" : ""} the Finder metadata exclusion.`,
+        );
+      }
+      const existingNoticeLines = [...noticeLines];
+      const incomplete = finderOmitted > 0 || selectedFinderMetadata.length > 0;
       for (const line of noticeLines) log(line);
-      if (getWorkspaceMode() === "basic") setCompletionNotices(noticeLines);
-      setStatus("Done", 2000);
+      if (warningLine) log(warningLine);
+      const basic = getWorkspaceMode() === "basic";
+      if (basic) {
+        setCompletionNotices(noticeLines, incomplete, warningLine);
+      }
+      setStatus(
+        basic ? "Done" : acceptedWarning ? "Done with warnings" : "Done",
+        2000,
+      );
       hideProgress();
       if (isDebugEnabled()) {
         debugLog("Selective extract finished successfully.");
       }
-      showToast(
+      const baseToast =
         nothingExtractedMessage(result) ??
-          (selectedPaths.length > 0
+        (incomplete
+          ? selectedPaths.length > 0
+            ? "Selected entries extracted, with items left out."
+            : "Extraction finished with items left out."
+          : selectedPaths.length > 0
             ? "Selected entries extracted."
-            : "Extraction complete."),
-        "success",
-      );
-      if (noticeLines.length > 0 && getWorkspaceMode() !== "basic") {
+            : "Extraction complete.");
+      const successToast = acceptedWarning
+        ? completionWithNotices(baseToast, [ACCEPTED_METADATA_WARNING])
+        : baseToast;
+      if (acceptedWarning) showToast(successToast, "success", 0);
+      else showToast(successToast, "success");
+      if (existingNoticeLines.length > 0 && !basic) {
         // Sticky until dismissed, so the skipped-link list is not lost.
-        showToast(noticeLines.join(" "), "info", 0);
+        showToast(existingNoticeLines.join(" "), "info", 0);
       }
       clearPasswordFields();
     }
@@ -227,6 +290,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
     );
   } finally {
     if (sevenZipStarted) clearPasswordFields();
+    resetReplacePolicyAfterExtraction();
     setRunning(false);
   }
 }

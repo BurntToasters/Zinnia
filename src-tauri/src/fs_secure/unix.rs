@@ -410,12 +410,19 @@ pub(crate) fn remove_apple_double_sibling(directory: &std::fs::File, name: &std:
 pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> io::Result<()> {
     use rustix::fs::{AtFlags, Dir};
 
-    // `Dir::read_from` opens its own descriptor for the held directory, so the
-    // iteration state is independent of `directory` and closes on drop.
-    let entries = Dir::read_from(directory)?;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
+    // `Dir::read_from` opens its own descriptor for the held directory. Read every
+    // name first and drop that iterator before any recursion, so each nesting
+    // level keeps one descriptor open instead of two.
+    let names: Vec<std::ffi::CString> = {
+        let entries = Dir::read_from(directory)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            names.push(entry?.file_name().to_owned());
+        }
+        names
+    };
+    for name in &names {
+        let name = name.as_c_str();
         if name.to_bytes() == b"." || name.to_bytes() == b".." {
             continue;
         }
@@ -447,6 +454,45 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
     }
     Ok(())
 }
+
+/// Raise the soft open-file limit to `min(hard limit, 4096)` when it is lower.
+/// It is never lowered. Deep cleanup keeps one descriptor per folder level, and
+/// the macOS default soft limit of 256 is too small for deep trees. A failure is
+/// reported once and otherwise ignored.
+#[cfg(unix)]
+pub(crate) fn raise_nofile_soft_limit() {
+    if let Err(error) = try_raise_nofile_soft_limit() {
+        eprintln!("Could not raise the open file limit: {error}");
+    }
+}
+
+#[cfg(unix)]
+fn try_raise_nofile_soft_limit() -> io::Result<()> {
+    const WANTED: libc::rlim_t = 4096;
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit that getrlimit fills in.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let desired = limit.rlim_max.min(WANTED);
+    if limit.rlim_cur >= desired {
+        return Ok(());
+    }
+    let raised = libc::rlimit {
+        rlim_cur: desired,
+        rlim_max: limit.rlim_max,
+    };
+    // SAFETY: `raised` is a valid rlimit that setrlimit only reads.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn is_unsupported_file_flush(error: &std::io::Error) -> bool {
     let Some(code) = error.raw_os_error() else {
@@ -621,6 +667,71 @@ mod rename_identity_tests {
             &stat("other-empty")
         ));
         assert!(!renamed_entry_matches(&stat("empty"), &stat("content")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod descriptor_limit_tests {
+    use super::{
+        open_directory_nofollow, raise_nofile_soft_limit, remove_directory_contents_relative,
+    };
+
+    fn nofile_limit() -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid, writable rlimit that getrlimit fills in.
+        let status = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(status, 0, "open file limit should be readable");
+        limit
+    }
+
+    #[test]
+    fn raise_nofile_soft_limit_never_lowers_and_caps() {
+        let before = nofile_limit();
+        raise_nofile_soft_limit();
+        let after = nofile_limit();
+        assert_eq!(
+            after.rlim_max, before.rlim_max,
+            "hard limit must not change"
+        );
+        assert_eq!(
+            after.rlim_cur,
+            before.rlim_cur.max(before.rlim_max.min(4096)),
+            "soft limit rises to min(hard, 4096) and is never lowered"
+        );
+    }
+
+    #[test]
+    fn deep_folder_removal_succeeds_with_300_levels() {
+        raise_nofile_soft_limit();
+        assert!(
+            nofile_limit().rlim_cur >= 512,
+            "the 300-level test needs a soft limit of at least 512"
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "zinnia-deep-cleanup-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let mut level = root.clone();
+        for _ in 0..300 {
+            level.push("d");
+            std::fs::create_dir(&level).expect("nested level");
+        }
+        std::fs::write(level.join("leaf.txt"), b"leaf").expect("leaf");
+
+        let directory = open_directory_nofollow(&root).expect("open root");
+        remove_directory_contents_relative(&directory).expect("deep removal");
+        drop(directory);
+
+        assert!(std::fs::read_dir(&root).expect("root").next().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

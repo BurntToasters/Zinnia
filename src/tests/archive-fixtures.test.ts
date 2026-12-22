@@ -313,4 +313,53 @@ describe("existing file policy in the Power extract form", () => {
     expect(args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
     expect(args).not.toContain("-aos");
   });
+
+  it("keeps both when the run resolved to Keep both although the select says Replace", () => {
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("replace");
+    const args = buildExtractArgsFor(
+      state.inputs[0],
+      [],
+      undefined,
+      undefined,
+      "keep-both",
+    );
+    expect(args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(args).not.toContain("-aoa");
+  });
+
+  it("sends Replace only when the run resolved to Replace", () => {
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("keep-both");
+    const args = buildExtractArgsFor(
+      state.inputs[0],
+      [],
+      undefined,
+      undefined,
+      "replace",
+    );
+    expect(args).toContain("-aoa");
+    expect(args).not.toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+  });
+
+  it("keeps both in Basic even when the run resolved to Replace", () => {
+    setWorkspace("basic");
+    (document.getElementById("extract-path") as HTMLInputElement).value =
+      "/tmp/zips-extract";
+    state.inputs = [path.resolve(process.cwd(), "zips", "hello.7z")];
+    setPolicy("replace");
+    const args = buildExtractArgsFor(
+      state.inputs[0],
+      [],
+      undefined,
+      undefined,
+      "replace",
+    );
+    expect(args).toContain(SAFE_EXTRACT_OVERWRITE_MODE);
+    expect(args).not.toContain("-aoa");
+  });
 });

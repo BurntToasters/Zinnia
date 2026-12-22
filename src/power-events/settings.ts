@@ -39,6 +39,7 @@ import { showToast } from "../toast";
 import { runSetupWizardFlow } from "./setup-wizard-flow";
 import { refreshQuickActionRepeatState } from "../quick-actions";
 import { confirmWithE2eQueue } from "../e2e-dialog";
+import { probeBackendRunning } from "../incoming-paths";
 
 const BASIC_RECENT_ARCHIVES_KEY = "zinnia.basic.recentArchives";
 
@@ -189,6 +190,18 @@ export function wireSettingsEvents(): void {
       "Reset settings",
     );
     if (!confirmed) return;
+
+    // Resetting stops the backend's job for a quick-extract window, so it waits
+    // for a run to finish. A failed check counts as busy.
+    const busy = await probeBackendRunning().catch(() => true);
+    if (busy) {
+      showToast(
+        "Another archive operation is running. Wait for it to finish, then reset Zinnia.",
+        "error",
+        0,
+      );
+      return;
+    }
 
     try {
       discardPendingUpdate();

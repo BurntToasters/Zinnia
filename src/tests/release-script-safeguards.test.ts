@@ -666,14 +666,43 @@ describe("release script safeguards", () => {
     },
   );
 
-  it("keeps a recovery beta→latest sync entry point", () => {
-    const source = fs.readFileSync("scripts/gpg-sign.js", "utf8");
+  describe("defers beta feed promotion until publish verifies the public tag", () => {
+    const signer = fs.readFileSync("scripts/gpg-sign.js", "utf8");
+    const publisher = fs.readFileSync("scripts/publish-release.cjs", "utf8");
     const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
-    expect(source).toContain("--sync-beta-manifests");
-    expect(source).toContain("syncBetaManifestsAfterPublish");
-    expect(packageJson.scripts["release:sync-beta-manifests"]).toContain(
-      "--sync-beta-manifests",
-    );
+
+    it("keeps every signing upload off the live beta feed", () => {
+      const signerMain = signer.slice(
+        signer.indexOf("async function main()"),
+        signer.indexOf("async function syncBetaManifestsAfterPublish()"),
+      );
+      expect(signerMain).not.toContain("syncBetaManifestsToLatestStable(");
+      expect(signerMain).toContain("npm run release:publish");
+    });
+
+    it("publishes, proves public downloads, then promotes the complete feed", () => {
+      const publishedAt = publisher.indexOf("draft: false,");
+      const validatedAt = publisher.indexOf("assertReleaseTagName(");
+      const promotedAt = publisher.indexOf("await runPostPublishBetaSync()");
+      const liveProofAt = publisher.indexOf("release:verify:published");
+      expect(publishedAt).toBeGreaterThan(-1);
+      expect(validatedAt).toBeGreaterThan(publishedAt);
+      expect(promotedAt).toBeGreaterThan(validatedAt);
+      expect(liveProofAt).toBeGreaterThan(promotedAt);
+      expect(publisher).toContain("if (expectedPrerelease)");
+      expect(publisher).toContain("--sync-beta-manifests");
+      expect(packageJson.scripts["release:sync-beta-manifests"]).toContain(
+        "--sync-beta-manifests",
+      );
+      expect(signer).toContain("syncBetaManifestsAfterPublish");
+    });
+
+    it("keeps stable publishes off the feed and offers a feed-only retry", () => {
+      expect(publisher).toContain("npm run release:sync-beta-manifests");
+      expect(publisher).toContain("Do not republish");
+      expect(publisher).toContain("afterPublish");
+      expect(publisher).toMatch(/if \(error\?\.afterPublish\)/);
+    });
   });
 
   it("stages live feed replacements before swapping asset names", () => {

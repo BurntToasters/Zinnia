@@ -394,6 +394,7 @@ pub use integration_status::{
 pub use relaunch::relaunch_app;
 #[doc(hidden)]
 pub use relaunch::{__cmd__relaunch_app, __tauri_command_name_relaunch_app};
+pub(crate) use relaunch::{launch_args_for_this_process, restart_requested, take_restart_marker};
 
 #[cfg(test)]
 mod handler_tests {
