@@ -240,9 +240,9 @@ npm run release:mac
 npm run release:linux
 ```
 
-Run `release:linux:arm64` only on the supported ARM64 release environment when
-that artifact is part of the release. Do not use beta recovery overrides for a
-stable release.
+Do not run `release:linux:arm64`. Linux ARM64 is wired for a possible future
+addition, but it is not supported, built, or planned. Do not use beta recovery
+overrides for a stable release.
 
 Each platform release command finishes with `release:finalize`, which runs
 `release:mirror` and then resets and cleans the git worktree (`git fetch

@@ -56,9 +56,8 @@ Download the installer for your system from the
   Intel) or the ZIP, then move `Zinnia.app` to Applications.
 - **Windows:** run the EXE installer. Builds are available for x64 and ARM64.
 - **Linux:** use the x64 AppImage, or the Flatpak bundle, which you install
-  from the downloaded file. An ARM64 AppImage is published only for releases
-  that include one. DEB and RPM packages are deprecated and scheduled for
-  removal in v0.8.0.
+  from the downloaded file. Linux ARM64 is not supported. DEB and RPM packages
+  are deprecated and scheduled for removal in v0.8.0.
 
 ## Make Zinnia the default app
 
@@ -83,8 +82,8 @@ Download the installer for your system from the
   Explorer integration requires a signed NSIS install.
 - Linux x64: Ubuntu 24.04+, Debian 13+, or Fedora 43+ (or a compatible
   distribution with the required WebKitGTK runtime). The public release ships
-  x64 AppImage, DEB, RPM, and sideloaded Flatpak bundles. ARM64 AppImage/DEB/RPM
-  are published only when explicitly built for that release; Flatpak stays x64.
+  x64 AppImage, DEB, RPM, and sideloaded Flatpak bundles. Linux ARM64 is not
+  supported.
 - Archive size: Browse reads listings up to `64 MiB`, enough for hundreds of
   thousands of ZIP or TAR entries. Extraction checks up to 1,000,000 entries and
   about 4 GB of listing text. See [SECURITY.md](SECURITY.md) for details.
@@ -134,7 +133,9 @@ native build runs.
 - Windows: `npm run build:win`
 - macOS: `npm run build:mac:universal` then `npm run build:mac:zip`
 - Linux x64: `npm run build:linux` (or `npm run build:linux:x64`)
-- Linux ARM64 (on native ARM64 hardware/emulation): `npm run build:linux:arm64`
+- Linux ARM64: not supported. `npm run build:linux:arm64` and the
+  `release:linux:arm64` scripts are wired for a possible future addition, but
+  no Linux ARM64 build is made or released, and none is planned.
 - Flatpak: `npm run flatpak:bundle`
 
 ### Release signing
@@ -148,8 +149,8 @@ native build runs.
   binaries, publishes releases, or consumes release signing secrets.
 - On each release VM, run `npm run b` before its platform release command. This
   destructively resets that VM to the exact `origin/beta` tip. Then run
-  `npm run release:win`, `npm run release:mac`, `npm run release:linux`, or
-  `npm run release:linux:arm64` as appropriate.
+  `npm run release:win`, `npm run release:mac`, or `npm run release:linux` as
+  appropriate.
 - `npm run b` and `npm run r` start with `scripts/guard-reset.mjs`, which
   refuses to reset when the working tree has uncommitted or untracked changes,
   or when the current branch has commits not on its upstream. A branch with no
@@ -170,8 +171,8 @@ native build runs.
   ruleset. It protects beta release tags, not the `main` or `beta` branches.
 - Signed releases are intentionally explicit: run the platform-specific
   `release:win`, `release:mac`, and `release:linux` scripts for the same version.
-  `release:linux` is x64; run `release:linux:arm64` only from a suitable ARM64
-  build environment.
+  `release:linux` is x64. Do not run `release:linux:arm64` for a release: Linux
+  ARM64 is wired but not supported.
   They stage updater manifests, artifacts, checksum files, and detached `.asc`
   signatures in the matching draft GitHub release.
 - Beta signing never promotes the live updater feed. Each signing VM stages its
@@ -188,8 +189,8 @@ native build runs.
   channel and verifies the exact release version, then downloads referenced
   updater artifacts and checks their signatures. Stable verification also
   requires the beta-target endpoints that move final-beta installs onto stable.
-  `REQUIRED_UPDATER_TARGETS` adds intentional optional targets such as Linux
-  ARM64 to that required set.
+  `REQUIRED_UPDATER_TARGETS` adds optional targets to that required set. Leave
+  Linux ARM64 out: it is wired but not supported.
 - If beta feed promotion fails after the release is public, do not republish.
   The feed transaction restores the previous feed when it can, but a failed
   rollback, lock release, or cleanup can leave the live feed partially changed
