@@ -36,6 +36,7 @@ import {
 // docs/validation/batch-replace.failure-modes.md (R01/R03).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
+const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "stable-replace-existing");
 const SOURCE = path.join(ROOT, "source");
 const FIXTURES = path.join(ROOT, "fixtures");
@@ -58,6 +59,9 @@ const LATE_INCOMING = "incoming late writer\n";
 const LATE_OLD = "late writer file\n";
 const LATE_PASSWORD = "e2e-late-writer";
 const BATCH_SUCCESS_TWO = "Successfully extracted 2 archives.";
+// One member name with a literal backslash. It is a single POSIX file name.
+const BACKSLASH_NAME = "dir\\f.txt";
+const INCOMING_BACKSLASH = "incoming backslash\n";
 
 const FAILURE =
   /crc|checksum|data error|operation failed|nothing was extracted|could not|cannot|failed/i;
@@ -158,6 +162,23 @@ function buildFixtures() {
       {
         cwd: linkDir,
       },
+    );
+  }
+  // A member whose name holds a literal backslash. Windows forbids that name,
+  // so this fixture is built only on POSIX hosts, like the link fixture above.
+  if (process.platform !== "win32") {
+    const backslashDir = path.join(SOURCE, "backslash.zip");
+    const archive = path.join(FIXTURES, "backslash.zip");
+    writeFileAt(path.join(backslashDir, BACKSLASH_NAME), INCOMING_BACKSLASH);
+    run7z(sidecar, ["a", "-tzip", "-mx=0", archive, BACKSLASH_NAME], {
+      cwd: backslashDir,
+    });
+    const paths = run7z(sidecar, ["l", "-slt", "--", archive])
+      .stdout.split(/\r?\n/)
+      .filter((line) => line.startsWith("Path = "));
+    assert.ok(
+      paths.includes(`Path = ${BACKSLASH_NAME}`),
+      `the backslash fixture lost its member name: ${JSON.stringify(paths)}`,
     );
   }
 }
@@ -502,6 +523,34 @@ describe("stable replace existing", function () {
       sha256Text("new\n"),
     );
     recordCase("nested", work, {});
+  });
+
+  it("replace over a file whose name holds a backslash writes one file at that name", async function () {
+    if (process.platform === "win32") this.skip();
+    const work = prepareCase("backslash", "backslash.zip", {
+      [BACKSLASH_NAME]: OLD_TEXT,
+    });
+    const named = path.join(work.dest, BACKSLASH_NAME);
+    const lines = await runPower(work.archive, work.dest, {
+      policy: "replace",
+      done: () => hashAt(named) === sha256Text(INCOMING_BACKSLASH),
+    });
+    assertNoFailure(lines, "backslash replace");
+    assert.equal(
+      hashAt(named),
+      sha256Text(INCOMING_BACKSLASH),
+      `${BACKSLASH_NAME} does not hold the new bytes`,
+    );
+    assert.deepEqual(
+      (treeManifest(work.dest) ?? []).map((entry) => entry.path),
+      [BACKSLASH_NAME],
+      "replace split the name into a folder or kept a second copy",
+    );
+    // A Replace that failed mid-way would leave its journal behind and lock
+    // every later archive job, so the journal must be gone.
+    const journalPresent = fs.existsSync(JOURNAL);
+    assert.equal(journalPresent, false, "the Replace left a recovery journal");
+    recordCase("backslash", work, { lines, journalPresent });
   });
 
   it("a single-stream archive asks, then replaces the file next to it", async () => {

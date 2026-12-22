@@ -353,6 +353,16 @@ fn hydrate_move_plan_identities(
     contents: Option<&[u8]>,
     plan: &mut [MoveRecord],
 ) -> Result<(), String> {
+    hydrate_move_plan_identities_within(contents, plan, MAX_EXTRACT_ENTRIES.saturating_mul(3))
+}
+
+/// `record_limit` bounds the identity records read. A direct move writes one
+/// record per entry, and a copy on exFAT writes one more.
+fn hydrate_move_plan_identities_within(
+    contents: Option<&[u8]>,
+    plan: &mut [MoveRecord],
+    record_limit: u64,
+) -> Result<(), String> {
     let Some(contents) = contents else {
         return Ok(());
     };
@@ -369,7 +379,7 @@ fn hydrate_move_plan_identities(
             );
         }
         records = records.saturating_add(1);
-        if records > MAX_EXTRACT_ENTRIES.saturating_mul(2) {
+        if records > record_limit {
             return Err("Extraction identity log exceeds its record safety limit.".to_string());
         }
         let mut line = &raw_line[..raw_line.len() - 1];
@@ -510,6 +520,9 @@ enum RecoveryConflictKind {
     ChangedPublishedTarget,
     /// A Replace backup is missing while its new file is still present.
     MissingReplacedBackup,
+    /// A Replace backup was recorded without a content fingerprint, so it is
+    /// kept unused where it is.
+    UnprovenReplacedBackup,
 }
 
 #[derive(Debug)]
@@ -525,7 +538,7 @@ impl RecoveryConflict {
             kind: RecoveryConflictKind::MissingPublishedObject,
             paths: vec![source.to_path_buf(), target.to_path_buf()],
             detail: format!(
-                "Both extraction source and promoted target are missing: {}",
+                "Both extraction source and promoted target are missing: {}; an earlier interrupted recovery pass may already have removed the file",
                 target.display()
             ),
         }
@@ -553,6 +566,18 @@ impl RecoveryConflict {
         }
     }
 
+    fn unproven_replaced_backup(target: &std::path::Path, backup: &std::path::Path) -> Self {
+        Self {
+            kind: RecoveryConflictKind::UnprovenReplacedBackup,
+            paths: vec![target.to_path_buf(), backup.to_path_buf()],
+            detail: format!(
+                "Recovery kept the published file {} because the replaced original is at {}, which has no content fingerprint and was kept unused",
+                target.display(),
+                backup.display()
+            ),
+        }
+    }
+
     fn missing_backup(target: &std::path::Path, backup: &std::path::Path) -> Self {
         Self {
             kind: RecoveryConflictKind::MissingReplacedBackup,
@@ -576,7 +601,7 @@ impl RecoveryConflict {
         };
         match self.kind {
             RecoveryConflictKind::MissingPublishedObject => format!(
-                "Recovery conflict: published file and staged copy are both missing: {} (staged copy: {})",
+                "Recovery conflict: published file and staged copy are both missing: {} (staged copy: {}); an earlier interrupted recovery pass may already have removed the file",
                 path_at(1),
                 path_at(0)
             ),
@@ -598,6 +623,11 @@ impl RecoveryConflict {
                 "Recovery conflict: replaced original is missing; published file was kept: {} (missing backup: {})",
                 path_at(0),
                 path_at(1)
+            ),
+            RecoveryConflictKind::UnprovenReplacedBackup => format!(
+                "Recovery conflict: replaced original has no content fingerprint and was kept at: {} (published file kept: {})",
+                path_at(1),
+                path_at(0)
             ),
         }
     }
@@ -807,24 +837,31 @@ fn replaced_backup_state_at(
     path: &std::path::Path,
     replaced: &ReplacedFile,
 ) -> Result<RecoveryObjectState, String> {
-    if !replaced.empty {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && !crate::path_safety::is_link_or_reparse(&metadata)
-                    && replaced.identity.fingerprint().is_none() =>
-            {
-                return Err(format!(
-                    "The backup at {} was recorded without a content fingerprint and was kept.",
-                    path.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+    if replaced_backup_lacks_fingerprint(path, replaced)? {
+        return Err(format!(
+            "The backup at {} was recorded without a content fingerprint and was kept.",
+            path.display()
+        ));
     }
     replaced_old_object_state_at(path, replaced)
+}
+
+/// True when a nonempty regular backup carries no content fingerprint in its
+/// recorded identity. Beta 4 and beta 5 Replace records have this shape.
+fn replaced_backup_lacks_fingerprint(
+    path: &std::path::Path,
+    replaced: &ReplacedFile,
+) -> Result<bool, String> {
+    if replaced.empty || replaced.identity.fingerprint().is_some() {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            Ok(metadata.is_file() && !crate::path_safety::is_link_or_reparse(&metadata))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Rolls back one replaced record in two steps: take the new object back, then
@@ -840,6 +877,17 @@ fn rollback_replaced_record(
         .replaced
         .as_ref()
         .ok_or_else(|| RecoveryOperationError::hard("Replaced extraction record has no backup."))?;
+    if matches!(
+        mode,
+        RollbackMode::Recovery | RollbackMode::RecoveryMissingStage
+    ) && replaced_backup_lacks_fingerprint(&replaced.backup, replaced)?
+    {
+        // An unproven backup is kept unused, and nothing for this record is
+        // touched. Strict rollback still refuses it below.
+        return Ok(RollbackRecordOutcome::Conflict(
+            RecoveryConflict::unproven_replaced_backup(&record.target, &replaced.backup),
+        ));
+    }
     let backup_state = replaced_backup_state_at(&replaced.backup, replaced)?;
     if backup_state == RecoveryObjectState::Changed {
         return Err(RecoveryOperationError::hard(format!(
@@ -945,7 +993,18 @@ fn rollback_replaced_record(
             record.target.display()
         )));
     };
-    match recovery_object_state(&record.target, identity)? {
+    let target_state = recovery_object_state(&record.target, identity)?;
+    if target_state == RecoveryObjectState::Changed
+        && path_entry_exists(&record.source)?
+        && publish_temp_is_unplanned_or_verified(record, identity)?
+    {
+        // The staged source is still here, so the new object was never
+        // published. The visible file is the user's own edit of the original.
+        // Only a verified publish copy is removed; the user's file is kept.
+        remove_verified_publish_temp(record, crash_recovery)?;
+        return Ok(RollbackRecordOutcome::RolledBack);
+    }
+    match target_state {
         RecoveryObjectState::Matches | RecoveryObjectState::Changed => {
             Ok(RollbackRecordOutcome::Conflict(
                 RecoveryConflict::missing_backup(&record.target, &replaced.backup),
@@ -956,6 +1015,21 @@ fn rollback_replaced_record(
             record.target.display()
         ))),
     }
+}
+
+/// True when no publish temp was planned, or the planned one is still present
+/// and matches the recorded publish identity.
+fn publish_temp_is_unplanned_or_verified(
+    record: &MoveRecord,
+    identity: &FileIdentity,
+) -> Result<bool, String> {
+    let Some(publish_temp) = &record.publish_temp else {
+        return Ok(true);
+    };
+    if !path_entry_exists(publish_temp)? {
+        return Ok(false);
+    }
+    Ok(recovery_object_state(publish_temp, identity)? == RecoveryObjectState::Matches)
 }
 
 /// True when the backup is the old object. An empty old file is matched by its
@@ -1041,7 +1115,10 @@ fn validate_replaced_paths(
         let plain = matches!(
             (parts.next(), parts.next()),
             (Some(std::path::Component::Normal(_)), None)
-        ) && !old.contains(['/', '\\']);
+        ) && !old.contains('/')
+            // A backslash separates components only on Windows. Elsewhere it is
+            // an ordinary file name character.
+            && !(cfg!(windows) && old.contains('\\'));
         let target_name = record
             .target
             .file_name()
@@ -1945,6 +2022,15 @@ fn recovery_conflict_message(conflicts: &[RecoveryConflict]) -> String {
     if backup > 0 {
         counts.push(format!(
             "{backup} kept because the replaced original is missing"
+        ));
+    }
+    let unproven = conflicts
+        .iter()
+        .filter(|conflict| conflict.kind == RecoveryConflictKind::UnprovenReplacedBackup)
+        .count();
+    if unproven > 0 {
+        counts.push(format!(
+            "{unproven} kept because the replaced original has no content fingerprint"
         ));
     }
     let mut examples = Vec::new();
@@ -6157,6 +6243,420 @@ mod batch_merge_tests {
         std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
             .expect("unlock destination");
         fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_backslash_name_commits_the_new_bytes() {
+        let entries = ["dir\\f.txt"];
+        let existing = ["dir\\f.txt"];
+        let fixture = replace_fixture("zinnia-replace-backslash", &entries, &existing);
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        run_replace(&fixture, &mut recorder)
+            .expect("a backslash is an ordinary file name character on Unix");
+        assert_replace_committed(&fixture, &entries);
+        fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_backslash_crash_after_the_backup_rename_recovers_old_bytes() {
+        let entries = ["dir\\f.txt"];
+        let existing = ["dir\\f.txt"];
+        let fixture = replace_fixture("zinnia-replace-backslash-backup", &entries, &existing);
+        let recorder = crash_at(
+            &fixture,
+            |event| matches!(event, MergeBatchEvent::BackedUp),
+            1,
+        );
+        assert!(
+            std::fs::symlink_metadata(fixture.destination.join("dir\\f.txt")).is_err(),
+            "the target name is empty at the crash"
+        );
+        recover_replace_twice(&fixture, &recorder);
+        assert_replace_restored(&fixture, &entries, &existing);
+        fixture.remove();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_backslash_name_crash_at_every_step_recovers_old_bytes() {
+        replace_crash_at_every_step(
+            "zinnia-replace-backslash-steps",
+            &["dir\\f.txt"],
+            &["dir\\f.txt"],
+        );
+    }
+
+    #[test]
+    fn replaced_old_name_backslash_follows_the_platform_separator() {
+        let root = temp_root("zinnia-replace-backslash-name");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "e".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        let target = destination.join("dir\\f.txt");
+        let record = MoveRecord {
+            source: staged.join("dir\\f.txt"),
+            target: target.clone(),
+            publish_temp: None,
+            publish_identity: None,
+            replaced: Some(ReplacedFile {
+                backup: target
+                    .parent()
+                    .expect("parent")
+                    .join(format!(".zinnia-replaced-{}", "e".repeat(32))),
+                identity: FileIdentity::Unix {
+                    device: 0,
+                    inode: 0,
+                    fingerprint: None,
+                },
+                empty: false,
+                old_name: Some("dir\\f.txt".to_string()),
+            }),
+        };
+        let result = validate_move_record(&staged, &destination, &record);
+        assert_eq!(
+            result.is_err(),
+            cfg!(windows),
+            "a backslash old name is refused only on Windows: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A beta 5 Replace record: the target holds the new bytes, the backup holds
+    /// the old bytes, and the old identity has no content fingerprint.
+    fn unproven_backup_fixture(prefix: &str) -> (Fixture, MoveRecord) {
+        let root = temp_root(prefix);
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "2".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        let source = staged.join("doc.txt");
+        std::fs::write(&source, "new bytes\n").expect("staged new bytes");
+        let target = destination.join("doc.txt");
+        std::fs::write(&target, "new bytes\n").expect("published new file");
+        let published = path_identity_with_fingerprint(&target).expect("published identity");
+        let backup = destination.join(format!(".zinnia-replaced-{}", "2".repeat(32)));
+        std::fs::write(&backup, OLD_TEXT).expect("old bytes at the backup");
+        let legacy = ReplacedFile {
+            backup: backup.clone(),
+            identity: path_entry_identity(&backup).expect("legacy identity"),
+            empty: false,
+            old_name: None,
+        };
+        let record = MoveRecord {
+            source,
+            target,
+            publish_temp: None,
+            publish_identity: Some(published),
+            replaced: Some(legacy),
+        };
+        (
+            Fixture {
+                root,
+                staged,
+                destination,
+            },
+            record,
+        )
+    }
+
+    #[test]
+    fn recovery_unproven_backup_is_a_conflict_and_touches_nothing() {
+        let (fixture, record) = unproven_backup_fixture("zinnia-recovery-unproven");
+        let target = record.target.clone();
+        let backup = record.replaced.as_ref().expect("replaced").backup.clone();
+        for mode in [RollbackMode::Recovery, RollbackMode::RecoveryMissingStage] {
+            let report = rollback_move_records_report(
+                &fixture.staged,
+                &fixture.destination,
+                std::slice::from_ref(&record),
+                true,
+                mode,
+            );
+            assert!(report.hard_errors.is_empty(), "{:?}", report.hard_errors);
+            assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+            assert_eq!(
+                report.conflicts[0].kind,
+                RecoveryConflictKind::UnprovenReplacedBackup
+            );
+            assert!(
+                report.conflicts[0]
+                    .detail
+                    .contains(&format!("the replaced original is at {}", backup.display())),
+                "{}",
+                report.conflicts[0].detail
+            );
+            let failure = report
+                .into_recovery_result()
+                .expect_err("an unproven backup is acknowledgeable in recovery");
+            assert!(failure.can_acknowledge, "{}", failure.message);
+            assert!(
+                failure
+                    .message
+                    .contains("1 kept because the replaced original has no content fingerprint"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(failure.details.len(), 1, "{:?}", failure.details);
+            assert!(failure.details[0].contains(&target.display().to_string()));
+            assert!(failure.details[0].contains(&backup.display().to_string()));
+            assert_eq!(
+                std::fs::read(&backup).expect("backup kept"),
+                OLD_TEXT.as_bytes(),
+                "the unproven backup keeps its bytes"
+            );
+            assert_eq!(
+                std::fs::read(&target).expect("target kept"),
+                b"new bytes\n",
+                "the visible file is kept"
+            );
+            assert_eq!(
+                std::fs::read(&record.source).expect("staged source kept"),
+                b"new bytes\n",
+                "the staged source is not moved"
+            );
+        }
+        fixture.remove();
+    }
+
+    #[test]
+    fn strict_rollback_refuses_an_unproven_replaced_backup() {
+        let (fixture, record) = unproven_backup_fixture("zinnia-strict-unproven");
+        let plan_identity =
+            write_move_plan(&fixture.staged, std::slice::from_ref(&record)).expect("move plan");
+        let error = rollback_persisted_move_plan(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            None,
+        )
+        .expect_err("a live rollback never accepts an unproven backup");
+        assert!(error.contains("without a content fingerprint"), "{error}");
+        let backup = record.replaced.as_ref().expect("replaced").backup.clone();
+        assert_eq!(
+            std::fs::read(&backup).expect("backup kept"),
+            OLD_TEXT.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(&record.target).expect("target kept"),
+            b"new bytes\n"
+        );
+        fixture.remove();
+    }
+
+    /// A Replace record after the new object was published and the user then
+    /// edited the target. The backup is absent. The identity is not the edited
+    /// file's, so the target is Changed against it.
+    fn user_edit_replace_fixture(prefix: &str) -> (Fixture, MoveRecord) {
+        let root = temp_root(prefix);
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "3".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        let source = staged.join("doc.txt");
+        std::fs::write(&source, "new bytes\n").expect("staged new bytes");
+        let target = destination.join("doc.txt");
+        std::fs::write(&target, "user edit\n").expect("user edit");
+        let old = root.join("old.txt");
+        std::fs::write(&old, OLD_TEXT).expect("old file");
+        let old_identity = path_identity_with_fingerprint(&old).expect("old identity");
+        std::fs::remove_file(&old).expect("old file left");
+        let record = MoveRecord {
+            source,
+            target,
+            publish_temp: None,
+            publish_identity: Some(missing_published_identity(&destination)),
+            replaced: Some(ReplacedFile {
+                backup: destination.join(format!(".zinnia-replaced-{}", "4".repeat(32))),
+                identity: old_identity,
+                empty: false,
+                old_name: None,
+            }),
+        };
+        (
+            Fixture {
+                root,
+                staged,
+                destination,
+            },
+            record,
+        )
+    }
+
+    #[test]
+    fn recovery_user_edit_with_staged_source_is_rolled_back() {
+        let (fixture, record) = user_edit_replace_fixture("zinnia-recovery-user-edit");
+        let plan_identity =
+            write_move_plan(&fixture.staged, std::slice::from_ref(&record)).expect("move plan");
+        let result = rollback_persisted_move_plan_recovery(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "a never-published new object is not a conflict: {}",
+            result
+                .err()
+                .map(|failure| failure.message)
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            std::fs::read(&record.target).expect("user edit kept"),
+            b"user edit\n"
+        );
+        assert_eq!(
+            std::fs::read(&record.source).expect("staged source kept"),
+            b"new bytes\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn recovery_user_edit_removes_only_the_verified_publish_temp() {
+        let (fixture, mut record) = user_edit_replace_fixture("zinnia-recovery-user-edit-temp");
+        let temp = fixture
+            .destination
+            .join(format!(".zinnia-publish-{}", "5".repeat(32)));
+        std::fs::write(&temp, "new bytes\n").expect("verified publish temp");
+        record.publish_temp = Some(temp.clone());
+        record.publish_identity = Some(path_identity_with_fingerprint(&temp).expect("temp id"));
+        let plan_identity =
+            write_move_plan(&fixture.staged, std::slice::from_ref(&record)).expect("move plan");
+        let result = rollback_persisted_move_plan_recovery(
+            &fixture.staged,
+            &fixture.destination,
+            Some(&plan_identity),
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "the verified temp is removed without a conflict"
+        );
+        assert!(
+            std::fs::symlink_metadata(&temp).is_err(),
+            "the verified publish temp is removed"
+        );
+        assert_eq!(
+            std::fs::read(&record.target).expect("user edit kept"),
+            b"user edit\n"
+        );
+        assert_eq!(
+            std::fs::read(&record.source).expect("staged source kept"),
+            b"new bytes\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn recovery_user_edit_with_missing_temp_keeps_the_backup_conflict() {
+        let (fixture, mut record) = user_edit_replace_fixture("zinnia-recovery-user-edit-gone");
+        let temp = fixture
+            .destination
+            .join(format!(".zinnia-publish-{}", "6".repeat(32)));
+        record.publish_temp = Some(temp.clone());
+        let backup = record.replaced.as_ref().expect("replaced").backup.clone();
+        let failure = recovery_rollback_plan(
+            &fixture.staged,
+            &fixture.destination,
+            std::slice::from_ref(&record),
+        )
+        .expect_err("a planned temp that is gone keeps the missing-backup conflict");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert_eq!(failure.details.len(), 1, "{:?}", failure.details);
+        assert!(failure.details[0].contains(&backup.display().to_string()));
+        assert_eq!(
+            std::fs::read(&record.target).expect("user edit kept"),
+            b"user edit\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn recovery_user_edit_with_changed_publish_temp_stays_hard() {
+        let (fixture, mut record) = user_edit_replace_fixture("zinnia-recovery-user-edit-foreign");
+        let temp = fixture
+            .destination
+            .join(format!(".zinnia-publish-{}", "7".repeat(32)));
+        std::fs::write(&temp, "foreign bytes\n").expect("foreign temp");
+        record.publish_temp = Some(temp.clone());
+        let failure = recovery_rollback_plan(&fixture.staged, &fixture.destination, &[record])
+            .expect_err("a changed publish temp is refused");
+        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert_eq!(
+            std::fs::read(&temp).expect("foreign temp kept"),
+            b"foreign bytes\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn recovery_user_edit_without_source_keeps_the_backup_conflict() {
+        let (fixture, record) = user_edit_replace_fixture("zinnia-recovery-user-edit-nosrc");
+        std::fs::remove_file(&record.source).expect("source removed");
+        let backup = record.replaced.as_ref().expect("replaced").backup.clone();
+        let failure = recovery_rollback_plan(
+            &fixture.staged,
+            &fixture.destination,
+            std::slice::from_ref(&record),
+        )
+        .expect_err("without the staged source the new object may be gone");
+        assert!(failure.can_acknowledge, "{}", failure.message);
+        assert_eq!(failure.details.len(), 1, "{:?}", failure.details);
+        assert!(failure.details[0].contains(&backup.display().to_string()));
+        assert_eq!(
+            std::fs::read(&record.target).expect("user edit kept"),
+            b"user edit\n"
+        );
+        fixture.remove();
+    }
+
+    #[test]
+    fn missing_published_conflict_text_mentions_an_earlier_recovery_pass() {
+        let conflict = RecoveryConflict::missing_published(
+            std::path::Path::new("stage/gone.txt"),
+            std::path::Path::new("out/gone.txt"),
+        );
+        let note = "an earlier interrupted recovery pass may already have removed the file";
+        assert!(
+            conflict
+                .detail
+                .starts_with("Both extraction source and promoted target are missing: "),
+            "{}",
+            conflict.detail
+        );
+        assert!(conflict.detail.contains(note), "{}", conflict.detail);
+        let status = conflict.status_detail();
+        assert!(
+            status.starts_with(
+                "Recovery conflict: published file and staged copy are both missing: "
+            ),
+            "{status}"
+        );
+        assert!(status.contains(note), "{status}");
+    }
+
+    #[test]
+    fn hydrate_identity_log_allows_three_records_per_planned_entry() {
+        let root = temp_root("zinnia-hydrate-three-records");
+        std::fs::create_dir_all(&root).expect("root");
+        let identity = probe_identity(&root);
+        let mut plan = vec![direct_record(&root, 1), direct_record(&root, 2)];
+        // Three identity records per planned entry, as the production limit allows.
+        let limit = 2u64.saturating_mul(3);
+        let mut contents = Vec::new();
+        for index in 0..2 {
+            for _ in 0..3 {
+                contents.extend(log_line(index, &identity));
+            }
+        }
+        hydrate_move_plan_identities_within(Some(&contents), &mut plan, limit)
+            .expect("three identity records per planned entry");
+        contents.extend(log_line(0, &identity));
+        let error = hydrate_move_plan_identities_within(Some(&contents), &mut plan, limit)
+            .expect_err("a record beyond the limit is refused");
+        assert!(error.contains("record safety limit"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Restores the real old name of a case-only replace after a rollback. Runs

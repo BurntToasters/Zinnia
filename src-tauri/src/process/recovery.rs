@@ -166,6 +166,83 @@ fn replace_originals_waiting_warning(journal: &CleanupJournal) -> &'static str {
     }
 }
 
+fn stage_file_name(journal: &CleanupJournal) -> String {
+    journal
+        .stage
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(".zinnia-archive-unknown")
+        .to_string()
+}
+
+/// Where an archive's original may wait: the stage's recovery backups sit
+/// beside the archive, one per volume counting from zero.
+fn archive_original_backup_hint(journal: &CleanupJournal) -> String {
+    format!(
+        "The original archive may be kept beside it as {}.backup-N, where N is the volume number counting from 0.",
+        stage_file_name(journal)
+    )
+}
+
+/// An archive stage is missing and so is the folder that holds it. That is
+/// how an unplugged or reformatted drive looks, and the recovery steps below
+/// cannot read the folder without failing.
+fn archive_stage_parent_missing(journal: &CleanupJournal) -> bool {
+    match journal.stage.parent() {
+        Some(parent) => std::fs::symlink_metadata(parent).is_err(),
+        None => true,
+    }
+}
+
+fn archive_drive_missing_failure(journal: &CleanupJournal) -> RecoveryFailure {
+    RecoveryFailure::acknowledgeable(format!(
+        "The folder that held the archive is missing or its drive is disconnected, so the interrupted archive could not be checked; preserving the recovery journal. Reconnect the drive and reopen Zinnia before accepting. The original archive may be there as {}.backup-N, where N is the volume number counting from 0.",
+        stage_file_name(journal)
+    ))
+}
+
+fn sidecar_present(path: &std::path::Path) -> Result<bool, RecoveryFailure> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string().into()),
+    }
+}
+
+/// An in-progress extraction creates its move plan and identity log, and only
+/// then records each identity in the journal. Publication starts after both
+/// identities are recorded, so a sidecar whose identity is missing proves that
+/// nothing from this extraction was published. Such a sidecar is acknowledgeable
+/// and is never deleted here.
+fn unrecorded_extract_sidecar(journal: &CleanupJournal) -> Result<(), RecoveryFailure> {
+    if journal.archive || !matches!(journal.extract_phase, Some(ExtractJournalPhase::InProgress)) {
+        return Ok(());
+    }
+    if !sidecar_present(&move_plan_path(&journal.stage))? {
+        // A log without any plan stays the documented hard failure.
+        return Ok(());
+    }
+    let unrecorded = if journal.move_plan_identity.is_none() {
+        Some(("move plan", move_plan_path(&journal.stage)))
+    } else if journal.move_identity_log_identity.is_none()
+        && sidecar_present(&super::journal::move_identity_log_path(&journal.stage))?
+    {
+        Some((
+            "identity log",
+            super::journal::move_identity_log_path(&journal.stage),
+        ))
+    } else {
+        None
+    };
+    let Some((kind, path)) = unrecorded else {
+        return Ok(());
+    };
+    Err(RecoveryFailure::acknowledgeable(format!(
+        "Extraction stopped before the identity of its {kind} was recorded in the recovery journal; {} was left in place and nothing from that extraction was published. Accept to clear the recovery marker without changing files.",
+        path.display()
+    )))
+}
+
 #[cfg(test)]
 pub(crate) fn recover_missing_extract_stage(
     journal: &CleanupJournal,
@@ -202,6 +279,7 @@ fn recover_missing_extract_stage_failure(
         return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
     }
 
+    unrecorded_extract_sidecar(journal)?;
     if extraction_move_plan_exists(journal)? {
         if extract_journal_is_committed(journal) {
             // The durable commit marker says publication finished. The plan is
@@ -831,15 +909,23 @@ fn destination_missing_or_unreachable(journal: &CleanupJournal) -> bool {
 }
 
 fn ensure_stage_identity(
-    stage: &std::path::Path,
+    journal: &CleanupJournal,
     expected: &FileIdentity,
 ) -> Result<(), RecoveryFailure> {
+    let stage = journal.stage.as_path();
     let Err(error) = ensure_path_identity(stage, expected) else {
         return Ok(());
     };
     match super::journal::path_identity(stage) {
         Ok(actual) if !file_identities_match(&actual, expected) => {
-            Err(RecoveryFailure::acknowledgeable(error))
+            let originals = if journal.archive {
+                format!(" {}", archive_original_backup_hint(journal))
+            } else {
+                replace_originals_waiting_warning(journal).to_string()
+            };
+            Err(RecoveryFailure::acknowledgeable(format!(
+                "{error}{originals}"
+            )))
         }
         _ => Err(error.into()),
     }
@@ -989,6 +1075,15 @@ fn recover_loaded_journal(
     })?;
     let metadata = match std::fs::symlink_metadata(&journal.stage) {
         Ok(metadata) => metadata,
+        // The archive's folder is gone too, so no cleanup or rollback can run
+        // safely. Keep the journal for Accept and nothing else.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && journal.archive
+                && archive_stage_parent_missing(journal) =>
+        {
+            return Err(archive_drive_missing_failure(journal));
+        }
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && journal.archive
@@ -1024,7 +1119,7 @@ fn recover_loaded_journal(
     if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
         return Err("Refusing unsafe interrupted-transaction staging directory.".into());
     }
-    ensure_stage_identity(&journal.stage, stage_identity)?;
+    ensure_stage_identity(journal, stage_identity)?;
 
     if journal.archive {
         if archive_journal_is_committed(journal) {
@@ -1042,6 +1137,7 @@ fn recover_loaded_journal(
         // The checkpoint proves rollback finished before the crash. A partial
         // previous cleanup resumes below by verified identities.
     } else {
+        unrecorded_extract_sidecar(journal)?;
         rollback_persisted_move_plan_recovery(
             &journal.stage,
             &journal.destination,

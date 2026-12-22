@@ -47,6 +47,7 @@ import {
   allPathsAreArchives,
   applyIncomingPaths,
   acquireIncomingPathLock,
+  backendWaitStarted,
   isIncomingPathBusy,
   notifyIncomingPathsQueuedIfBusy,
   releaseIncomingPathLock,
@@ -589,7 +590,9 @@ export async function init() {
       "error",
     );
   });
-  await openPathsQueue;
+  // A launch or pending batch that waits for another window's job must not hold
+  // startup: continue once the queue starts waiting. The queue keeps its place.
+  await Promise.race([openPathsQueue, backendWaitStarted]);
   await shellHandoffError;
   await invoke("mark_main_window_ready").catch((err) => {
     const msg = err instanceof Error ? err.message : String(err);

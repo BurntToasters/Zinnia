@@ -56,6 +56,19 @@ let lastAutoStart: AutoStartPlan | null = null;
 const BACKEND_IDLE_POLL_MS = 250;
 const WAITING_FOR_BACKEND_STATUS =
   "Waiting for the current extraction to finish…";
+const DIALOG_BLOCKED_START_TOAST =
+  "The archives are listed but were not extracted because a dialog was open. Choose Extract to start.";
+
+let markBackendWaitBegun: () => void = () => {};
+
+/**
+ * Settles the first time an OS batch has to wait for another window's job. The
+ * window startup waits on this instead of the whole queue, so startup is not
+ * held for the job; the queue keeps waiting and starts its batch later.
+ */
+export const backendWaitStarted = new Promise<void>((resolve) => {
+  markBackendWaitBegun = resolve;
+});
 
 async function allPathsMatch(
   paths: string[],
@@ -233,10 +246,15 @@ export async function applyIncomingPaths(
   if (plan) await startWhenBackendIdle(plan, source);
 }
 
+/** Whether the backend runs a job. Rejects when the backend cannot answer. */
+export async function probeBackendRunning(): Promise<boolean> {
+  return invoke<boolean>("is_7z_running");
+}
+
 /** A rejected poll counts as idle: the run itself reports the real problem. */
 async function backendIsIdle(): Promise<boolean> {
   try {
-    return !(await invoke<boolean>("is_7z_running"));
+    return !(await probeBackendRunning());
   } catch {
     return true;
   }
@@ -353,12 +371,21 @@ async function startWhenBackendIdle(
       if (!waiting) {
         waiting = true;
         setStatus(WAITING_FOR_BACKEND_STATUS);
+        // The status line is hidden in Basic, so the wait is also announced here.
+        showToast(WAITING_FOR_BACKEND_STATUS, "info", 5000);
+        markBackendWaitBegun();
       }
       await new Promise<void>((resolve) =>
         window.setTimeout(resolve, BACKEND_IDLE_POLL_MS),
       );
     }
-    if (isBlockingModalOpen()) return;
+    if (isBlockingModalOpen()) {
+      // Only a start dropped for the dialog is announced; changed inputs stay silent.
+      if (autoStartPlanStillHolds(plan, watch)) {
+        showToast(DIALOG_BLOCKED_START_TOAST, "info", 5000);
+      }
+      return;
+    }
     // Recheck the exact plan after the last awaited probe, with no await before
     // the start, so a destination edit cannot slip into this interval.
     if (!autoStartPlanStillHolds(plan, watch)) return;

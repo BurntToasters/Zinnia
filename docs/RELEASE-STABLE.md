@@ -18,8 +18,9 @@ clean-working-tree requirement.
 
 ## 1. One-time beta-tag enforcement
 
-The `main` and `beta` branches intentionally have no branch protection. The
-`beta` branch is mutable and may be deleted and recreated. Pull request review,
+The `main` branch requires the `ci-gate` status check (strict; administrators
+are exempt). The `beta` branch has no branch protection, so it is mutable and
+may be deleted and recreated. Pull request review,
 hosted CI, and promotion policy checks are mandatory release-process gates that
 operators must verify; GitHub does not enforce them through branch rules. With
 a GitHub CLI account that has repository administration permission, you can
@@ -60,8 +61,9 @@ beta-tag ruleset is not checked for now.
 For a public repository, verify the repository or organization Actions event
 policy explicitly permits this restricted `pull_request_target` workflow;
 GitHub's default public-repository policy will block that event when enforced.
-Because neither release branch has protection, operators must require the
-appropriate PR reviews and checks before merging. `release:preflight` no longer
+Because `beta` has no branch protection and `main` requires only the `ci-gate`
+status check, operators must require the appropriate PR reviews and checks
+before merging. `release:preflight` no longer
 checks hosted CI status. Operators must confirm a successful hosted push
 `ci-gate` on the exact `main` (stable) or `beta` (beta) HEAD before releasing,
 including when a direct push bypasses the normal review flow.
@@ -431,7 +433,10 @@ condition.
     TAR with a symbolic link and a TAR with only a hard link into `E:\`. Pass:
     both are refused with "This archive contains links and cannot be extracted
     into the top folder of a drive. Choose a folder on the drive.", no payload
-    is published, and no `.zinnia-` stage is left.
+    is published, and no `.zinnia-` stage is left. That text is unchanged for
+    real drive roots. An ordinary folder staged inside itself gets this refusal
+    instead: "This archive contains links and cannot be extracted directly into
+    this folder. Choose or create a subfolder."
 29. **Reset and restart after opening an archive (Windows and Linux).** Open a
     ZIP so Zinnia starts with it, then use Reset and restart. On Linux also
     install an update that restarts Zinnia. Pass: the restarted app shows no
@@ -485,7 +490,8 @@ feed with `npm run release:sync-beta-manifests`. Remove a stale
 
 Install or update to `X.Y.Z` through each supported distribution path and perform
 a short smoke test of compress, extract, browse, updater, and platform shell
-integration. The `main` and `beta` branches remain intentionally unprotected.
+integration. The `main` branch requires the `ci-gate` status check, and the
+`beta` branch remains unprotected.
 The `beta` branch may be deleted and recreated; immutable beta release tags
 are protected only when the optional tag ruleset is installed.
 

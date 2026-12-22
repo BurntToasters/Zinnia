@@ -166,6 +166,14 @@
       "expect": "rolled-back"
     },
     {
+      "id": "create-mid-promotion-parent-moved",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "moveOutputFolderAwayAfterCrash": true,
+      "expect": "acknowledgeable-output-missing"
+    },
+    {
       "id": "create-after-commit",
       "operation": "create",
       "point": "after-commit",
@@ -244,5 +252,5 @@
     "./specs/stable-locked-archive.spec.js",
     "./specs/stable-volume-root.spec.js"
   ],
-  "suiteCount": 109
+  "suiteCount": 111
 }

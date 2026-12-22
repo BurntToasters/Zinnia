@@ -244,6 +244,12 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     );
     return "failed";
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      hideProgress();
+      log("Operation cancelled by user");
+      return "cancelled";
+    }
     const raw = err instanceof Error ? err.message : String(err);
     log(`Test error: ${raw}`, "error");
     const msg = userFacingBackendError(raw);
@@ -442,6 +448,11 @@ export async function browseArchive(
     }
     return info;
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return null;
+    }
     const raw = err instanceof Error ? err.message : String(err);
     log(`Browse error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Browse error: ${raw}`);

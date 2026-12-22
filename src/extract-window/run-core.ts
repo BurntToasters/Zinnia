@@ -755,6 +755,11 @@ export async function runExtractWindow(): Promise<void> {
       ".extract-error-title",
     );
     if (errorTitle) errorTitle.textContent = "Extraction failed";
+    // A failed or cancelled attempt set the heading and title; a new attempt
+    // shows the same running values as the first one.
+    const runningHeading = document.querySelector<HTMLHeadingElement>("h1");
+    if (runningHeading) runningHeading.textContent = "Extracting";
+    document.title = "Zinnia: Extracting";
     cancelBtn.disabled = false;
     setButtons(true, false, false);
     $("extract-status").textContent = "Starting extraction…";

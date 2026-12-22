@@ -274,6 +274,8 @@ fn defer_exit_while_operation_finishes(
 }
 
 fn main() {
+    #[cfg(unix)]
+    fs_secure::raise_nofile_soft_limit();
     platform::take_restart_marker();
     let (initial_paths, initial_mode) = collect_cli_context();
 

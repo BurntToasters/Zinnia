@@ -643,6 +643,21 @@ pub fn drain_pending_paths(
     Ok(std::mem::take(&mut *q))
 }
 
+/// Explorer passes a drive root as `"C:\"`. Windows argv parsing reads the
+/// backslash before the closing quote as an escaped quote, so the argument
+/// arrives as `C:"`. A quote can never be part of a Windows path, so on Windows
+/// a trailing quote is the backslash it replaced. Other platforms return the
+/// argument unchanged. `is_windows` is passed in so every host can test both
+/// branches.
+pub(crate) fn repair_windows_trailing_quote(arg: &str, is_windows: bool) -> String {
+    if is_windows {
+        if let Some(stem) = arg.strip_suffix('"') {
+            return format!("{stem}\\");
+        }
+    }
+    arg.to_string()
+}
+
 pub(crate) fn normalize_open_path_arg(arg: &str) -> Option<String> {
     if arg.is_empty() || arg == "--" {
         return None;
@@ -660,7 +675,7 @@ pub(crate) fn normalize_open_path_arg(arg: &str) -> Option<String> {
         }
     }
 
-    Some(arg.to_string())
+    Some(repair_windows_trailing_quote(arg, cfg!(windows)))
 }
 
 #[cfg(all(test, target_os = "macos"))]

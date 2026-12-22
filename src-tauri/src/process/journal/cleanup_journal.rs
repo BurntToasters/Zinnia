@@ -1581,7 +1581,9 @@ fn process_start_time(pid: u32) -> Result<Option<u64>, String> {
     };
     if written <= 0 {
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+        // EPERM means the recorded pid now belongs to another user's process.
+        // Our 7-Zip child always runs as this user, so it is not our child.
+        if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
             return Ok(None);
         }
         return Err(format!(
@@ -1666,6 +1668,16 @@ pub(crate) struct CleanupJournalGuard {
 impl CleanupJournalGuard {
     pub(crate) fn new(app: tauri::AppHandle, active: bool) -> Self {
         Self { app, active }
+    }
+
+    /// True only when this guard's own write created the active journal. A
+    /// guard that did not write it must never change that journal.
+    pub(crate) fn owns_journal(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn app(&self) -> &tauri::AppHandle {
+        &self.app
     }
 
     pub(crate) fn clear(&mut self) -> Result<(), String> {
@@ -1912,5 +1924,22 @@ mod format_version_tests {
         let mut rewritten_plain = journal(1);
         let json = encode_cleanup_journal(&mut rewritten_plain).expect("encode");
         assert!(json.contains("\"format_version\":1"), "{json}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod process_start_time_tests {
+    use super::process_start_time;
+
+    // Pid 1 belongs to root. A process of another user answers EPERM, which must
+    // read as "no such child" rather than an error that blocks recovery. Root
+    // can read pid 1, so the case cannot be forced when the suite runs as root.
+    #[test]
+    fn pid_owned_by_another_user_has_no_recorded_start_time() {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(process_start_time(1), Ok(None));
     }
 }

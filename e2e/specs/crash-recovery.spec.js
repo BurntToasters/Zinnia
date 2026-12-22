@@ -25,6 +25,9 @@ import {
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
+// recovery.rs: an archive whose folder is gone is acknowledgeable with this text.
+const OUTPUT_FOLDER_MISSING_MESSAGE =
+  /folder that held the archive is missing or its drive is disconnected/;
 
 function sha256Text(text) {
   return crypto.createHash("sha256").update(text).digest("hex");
@@ -1058,6 +1061,86 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       });
       return;
     }
+    if (CASE.expect === "acknowledgeable-output-missing") {
+      const fixture = CASE.fixtureChange;
+      assert.ok(fixture, "the case needs its verified fixture change");
+      assert.notEqual(
+        status.value,
+        null,
+        "the missing output folder was not reported",
+      );
+      assert.equal(status.value.kind, "ambiguous");
+      assert.equal(
+        status.value.canAcknowledge,
+        true,
+        "a missing output folder must offer acknowledgment",
+      );
+      assert.match(status.value.message, OUTPUT_FOLDER_MISSING_MESSAGE);
+      const banner = await bannerState();
+      assert.equal(banner.visible, true, "missing-folder banner is missing");
+      assert.equal(
+        banner.acknowledgeVisible,
+        true,
+        "missing-folder banner has no Accept button",
+      );
+      assert.match(banner.text, OUTPUT_FOLDER_MISSING_MESSAGE);
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        true,
+        "a missing output folder must keep the recovery journal until Accept",
+      );
+      assert.equal(
+        sha256File(CASE.journal),
+        fixture.journalSha256AfterMove,
+        "startup recovery changed the journal",
+      );
+      assert.equal(
+        fs.existsSync(fixture.outputFolder),
+        false,
+        "startup recovery recreated the missing output folder",
+      );
+      assert.deepEqual(
+        treeManifest(fixture.movedFolder),
+        fixture.movedManifest,
+        "startup recovery changed the moved output folder",
+      );
+      assert.deepEqual(
+        treeManifest(CASE.root),
+        fixture.postManifest,
+        "startup recovery changed the case root before Accept",
+      );
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      assertInputsUnchanged(preManifest, treeManifest(CASE.root));
+      const backupSha256 = sha256File(fixture.backupPath);
+      assert.equal(
+        backupSha256,
+        fixture.originalSha256,
+        "the original archive backup changed",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
+        scenario: CASE.id,
+        phase: "output-folder-missing-acknowledgeable",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        banner: banner.text,
+        bannerVisible: banner.visible,
+        acknowledgeVisible: banner.acknowledgeVisible,
+        journalPresent: true,
+        journalPath: CASE.journal,
+        journalSha256: fixture.journalSha256AfterMove,
+        movedFolder: fixture.movedFolder,
+        movedManifestSha256: fixture.movedManifestSha256,
+        movedManifestPreserved: true,
+        originalOutputAbsent: true,
+        backupPath: fixture.backupPath,
+        backupSha256,
+        backupMatchesPreManifest: true,
+        postManifestPreserved: true,
+      });
+      return;
+    }
     assert.equal(
       status.value,
       null,
@@ -1138,6 +1221,145 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
 
   it("completes a new operation on the recovered state", async () => {
     await waitForArchiveIdle();
+    if (CASE.expect === "acknowledgeable-output-missing") {
+      const fixture = CASE.fixtureChange;
+      assert.ok(fixture, "the case needs its verified fixture change");
+      // Before Accept, an archive job must not run. Its output is a new path
+      // in the case root, so any file it writes would show here.
+      const blockedOutput = path.join(CASE.root, "blocked-after-startup.7z");
+      await startPowerCompress(CASE.input, blockedOutput);
+      await browser.waitUntil(
+        async () =>
+          (await uiDiagnostics()).includes("requires recovery") ||
+          fs.existsSync(blockedOutput),
+        {
+          timeout: 30_000,
+          timeoutMsg: `blocked compress did not report recovery: ${await uiDiagnostics()}`,
+        },
+      );
+      await waitForArchiveIdle();
+      assert.equal(
+        fs.existsSync(blockedOutput),
+        false,
+        "an archive job ran while the missing output folder was unacknowledged",
+      );
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        true,
+        "a blocked job cleared the recovery journal",
+      );
+      assert.deepEqual(
+        treeManifest(fixture.movedFolder),
+        fixture.movedManifest,
+        "a blocked job changed the moved output folder",
+      );
+      assert.deepEqual(
+        treeManifest(CASE.root),
+        fixture.postManifest,
+        "a blocked job changed the case root",
+      );
+      const blockedBanner = await bannerState();
+      assert.equal(
+        blockedBanner.acknowledgeVisible,
+        true,
+        "the missing-folder banner lost its Accept button before Accept",
+      );
+      // Accept never deletes files, so the stage and backup preserved inside
+      // the moved folder are the only leftovers the rest of the test may see.
+      const expectedLeftovers = findLeftovers(CASE.root);
+      assert.ok(
+        expectedLeftovers.some((name) =>
+          name.startsWith(`${path.basename(fixture.movedFolder)}/`),
+        ),
+        `the moved folder holds no preserved transaction: ${JSON.stringify(expectedLeftovers)}`,
+      );
+
+      await queueConfirmResult(true);
+      await browser.execute(() => {
+        document.getElementById("startup-recovery-banner-acknowledge")?.click();
+      });
+      await browser.waitUntil(() => !fs.existsSync(CASE.journal), {
+        timeout: 30_000,
+        timeoutMsg: "Accept did not clear the recovery journal",
+      });
+      await browser.waitUntil(
+        async () =>
+          /recovery journal was cleared/.test((await bannerState()).text),
+        {
+          timeout: 15_000,
+          timeoutMsg: "Accept did not report the cleared recovery journal",
+        },
+      );
+      const banner = await bannerState();
+      assert.equal(
+        banner.acknowledgeVisible,
+        false,
+        "Accept left the acknowledge button visible",
+      );
+      assert.deepEqual(
+        treeManifest(fixture.movedFolder),
+        fixture.movedManifest,
+        "Accept changed the moved output folder",
+      );
+      assert.equal(
+        fs.existsSync(fixture.outputFolder),
+        false,
+        "Accept recreated the original output folder",
+      );
+      assert.deepEqual(
+        findLeftovers(CASE.root),
+        expectedLeftovers,
+        "Accept changed the preserved transaction leftovers",
+      );
+
+      // The new job writes to the case root, which stays usable while the
+      // output folder is unplugged.
+      const newFolder = path.dirname(CASE.afterOperation);
+      fs.accessSync(newFolder, fs.constants.W_OK);
+      await startPowerCompress(CASE.input, CASE.afterOperation);
+      await browser.waitUntil(() => fs.existsSync(CASE.afterOperation), {
+        timeout: 60_000,
+        timeoutMsg: `post-accept compress did not write ${CASE.afterOperation}`,
+      });
+      verifyArchiveHasHello(CASE.afterOperation);
+      await waitForArchiveIdle();
+      assert.deepEqual(
+        findLeftovers(CASE.root),
+        expectedLeftovers,
+        "the new operation added stage files",
+      );
+      assert.deepEqual(
+        treeManifest(fixture.movedFolder),
+        fixture.movedManifest,
+        "the new operation changed the moved output folder",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
+        scenario: CASE.id,
+        phase: "accepted-output-missing",
+        operation: CASE.operation,
+        blockedBeforeAccept: true,
+        blockedOutputCreated: false,
+        blockedBanner: blockedBanner.text,
+        journalPresent: false,
+        journalPath: CASE.journal,
+        banner: banner.text,
+        bannerVisible: banner.visible,
+        acknowledgeVisible: banner.acknowledgeVisible,
+        acceptClearedMarker: true,
+        movedFolder: fixture.movedFolder,
+        movedManifestSha256: fixture.movedManifestSha256,
+        movedManifestPreserved: true,
+        preservedLeftovers: expectedLeftovers,
+        newOperationFolder: newFolder,
+        newOperationFolderWritable: true,
+        newOperationOutput: CASE.afterOperation,
+        newOperationSha256: crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(CASE.afterOperation))
+          .digest("hex"),
+      });
+      return;
+    }
     if (CASE.expect === "unreadable-acknowledged") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");

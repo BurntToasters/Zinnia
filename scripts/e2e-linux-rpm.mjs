@@ -52,6 +52,8 @@ for (const version of ["0.7.0-beta.1", "0.7.0"]) {
           targets: ["rpm"],
           icon: [],
           createUpdaterArtifacts: false,
+          // Same epoch as src-tauri/tauri.conf.json. Never remove or lower it.
+          linux: { rpm: { epoch: 1 } },
         },
       },
       null,
@@ -87,10 +89,28 @@ for (const version of ["0.7.0-beta.1", "0.7.0"]) {
       "edabeedb",
       "RPM lead magic",
     );
+    // Beta versions 0.7.0-beta.N sort above 0.7.0 in RPM, so the epoch is what
+    // lets rpm -U accept the stable update. Check it when rpm is installed.
+    let epoch = null;
+    const rpmTool = spawnSync("rpm", ["--version"], { encoding: "utf8" });
+    if (rpmTool.status === 0) {
+      const query = spawnSync("rpm", ["-qp", "--qf", "%{EPOCH}", rpm], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      assert.equal(query.status, 0, query.stderr);
+      epoch = query.stdout.trim();
+      assert.equal(
+        epoch,
+        "1",
+        "RPM epoch must stay 1 so stable outranks betas",
+      );
+    }
     results.push({
       version,
       status: "passed",
       rpm,
+      epoch,
       sha256: createHash("sha256").update(bytes).digest("hex"),
       bytes: bytes.length,
     });

@@ -28,6 +28,8 @@ const mocks = vi.hoisted(() => ({
   browseArchive: vi.fn(),
   refreshOsIntegrationStatus: vi.fn(),
   autoCheckUpdates: vi.fn(),
+  backendWaitStarted: null as Promise<void> | null,
+  beginBackendWait: (() => {}) as () => void,
 }));
 
 const invokeMock = vi.mocked(invoke);
@@ -351,6 +353,7 @@ function mockAppInitDeps(): void {
   vi.doMock("../incoming-paths", () => ({
     allPathsAreArchives: vi.fn(async () => false),
     applyIncomingPaths: mocks.applyIncomingPaths,
+    backendWaitStarted: mocks.backendWaitStarted ?? new Promise<void>(() => {}),
     acquireIncomingPathLock: vi.fn(async () => undefined),
     isIncomingPathBusy: vi.fn(() => false),
     notifyIncomingPathsQueuedIfBusy: vi.fn(),
@@ -420,6 +423,9 @@ async function bootApp(): Promise<void> {
 describe("main window bootstrap ordering and banner", () => {
   beforeEach(() => {
     vi.resetModules();
+    mocks.backendWaitStarted = new Promise<void>((resolve) => {
+      mocks.beginBackendWait = () => resolve();
+    });
     mockAppInitDeps();
     mountAppInitDom();
     handlers.clear();
@@ -631,6 +637,94 @@ describe("main window bootstrap ordering and banner", () => {
 
     await bootApp();
     expect(acknowledgeButton().hidden).toBe(false);
+  });
+
+  it("marks the window ready and attaches the drop listener while the launch batch waits for the backend", async () => {
+    routeInvoke((command) => {
+      if (command === "get_initial_paths") return ["/tmp/launch.7z"];
+      if (command === "get_initial_mode") return "extract";
+      return undefined;
+    });
+    let releaseLaunch: () => void = () => {};
+    mocks.applyIncomingPaths.mockImplementation(
+      async (_paths: string[], _mode: string, source: string) => {
+        if (source !== "launch args") return;
+        mocks.beginBackendWait();
+        await new Promise<void>((resolve) => {
+          releaseLaunch = resolve;
+        });
+      },
+    );
+
+    const { init } = await import("../app-init");
+    const starting = init();
+    await vi.waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("mark_main_window_ready"),
+    );
+    await vi.waitFor(() =>
+      expect(appWindow.onDragDropEvent).toHaveBeenCalled(),
+    );
+    expect(mocks.applyIncomingPaths).toHaveBeenCalledTimes(1);
+
+    releaseLaunch();
+    await starting;
+  });
+
+  it("keeps mark-ready after the launch batch when the backend was idle", async () => {
+    routeInvoke((command) => {
+      if (command === "get_initial_paths") return ["/tmp/launch.7z"];
+      if (command === "get_initial_mode") return "extract";
+      return undefined;
+    });
+    let releaseLaunch: () => void = () => {};
+    mocks.applyIncomingPaths.mockImplementation(
+      async (_paths: string[], _mode: string, source: string) => {
+        if (source !== "launch args") return;
+        await new Promise<void>((resolve) => {
+          releaseLaunch = resolve;
+        });
+      },
+    );
+
+    const { init } = await import("../app-init");
+    const starting = init();
+    await vi.waitFor(() =>
+      expect(mocks.applyIncomingPaths).toHaveBeenCalledWith(
+        ["/tmp/launch.7z"],
+        "extract",
+        "launch args",
+        { autoStart: true },
+      ),
+    );
+    await flush();
+    expect(invokeMock).not.toHaveBeenCalledWith("mark_main_window_ready");
+
+    releaseLaunch();
+    await starting;
+    expect(invokeMock).toHaveBeenCalledWith("mark_main_window_ready");
+  });
+
+  it("logs a failed launch batch and still marks the window ready", async () => {
+    routeInvoke((command) => {
+      if (command === "get_initial_paths") return ["/tmp/launch.7z"];
+      if (command === "get_initial_mode") return "extract";
+      return undefined;
+    });
+    mocks.applyIncomingPaths.mockImplementation(
+      async (_paths: string[], _mode: string, source: string) => {
+        if (source === "launch args") throw new Error("launch boom");
+      },
+    );
+
+    const { init } = await import("../app-init");
+    await init();
+    await flush();
+
+    expect(mocks.log).toHaveBeenCalledWith(
+      "Failed to process launch paths: launch boom",
+      "error",
+    );
+    expect(invokeMock).toHaveBeenCalledWith("mark_main_window_ready");
   });
 
   it("runs the initial pending-path drain through the open-paths queue, never beside an event drain", async () => {

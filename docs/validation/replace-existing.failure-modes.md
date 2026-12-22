@@ -490,7 +490,13 @@ Failure inventory:
    failure must stay hard rather than restoring the wrong bytes.
 3. R08-F3: A legacy nonempty backup record has no fingerprint. The direct
    backup check, restore and committed cleanup must refuse to use it; the
-   backup and any visible target are preserved.
+   backup and any visible target are preserved. Beta 6: in startup recovery
+   (`Recovery` and `RecoveryMissingStage`) such a record returns an
+   acknowledgeable `UnprovenReplacedBackup` conflict before anything for that
+   record is touched. The conflict names the target and the backup, says the
+   replaced original is at the backup path, and is counted in the Ambiguous
+   banner, so the app is not locked out. Strict rollback and the committed
+   cleanup check (`backup_is_old_object`) stay hard errors.
 4. R08-F4: The check after the backup rename must accept the unchanged old
    object and reject the same-length rewrite, so a live Replace fails closed.
 5. R08-F5: An empty old file on exFAT still matches by kind and length, and a
@@ -525,7 +531,9 @@ with both the edit and the published target preserved. Existing restore,
 missing-identity, foreign-temp, changed-target and altered-backup fixtures that
 model a proven old file now record its fingerprint; their original control
 intent is unchanged. All listed checks pass under the `replace` and `backup`
-filters.
+filters. Since beta 6, startup recovery reports a nonempty backup without a
+fingerprint as an acknowledgeable conflict and touches nothing, while strict
+rollback still refuses (see `beta6-merge-recovery.failure-modes.md`).
 
 ## Uncertain (not proven by a test)
 

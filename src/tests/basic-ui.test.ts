@@ -193,6 +193,7 @@ import {
 } from "../basic";
 import { isArchiveEncrypted } from "../basic/actions";
 import {
+  chooseBasicExtractDestination,
   chooseBasicOutputPath,
   rederiveBasicDestinations,
   syncBasicOutputAutofill,
@@ -1874,6 +1875,91 @@ describe("basic-ui drag and init wiring", () => {
         (document.getElementById("basic-extract-path") as HTMLInputElement)
           .value,
       ).toBe("/tmp/picked");
+    });
+  });
+
+  describe("Power destination follows Basic when the inputs change", () => {
+    const basicField = () =>
+      document.getElementById("basic-extract-path") as HTMLInputElement;
+    const powerField = () =>
+      document.getElementById("extract-path") as HTMLInputElement;
+
+    function startFromNoInputs(): void {
+      initBasicWorkspace();
+      state.inputs = [];
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(null);
+      rederiveBasicDestinations();
+      powerField().value = "";
+    }
+
+    /** Derives a destination for the first batch, then the user picks a custom one. */
+    function pickCustomDestinationForFirstBatch(): void {
+      state.inputs = ["/tmp/first/one.7z"];
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(
+        "/tmp/first/one",
+      );
+      rederiveBasicDestinations();
+      chooseBasicExtractDestination("/tmp/custom");
+    }
+
+    function laterBatchFromAnotherFolder(): void {
+      state.inputs = ["/tmp/second/two.7z"];
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(
+        "/tmp/second/two",
+      );
+      rederiveBasicDestinations();
+    }
+
+    it("F4-1 moves a copied custom destination in Power to the new derived value when the inputs change", () => {
+      startFromNoInputs();
+      pickCustomDestinationForFirstBatch();
+      // A run copies the Basic destination into the hidden Power field.
+      powerField().value = "/tmp/custom";
+
+      laterBatchFromAnotherFolder();
+
+      expect(basicField().value).toBe("/tmp/second/two");
+      expect(powerField().value).toBe("/tmp/second/two");
+    });
+
+    it("F4-2 never overwrites a Power destination the user typed that differs from Basic", () => {
+      startFromNoInputs();
+      pickCustomDestinationForFirstBatch();
+      powerField().value = "/tmp/typed-in-power";
+
+      laterBatchFromAnotherFolder();
+
+      expect(basicField().value).toBe("/tmp/second/two");
+      expect(powerField().value).toBe("/tmp/typed-in-power");
+    });
+
+    it("F4-3 does not treat an empty Basic destination as a match", () => {
+      startFromNoInputs();
+      state.inputs = ["/tmp/first/one.7z"];
+      rederiveBasicDestinations();
+      expect(basicField().value).toBe("");
+      powerField().value = "";
+
+      laterBatchFromAnotherFolder();
+
+      expect(basicField().value).toBe("/tmp/second/two");
+      expect(powerField().value).toBe("");
+    });
+
+    it("F4-4 keeps the Power destination when the inputs did not change", () => {
+      startFromNoInputs();
+      state.inputs = ["/tmp/first/one.7z"];
+      depMocks.resolveExtractDestinationAutofill.mockReturnValue(
+        "/tmp/first/one",
+      );
+      rederiveBasicDestinations();
+      chooseBasicExtractDestination("/tmp/custom");
+      powerField().value = "/tmp/custom";
+
+      rederiveBasicDestinations();
+
+      expect(basicField().value).toBe("/tmp/custom");
+      expect(powerField().value).toBe("/tmp/custom");
     });
   });
 

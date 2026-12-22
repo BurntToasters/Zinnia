@@ -212,6 +212,14 @@ export function prepareCrashCase(profile, testCase) {
     );
   }
   if (
+    testCase.moveOutputFolderAwayAfterCrash !== undefined &&
+    testCase.operation !== "create"
+  ) {
+    throw new Error(
+      `crash case ${testCase.id}: moveOutputFolderAwayAfterCrash applies only to create`,
+    );
+  }
+  if (
     testCase.orphanSweepRestart !== undefined &&
     testCase.corruptJournalAfterCrash !== true
   ) {
@@ -1327,6 +1335,197 @@ export function corruptVerifiedJournalAfterCrash(profile, info) {
     pendingRecordPreserved: true,
     caseManifestUnchanged: true,
     postManifest: caseManifestAfter,
+  };
+}
+
+// The renamed output folder keeps its name with this suffix, so it stays a
+// sibling of the original folder inside the case root.
+const OUTPUT_FOLDER_AWAY_SUFFIX = "-unplugged";
+
+/**
+ * Between-launch fixture change for an interrupted Create over an existing
+ * archive: rename the archive's output folder to a sibling name, which is how an
+ * unplugged drive looks to the next launch. The journal, the stage inside the
+ * folder, the original backup and the pre-state manifest are verified first, and
+ * every path must stay inside the isolated profile work dir. The renamed
+ * folder's manifest is recorded before the relaunch so the recovery spec can
+ * prove that neither recovery nor Accept changes it. Returns JSON-ready evidence.
+ */
+export function moveVerifiedOutputFolderAway(profile, info) {
+  if (info.operation !== "create") {
+    throw new Error(
+      `crash case ${info.id}: only create has an output folder to move`,
+    );
+  }
+  if (info.outputMode !== "existing") {
+    throw new Error(
+      `crash case ${info.id}: moving the output folder needs an existing archive`,
+    );
+  }
+  if (typeof info.output !== "string" || typeof info.journal !== "string") {
+    throw new Error(
+      `crash case ${info.id}: archive output or journal is missing`,
+    );
+  }
+  if (
+    typeof info.root !== "string" ||
+    typeof info.preManifestFile !== "string"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: case root or pre-manifest is missing`,
+    );
+  }
+  const journalPath = path.resolve(info.journal);
+  const journalStat = fs.lstatSync(journalPath);
+  if (journalStat.isSymbolicLink() || !journalStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: journal is not a regular non-link file: ${journalPath}`,
+    );
+  }
+  const journalSha256Before = sha256File(journalPath);
+  const journal = readJsonIfPresent(journalPath);
+  if (
+    !journal ||
+    journal.archive !== true ||
+    journal.archive_phase !== "in_progress"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal is not an in-progress archive transaction`,
+    );
+  }
+  if (
+    typeof journal.stage !== "string" ||
+    typeof journal.destination !== "string"
+  ) {
+    throw new Error(`crash case ${info.id}: journal does not name its paths`);
+  }
+  const outputFolder = path.dirname(path.resolve(info.output));
+  const folderStat = fs.lstatSync(outputFolder);
+  if (folderStat.isSymbolicLink() || !folderStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: output folder is not a real directory: ${outputFolder}`,
+    );
+  }
+  const work = fs.realpathSync(profile.work);
+  const folderReal = fs.realpathSync(outputFolder);
+  if (!isInside(work, folderReal)) {
+    throw new Error(
+      `crash case ${info.id}: output folder is outside the isolated profile: ${folderReal}`,
+    );
+  }
+  const recordedStage = path.resolve(journal.stage);
+  const stageStat = fs.lstatSync(recordedStage);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedStage}`,
+    );
+  }
+  const stageReal = fs.realpathSync(recordedStage);
+  if (!samePath(path.dirname(stageReal), folderReal)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not inside the output folder: ${stageReal}`,
+    );
+  }
+  const stageName = pathBasename(stageReal);
+  if (!ARCHIVE_STAGE_NAME.test(stageName)) {
+    throw new Error(
+      `crash case ${info.id}: journal stage does not have Zinnia's archive stage name: ${stageReal}`,
+    );
+  }
+  if (
+    canonicalPathForComparison(journal.destination) !==
+    canonicalPathForComparison(info.output)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal destination does not match the case`,
+    );
+  }
+  const preManifest = readJsonIfPresent(info.preManifestFile);
+  const relativeOutput = path
+    .relative(info.root, info.output)
+    .split(path.sep)
+    .join("/");
+  const original = Array.isArray(preManifest)
+    ? preManifest.find((entry) => entry.path === relativeOutput)
+    : undefined;
+  if (
+    !original ||
+    original.kind !== "file" ||
+    typeof original.sha256 !== "string"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: pre-state manifest has no original archive ${relativeOutput}`,
+    );
+  }
+  const backupPath = path.join(
+    path.dirname(stageReal),
+    `${stageName}.backup-0`,
+  );
+  const backupStat = fs.lstatSync(backupPath);
+  if (backupStat.isSymbolicLink() || !backupStat.isFile()) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup is not a regular non-link file: ${backupPath}`,
+    );
+  }
+  const backupSha256 = sha256File(backupPath);
+  if (backupSha256 !== original.sha256 || backupStat.size !== original.size) {
+    throw new Error(
+      `crash case ${info.id}: original archive backup does not match ${relativeOutput} from the pre-state manifest`,
+    );
+  }
+  const movedFolder = path.join(
+    path.dirname(outputFolder),
+    `${path.basename(outputFolder)}${OUTPUT_FOLDER_AWAY_SUFFIX}`,
+  );
+  if (fs.existsSync(movedFolder)) {
+    throw new Error(
+      `crash case ${info.id}: the sibling name is already taken: ${movedFolder}`,
+    );
+  }
+  const manifestBeforeMove = treeManifest(outputFolder);
+  fs.renameSync(outputFolder, movedFolder);
+  if (fs.existsSync(outputFolder)) {
+    throw new Error(
+      `crash case ${info.id}: the output folder is still at its original path: ${outputFolder}`,
+    );
+  }
+  const movedStat = fs.lstatSync(movedFolder);
+  if (movedStat.isSymbolicLink() || !movedStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: moved output folder is not a real directory: ${movedFolder}`,
+    );
+  }
+  const movedManifest = treeManifest(movedFolder);
+  if (JSON.stringify(movedManifest) !== JSON.stringify(manifestBeforeMove)) {
+    throw new Error(
+      `crash case ${info.id}: renaming the output folder changed its tree`,
+    );
+  }
+  return {
+    kind: "move-output-folder-away",
+    outputFolder,
+    movedFolder,
+    movedFolderIsSibling:
+      path.dirname(movedFolder) === path.dirname(outputFolder),
+    originalOutputAbsent: true,
+    outputFolderWasRealDirectory: true,
+    outputFolderInsideWork: true,
+    journalPath,
+    journalSha256: journalSha256Before,
+    journalSha256AfterMove: sha256File(journalPath),
+    stageName,
+    stagePath: path.join(movedFolder, stageName),
+    backupPath: path.join(movedFolder, `${stageName}.backup-0`),
+    backupSha256,
+    originalRelativePath: relativeOutput,
+    originalSha256: original.sha256,
+    backupMatchesPreManifest: true,
+    movedManifest,
+    movedManifestSha256: crypto
+      .createHash("sha256")
+      .update(JSON.stringify(movedManifest))
+      .digest("hex"),
+    postManifest: treeManifest(info.root),
   };
 }
 

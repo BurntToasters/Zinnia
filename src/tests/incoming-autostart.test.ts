@@ -506,6 +506,154 @@ describe("auto-start waits for the backend to be idle", () => {
   });
 });
 
+const DIALOG_TOAST =
+  "The archives are listed but were not extracted because a dialog was open. Choose Extract to start.";
+
+function waitingToasts(): unknown[][] {
+  return h.showToast.mock.calls.filter(([text]) => text === WAITING);
+}
+
+describe("backend wait is announced and does not block startup", () => {
+  it("shows one waiting toast when a wait begins, not on each poll", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(waitingToasts()).toEqual([[WAITING, "info", expect.any(Number)]]);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows no waiting toast when the backend is idle", async () => {
+    scriptBackend([false]);
+    const { applyIncomingPaths } = await loadModule();
+
+    await applyIncomingPaths(PACK, "extract", "Finder", { autoStart: true });
+
+    expect(waitingToasts()).toHaveLength(0);
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the waiting toast once per wait", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+    const next = ["/tmp/pack/c.zip", "/tmp/pack/d.zip"];
+
+    const first = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await first;
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+
+    busy = true;
+    const second = applyIncomingPaths(next, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(waitingToasts()).toHaveLength(2);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await second;
+    expect(h.runAction).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells the user the archives were not extracted when a dialog blocked the start", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    const modal = document.createElement("div");
+    modal.className = "modal-overlay";
+    modal.id = "incoming-test-modal";
+    document.body.appendChild(modal);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(state.inputs).toEqual(PACK);
+    expect(h.showToast).toHaveBeenCalledWith(
+      DIALOG_TOAST,
+      "info",
+      expect.any(Number),
+    );
+  });
+
+  it("does not show the dialog toast when the inputs changed while waiting", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths } = await loadModule();
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    const modal = document.createElement("div");
+    modal.className = "modal-overlay";
+    modal.id = "incoming-test-modal";
+    document.body.appendChild(modal);
+    state.inputs = ["/tmp/pack/other.zip"];
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+
+    expect(h.runAction).not.toHaveBeenCalled();
+    expect(h.showToast).not.toHaveBeenCalledWith(
+      DIALOG_TOAST,
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it("resolves backendWaitStarted when a wait begins and still starts the queued batch", async () => {
+    let busy = true;
+    invokeMock.mockImplementation(async () => busy);
+    const { applyIncomingPaths, backendWaitStarted } = await loadModule();
+    const begun = vi.fn();
+    void backendWaitStarted.then(begun);
+
+    const pending = applyIncomingPaths(PACK, "extract", "Finder", {
+      autoStart: true,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(begun).toHaveBeenCalledTimes(1);
+    expect(h.runAction).not.toHaveBeenCalled();
+
+    busy = false;
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resolve backendWaitStarted when the backend is idle", async () => {
+    scriptBackend([false]);
+    const { applyIncomingPaths, backendWaitStarted } = await loadModule();
+    const begun = vi.fn();
+    void backendWaitStarted.then(begun);
+
+    await applyIncomingPaths(PACK, "extract", "Finder", { autoStart: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(begun).not.toHaveBeenCalled();
+    expect(h.runAction).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("runtime probe while another operation runs", () => {
   it("T11 reports a busy backend as busy", async () => {
     invokeMock.mockRejectedValue(

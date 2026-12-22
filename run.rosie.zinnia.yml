@@ -22,6 +22,10 @@ finish-args:
   - --filesystem=/media
   - --filesystem=/run/media
   - --filesystem=/mnt
+  # Desktop notifications.
+  - --talk-name=org.freedesktop.Notifications
+  # Tray icon (StatusNotifierItem).
+  - --talk-name=org.kde.StatusNotifierWatcher
   # No --share=network: Flatpak builds update via the host store / reinstall,
   # not the in-app GitHub updater (UI is hidden under .platform-flatpak).
 

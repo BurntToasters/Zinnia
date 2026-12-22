@@ -1,4 +1,13 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { invoke } from "@tauri-apps/api/core";
@@ -24,6 +33,8 @@ import {
   testArchive,
 } from "../archive";
 import { runActionAfterNativeSave } from "../archive/ops";
+import { wireSelectiveModalEvents } from "../power-events/selective-modal";
+import { wireGlobalKeyboardEvents } from "../power-events/keyboard";
 import {
   archiveVolumeConfirmationText,
   formatArchiveVolumeList,
@@ -6050,5 +6061,227 @@ describe("Power Replace resets to Keep both after extraction", () => {
     setPolicy("replace");
     await runSelectiveWithResult(archive, () => OK);
     expect(policy()).toBe("replace");
+  });
+});
+
+describe("cancel during backend preparation", () => {
+  const CANCELLED_PREP = "Archive operation was cancelled during preparation.";
+
+  beforeEach(() => {
+    ensureConvertDialogDom();
+  });
+
+  /** The backend rejects a run whose cancel landed before 7-Zip started. */
+  function cancelledDuringPreparation(): Promise<never> {
+    state.cancelRequested = true;
+    return Promise.reject(new Error(CANCELLED_PREP));
+  }
+
+  function statusText(): string {
+    return document.getElementById("status")?.textContent ?? "";
+  }
+
+  function toastText(): string {
+    return document.getElementById("toast-region")?.textContent ?? "";
+  }
+
+  it("Add files reports Cancelled and no error when cancelled during preparation", async () => {
+    const archive = uniqueArchivePath("add-cancel");
+    state.inputs = [archive];
+    openMock.mockResolvedValue(["/tmp/one.txt"]);
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return outputSelection();
+      if (command === "run_7z") return cancelledDuringPreparation();
+      return undefined;
+    });
+
+    await addFilesToArchive();
+
+    expect(statusText()).toContain("Cancelled");
+    expect(toastText()).not.toContain("failed");
+    expect(state.running).toBe(false);
+  });
+
+  it("Convert reports Cancelled, no error, and removes its temp folder when cancelled during preparation", async () => {
+    const archive = uniqueArchivePath("convert-cancel");
+    state.inputs = [archive];
+    primeSourceListing(archive);
+    saveMock.mockResolvedValueOnce("/tmp/converted.7z");
+    const removedTempDirs: unknown[] = [];
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "archive_output_selection_token")
+        return absentOutputSelection();
+      if (command === "reserve_temp_extract_path")
+        return "/tmp/zinnia-convert-cancel";
+      if (command === "remove_managed_temp_dir") {
+        removedTempDirs.push(payload);
+        return undefined;
+      }
+      if (command === "run_7z") return cancelledDuringPreparation();
+      return undefined;
+    });
+
+    await convertWithDialog();
+
+    expect(statusText()).toContain("Cancelled");
+    expect(toastText()).not.toContain("Conversion failed");
+    expect(removedTempDirs).toHaveLength(1);
+    expect(state.running).toBe(false);
+  });
+
+  it("Test returns cancelled and shows no error when cancelled during preparation", async () => {
+    const archive = uniqueArchivePath("test-cancel");
+    state.inputs = [archive];
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") return cancelledDuringPreparation();
+      return undefined;
+    });
+
+    const result = await testArchive();
+
+    expect(result).toBe("cancelled");
+    expect(statusText()).toContain("Cancelled");
+    expect(toastText()).not.toContain("Archive integrity test failed");
+    expect(state.running).toBe(false);
+  });
+
+  it("still reports a real Test failure when no cancel was requested", async () => {
+    const archive = uniqueArchivePath("test-real-error");
+    state.inputs = [archive];
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z")
+        return Promise.reject(new Error("disk went away"));
+      return undefined;
+    });
+
+    const result = await testArchive();
+
+    expect(result).toBe("error");
+    expect(toastText()).toContain("Archive integrity test failed");
+  });
+
+  it("Browse returns null and shows no error when cancelled during preparation", async () => {
+    const archive = uniqueArchivePath("browse-cancel");
+    state.inputs = [archive];
+    setInvokeRouter((command, payload) => {
+      if (command === "validate_archive_paths") {
+        return pathsFromValidationPayload(payload).map((path) => ({
+          path,
+          valid: true,
+        }));
+      }
+      if (command === "probe_7z") return undefined;
+      if (command === "run_7z") return cancelledDuringPreparation();
+      return undefined;
+    });
+
+    const result = await browseArchive();
+
+    expect(result).toBeNull();
+    expect(statusText()).toContain("Cancelled");
+    expect(toastText()).not.toContain("Browse failed");
+    expect(state.running).toBe(false);
+  });
+});
+
+describe("selective modal closes only while idle", () => {
+  beforeAll(() => {
+    ensureArchiveDom();
+    for (const id of [
+      "setup-wizard-overlay",
+      "licenses-overlay",
+      "settings-overlay",
+      "input-modal-overlay",
+    ]) {
+      ensureElement(id, () => document.createElement("div")).hidden = true;
+    }
+    wireSelectiveModalEvents();
+    wireGlobalKeyboardEvents();
+  });
+
+  afterEach(() => {
+    (document.getElementById("selective-overlay") as HTMLElement).hidden = true;
+    state.running = false;
+  });
+
+  function openSelective(): HTMLElement {
+    const overlay = document.getElementById("selective-overlay") as HTMLElement;
+    overlay.hidden = false;
+    return overlay;
+  }
+
+  it("keeps the selective modal open for an overlay click while running", () => {
+    const overlay = openSelective();
+    state.running = true;
+
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    expect(overlay.hidden).toBe(false);
+  });
+
+  it("keeps the selective modal open for Escape while running", () => {
+    const overlay = openSelective();
+    state.running = true;
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+
+    expect(overlay.hidden).toBe(false);
+  });
+
+  it("keeps the selective modal open for Close and Cancel while running", () => {
+    const overlay = openSelective();
+    state.running = true;
+
+    (document.getElementById("close-selective") as HTMLButtonElement).click();
+    expect(overlay.hidden).toBe(false);
+    (document.getElementById("selective-cancel") as HTMLButtonElement).click();
+    expect(overlay.hidden).toBe(false);
+  });
+
+  it("still closes the selective modal for overlay, Escape and Close when idle", () => {
+    const overlay = openSelective();
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(overlay.hidden).toBe(true);
+
+    openSelective();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(overlay.hidden).toBe(true);
+
+    openSelective();
+    (document.getElementById("close-selective") as HTMLButtonElement).click();
+    expect(overlay.hidden).toBe(true);
   });
 });

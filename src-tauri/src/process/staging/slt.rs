@@ -244,6 +244,16 @@ fn selection_key(path: &str) -> String {
     }
 }
 
+/// True for the first `Attributes` token when it is a plain 7-Zip flag string
+/// (ASCII letters, digits, `_` or `.`) with an uppercase `L`, which 7-Zip prints
+/// for a Windows reparse point.
+fn attribute_token_has_reparse_marker(token: &str) -> bool {
+    token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
+        && token.contains('L')
+}
+
 /// True for a 10-character `ls`-style mode string whose type is a symlink,
 /// as 7-Zip prints for archive members that carry Unix attributes.
 fn unix_mode_is_symlink(mode: &str) -> bool {
@@ -372,8 +382,8 @@ impl SltManifestParser {
         }
     }
 
-    /// Limit the omission count to members the extraction selectors reach.
-    /// Empty selectors mean a full extraction.
+    /// Limit the omission count and the declared-size budget to members the
+    /// extraction selectors reach. Empty selectors mean a full extraction.
     pub(crate) fn set_selected_members(&mut self, selected: &[String]) {
         self.selected_members = (!selected.is_empty()).then(|| {
             selected
@@ -608,6 +618,19 @@ impl SltManifestParser {
             }
             return Ok(());
         }
+        // A Windows reparse point (7z or ZIP) prints `L` in the first `Attributes`
+        // token and no Unix mode, and 7-Zip still creates a symlink for it. Flag
+        // the link only: the member is not recorded as a link, because cloud
+        // placeholder folders carry the same marker and their children are plain.
+        if let Some(attributes) = line.strip_prefix("Attributes = ") {
+            if attributes
+                .split_whitespace()
+                .next()
+                .is_some_and(attribute_token_has_reparse_marker)
+            {
+                self.summary.has_symbolic_links = true;
+            }
+        }
         // ZIP keeps a symlink's target in the member data, so the listing has no
         // `Symbolic Link =` line, only a Unix `l` mode as the last `Attributes`
         // token. TAR listings print the same mode on `Mode =`. Flag both so
@@ -662,16 +685,24 @@ impl SltManifestParser {
                 let size = size.parse::<u64>().map_err(|_| {
                     "Archive listing contains an invalid declared member size.".to_string()
                 })?;
-                self.summary.declared_bytes = self
-                    .summary
-                    .declared_bytes
-                    .checked_add(size)
-                    .ok_or_else(|| {
-                        "Archive declared size overflowed its safety counter.".to_string()
-                    })?;
-                if let Some(limit) = self.declared_limit {
-                    if self.summary.declared_bytes > limit.max_bytes {
-                        return Err(declared_size_error(limit, self.summary.declared_bytes));
+                // Only members this extraction writes add to the budget. The parse
+                // above still runs for every member.
+                let selected = self
+                    .current_member
+                    .as_deref()
+                    .is_some_and(|path| self.member_is_in_selection(path));
+                if selected {
+                    self.summary.declared_bytes = self
+                        .summary
+                        .declared_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| {
+                            "Archive declared size overflowed its safety counter.".to_string()
+                        })?;
+                    if let Some(limit) = self.declared_limit {
+                        if self.summary.declared_bytes > limit.max_bytes {
+                            return Err(declared_size_error(limit, self.summary.declared_bytes));
+                        }
                     }
                 }
             }
@@ -1056,7 +1087,23 @@ pub(crate) async fn assert_extract_archive_members_safe_with_summary(
     {
         manifest.declared_size_untrusted = true;
     }
+    // Name suffixes can lie. A single-stream archive under a container-like name
+    // can carry a forged size, so the content decides too; an unreadable file
+    // fails closed.
+    if content_declares_untrusted_size(&archive_path) {
+        manifest.declared_size_untrusted = true;
+    }
     Ok((archive_path, identity, manifest))
+}
+
+/// True when the archive content is a single-stream format (gzip, bzip2, xz or
+/// zstd), or when the content cannot be read. Either way the listed sizes are
+/// not trusted and the live scans stay on.
+fn content_declares_untrusted_size(archive_path: &std::path::Path) -> bool {
+    match crate::archive_detect::content_signature_family(archive_path) {
+        Ok(family) => matches!(family, Some("gzip" | "bzip2" | "xz" | "zstd")),
+        Err(_) => true,
+    }
 }
 
 pub(crate) const UPDATE_PASSWORD_REQUIRED: &str =
@@ -2235,5 +2282,226 @@ mod streaming_listing_tests {
         assert!(limits.max_total_bytes >= 4_000_000_000);
         assert!(MEMBER_LIST_LIMIT_MESSAGE.contains("Nothing was extracted."));
         assert!(!MEMBER_LIST_LIMIT_MESSAGE.contains("256 MiB"));
+    }
+}
+
+#[cfg(test)]
+mod beta6_listing_tests {
+    use super::*;
+
+    const ARCHIVE: &str = "/tmp/beta6-listing.7z";
+
+    fn parse_selected(
+        listing: &str,
+        selected: &[&str],
+        max_bytes: Option<u64>,
+        limits: ListingLimits,
+    ) -> Result<ArchiveManifestSummary, String> {
+        let declared_limit = max_bytes.map(|max_bytes| DeclaredSizeLimit {
+            max_bytes,
+            cause: DeclaredSizeCause::FreeSpace { free_bytes: None },
+        });
+        let mut parser = SltManifestParser::with_limits(ARCHIVE, declared_limit, limits);
+        let selected: Vec<String> = selected.iter().map(|path| path.to_string()).collect();
+        parser.set_selected_members(&selected);
+        parser.push(listing.as_bytes());
+        parser.finish()
+    }
+
+    struct ContentTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ContentTempDir {
+        fn new() -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "zinnia-beta6-listing-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos(),
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, bytes).expect("content file");
+            path
+        }
+    }
+
+    impl Drop for ContentTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn attributes_reparse_marker_flags_a_link_without_a_unix_mode() {
+        let listing = "Path = link.txt\nSize = 0\nAttributes = AL\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/reparse.7z", None)
+            .expect("reparse marker parses");
+        assert!(summary.has_symbolic_links);
+        assert!(summary.has_links());
+    }
+
+    #[test]
+    fn attributes_reparse_marker_does_not_mark_children_below_a_link() {
+        let listing = "Path = placeholder\nSize = 0\nAttributes = AL\n\nPath = placeholder/child.txt\nSize = 3\nAttributes = A\n\n";
+        let summary = parse_slt_archive_manifest(listing, "/tmp/placeholder.zip", None)
+            .expect("placeholder folder parses");
+        assert_eq!(summary.entry_count, 2);
+        assert!(!summary.member_below_link);
+    }
+
+    #[test]
+    fn attributes_without_a_reparse_marker_do_not_flag_links() {
+        for attributes in [
+            "A",
+            "D_ drwxr-xr-x",
+            "A_ -rw-r--r--",
+            "",
+            "al",
+            "A-L",
+            "\u{c4}L",
+        ] {
+            let listing = format!("Path = f.txt\nSize = 1\nAttributes = {attributes}\n\n");
+            let summary = parse_slt_archive_manifest(&listing, "/tmp/plain.zip", None)
+                .expect("ordinary attributes parse");
+            assert!(!summary.has_links(), "attributes {attributes:?}");
+        }
+    }
+
+    #[test]
+    fn mode_line_keeps_only_the_unix_mode_rule() {
+        let listing = "Path = m\nSize = 0\nMode = AL\n\n";
+        let summary =
+            parse_slt_archive_manifest(listing, "/tmp/mode.tar", None).expect("mode parses");
+        assert!(!summary.has_links());
+    }
+
+    #[test]
+    fn selected_small_file_ignores_unselected_member_sizes() {
+        let listing = "Path = keep.bin\nSize = 5\n\nPath = huge.bin\nSize = 1000000000000\n\n";
+        let summary = parse_selected(listing, &["keep.bin"], Some(100), ListingLimits::default())
+            .expect("the selected file fits");
+        assert_eq!(summary.declared_bytes, 5);
+        assert_eq!(summary.entry_count, 2);
+    }
+
+    #[test]
+    fn selected_folder_counts_its_children_only() {
+        let listing = "Path = project\nSize = 0\n\nPath = project/a.bin\nSize = 40\n\nPath = project/sub/b.bin\nSize = 50\n\nPath = other.bin\nSize = 1000000\n\n";
+        let summary = parse_selected(listing, &["project"], Some(100), ListingLimits::default())
+            .expect("the selected folder fits");
+        assert_eq!(summary.declared_bytes, 90);
+        assert!(
+            parse_selected(listing, &["project"], Some(80), ListingLimits::default())
+                .expect_err("selected children count")
+                .contains("Not enough free space")
+        );
+    }
+
+    #[test]
+    fn nothing_selected_counts_every_member() {
+        let listing = "Path = a.bin\nSize = 40\n\nPath = b.bin\nSize = 50\n\n";
+        let summary =
+            parse_selected(listing, &[], None, ListingLimits::default()).expect("no limit");
+        assert_eq!(summary.declared_bytes, 90);
+        assert!(
+            parse_selected(listing, &[], Some(80), ListingLimits::default())
+                .expect_err("every member counts")
+                .contains("Not enough free space")
+        );
+    }
+
+    #[test]
+    fn unselected_members_still_fail_on_invalid_size_and_entry_cap() {
+        let bad_size = "Path = keep.bin\nSize = 1\n\nPath = other.bin\nSize = lots\n\n";
+        assert_eq!(
+            parse_selected(bad_size, &["keep.bin"], None, ListingLimits::default())
+                .expect_err("invalid size on an unselected member"),
+            "Archive listing contains an invalid declared member size."
+        );
+        let listing = "Path = keep.bin\nSize = 1\n\nPath = other.bin\nSize = 1\n\n";
+        let capped = ListingLimits {
+            max_entries: 1,
+            ..ListingLimits::default()
+        };
+        assert_eq!(
+            parse_selected(listing, &["keep.bin"], None, capped)
+                .expect_err("entry cap counts unselected members"),
+            "Archive exceeds the safety limit of 1 entries."
+        );
+        let path_capped = ListingLimits {
+            max_path_bytes: 3,
+            ..ListingLimits::default()
+        };
+        assert!(parse_selected(listing, &["keep.bin"], None, path_capped)
+            .expect_err("path bytes count unselected members")
+            .contains("aggregate path-name safety limit"));
+    }
+
+    #[test]
+    fn selection_spelling_variants_count_the_same_members() {
+        let listing = "Path = project/a.bin\nSize = 40\n\nPath = project/b.bin\nSize = 50\n\n";
+        for spelling in ["project", "./project", "project/", "./project/"] {
+            let summary = parse_selected(listing, &[spelling], Some(100), ListingLimits::default())
+                .expect("the selected folder fits");
+            assert_eq!(summary.declared_bytes, 90, "selector {spelling:?}");
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_flags_single_stream_content_under_any_name() {
+        let dir = ContentTempDir::new();
+        let cases: [(&str, &[u8]); 4] = [
+            ("payload.bin", &[0x1F, 0x8B, 0x08, 0x00]),
+            ("payload.gz.001", b"BZh9"),
+            ("payload.xz.bin", &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]),
+            ("payload.dat", &[0x28, 0xB5, 0x2F, 0xFD]),
+        ];
+        for (name, magic) in cases {
+            let path = dir.write(name, magic);
+            assert!(content_declares_untrusted_size(&path), "{name}");
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_ignores_container_content() {
+        let dir = ContentTempDir::new();
+        let zip = dir.write("zip-under-bin.bin", b"PK\x03\x04rest");
+        let sevenz = dir.write("7z-under-gz.gz.001", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+        let empty = dir.write("empty.bin", b"");
+        let text = dir.write("notes.bin", b"hello");
+        for path in [zip, sevenz, empty, text] {
+            assert!(
+                !content_declares_untrusted_size(&path),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn content_declares_untrusted_size_fails_closed_when_unreadable() {
+        let dir = ContentTempDir::new();
+        assert!(content_declares_untrusted_size(
+            &dir.path.join("missing.bin")
+        ));
+        std::fs::create_dir_all(dir.path.join("folder")).expect("folder");
+        assert!(content_declares_untrusted_size(&dir.path.join("folder")));
+        #[cfg(unix)]
+        {
+            let target = dir.write("target.bin", b"PK\x03\x04");
+            let link = dir.path.join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(content_declares_untrusted_size(&link));
+        }
     }
 }

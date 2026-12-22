@@ -342,6 +342,11 @@ export async function addFilesToArchive(): Promise<void> {
     }
     refreshAfterRun = true;
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return;
+    }
     const raw = errorMessage(err);
     log(`Error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Add files threw: ${raw}`);
@@ -1017,6 +1022,11 @@ export async function convertArchive(): Promise<void> {
       showToast(convertedMessage, "success");
     }
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      log("Operation cancelled by user");
+      return;
+    }
     const raw = errorMessage(err);
     log(`Error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`Convert threw: ${raw}`);

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
+import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   clickBasicRunExtract,
   confirmInputModal,
@@ -12,6 +13,7 @@ import {
   openBrowseArchive,
   prepareBasicExtract,
   queueDialogResult,
+  toastTexts,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -123,6 +125,16 @@ async function invokeRun(args, expectedArchiveIdentity) {
 async function waitForTestPass(timeoutMsg) {
   await waitForToastContaining("Archive integrity test passed", timeoutMsg);
   await waitForArchiveIdle();
+}
+
+/** Dismiss toasts and wait for none, so a stale pass cannot satisfy a wait. */
+async function clearToasts() {
+  await dismissToasts();
+  await browser.waitUntil(async () => (await toastTexts()).length === 0, {
+    timeout: 10_000,
+    interval: 100,
+    timeoutMsg: "stale toasts did not clear before the browse test",
+  });
 }
 
 /** Basic extract, then the password prompt when one opens. Returns whether it opened. */
@@ -287,6 +299,60 @@ describe("stable detected type", function () {
       platform: process.platform,
       destinationTree: treeManifest(dest),
       controlTree: treeManifest(controlDest),
+    });
+  });
+
+  it("browses and tests a bzip2 TAR and an xz TAR, both named .tar.gz", async () => {
+    const work = freshDir("compound-browse");
+    const sidecar = requireHostSidecar();
+    // Built under this case's own folder from the repository fixture, so the
+    // repository zips/ folder is only read.
+    const bzip2 = path.join(work, "bzip2-body.tar.gz");
+    run7z(sidecar, ["a", "-tbzip2", "-mx=5", bzip2, "hello.tar"], {
+      cwd: ZIPS,
+    });
+    const bzip2Bytes = fs.readFileSync(bzip2);
+    assert.equal(
+      bzip2Bytes.subarray(0, 3).toString("latin1"),
+      "BZh",
+      "the fixture does not start with the bzip2 signature",
+    );
+    assert.match(
+      run7z(sidecar, ["l", "-slt", "--", bzip2]).stdout,
+      /^Type = bzip2$/m,
+      "7-Zip did not read the fixture as bzip2",
+    );
+    const xz = fixtureAs(work, "hello.tar.xz", "xz-body.tar.gz");
+
+    const tests = {};
+    for (const [label, archive] of [
+      ["bzip2", bzip2],
+      ["xz", xz],
+    ]) {
+      await clearToasts();
+      await openBrowseArchive(archive, "hello.txt");
+      await clearToasts();
+      await browser.execute(() => {
+        document.getElementById("browse-test")?.click();
+      });
+      await waitForTestPass(`Test did not pass for the ${label} TAR`);
+      tests[label] = await toastTexts();
+      assert.doesNotMatch(
+        await uiText(),
+        WARNING_LINE,
+        `the ${label} TAR showed a 7-Zip warning`,
+      );
+    }
+    const leftovers = findLeftovers(work);
+    assert.deepEqual(leftovers, []);
+    writeEvidence(EVIDENCE_DIR, "detected-type-bzip2-tar-gz", {
+      scenario: "bzip2-tar-and-xz-tar-named-tar-gz-browse-and-test",
+      platform: process.platform,
+      browsedMember: "hello.txt",
+      bzip2Sha256: sha256(bzip2Bytes),
+      xzSha256: sha256(fs.readFileSync(xz)),
+      testToasts: tests,
+      leftovers,
     });
   });
 

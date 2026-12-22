@@ -10,8 +10,10 @@ use super::super::commit::{
     commit_cleanup, commit_failure_should_scrub_staging, rollback_cleanup, PublishStrategy,
 };
 use super::super::journal::{
-    cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, read_cleanup_journal_at,
+    cleanup_journal_path, clear_cleanup_journal_at, file_identities_match,
+    mark_extract_journal_rolled_back_at, read_cleanup_journal_at,
     write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
+    ExtractJournalPhase,
 };
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
@@ -48,6 +50,127 @@ use crate::progress::parse_progress_line;
 /// compound inner TAR pass, proves the archive link-free.
 const VOLUME_ROOT_LINKS_REFUSAL: &str =
     "This archive contains links and cannot be extracted into the top folder of a drive. Choose a folder on the drive.";
+const VOLUME_ROOT_PROOF_REFUSAL: &str =
+    "Could not prove that the archive is link-free before extracting into the top folder of a drive.";
+/// The same refusals for an ordinary folder, which is staged inside itself
+/// when its parent is not writable. It is not a drive, so no drive wording.
+const FOLDER_LINKS_REFUSAL: &str =
+    "This archive contains links and cannot be extracted directly into this folder. Choose or create a subfolder.";
+const FOLDER_PROOF_REFUSAL: &str =
+    "Could not prove that the archive is link-free before extracting directly into this folder. Choose or create a subfolder.";
+
+/// A volume root has no parent, or on Unix a parent on another device (a mount
+/// point). Only that destination is described as the top folder of a drive.
+fn destination_is_volume_root(destination: &std::path::Path) -> bool {
+    let Some(parent) = destination.parent() else {
+        return true;
+    };
+    different_device(destination, parent)
+}
+
+#[cfg(unix)]
+fn different_device(child: &std::path::Path, parent: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::metadata(child), std::fs::metadata(parent)) {
+        (Ok(child), Ok(parent)) => child.dev() != parent.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn different_device(_child: &std::path::Path, _parent: &std::path::Path) -> bool {
+    false
+}
+
+fn links_refusal_message(destination: &std::path::Path) -> &'static str {
+    if destination_is_volume_root(destination) {
+        VOLUME_ROOT_LINKS_REFUSAL
+    } else {
+        FOLDER_LINKS_REFUSAL
+    }
+}
+
+fn link_proof_message(destination: &std::path::Path) -> &'static str {
+    if destination_is_volume_root(destination) {
+        VOLUME_ROOT_PROOF_REFUSAL
+    } else {
+        FOLDER_PROOF_REFUSAL
+    }
+}
+
+/// Records the rollback-complete checkpoint before cleanup deletes the stage of
+/// an extraction that never started publishing. A crash during that deletion
+/// then resumes as cleanup, instead of leaving an in-progress sibling stage
+/// missing beside a pre-existing destination that no later start can accept.
+/// Only a journal this operation wrote, for the same stage and destination and
+/// still in progress, is changed. A failed write is logged and cleanup goes on.
+fn record_unpublished_extract_rollback_at(
+    journal_path: &std::path::Path,
+    plan: &CleanupPlan,
+    owns_journal: bool,
+) {
+    if !owns_journal {
+        return;
+    }
+    let Some((stage, destination)) = plan.staged_extract.as_ref() else {
+        return;
+    };
+    let live = match read_cleanup_journal_at(journal_path) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!(
+                "Could not read the recovery journal before cleanup; cleanup continues: {error}"
+            );
+            return;
+        }
+    };
+    if live.archive
+        || live.stage != *stage
+        || live.destination != *destination
+        || live.extract_phase != Some(ExtractJournalPhase::InProgress)
+    {
+        return;
+    }
+    if let Err(error) = mark_extract_journal_rolled_back_at(journal_path, &live) {
+        eprintln!(
+            "Could not record the rollback checkpoint before removing the unpublished extraction stage; cleanup continues: {error}"
+        );
+    }
+}
+
+/// `rollback_cleanup` for a stage whose publication has not started. The
+/// checkpoint goes first, and it is never written after `commit_cleanup`.
+fn rollback_unpublished_extract(
+    app: &tauri::AppHandle,
+    plan: &CleanupPlan,
+    owns_journal: bool,
+) -> Result<(), String> {
+    if owns_journal && plan.staged_extract.is_some() {
+        match cleanup_journal_path(app) {
+            Ok(journal_path) => {
+                record_unpublished_extract_rollback_at(&journal_path, plan, owns_journal)
+            }
+            Err(error) => {
+                eprintln!("Could not resolve the recovery journal before cleanup; cleanup continues: {error}")
+            }
+        }
+    }
+    rollback_cleanup(plan)
+}
+
+/// Browse and test read a mismatched archive as its content type. A compound
+/// TAR's outer layer is unpacked by content, and the same args then read the
+/// inner TAR, which has no such type, so the switch is left out for it.
+fn add_list_type_switch_for_operation(
+    args: &mut Vec<String>,
+    detection: &crate::archive_detect::ArchiveDetection,
+    compound_tar_operation: bool,
+) {
+    if !compound_tar_operation {
+        crate::archive_detect::add_list_type_switch(args, detection);
+    }
+}
 
 pub(super) fn release_snapshot_handles_for_plan(plan: &CleanupPlan) {
     if let Some(stage) = plan
@@ -705,11 +828,18 @@ pub(crate) fn finalize_preparation_error(
     error: impl Into<String>,
 ) -> String {
     release_snapshot_handles_for_plan(cleanup_plan);
+    let owning_app = journal_guard
+        .as_deref()
+        .filter(|guard| guard.owns_journal())
+        .map(|guard| guard.app().clone());
     settle_preparation_failure(
         state,
         cleanup_plan,
         error,
-        || rollback_cleanup(cleanup_plan),
+        || match owning_app.as_ref() {
+            Some(app) => rollback_unpublished_extract(app, cleanup_plan, true),
+            None => rollback_cleanup(cleanup_plan),
+        },
         || match journal_guard {
             Some(guard) => guard.clear(),
             None => Ok(()),
@@ -1222,8 +1352,9 @@ pub(super) async fn run_7z_inner(
             );
             }
             // The content's switch makes 7-Zip open the file as its content.
-            // Browse, test and extract then read it the same way.
-            crate::archive_detect::add_list_type_switch(&mut args, &detection);
+            // Browse, test and extract then read it the same way. A compound
+            // TAR's outer layer is the exception, see the helper.
+            add_list_type_switch_for_operation(&mut args, &detection, compound_tar_operation);
             non_mutating_archive_proof = Some((archive_path, initial_identity));
         }
     }
@@ -1517,17 +1648,19 @@ pub(super) async fn run_7z_inner(
     // empty stage inside the destination. No payload may enter that stage
     // until the full member manifest, including the compound inner TAR pass,
     // proves the archive link-free. A missing manifest is not proof.
-    let extract_stage_inside_destination = cleanup_plan
+    let inside_destination = cleanup_plan
         .staged_extract
         .as_ref()
-        .is_some_and(|(stage, destination)| stage.parent() == Some(destination.as_path()));
-    if extract_stage_inside_destination {
+        .filter(|(stage, destination)| stage.parent() == Some(destination.as_path()))
+        .map(|(_, destination)| destination.clone());
+    let extract_stage_inside_destination = inside_destination.is_some();
+    if let Some(destination) = inside_destination.as_ref() {
         let Some(manifest) = extract_manifest.as_ref() else {
             return Err(finalize_preparation_error(
                 &state,
                 &cleanup_plan,
                 Some(&mut journal_guard),
-                "Could not prove that the archive is link-free before extracting into the top folder of a drive.",
+                link_proof_message(destination),
             ));
         };
         if manifest.has_links() {
@@ -1535,7 +1668,7 @@ pub(super) async fn run_7z_inner(
                 &state,
                 &cleanup_plan,
                 Some(&mut journal_guard),
-                VOLUME_ROOT_LINKS_REFUSAL,
+                links_refusal_message(destination),
             ));
         }
     }
@@ -2120,7 +2253,7 @@ pub(super) async fn run_7z_inner(
     let commit_ok = !was_cancelled
         && (exit_code == 0 || warning_code.is_some() || accepted_skip || accepted_create_skip);
     if !commit_ok {
-        if let Err(error) = rollback_cleanup(&finalize_plan) {
+        if let Err(error) = rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
             Err(format!("7z operation ended, but rollback failed: {error}"))
         } else if create_nothing_readable && !was_cancelled {
             Ok(Err(NOTHING_READABLE_MESSAGE.to_string()))
@@ -2129,7 +2262,7 @@ pub(super) async fn run_7z_inner(
         }
     } else {
         if let Some(message) = create_replace_refusal {
-            return match rollback_cleanup(&finalize_plan) {
+            return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                 Ok(()) => Ok(Err(message)),
                 Err(rollback_error) => {
                     Err(format!("{message}; rollback also failed: {rollback_error}"))
@@ -2151,7 +2284,7 @@ pub(super) async fn run_7z_inner(
                 })
             };
             if let Some(Err(error)) = marker_result {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The archive was rolled back so an unmarked archive was not published."
                     ))),
@@ -2169,7 +2302,7 @@ pub(super) async fn run_7z_inner(
                             below_link,
                             &removed,
                         ) {
-                            return match rollback_cleanup(&finalize_plan) {
+                            return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                                 Ok(()) => Ok(Err(error)),
                                 Err(rollback_error) => {
                                     Err(format!("{error}; rollback also failed: {rollback_error}"))
@@ -2181,7 +2314,7 @@ pub(super) async fn run_7z_inner(
                         }
                     }
                     Err(error) => {
-                        return match rollback_cleanup(&finalize_plan) {
+                        return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                             Ok(()) => Ok(Err(error)),
                             Err(rollback_error) => {
                                 Err(format!("{error}; rollback also failed: {rollback_error}"))
@@ -2195,7 +2328,7 @@ pub(super) async fn run_7z_inner(
             if let Err(error) =
                 super::super::commit::ensure_extract_stage_has_output(stage, finalize_entry_count)
             {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The extraction was rolled back so nothing was published."
                     ))),
@@ -2209,7 +2342,7 @@ pub(super) async fn run_7z_inner(
             (archive_quarantine.as_deref(), finalize_plan.staged_extract.as_ref())
         {
             if let Err(error) = crate::quarantine::apply_quarantine_tree(stage, value) {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The extraction was rolled back so unquarantined files were not published."
                     ))),
@@ -2221,7 +2354,7 @@ pub(super) async fn run_7z_inner(
         }
         if let Some((stage, _)) = finalize_plan.staged_extract.as_ref() {
             if let Err(error) = super::super::commit::clear_staged_directory_shell_attributes(stage) {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The extraction was rolled back so nothing was published."
                     ))),
@@ -2237,7 +2370,7 @@ pub(super) async fn run_7z_inner(
                 destination,
                 finalize_original_archive.as_deref(),
             ) {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The extraction was rolled back so nothing was published."
                     ))),
@@ -2253,7 +2386,7 @@ pub(super) async fn run_7z_inner(
                 destination,
                 existing_policy,
             ) {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(format!(
                         "{error} The extraction was rolled back so nothing was published."
                     ))),
@@ -2284,7 +2417,7 @@ pub(super) async fn run_7z_inner(
         let mut approved_target: Option<super::super::commit::ApprovedReplacement> = None;
         if let Some(consent) = replace_consent.as_ref() {
             let Some((stage, destination)) = finalize_plan.staged_extract.as_ref() else {
-                return match rollback_cleanup(&finalize_plan) {
+                return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                     Ok(()) => Ok(Err(
                         "A Replace confirmation was supplied for an operation that publishes no extraction. Nothing was replaced."
                             .to_string(),
@@ -2301,7 +2434,7 @@ pub(super) async fn run_7z_inner(
                     approved_target = approved;
                 }
                 Err(error) => {
-                    return match rollback_cleanup(&finalize_plan) {
+                    return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                         Ok(()) => Ok(Err(error)),
                         Err(rollback_error) => {
                             Err(format!("{error}; rollback also failed: {rollback_error}"))
@@ -2316,7 +2449,7 @@ pub(super) async fn run_7z_inner(
             ) {
                 Ok(identities) => identities,
                 Err(error) => {
-                    return match rollback_cleanup(&finalize_plan) {
+                    return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
                         Ok(()) => Ok(Err(format!(
                             "Could not identify the archive being extracted, so nothing was replaced: {error}"
                         ))),
@@ -3469,6 +3602,296 @@ Warnings: 1
         assert_eq!(
             std::fs::read(&journal_path).expect("journal"),
             backup_journal_bytes
+        );
+    }
+}
+
+#[cfg(test)]
+mod unpublished_checkpoint_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        add_list_type_switch_for_operation, is_compound_tar_operation, link_proof_message,
+        links_refusal_message, record_unpublished_extract_rollback_at, FOLDER_LINKS_REFUSAL,
+        FOLDER_PROOF_REFUSAL, VOLUME_ROOT_LINKS_REFUSAL, VOLUME_ROOT_PROOF_REFUSAL,
+    };
+    use crate::process::journal::{
+        clear_cleanup_journal_at, encode_cleanup_journal, path_identity, read_cleanup_journal_at,
+        ArchiveJournalPhase, CleanupJournal, ExtractJournalPhase, ExtractStagePlacement,
+        CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION,
+    };
+    use crate::process::CleanupPlan;
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zinnia-unpublished-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).expect("test root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn extract_plan(stage: &Path, destination: &Path) -> CleanupPlan {
+        CleanupPlan {
+            staged_extract: Some((stage.to_path_buf(), destination.to_path_buf())),
+            staged_archive: None,
+            expected_archive_family: Vec::new(),
+            staged_input_archive: None,
+            snapshot_strategy: None,
+            cache_dir: None,
+            stage_identities: Vec::new(),
+            max_extract_bytes: None,
+            min_free_bytes: None,
+            extract_destination_preexisting: true,
+        }
+    }
+
+    /// An in-progress sibling extraction over a pre-existing destination, with
+    /// no sidecar identities recorded yet.
+    fn in_progress_journal(stage: &Path, destination: &Path) -> CleanupJournal {
+        CleanupJournal {
+            format_version: 1,
+            stage: stage.to_path_buf(),
+            destination: destination.to_path_buf(),
+            archive: false,
+            extract_stage_placement: Some(ExtractStagePlacement::Sibling),
+            move_plan_sidecar: true,
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            previous_archive_family: Vec::new(),
+            previous_archive_identities: Vec::new(),
+            next_archive_family: Vec::new(),
+            next_archive_identities: Vec::new(),
+            extract_stage_identity: Some(path_identity(stage).expect("stage identity")),
+            extract_phase: Some(ExtractJournalPhase::InProgress),
+            archive_phase: None,
+            child_process: None,
+            backups_kept_once: false,
+        }
+    }
+
+    fn write_journal(path: &Path, journal: &mut CleanupJournal) {
+        let json = encode_cleanup_journal(journal).expect("encode journal");
+        std::fs::write(path, json).expect("write journal");
+    }
+
+    fn fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let destination = root.join("out");
+        std::fs::create_dir_all(&destination).expect("pre-existing destination");
+        let stage = root.join(".zinnia-extract-aaaaaaaa");
+        std::fs::create_dir_all(&stage).expect("sibling stage");
+        let journal_path = root.join("active-transaction.json");
+        (stage, destination, journal_path)
+    }
+
+    #[test]
+    fn unpublished_checkpoint_records_rolled_back_then_clears() {
+        let root = TestRoot::new("owned");
+        let (stage, destination, journal_path) = fixture(&root);
+        let mut journal = in_progress_journal(&stage, &destination);
+        write_journal(&journal_path, &mut journal);
+
+        record_unpublished_extract_rollback_at(
+            &journal_path,
+            &extract_plan(&stage, &destination),
+            true,
+        );
+
+        let recorded = read_cleanup_journal_at(&journal_path)
+            .expect("journal reads")
+            .expect("journal present");
+        assert_eq!(
+            recorded.extract_phase,
+            Some(ExtractJournalPhase::RolledBack)
+        );
+        assert_eq!(
+            recorded.format_version,
+            CLEANUP_JOURNAL_ROLLBACK_FORMAT_VERSION
+        );
+        clear_cleanup_journal_at(&journal_path).expect("the checkpointed journal still clears");
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn unpublished_checkpoint_ignores_journal_not_owned_by_this_operation() {
+        let root = TestRoot::new("unowned");
+        let (stage, destination, journal_path) = fixture(&root);
+        let mut journal = in_progress_journal(&stage, &destination);
+        write_journal(&journal_path, &mut journal);
+        let before = std::fs::read(&journal_path).expect("journal bytes");
+
+        record_unpublished_extract_rollback_at(
+            &journal_path,
+            &extract_plan(&stage, &destination),
+            false,
+        );
+
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes"),
+            before,
+            "a journal this operation did not write must stay byte for byte"
+        );
+    }
+
+    #[test]
+    fn unpublished_checkpoint_ignores_mismatched_or_archive_journal() {
+        let root = TestRoot::new("mismatch");
+        let (stage, destination, journal_path) = fixture(&root);
+        let other_destination = root.join("other");
+        std::fs::create_dir_all(&other_destination).expect("other destination");
+        let other_stage = root.join(".zinnia-extract-bbbbbbbb");
+        std::fs::create_dir_all(&other_stage).expect("other stage");
+
+        let mut committed = in_progress_journal(&stage, &destination);
+        committed.extract_phase = Some(ExtractJournalPhase::Committed);
+        let mut archive = in_progress_journal(&stage, &destination);
+        archive.archive = true;
+        archive.archive_phase = Some(ArchiveJournalPhase::InProgress);
+        archive.extract_phase = None;
+        let cases = [
+            (
+                "another destination",
+                in_progress_journal(&stage, &destination),
+                extract_plan(&stage, &other_destination),
+            ),
+            (
+                "another stage",
+                in_progress_journal(&stage, &destination),
+                extract_plan(&other_stage, &destination),
+            ),
+            (
+                "a committed journal",
+                committed,
+                extract_plan(&stage, &destination),
+            ),
+            (
+                "an archive journal",
+                archive,
+                extract_plan(&stage, &destination),
+            ),
+        ];
+        for (label, mut journal, plan) in cases {
+            write_journal(&journal_path, &mut journal);
+            let before = std::fs::read(&journal_path).expect("journal bytes");
+
+            record_unpublished_extract_rollback_at(&journal_path, &plan, true);
+
+            assert_eq!(
+                std::fs::read(&journal_path).expect("journal bytes"),
+                before,
+                "{label} must not be changed"
+            );
+        }
+    }
+
+    #[test]
+    fn unpublished_checkpoint_missing_journal_is_not_created() {
+        let root = TestRoot::new("missing");
+        let (stage, destination, journal_path) = fixture(&root);
+
+        record_unpublished_extract_rollback_at(
+            &journal_path,
+            &extract_plan(&stage, &destination),
+            true,
+        );
+
+        assert!(
+            !journal_path.exists(),
+            "a checkpoint never creates a journal"
+        );
+        assert!(
+            stage.is_dir(),
+            "a failed checkpoint never removes the stage"
+        );
+    }
+
+    #[test]
+    fn volume_root_keeps_drive_refusal_text() {
+        // A root path has no parent on every host: `/` on Unix, `C:\` on Windows.
+        let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+        assert_eq!(links_refusal_message(root), VOLUME_ROOT_LINKS_REFUSAL);
+        assert_eq!(link_proof_message(root), VOLUME_ROOT_PROOF_REFUSAL);
+    }
+
+    #[test]
+    fn ordinary_folder_uses_subfolder_refusal_text() {
+        let root = TestRoot::new("folder");
+        let folder = root.join("home");
+        std::fs::create_dir_all(&folder).expect("ordinary folder");
+
+        assert_eq!(links_refusal_message(&folder), FOLDER_LINKS_REFUSAL);
+        assert_eq!(link_proof_message(&folder), FOLDER_PROOF_REFUSAL);
+        assert!(FOLDER_LINKS_REFUSAL.ends_with("Choose or create a subfolder."));
+        assert!(FOLDER_PROOF_REFUSAL.ends_with("Choose or create a subfolder."));
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    /// Bzip2 bytes under a `.tar.gz` name: the content is one layer the name
+    /// does not claim, so detection carries a list type switch.
+    fn bzip2_named_tar_gz(root: &Path) -> PathBuf {
+        let path = root.join("bundle.tar.gz");
+        std::fs::write(&path, b"BZh9 bzip2 fixture bytes").expect("fixture");
+        path
+    }
+
+    #[test]
+    fn list_type_switch_skipped_for_compound_tar_operation() {
+        let root = TestRoot::new("compound-switch");
+        let archive = bzip2_named_tar_gz(&root);
+        let archive_arg = archive.to_string_lossy().into_owned();
+        let args = argv(&["t", "--", &archive_arg]);
+        assert_eq!(is_compound_tar_operation(&args), Ok(true));
+        let detection = crate::archive_detect::detect_archive(&archive).expect("detection");
+
+        let mut compound = args.clone();
+        add_list_type_switch_for_operation(&mut compound, &detection, true);
+
+        assert_eq!(
+            compound, args,
+            "the inner TAR pass must not receive the outer layer's type switch"
+        );
+    }
+
+    #[test]
+    fn list_type_switch_kept_for_other_archives() {
+        let root = TestRoot::new("plain-switch");
+        let path = root.join("bundle.zip");
+        std::fs::write(&path, b"BZh9 bzip2 fixture bytes").expect("fixture");
+        let archive_arg = path.to_string_lossy().into_owned();
+        let args = argv(&["t", "--", &archive_arg]);
+        let detection = crate::archive_detect::detect_archive(&path).expect("detection");
+
+        let mut plain = args.clone();
+        add_list_type_switch_for_operation(&mut plain, &detection, false);
+
+        assert!(
+            plain.contains(&"-tbzip2".to_string()),
+            "a mismatched non-compound archive keeps its switch: {plain:?}"
         );
     }
 }

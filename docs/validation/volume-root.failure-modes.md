@@ -20,6 +20,10 @@ a missing manifest is not proof. A link-bearing archive is refused with:
 
 `This archive contains links and cannot be extracted into the top folder of a drive. Choose a folder on the drive.`
 
+That text is unchanged for real drive roots. An ordinary folder staged inside
+itself gets this refusal instead:
+"This archive contains links and cannot be extracted directly into this folder. Choose or create a subfolder."
+
 The refusal goes through `finalize_preparation_error`, so the inside stage,
 the private snapshot, and the journal are rolled back with the same safety
 checks as every other preparation failure. Failed cleanup is never hidden.

@@ -1,11 +1,18 @@
 //! No-replace publish paths (rename, copy, tree).
 
 use super::super::journal::{
-    file_identity, remove_regular_file_if_matches, FileIdentity, RecoveryOperationError,
+    file_identities_match, file_identity, remove_regular_file_if_matches, FileIdentity,
+    RecoveryOperationError,
 };
+use super::is_apple_double_sidecar_name;
 use super::refresh_identity_after_first_write;
 use super::sync_file_best_effort;
 use super::PublishStrategy;
+
+/// Bytes copied before the identity of a new empty target is refreshed. exFAT
+/// allocates the real inode at the first write, so this is the smallest unit
+/// that can change the identity.
+const FIRST_WRITE_CHUNK: u64 = 64 * 1024;
 
 /// Journal points of a create-new copy. `Created` runs while the object is
 /// empty; `Copied` runs after its bytes are written and before any rename.
@@ -170,6 +177,19 @@ fn copy_file_no_replace_identity(
     let mut target_identity = file_identity(&target_file)?;
     let copy_result = (|| {
         journal(target, &target_identity, CopyJournalPhase::Created)?;
+        // The first chunk is written before the identity is trusted. exFAT
+        // swaps the placeholder inode at that write, and recovery must see
+        // the real identity before the rest of the bytes land.
+        {
+            use std::io::Read as _;
+            std::io::copy(
+                &mut (&mut source_file).take(FIRST_WRITE_CHUNK),
+                &mut target_file,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let refreshed = refresh_identity_after_first_write(&target_file, &target_identity, 0)?;
+        journal_first_write_identity(target, &mut target_identity, refreshed, &mut journal)?;
         std::io::copy(&mut source_file, &mut target_file).map_err(|error| error.to_string())?;
         #[cfg(unix)]
         {
@@ -230,7 +250,7 @@ fn copy_file_no_replace_identity(
         ));
     }
     #[cfg(windows)]
-    if let Err(error) = crate::process::copy_windows_zone_identifier(source, target) {
+    if let Err(error) = copy_windows_zone_identifier_preserving_read_only(source, target) {
         return Err(exclusive_copy_cleanup_error(
             target,
             &target_identity,
@@ -238,6 +258,29 @@ fn copy_file_no_replace_identity(
         ));
     }
     Ok(target_identity)
+}
+
+/// Journal the identity of the empty target after its first chunk was written.
+/// A changed identity replaces the creation-time one and is journaled again with
+/// `Created`; recovery keeps the last record. `None` means the held handle no
+/// longer matches, which is the existing copy error.
+fn journal_first_write_identity(
+    target: &std::path::Path,
+    journaled: &mut FileIdentity,
+    refreshed: Option<FileIdentity>,
+    journal: &mut impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
+) -> Result<(), String> {
+    let refreshed = refreshed.ok_or_else(|| {
+        format!(
+            "Exclusive copy identity changed during copy: {}",
+            target.display()
+        )
+    })?;
+    if !file_identities_match(&refreshed, journaled) {
+        *journaled = refreshed;
+        journal(target, journaled, CopyJournalPhase::Created)?;
+    }
+    Ok(())
 }
 
 fn exclusive_copy_cleanup_error(
@@ -249,6 +292,72 @@ fn exclusive_copy_cleanup_error(
         return format!("{error}; partial destination cleanup failed: {cleanup_error}");
     }
     error
+}
+
+/// NTFS refuses to write a named stream on a read-only file, and the publish
+/// path sets READONLY before the zone copy. The bit is cleared only around the
+/// Zone.Identifier copy and restored afterwards, even when the copy fails.
+/// Writable targets take the plain path. A failed restore is returned, so the
+/// caller removes the partial target through the existing cleanup path.
+#[cfg(windows)]
+fn copy_windows_zone_identifier_preserving_read_only(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        INVALID_FILE_ATTRIBUTES,
+    };
+
+    let target_wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `target_wide` is NUL-terminated (`chain(once(0))`) and alive for the call.
+    let attributes = unsafe { GetFileAttributesW(target_wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(format!(
+            "Could not read extracted {} attributes: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+        return crate::process::copy_windows_zone_identifier(source, target);
+    }
+
+    let writable = match attributes & !FILE_ATTRIBUTE_READONLY {
+        0 => FILE_ATTRIBUTE_NORMAL,
+        bits => bits,
+    };
+    // SAFETY: `target_wide` is NUL-terminated and alive for the call. SetFileAttributesW only reads
+    // it and the attribute value.
+    if unsafe { SetFileAttributesW(target_wide.as_ptr(), writable) } == 0 {
+        return Err(format!(
+            "Could not clear read-only attribute on {} for its download marker: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let copy_result = crate::process::copy_windows_zone_identifier(source, target);
+    // SAFETY: `target_wide` is NUL-terminated and alive for the call. SetFileAttributesW only reads
+    // it and the attribute value.
+    let restore_result = if unsafe { SetFileAttributesW(target_wide.as_ptr(), attributes) } == 0 {
+        Err(format!(
+            "Could not restore read-only attribute on {}: {}",
+            target.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    };
+    match (copy_result, restore_result) {
+        (Err(copy_error), Err(restore_error)) => Err(format!("{copy_error}; {restore_error}")),
+        (Err(copy_error), Ok(())) => Err(copy_error),
+        (Ok(()), restore) => restore,
+    }
 }
 
 #[cfg(windows)]
@@ -372,14 +481,64 @@ pub(super) fn copy_windows_directory_metadata(
     copy_windows_times_and_attributes(source, &source_file, target, &target_file, true)
 }
 
+/// On macOS, base entries are copied before their `._` sidecars. A FAT/exFAT
+/// volume creates the sidecar of a copied base in the target, so the sidecar
+/// must be checked only after its base. Other platforms keep the listing order.
+fn order_sidecars_last<T>(
+    entries: Vec<T>,
+    sidecars_last: bool,
+    is_sidecar: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    if !sidecars_last {
+        return entries;
+    }
+    let (mut ordered, sidecars): (Vec<T>, Vec<T>) =
+        entries.into_iter().partition(|entry| !is_sidecar(entry));
+    ordered.extend(sidecars);
+    ordered
+}
+
+/// The base name a `._` sidecar belongs to, or `None` when the sidecar has no name.
+#[cfg(target_os = "macos")]
+fn apple_double_base_name(name: &std::ffi::OsStr) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let base = name.as_bytes().strip_prefix(b"._")?;
+    (!base.is_empty()).then(|| std::ffi::OsStr::from_bytes(base))
+}
+
+/// Existence probe that does not follow links. Only NotFound means absent; any
+/// other error is returned so the caller fails closed.
+#[cfg(target_os = "macos")]
+fn entry_exists(path: &std::path::Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub(super) fn copy_tree_with_inherited_acl(
     source: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), String> {
-    for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    let entries = std::fs::read_dir(source)
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    for entry in order_sidecars_last(entries, cfg!(target_os = "macos"), |entry| {
+        is_apple_double_sidecar_name(&entry.file_name())
+    }) {
         let source_child = entry.path();
         let target_child = target.join(entry.file_name());
+        // exFAT already wrote this sidecar into the target when its base was
+        // copied. Keep that volume-owned copy when the source's base is present.
+        #[cfg(target_os = "macos")]
+        if let Some(base) = apple_double_base_name(&entry.file_name()) {
+            if entry_exists(&source.join(base))? && entry_exists(&target_child)? {
+                continue;
+            }
+        }
         let metadata =
             std::fs::symlink_metadata(&source_child).map_err(|error| error.to_string())?;
         if metadata.file_type().is_symlink() {
@@ -649,5 +808,283 @@ mod tests {
         // A message that merely contains an errno suffix is not an origin.
         let text = rename_io_failure(std::io::Error::other("user file (os error 45).txt"));
         assert!(!text.is_unsupported());
+    }
+
+    struct ScratchDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("zinnia-publish-{name}-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("scratch directory should be created: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn scratch_tree(name: &str) -> (ScratchDir, std::path::PathBuf, std::path::PathBuf) {
+        let scratch = ScratchDir::new(name);
+        let source = scratch.path.join("source");
+        let target = scratch.path.join("target");
+        std::fs::create_dir(&source).expect("source folder");
+        std::fs::create_dir(&target).expect("target folder");
+        (scratch, source, target)
+    }
+
+    fn unix_identity(inode: u64) -> FileIdentity {
+        FileIdentity::Unix {
+            device: 1,
+            inode,
+            fingerprint: None,
+        }
+    }
+
+    fn copy_phases(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<Vec<CopyJournalPhase>, String> {
+        let mut phases = Vec::new();
+        copy_file_no_replace_with_created(
+            source,
+            target,
+            |_: &std::path::Path, _: &FileIdentity, phase: CopyJournalPhase| {
+                phases.push(phase);
+                Ok(())
+            },
+        )?;
+        Ok(phases)
+    }
+
+    #[test]
+    fn sidecars_are_ordered_after_base_entries_on_macos() {
+        let names = vec!["._a.txt", "a.txt", "._b.txt", "b.txt"];
+        let is_sidecar = |name: &&str| name.starts_with("._");
+        assert_eq!(
+            order_sidecars_last(names.clone(), true, is_sidecar),
+            vec!["a.txt", "b.txt", "._a.txt", "._b.txt"]
+        );
+        // Other platforms keep the listing order.
+        assert_eq!(order_sidecars_last(names.clone(), false, is_sidecar), names);
+    }
+
+    #[test]
+    fn sidecar_without_target_copy_is_unchanged() {
+        let (_scratch, source, target) = scratch_tree("sidecar-plain");
+        std::fs::write(source.join("a.txt"), b"base").expect("base");
+        std::fs::write(source.join("._a.txt"), b"sidecar").expect("sidecar");
+        copy_tree_with_inherited_acl(&source, &target).expect("tree copy");
+        assert_eq!(
+            std::fs::read(target.join("a.txt")).expect("base copy"),
+            b"base"
+        );
+        assert_eq!(
+            std::fs::read(target.join("._a.txt")).expect("sidecar copy"),
+            b"sidecar"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sidecar_with_base_and_target_sidecar_is_skipped() {
+        let (_scratch, source, target) = scratch_tree("sidecar-skip");
+        std::fs::write(source.join("a.txt"), b"base").expect("base");
+        std::fs::write(source.join("._a.txt"), b"source sidecar").expect("sidecar");
+        // exFAT writes its own sidecar into the target when a.txt gets quarantine.
+        std::fs::write(target.join("._a.txt"), b"volume sidecar").expect("volume sidecar");
+        copy_tree_with_inherited_acl(&source, &target).expect("tree copy skips the sidecar");
+        assert_eq!(
+            std::fs::read(target.join("a.txt")).expect("base copy"),
+            b"base"
+        );
+        assert_eq!(
+            std::fs::read(target.join("._a.txt")).expect("volume sidecar kept"),
+            b"volume sidecar"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_orphan_sidecar_with_foreign_target_sidecar_fails_closed() {
+        let (_scratch, source, target) = scratch_tree("sidecar-orphan");
+        std::fs::write(source.join("._a.txt"), b"sidecar").expect("sidecar");
+        std::fs::write(target.join("._a.txt"), b"foreign").expect("foreign sidecar");
+        assert!(copy_tree_with_inherited_acl(&source, &target).is_err());
+        assert_eq!(
+            std::fs::read(target.join("._a.txt")).expect("foreign kept"),
+            b"foreign"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_sidecar_with_foreign_target_sidecar_fails_closed() {
+        let (_scratch, source, target) = scratch_tree("sidecar-foreign");
+        std::fs::write(source.join("a.txt"), b"base").expect("base");
+        std::fs::write(source.join("._a.txt"), b"sidecar").expect("sidecar");
+        std::fs::write(target.join("._a.txt"), b"foreign").expect("foreign sidecar");
+        assert!(copy_tree_with_inherited_acl(&source, &target).is_err());
+        assert_eq!(
+            std::fs::read(target.join("._a.txt")).expect("foreign kept"),
+            b"foreign"
+        );
+    }
+
+    #[test]
+    fn first_write_identity_change_journals_created_again() {
+        let target = std::path::Path::new("first-write-target");
+        let mut identity = unix_identity(7);
+
+        let mut calls = Vec::new();
+        journal_first_write_identity(
+            target,
+            &mut identity,
+            Some(unix_identity(7)),
+            &mut |_: &std::path::Path, id: &FileIdentity, phase: CopyJournalPhase| {
+                calls.push((id.clone(), phase));
+                Ok(())
+            },
+        )
+        .expect("unchanged identity");
+        assert!(calls.is_empty(), "unchanged identity must not re-journal");
+        assert_eq!(identity, unix_identity(7));
+
+        let mut calls = Vec::new();
+        journal_first_write_identity(
+            target,
+            &mut identity,
+            Some(unix_identity(9)),
+            &mut |_: &std::path::Path, id: &FileIdentity, phase: CopyJournalPhase| {
+                calls.push((id.clone(), phase));
+                Ok(())
+            },
+        )
+        .expect("changed identity");
+        assert_eq!(identity, unix_identity(9));
+        assert_eq!(calls, vec![(unix_identity(9), CopyJournalPhase::Created)]);
+
+        let error = journal_first_write_identity(
+            target,
+            &mut identity,
+            None,
+            &mut |_: &std::path::Path, _: &FileIdentity, _: CopyJournalPhase| Ok(()),
+        )
+        .expect_err("None keeps the existing error");
+        assert!(error.contains("identity changed during copy"), "{error}");
+    }
+
+    #[test]
+    fn exclusive_copy_journals_created_once_when_identity_is_stable() {
+        let scratch = ScratchDir::new("stable-identity");
+        let source = scratch.path.join("source.bin");
+        let target = scratch.path.join("target.bin");
+        let payload = vec![7u8; 4096];
+        std::fs::write(&source, &payload).expect("source");
+        assert_eq!(
+            copy_phases(&source, &target).expect("copy"),
+            vec![CopyJournalPhase::Created, CopyJournalPhase::Copied]
+        );
+        assert_eq!(std::fs::read(&target).expect("target"), payload);
+    }
+
+    #[test]
+    fn exclusive_copy_preserves_bytes_across_first_chunk() {
+        let scratch = ScratchDir::new("chunk-boundary");
+        let source = scratch.path.join("source.bin");
+        let target = scratch.path.join("target.bin");
+        let payload: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&source, &payload).expect("source");
+        copy_phases(&source, &target).expect("copy");
+        assert_eq!(std::fs::read(&target).expect("target"), payload);
+    }
+
+    #[test]
+    fn exclusive_copy_of_empty_source_journals_created_then_copied() {
+        let scratch = ScratchDir::new("empty-source");
+        let source = scratch.path.join("source.bin");
+        let target = scratch.path.join("target.bin");
+        std::fs::write(&source, b"").expect("source");
+        assert_eq!(
+            copy_phases(&source, &target).expect("copy"),
+            vec![CopyJournalPhase::Created, CopyJournalPhase::Copied]
+        );
+        assert_eq!(std::fs::metadata(&target).expect("target").len(), 0);
+    }
+
+    #[cfg(windows)]
+    const ZONE_TEXT: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+
+    #[cfg(windows)]
+    fn zone_stream(path: &std::path::Path) -> std::path::PathBuf {
+        let mut value = path.as_os_str().to_os_string();
+        value.push(":Zone.Identifier");
+        value.into()
+    }
+
+    #[cfg(windows)]
+    fn set_read_only(path: &std::path::Path, read_only: bool) {
+        let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).expect("permissions");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_identifier_copies_onto_read_only_target_and_restores_attribute() {
+        let (_scratch, source, target_dir) = scratch_tree("zone-read-only");
+        let source_file = source.join("archive.7z");
+        let target = target_dir.join("extracted.bin");
+        std::fs::write(&source_file, b"source").expect("source");
+        std::fs::write(&target, b"target").expect("target");
+        std::fs::write(zone_stream(&source_file), ZONE_TEXT).expect("source zone");
+        set_read_only(&target, true);
+
+        copy_windows_zone_identifier_preserving_read_only(&source_file, &target)
+            .expect("zone copy onto read-only target");
+
+        let copied = std::fs::read(zone_stream(&target)).expect("target zone");
+        assert!(String::from_utf8_lossy(&copied).contains("[ZoneTransfer]"));
+        assert!(std::fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .readonly());
+        // Clear the attribute so the scratch folder can be removed.
+        set_read_only(&target, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_identifier_copies_onto_writable_target_without_attribute_change() {
+        let (_scratch, source, target_dir) = scratch_tree("zone-writable");
+        let source_file = source.join("archive.7z");
+        let target = target_dir.join("extracted.bin");
+        std::fs::write(&source_file, b"source").expect("source");
+        std::fs::write(&target, b"target").expect("target");
+        std::fs::write(zone_stream(&source_file), ZONE_TEXT).expect("source zone");
+
+        copy_windows_zone_identifier_preserving_read_only(&source_file, &target)
+            .expect("zone copy onto writable target");
+
+        let copied = std::fs::read(zone_stream(&target)).expect("target zone");
+        assert!(String::from_utf8_lossy(&copied).contains("[ZoneTransfer]"));
+        assert!(!std::fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .readonly());
     }
 }

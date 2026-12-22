@@ -115,6 +115,39 @@ async function waitForCompressRunning(timeout = 180_000) {
   );
 }
 
+/**
+ * Waits until the backend has claimed the archive slot for this window. The UI
+ * turns busy at the click, but run_7z sets `preparing` and the owner label
+ * under one lock only after its preflight. The close handler in main.rs defers
+ * a close only when the owner matches and the slot is busy, and `is_7z_running`
+ * reports that same busy state, so a close sent before this wait can get no
+ * prompt.
+ */
+async function waitForBackendJobClaimed(timeout = 180_000) {
+  await withDiagnosticsOnTimeout(() =>
+    browser.waitUntil(
+      async () => {
+        const state = await browser.executeAsync((done) => {
+          window.__TAURI_INTERNALS__
+            .invoke("is_7z_running")
+            .then((value) => done({ value: value === true }))
+            .catch((error) => done({ error: String(error) }));
+        });
+        if (state.error) {
+          throw new Error(`is_7z_running failed: ${state.error}`);
+        }
+        return state.value;
+      },
+      {
+        timeout,
+        interval: 50,
+        timeoutMsg: "the backend never claimed the compress slot",
+      },
+    ),
+  );
+  return true;
+}
+
 async function powerRunStillActive() {
   return browser.execute(() => {
     const power = document.getElementById("workspace-mode-power");
@@ -138,7 +171,8 @@ async function startLongCompress(name) {
     document.getElementById("run-action")?.click();
   });
   await waitForCompressRunning();
-  return { dir, input, output };
+  const backendClaimed = await waitForBackendJobClaimed();
+  return { dir, input, output, backendClaimed };
 }
 
 /** Clicks the custom titlebar close, the same path a user takes. */
@@ -252,7 +286,7 @@ describe("Zinnia window lifecycle and incoming paths", function () {
 
   it("asks before closing or quitting during a compress and keeps the job when declined", async () => {
     await switchToPowerWorkspace();
-    const { dir, output } = await startLongCompress("decline");
+    const { dir, output, backendClaimed } = await startLongCompress("decline");
 
     const titlesBeforeClose = (await confirmDialogTitles()).length;
     await queueConfirmResult(false);
@@ -305,6 +339,7 @@ describe("Zinnia window lifecycle and incoming paths", function () {
 
     writeEvidence(EVIDENCE_DIR, "audit-lifecycle-decline", {
       scenario: "decline-close-and-quit",
+      backendClaimedBeforeClose: backendClaimed,
       closeTitles,
       confirmTitle: CONFIRM_TITLE,
       queuedToast,
