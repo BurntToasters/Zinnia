@@ -4,6 +4,8 @@
 use std::io;
 use std::path::Path;
 
+use crate::process::FileIdentity;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(any(windows, test))]
@@ -225,12 +227,14 @@ fn quarantine_component() -> io::Result<String> {
 /// Atomically move a regular file to a random same-directory quarantine name,
 /// bind the moved entry to the already-open source object, run an optional
 /// identity/content verifier on the quarantined handle, and only then unlink it.
+/// The verifier also gets the identity that the file had at its own name, because
+/// some drives give a renamed file a new one.
 /// On Unix every namespace operation is relative to one held, no-follow parent.
 /// Windows uses the strongest available no-follow/path quarantine sequence but
 /// cannot claim descriptor-relative ancestor protection.
 pub(crate) fn quarantine_regular_file_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
 where
-    F: FnMut(&mut std::fs::File) -> io::Result<bool>,
+    F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
 {
     #[cfg(unix)]
     {
@@ -254,6 +258,7 @@ where
             Err(error) => return Err(error),
         };
         let source_stat = unix::stat_open_file(&source)?;
+        let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
 
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
@@ -281,7 +286,7 @@ where
             );
         }
         drop(source);
-        if !verify(&mut quarantined)? {
+        if !verify(&mut quarantined, &source_identity)? {
             return unix::restore_quarantine(
                 &directory,
                 &quarantine,
@@ -344,6 +349,13 @@ where
                 ))),
             }
         };
+        // The held handle still belongs to the file, whatever ID it has now.
+        let renamed_identity = match crate::process::file_identity(&source) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return restore(format!("Could not verify renamed cleanup entry: {error}"));
+            }
+        };
         let mut quarantined = match crate::path_safety::open_regular_file_nofollow(&quarantine) {
             Ok(file) => file,
             Err(error) => {
@@ -354,13 +366,13 @@ where
         };
         let quarantine_identity =
             crate::process::file_identity(&quarantined).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&quarantine_identity, &source_identity) {
+        if !crate::process::file_identities_match(&quarantine_identity, &renamed_identity) {
             return restore(
                 "Cleanup entry changed before quarantine and was preserved.".to_string(),
             );
         }
         drop(source);
-        if !verify(&mut quarantined)? {
+        if !verify(&mut quarantined, &source_identity)? {
             return restore(
                 "Quarantined cleanup entry did not match its recorded identity and was preserved."
                     .to_string(),
@@ -396,9 +408,11 @@ where
     }
 }
 
+/// The same for a directory. The verifier gets the identity that the directory had
+/// at its own name.
 pub(crate) fn quarantine_directory_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
 where
-    F: FnMut(&std::fs::File) -> io::Result<bool>,
+    F: FnMut(&FileIdentity) -> io::Result<bool>,
 {
     #[cfg(unix)]
     {
@@ -422,6 +436,7 @@ where
             Err(error) => return Err(error),
         };
         let source_stat = unix::stat_open_file(&source)?;
+        let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
         rename_relative_no_replace_with_fallback(&directory, &original, &quarantine)?;
@@ -438,7 +453,7 @@ where
             }
         };
         let quarantine_stat = unix::stat_open_file(&quarantined)?;
-        if !unix::same_unix_object(&source_stat, &quarantine_stat) || !verify(&quarantined)? {
+        if !unix::same_unix_object(&source_stat, &quarantine_stat) || !verify(&source_identity)? {
             return unix::restore_quarantine(
                 &directory,
                 &quarantine,
@@ -491,6 +506,13 @@ where
                 ))),
             }
         };
+        // The held handle still belongs to the directory, whatever ID it has now.
+        let renamed_identity = match crate::process::file_identity(&source) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return restore(format!("Could not verify renamed directory: {error}"));
+            }
+        };
         let named = match windows::open_directory_for_quarantine(&quarantine) {
             Ok(file) => file,
             Err(error) => {
@@ -498,8 +520,8 @@ where
             }
         };
         let named_identity = crate::process::file_identity(&named).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&named_identity, &source_identity)
-            || !verify(&named)?
+        if !crate::process::file_identities_match(&named_identity, &renamed_identity)
+            || !verify(&source_identity)?
         {
             drop(named);
             return restore(
@@ -529,7 +551,7 @@ where
 /// unlinks the verified quarantine name; Windows path-unlinks that name after
 /// dropping handles.
 pub fn remove_regular_file_nofollow_if_exists(path: &Path) -> io::Result<bool> {
-    quarantine_regular_file_if(path, |_| Ok(true))
+    quarantine_regular_file_if(path, |_, _| Ok(true))
 }
 
 /// Flush directory metadata so rename/create durability survives a crash where possible.
@@ -757,7 +779,7 @@ mod tests {
         let path = root.join("recovery.json");
         std::fs::write(&path, b"recorded").expect("recorded cleanup file");
 
-        let error = quarantine_regular_file_if(&path, |_| {
+        let error = quarantine_regular_file_if(&path, |_, _| {
             std::fs::write(&path, b"collision")?;
             Ok(false)
         })

@@ -229,7 +229,13 @@ where
         rename_file_no_replace(staged, destination)?;
         let verification_error = match path_entry_identity(destination) {
             Ok(actual) if file_identities_match(&actual, expected_stage_identity) => None,
-            Ok(_) => Some("published stage identity changed".to_string()),
+            // Some shared drives give a renamed folder a new ID. Only there the
+            // content is read again.
+            Ok(_) => match path_identity_with_fingerprint(destination) {
+                Ok(actual) if actual.fingerprint() == publish_identity.fingerprint() => None,
+                Ok(_) => Some("published stage identity changed".to_string()),
+                Err(error) => Some(error),
+            },
             Err(error) => Some(error),
         };
         if let Some(verification_error) = verification_error {
