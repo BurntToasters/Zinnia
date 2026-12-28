@@ -55,6 +55,19 @@ impl FileIdentity {
             }
         }
     }
+
+    /// Whether this is the number of every empty file on a FAT drive. Such a file gets its own
+    /// one with its first content.
+    pub(crate) fn is_of_empty_fat_file(&self) -> bool {
+        match self {
+            Self::Unix { inode, created, .. } => *inode == 0 && created.is_none(),
+            Self::Windows {
+                file_index,
+                file_id_128,
+                ..
+            } => *file_index == FIRST_CLUSTER_ID && file_id_128.is_none(),
+        }
+    }
 }
 
 pub(crate) fn identity_with_fingerprint_from(
@@ -294,17 +307,19 @@ impl KnownEntry {
         }
     }
 
-    /// Many entries can have one creation time, so where only that is known, the two are
-    /// compared once more. When that fails they count as the same.
+    /// Many entries can have one creation time, and all empty files of a FAT drive have one
+    /// number. There the two are compared once more. When that fails they count as the same.
     pub(crate) fn is(&self, path: &std::path::Path, identity: &FileIdentity) -> bool {
-        file_identities_match(identity, &self.identity)
-            && (!matches!(
+        let is_shared = identity.is_of_empty_fat_file()
+            || matches!(
                 identity,
                 FileIdentity::Unix {
                     created: Some(_),
                     ..
                 }
-            ) || is_same_object_now(&self.path, path).unwrap_or(true))
+            );
+        file_identities_match(identity, &self.identity)
+            && (!is_shared || is_same_object_now(&self.path, path).unwrap_or(true))
     }
 }
 
@@ -318,9 +333,37 @@ fn is_same_object_now(left: &std::path::Path, right: &std::path::Path) -> std::i
     Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
 }
 
-#[cfg(not(unix))]
-fn is_same_object_now(_left: &std::path::Path, _right: &std::path::Path) -> std::io::Result<bool> {
-    Ok(true)
+#[cfg(windows)]
+fn is_same_object_now(left: &std::path::Path, right: &std::path::Path) -> std::io::Result<bool> {
+    let (left, right) = (open_for_identity(left)?, open_for_identity(right)?);
+    let (left, right) = (file_information(&left)?, file_information(&right)?);
+    let number = |file: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION| {
+        (
+            file.dwVolumeSerialNumber,
+            file.nFileIndexHigh,
+            file.nFileIndexLow,
+        )
+    };
+    Ok(number(&left) == number(&right))
+}
+
+/// Opens a file, folder or link itself without asking for more than its attributes.
+#[cfg(windows)]
+fn open_for_identity(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        // BACKUP_SEMANTICS is harmless for files and required for directories.
+        // OPEN_REPARSE_POINT plus the handle-attribute check closes the final
+        // component race between symlink_metadata and open.
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
@@ -339,21 +382,7 @@ pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, Stri
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            // BACKUP_SEMANTICS is harmless for files and required for directories.
-            // OPEN_REPARSE_POINT plus the handle-attribute check closes the final
-            // component race between symlink_metadata and open.
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path).map_err(could_not_read(path))?;
-        file_identity(&file)
+        file_identity(&open_for_identity(path).map_err(could_not_read(path))?)
     }
 }
 
@@ -376,11 +405,6 @@ pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
         let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
         let is_symlink = metadata.file_type().is_symlink();
         if !metadata.is_file() && !metadata.is_dir() && !is_symlink {
@@ -395,14 +419,9 @@ pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity
                 path.display()
             ));
         }
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            // OPEN_REPARSE_POINT keeps the symlink entry itself addressable so
-            // merge publish / rollback can fingerprint and rename it.
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path).map_err(could_not_read(path))?;
+        // OPEN_REPARSE_POINT keeps the symlink entry itself addressable so
+        // merge publish / rollback can fingerprint and rename it.
+        let file = open_for_identity(path).map_err(could_not_read(path))?;
         file_identity_for_entry(&file, is_symlink)
     }
     #[cfg(not(any(unix, windows)))]
@@ -637,8 +656,7 @@ fn file_identity_for_entry(
 }
 
 /// Marks an index that was made from a first cluster, so it never matches an index
-/// that an older version recorded for the same drive.
-#[cfg(windows)]
+/// that an older version recorded for the same drive. An empty file has none, so it has 0.
 const FIRST_CLUSTER_ID: u64 = 1 << 63;
 
 /// FAT and exFAT have no file IDs. Windows makes one from the place of the

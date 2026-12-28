@@ -9,11 +9,12 @@ use super::journal::{
     clear_acknowledged_cleanup_journal_at, clear_cleanup_journal_at, could_not_read,
     ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match,
     finish_started_deletions, identity_with_content, is_safe_stage_dir_name,
-    move_identity_log_path, move_plan_path, path_identity, read_bounded_nofollow_bytes,
-    recognize_drive_of_job, recorded_log_length, remove_checked_regular_file,
-    stage_folder_unreachable, ArchiveJournalPhase, CheckedState, CleanupJournal, ContentError,
-    ExtractJournalPhase, FileIdentity, RecoveryAcknowledgmentBasis as AcknowledgmentBasis,
-    RecoveryFailure, RecoveryKind, MAX_RECOVERY_JOURNAL_BYTES,
+    mark_archive_journal_undone, move_identity_log_path, move_plan_path, path_identity,
+    read_bounded_nofollow_bytes, recognize_drive_of_job, recorded_log_length,
+    remove_checked_regular_file, stage_folder_unreachable, ArchiveJournalPhase, CheckedState,
+    CleanupJournal, ContentError, ExtractJournalPhase, FileIdentity,
+    RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
+    MAX_RECOVERY_JOURNAL_BYTES,
 };
 use super::staging::path_entry_exists;
 use crate::fs_secure::in_use;
@@ -317,7 +318,7 @@ fn recover_missing_extract_stage_failure(
     journal: &CleanupJournal,
     journal_path: &std::path::Path,
 ) -> Result<(), RecoveryFailure> {
-    let _stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
+    let stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
         "Refusing extraction recovery because the journal has no stage identity.".to_string()
     })?;
     if journal.extract_phase.is_none() {
@@ -332,7 +333,7 @@ fn recover_missing_extract_stage_failure(
         // On a missing drive they wait for a later start, through their pending
         // record, instead of blocking every job until the drive is back.
         if let Err(error) = cleanup_extract_journal_artifacts(journal) {
-            if !stage_folder_unreachable(&journal.stage) {
+            if !stage_folder_unreachable(&journal.stage, Some(stage_identity)) {
                 return Err(error.into());
             }
         }
@@ -597,6 +598,27 @@ fn old_archive_files(
         .collect()
 }
 
+/// How many files of the old archive Zinnia had moved aside. Records of 0.7.x do not say it.
+/// They were moved one after the other, and all of them before the first new one was published.
+fn moved_old_archive_files(journal: &CleanupJournal, backup_presence: &[bool]) -> usize {
+    let mut new_files = journal
+        .next_archive_family
+        .iter()
+        .zip(&journal.next_archive_identities);
+    let has_new_file = new_files.any(|(target, identity)| {
+        identity
+            .as_ref()
+            .is_some_and(|identity| ensure_path_identity(target, identity).is_ok())
+    });
+    if has_new_file {
+        return backup_presence.len();
+    }
+    let last_hidden = backup_presence.iter().rposition(|is_hidden| *is_hidden);
+    last_hidden
+        .map_or(0, |index| index + 1)
+        .max(journal.previous_archive_moved)
+}
+
 /// Files of the old archive that Zinnia moved aside and that are neither hidden nor back in
 /// their place. The new archive can then be the only one, so it must stay.
 fn missing_old_archive_files(
@@ -604,8 +626,8 @@ fn missing_old_archive_files(
     backup_presence: &[bool],
 ) -> Result<Vec<std::path::PathBuf>, String> {
     let mut missing = Vec::new();
-    let moved = journal.previous_archive_family.iter().enumerate();
-    for (index, target) in moved.take(journal.previous_archive_moved) {
+    let old_files = journal.previous_archive_family.iter().enumerate();
+    for (index, target) in old_files.take(moved_old_archive_files(journal, backup_presence)) {
         if backup_presence[index] {
             continue;
         }
@@ -652,7 +674,7 @@ fn missing_old_archive_failure(
     .with_details(details)
 }
 
-/// Whether an earlier start had already begun to undo the job.
+/// Whether the job itself or an earlier start had already begun to undo the job.
 fn is_partly_undone(journal: &CleanupJournal, backup_presence: &[bool]) -> bool {
     let is_missing = |path: &std::path::Path| matches!(path_entry_exists(path), Ok(false));
     let new_files = journal
@@ -663,9 +685,10 @@ fn is_partly_undone(journal: &CleanupJournal, backup_presence: &[bool]) -> bool 
         let staged = journal.stage.join(target.file_name().unwrap_or_default());
         identity.is_some() && is_missing(target) && is_missing(&staged)
     });
-    // The old files are moved aside and put back in the same order.
-    let old_one_is_back = backup_presence.is_sorted_by(|before, after| before >= after);
-    new_one_was_deleted || !old_one_is_back
+    // A missing one was reported before.
+    let moved = moved_old_archive_files(journal, backup_presence);
+    let old_one_is_back = backup_presence[..moved].contains(&false);
+    new_one_was_deleted || old_one_is_back
 }
 
 /// The answer when the user has changed or added a file of the archive since the crash.
@@ -791,14 +814,20 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), R
     if let Some(folder) = journal.destination.parent().filter(|_| removed_any) {
         super::journal::sync_directory(folder)?;
     }
+    let mut restored_any = false;
     for (index, target) in journal.previous_archive_family.iter().enumerate() {
         let backup = archive_backup_path(&journal.stage, index);
         if !validate_archive_backup(journal, index, &backup)? {
             continue;
         }
         super::commit::rename_file_no_replace_typed(&backup, target)?;
+        restored_any = true;
         let identity = archive_backup_identity(journal, index)?;
         ensure_recovery_path_unchanged(target, identity)?;
+    }
+    // Before the hidden folder is deleted, and with it the last trace of the job.
+    if let Some(folder) = journal.destination.parent().filter(|_| restored_any) {
+        super::journal::sync_directory(folder)?;
     }
     Ok(())
 }
@@ -1290,18 +1319,30 @@ fn recover_journal_path(path: &std::path::Path) -> Result<(), RecoveryFailure> {
     }
 }
 
-/// Nothing deletes the hidden folder after Accept, so the user has to know about it.
+/// Nothing deletes the hidden folder after Accept, so the user has to know about it. What an
+/// archive job has in there can be the only complete archive.
 fn name_hidden_folder(mut failure: RecoveryFailure, journal: &CleanupJournal) -> RecoveryFailure {
+    let folder = &journal.stage;
     let is_there = journal
         .extract_stage_identity
         .as_ref()
-        .is_some_and(|stage| ensure_path_identity(&journal.stage, stage).is_ok());
-    if failure.can_acknowledge && is_there {
-        failure.message.push_str(&format!(
-            " The hidden folder {} of that job stays too. You can delete it afterwards.",
-            journal.stage.display()
-        ));
+        .is_some_and(|stage| ensure_path_identity(folder, stage).is_ok());
+    if !failure.can_acknowledge || !is_there {
+        return failure;
     }
+    let has_new_archive =
+        journal.archive && !std::fs::read_dir(folder).is_ok_and(|mut files| files.next().is_none());
+    failure.message.push_str(&if has_new_archive {
+        format!(
+            " Files of the new archive are still in the hidden folder {}. Take them out if you need them, and delete the folder afterwards.",
+            folder.display()
+        )
+    } else {
+        format!(
+            " The hidden folder {} of that job stays too. You can delete it afterwards.",
+            folder.display()
+        )
+    });
     failure
 }
 
@@ -1357,7 +1398,10 @@ fn finish_or_undo_job(
         Ok(metadata) => metadata,
         // The archive's folder is gone too, so no cleanup or rollback can run
         // safely. Keep the journal for Accept and nothing else.
-        Err(_) if journal.archive && stage_folder_unreachable(&journal.stage) => {
+        Err(_)
+            if journal.archive
+                && stage_folder_unreachable(&journal.stage, Some(stage_identity)) =>
+        {
             return Err(archive_drive_missing_failure(journal));
         }
         Err(error)
@@ -1391,7 +1435,7 @@ fn finish_or_undo_job(
         Err(_)
             if !journal.archive
                 && extract_journal_is_rolled_back(journal)
-                && stage_folder_unreachable(&journal.stage) =>
+                && stage_folder_unreachable(&journal.stage, Some(stage_identity)) =>
         {
             return recover_missing_extract_stage_failure(journal, path);
         }
@@ -1418,6 +1462,7 @@ fn finish_or_undo_job(
             return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
         }
         rollback_archive_journal(journal)?;
+        mark_archive_journal_undone(path, journal);
     } else if extract_journal_is_committed(journal) {
         // All targets crossed the durable extraction commit point. Preserve
         // them and remove only the source stage and recovery sidecars.

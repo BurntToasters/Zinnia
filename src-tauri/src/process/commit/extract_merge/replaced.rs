@@ -6,8 +6,8 @@ use crate::process::commit::publish::{rename_file_no_replace, rename_file_no_rep
 use crate::process::commit::target_folder_is_gone;
 use crate::process::journal::{
     checked_state, could_not_read, ensure_path_entry_identity, file_identities_match,
-    move_plan_path, path_entry_identity, remove_checked_regular_file, sync_directory, FileIdentity,
-    MoveRecord, RecoveryOperationError, ReplacedFile,
+    move_plan_path, path_entry_identity, remove_checked_regular_file, FileIdentity, MoveRecord,
+    RecoveryOperationError, ReplacedFile,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -98,7 +98,8 @@ pub(super) fn replaced_old_object_state_at(
 }
 
 /// Restore the verified original from its backup under its real old name. The
-/// caller has already checked that the backup still matches the journal.
+/// caller has already checked that the backup still matches the journal, and
+/// flushes the folder.
 pub(super) fn restore_verified_backup(
     record: &MoveRecord,
     replaced: &ReplacedFile,
@@ -122,11 +123,7 @@ pub(super) fn restore_verified_backup(
         } else {
             RecoveryOperationError::hard(message)
         }
-    })?;
-    if let Some(parent) = restore_to.parent() {
-        sync_directory(parent)?;
-    }
-    Ok(())
+    })
 }
 
 /// Classify a Replace backup before a rollback may restore it. For a nonempty

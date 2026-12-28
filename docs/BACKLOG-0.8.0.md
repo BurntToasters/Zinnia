@@ -63,5 +63,8 @@ not set an order or a release.
 - **Link loops refuse the archive:** a symbolic link that points to itself makes
   the whole archive fail. It should be skipped with a notice, like a link that
   points outside the destination.
+- **Error hints need English system texts:** the page finds the reason of a failure by
+  English words such as "Access is denied". On a Windows in another language, some
+  hints are missing. The number of the error is the same in every language.
 - **Tray icon in the Flatpak:** the package has no indicator library, so keeping
   quick extract ready does nothing there. Bundling the library would enable it.

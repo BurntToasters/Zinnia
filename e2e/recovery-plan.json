@@ -611,6 +611,34 @@
       "expect": "rolled-back"
     },
     {
+      "id": "create-hidden-old-archive-deleted",
+      "operation": "create",
+      "point": "after-old-archive-moved",
+      "output": "existing",
+      "oldVolumeDeletedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-split-old-volume-missing-0.7",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "journalOf07AfterCrash": true,
+      "oldVolumeDeletedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-undone-archive-deleted",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "crashAgainAt": "during-stage-delete",
+      "oldArchiveDeletedAfterSecondCrash": true,
+      "expect": "rolled-back"
+    },
+    {
       "id": "create-fat-reconnected",
       "operation": "create",
       "point": "mid-promotion",
@@ -710,5 +738,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 230
+  "suiteCount": 236
 }

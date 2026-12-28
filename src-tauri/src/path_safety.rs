@@ -562,11 +562,9 @@ fn open_regular_file_nofollow_windows(
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "Could not open {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
+        let error = std::io::Error::last_os_error();
+        let error = crate::fs_secure::in_use::name_open_file(error, path);
+        return Err(format!("Could not open {}: {error}", path.display()));
     }
     // SAFETY: BY_HANDLE_FILE_INFORMATION holds only integers, so all-zero is a valid value.
     // GetFileInformationByHandle overwrites it on success.

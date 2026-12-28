@@ -285,7 +285,8 @@ export function prepareCrashCase(profile, testCase, drive = null) {
   if (
     (testCase.outputFolderEmptiedAfterCrash !== undefined ||
       testCase.oldVolumeDeletedAfterCrash !== undefined ||
-      testCase.oldArchiveDeletedAfterCrash !== undefined) &&
+      testCase.oldArchiveDeletedAfterCrash !== undefined ||
+      testCase.oldArchiveDeletedAfterSecondCrash !== undefined) &&
     testCase.output !== "existing"
   ) {
     throw new Error(`crash case ${testCase.id}: it needs an old archive`);
@@ -671,11 +672,12 @@ export function emptyOutputFolderAfterCrash(_profile, info) {
   return { kind: "output-folder-emptied", mentions: [old], unchanged };
 }
 
-/** Inter-launch fixture change: the user deletes a hidden volume of the old archive. */
+/** Inter-launch fixture change: the user deletes the last hidden file of the old archive. */
 export function deleteOldVolumeAfterCrash(_profile, info) {
   const { stage } = readJsonIfPresent(info.journal);
-  const mentions = [0, 1].map((index) => `${stage}.backup-${index}`);
-  fs.unlinkSync(mentions[1]);
+  const indexes = info.split ? [0, 1] : [0];
+  const mentions = indexes.map((index) => `${stage}.backup-${index}`);
+  fs.unlinkSync(mentions.at(-1));
   expectFoldersAsTheyAre(info, ["out"]);
   return {
     kind: "old-volume-deleted",
@@ -684,14 +686,47 @@ export function deleteOldVolumeAfterCrash(_profile, info) {
   };
 }
 
-/** Inter-launch fixture change: the user deletes the old archive, which is still in place. */
+/** Fields that 0.7.x does not write. The first one says how many old files were moved. */
+const FIELDS_SINCE_08 = [
+  "previous_archive_moved",
+  "extract_stage_complete",
+  "created",
+];
+
+/** Inter-launch fixture change: the stopped job was one of 0.7.x. */
+export function useJournalOf07AfterCrash(_profile, info) {
+  const journal = readJsonIfPresent(info.journal);
+  if (!journal[FIELDS_SINCE_08[0]]) {
+    throw new Error(`crash case ${info.id}: no old file was moved`);
+  }
+  const text = JSON.stringify(journal, (field, value) =>
+    FIELDS_SINCE_08.includes(field) ? undefined : value,
+  );
+  fs.writeFileSync(info.journal, text);
+  return { kind: "journal-of-0.7" };
+}
+
+/** Inter-launch fixture change: the user deletes the old archive, which is in its place. */
 export function deleteOldArchiveAfterCrash(_profile, info) {
-  fs.unlinkSync(info.output);
-  info.outputMode = "absent";
-  const isStillThere = ({ path: name }) => name !== "out/archive.7z";
   const before = readJsonIfPresent(info.preManifestFile);
-  writeJson(info.preManifestFile, before.filter(isStillThere));
-  return { kind: "old-archive-deleted" };
+  const isOfArchive = ({ path: name }) => name.startsWith("out/archive.7z");
+  const deleted = before.filter(isOfArchive);
+  for (const { path: name, sha256 } of deleted) {
+    const file = path.join(info.root, name);
+    if (sha256File(file) !== sha256) {
+      throw new Error(`crash case ${info.id}: ${name} is not the old one`);
+    }
+    fs.unlinkSync(file);
+  }
+  info.outputMode = "absent";
+  writeJson(
+    info.preManifestFile,
+    before.filter((entry) => !isOfArchive(entry)),
+  );
+  return {
+    kind: "old-archive-deleted",
+    deleted: deleted.map(({ path: name }) => name),
+  };
 }
 
 /**

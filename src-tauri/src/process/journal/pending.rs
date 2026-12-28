@@ -9,7 +9,10 @@ use super::cleanup_journal::{
     cleanup_transaction_artifacts, move_identity_log_path, move_plan_path,
     read_bounded_nofollow_text, read_cleanup_journal_at, CleanupJournal,
 };
-use super::identity::{ensure_path_identity, file_identities_match, recognize_drive, FileIdentity};
+use super::identity::{
+    ensure_path_identity, file_identities_match, identities_share_volume, path_identity,
+    recognize_drive, FileIdentity,
+};
 use super::MAX_PENDING_STAGES_BYTES;
 
 /// Serializes the pending-registry read-modify-write in register/unregister.
@@ -375,10 +378,23 @@ pub(crate) fn plan_stage_dirs(plan: &CleanupPlan) -> Vec<std::path::PathBuf> {
 /// True when the folder that holds `stage` cannot be reached, as after its drive
 /// was unplugged, or is no folder any more. Nothing there can be removed now. The
 /// pending record then stays, so a later start removes the stage once the folder is back.
-pub(crate) fn stage_folder_unreachable(stage: &std::path::Path) -> bool {
+///
+/// The folder where a drive appears can also stay behind, as with an entry in `fstab`. It is
+/// empty then, and on another drive than the one in `identity`.
+pub(crate) fn stage_folder_unreachable(
+    stage: &std::path::Path,
+    identity: Option<&FileIdentity>,
+) -> bool {
     let is_folder =
-        |path: &std::path::Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
-    !stage.parent().is_some_and(is_folder)
+        |path: &&std::path::Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    let Some(folder) = stage.parent().filter(is_folder) else {
+        return true;
+    };
+    let is_empty = || std::fs::read_dir(folder).is_ok_and(|mut files| files.next().is_none());
+    identity.is_some_and(|stage| {
+        path_identity(folder).is_ok_and(|folder| !identities_share_volume(&folder, stage))
+            && is_empty()
+    })
 }
 
 pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), String> {
@@ -387,6 +403,9 @@ pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), St
     };
     let mut failures = Vec::new();
     for stage in plan_stage_dirs(plan) {
+        if stage_folder_unreachable(&stage, plan.stage_identity(&stage)) {
+            continue;
+        }
         match transaction_artifacts_present(&stage) {
             Ok(false) => {
                 // An entry without files does no harm. The next clean-up drops it.
@@ -401,7 +420,6 @@ pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), St
                 "Cleaned stage still exists and remains registered: {}",
                 stage.display()
             )),
-            Err(_) if stage_folder_unreachable(&stage) => {}
             Err(error) => failures.push(format!(
                 "Could not verify cleaned stage {} before unregistering it: {error}",
                 stage.display()
@@ -420,6 +438,9 @@ pub(crate) fn unregister_plan_stages(plan: &CleanupPlan) {
         return;
     };
     for stage in plan_stage_dirs(plan) {
+        if stage_folder_unreachable(&stage, plan.stage_identity(&stage)) {
+            continue;
+        }
         // After successful publish, promote may leave the stage (undeletable
         // backup-* / PermissionDenied). Keep the pending registration so
         // cleanup_orphan_stages can retry on the next launch; never drop
@@ -452,7 +473,9 @@ pub(crate) fn leave_stages_for_later(plan: &CleanupPlan) -> bool {
         return false;
     };
     plan_stage_dirs(plan).iter().all(|stage| {
-        if !matches!(files_beside_stage(stage), Ok(false)) {
+        if stage_folder_unreachable(stage, plan.stage_identity(stage))
+            || !matches!(files_beside_stage(stage), Ok(false))
+        {
             return false;
         }
         match path_entry_exists(stage) {
@@ -543,6 +566,7 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<bool, String>
             .unwrap_or("");
         if !is_safe_stage_dir_name(name)
             || stage_named_by_active_journal(active_journal.as_ref(), &path)
+            || stage_folder_unreachable(&path, Some(&stage.identity))
         {
             remaining.push(stage);
             continue;

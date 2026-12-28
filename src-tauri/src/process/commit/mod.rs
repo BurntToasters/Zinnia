@@ -455,7 +455,7 @@ pub(super) fn remove_plan_stage_if_owned(
         &archive_backup_identities,
     );
     match removed {
-        Err(error) if super::journal::stage_folder_unreachable(stage) => {
+        Err(error) if super::journal::stage_folder_unreachable(stage, Some(identity)) => {
             eprintln!(
                 "Leaving {} for a later start because its folder is not reachable: {error}",
                 stage.display()

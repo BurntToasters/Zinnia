@@ -98,13 +98,18 @@ describe("a power cut right after a job", function () {
     describe(`on ${fileSystem}`, () => {
       let drive = null;
       let copy = null;
+      let test = null;
 
       beforeEach(async function () {
         await waitForArchiveIdle();
         await dismissToasts();
-        const title = this.currentTest.title.replaceAll(" ", "-");
+        test = this.currentTest;
+        test.retries(0);
+        const title = test.title.replaceAll(" ", "-");
+        const folder = path.join(ROOT, fileSystem, title);
+        removeFolder(folder);
         drive = await connectVirtualDrive({
-          folder: path.join(ROOT, fileSystem, title),
+          folder,
           fileSystem,
           megabytes: DRIVE_MEGABYTES,
         });
@@ -123,7 +128,8 @@ describe("a power cut right after a job", function () {
 
       /**
        * Waits for the result and connects what is on the disk at that moment. A file
-       * that nobody has saved must be missing there, or the copy proves nothing.
+       * that nobody has saved must be missing there, or the copy proves nothing. The
+       * system can save it by chance, so then the job runs once more.
        */
       async function cutPower() {
         let messages = [];
@@ -144,6 +150,7 @@ describe("a power cut right after a job", function () {
         drive = null;
         copy = await connectDiskCopy(image);
         const control = wrongFiles(copy.root, unsaved).length === 1;
+        if (!control) test.retries(3);
         assert.ok(control, "the copy also has a file that was never saved");
         return messages;
       }

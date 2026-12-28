@@ -31,12 +31,16 @@ fn restore_archive_backups(
 ) -> Vec<String> {
     in_use::begin_step(in_use::TO_PUT_BACK);
     let mut restore_errors = Vec::new();
-    for (backup, target, identity) in backups.into_iter().rev() {
-        let restore = ensure_recovery_path_unchanged(&backup, &identity)
-            .and_then(|()| rename_file_no_replace(&backup, &target));
+    for (backup, target, identity) in backups.iter().rev() {
+        let restore = ensure_recovery_path_unchanged(backup, identity)
+            .and_then(|()| rename_file_no_replace(backup, target));
         if let Err(error) = restore {
             restore_errors.push(format!("Could not restore {}: {error}", target.display()));
         }
+    }
+    let folder = backups.first().and_then(|(_, target, _)| target.parent());
+    if let Some(Err(error)) = folder.map(sync_directory) {
+        restore_errors.push(format!("Could not save the restored archive: {error}"));
     }
     restore_errors
 }

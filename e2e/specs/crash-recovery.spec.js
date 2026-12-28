@@ -622,6 +622,16 @@ function assertDestinationState(preManifest, currentManifest) {
   );
 }
 
+/** A rolled-back archive job leaves nothing new beside the archive either. */
+function assertArchiveFolderState(preManifest, currentManifest) {
+  if (CASE.operation !== "create" || CASE.expect !== "rolled-back") return;
+  assert.deepEqual(
+    visibleDestination(currentManifest),
+    visibleDestination(preManifest),
+    "the folder of the archive is not as before",
+  );
+}
+
 function verifyArchiveHasHello(archive) {
   const sidecar = requireHostSidecar();
   run7z(sidecar, ["t", "--", archive]);
@@ -1280,14 +1290,28 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
         "the start does not name everything that it left alone",
       );
       // After Accept, nobody else tells the user about it.
-      const hiddenFolders = findLeftovers(CASE.root)
-        .map((file) => path.posix.basename(file))
-        .filter((name) => HIDDEN_JOB_FOLDER.test(name));
+      const hiddenFolders = findLeftovers(CASE.root).filter((file) =>
+        HIDDEN_JOB_FOLDER.test(path.posix.basename(file)),
+      );
       assert.deepEqual(
-        hiddenFolders.filter((name) => !text.includes(name)),
+        hiddenFolders.filter(
+          (file) => !text.includes(path.posix.basename(file)),
+        ),
         [],
         "the start does not name the hidden folder that stays",
       );
+      // The new archive in it can be the only complete one.
+      const holdsArchive = hiddenFolders.some(
+        (file) =>
+          CASE.operation === "create" &&
+          fs.readdirSync(path.join(CASE.root, file)).length > 0,
+      );
+      assert.equal(
+        /new archive/i.test(text),
+        holdsArchive,
+        "the start must say when the new archive is in the hidden folder",
+      );
+      assert.equal(holdsArchive && /You can delete it/.test(text), false);
       assertKept("after the start");
       return;
     }
@@ -1428,6 +1452,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     }
     assertInputsUnchanged(preManifest, currentManifest);
     assertDestinationState(preManifest, currentManifest);
+    assertArchiveFolderState(preManifest, currentManifest);
 
     writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
       scenario: CASE.id,

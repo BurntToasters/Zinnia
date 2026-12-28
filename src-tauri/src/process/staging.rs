@@ -299,7 +299,9 @@ pub(super) fn cleanup_owned_stage(
     super::release_snapshot_handles(stage);
     match super::journal::remove_own_directory_if_matches(stage, identity) {
         // The pending record stays, so a later start removes the stage.
-        Err(_) if super::journal::stage_folder_unreachable(stage) => return Ok(()),
+        Err(_) if super::journal::stage_folder_unreachable(stage, Some(identity)) => {
+            return Ok(());
+        }
         removed => removed?,
     }
     if let Some(cache_dir) = cache_dir {

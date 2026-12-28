@@ -33,7 +33,7 @@ import {
 // Jobs on FAT32 and exFAT drives. Such a drive can give a file a new ID when it
 // is renamed, or on Linux at any time, and Zinnia compares IDs to find out whether
 // a file was changed.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D17).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D18).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
@@ -239,6 +239,18 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
       await assertJobWorked("same-age-input", folder, {});
       const listing = run7z(requireHostSidecar(), ["l", "-ba", archive]);
       assert.match(listing.stdout, / a\.txt\s*$/);
+    });
+
+    it("replaces an empty archive although its input is empty too", async () => {
+      const folder = path.join(work, "empty");
+      const archive = path.join(folder, "made.7z");
+      writeFiles(folder, { "empty.txt": "", "made.7z": "" });
+      await queueConfirmResult(true);
+      const input = path.join(folder, "empty.txt");
+      await startPowerCompress(input, archive, { format: "7z" });
+      await assertJobWorked("empty-input", folder, { "empty.txt": "" });
+      const listing = run7z(requireHostSidecar(), ["l", "-ba", archive]);
+      assert.match(listing.stdout, / empty\.txt\s*$/);
     });
 
     it("creates an archive and adds a file to it", async () => {

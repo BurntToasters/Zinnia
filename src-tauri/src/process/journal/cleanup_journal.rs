@@ -1568,6 +1568,39 @@ pub(crate) fn record_archive_journal_published_at(
     persist_journal(path, &json)
 }
 
+/// Records that an archive job was undone, before its hidden folder is deleted. That deletion
+/// can stop or fail, and the user can move the archive away before the next start. So the record
+/// must not say any more that a file of it was moved or published. Without this mark the next
+/// start asks a question too many, so a failure is no reason to stop.
+pub(crate) fn mark_archive_journal_undone(path: &std::path::Path, expected: &CleanupJournal) {
+    let is_same_job = |journal: &CleanupJournal| {
+        let stages = (
+            journal.extract_stage_identity.as_ref(),
+            expected.extract_stage_identity.as_ref(),
+        );
+        journal.archive
+            && journal.stage == expected.stage
+            && journal.destination == expected.destination
+            && journal.archive_phase == Some(ArchiveJournalPhase::InProgress)
+            && matches!(stages, (Some(actual), Some(want)) if file_identities_match(actual, want))
+    };
+    let marked = (|| {
+        let mut journal = read_cleanup_journal_at(path)?
+            .filter(is_same_job)
+            .ok_or_else(|| JournalWriteFailure::not_published("it is not the same job any more"))?;
+        journal.previous_archive_moved = 0;
+        journal.next_archive_identities.fill(None);
+        let json = encode_cleanup_journal(&mut journal)?;
+        persist_journal(path, &json)
+    })();
+    if let Err(failure) = marked {
+        eprintln!(
+            "Could not record that the archive job was undone: {}",
+            failure.message()
+        );
+    }
+}
+
 pub(crate) fn mark_archive_journal_committed_at(
     path: &std::path::Path,
     plan: &CleanupPlan,

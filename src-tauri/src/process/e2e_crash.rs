@@ -42,7 +42,7 @@ pub(crate) fn crash_point(name: &str) {
 #[cfg(feature = "e2e")]
 pub(crate) fn crash_while_deleting(folder: &std::path::Path) {
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
-    let point = if name.starts_with(".zinnia-extract-") {
+    let point = if name.starts_with(".zinnia-extract-") || name.starts_with(".zinnia-archive-") {
         "during-stage-delete"
     } else if name.starts_with(".zinnia-input-") {
         "during-input-delete"

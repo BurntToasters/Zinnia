@@ -5,15 +5,15 @@ use super::replaced::{
     replaced_backup_lacks_fingerprint, replaced_backup_state_at, replaced_old_object_state_at,
     restore_verified_backup,
 };
-use crate::fs_secure::{in_use, Flush};
+use crate::fs_secure::in_use;
 use crate::process::commit::publish::rename_file_no_replace_typed;
 use crate::process::commit::{assert_safe_extract_target_ancestors, target_folder_is_gone};
 use crate::process::journal::{
     could_not_read, ensure_path_entry_identity, ensure_path_identity,
     ensure_recovery_path_unchanged, ensure_retract_path_matches, file_identities_match,
-    finish_started_deletions, identity_with_content, path_entry_identity,
-    remove_directory_if_matches, remove_regular_file_if_matches, sync_directory, ContentError,
-    FileIdentity, MoveRecord, ObjectFingerprint, RecoveryFailure, RecoveryOperationError,
+    finish_started_deletions, identities_share_volume, identity_with_content, path_entry_identity,
+    remove_directory_if_matches, remove_regular_file_if_matches, ContentError, FileIdentity,
+    MoveRecord, ObjectFingerprint, RecoveryFailure, RecoveryOperationError,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -93,9 +93,6 @@ pub(super) fn remove_retracted_target(
             let metadata = std::fs::symlink_metadata(&record.target)?;
             if metadata.file_type().is_symlink() {
                 remove_recorded_link_leaf(&record.target, &metadata)?;
-                if let Some(parent) = record.target.parent() {
-                    sync_directory(parent)?;
-                }
                 return Ok(());
             }
         }
@@ -362,6 +359,23 @@ fn remove_unrecorded_copy(publish_temp: &std::path::Path) -> Result<(), Recovery
     })
 }
 
+/// The identity to look for at the hidden name of a copy. Zinnia recorded the copy while it was
+/// still empty, and on a FAT drive the first content gave it another number. Nobody else uses
+/// such a name, so there a file on the same drive is the copy.
+fn identity_of_copy(
+    publish_temp: &std::path::Path,
+    recorded: &FileIdentity,
+) -> Result<FileIdentity, String> {
+    let was_empty = recorded.fingerprint().is_none() && recorded.is_of_empty_fat_file();
+    if was_empty && std::fs::symlink_metadata(publish_temp).is_ok_and(|copy| copy.is_file()) {
+        let actual = path_entry_identity(publish_temp)?;
+        if identities_share_volume(&actual, recorded) {
+            return Ok(actual);
+        }
+    }
+    Ok(recorded.clone())
+}
+
 /// Settles a record without a recorded identity. Nothing gets its final name before that
 /// record, so what has the name now belongs to the user. When the stage is still there, the
 /// staged file must be there too.
@@ -389,16 +403,17 @@ pub(super) fn remove_verified_publish_temp(
     let Some(publish_temp) = &record.publish_temp else {
         return Ok(());
     };
-    let Some(identity) = &record.publish_identity else {
+    let Some(recorded) = &record.publish_identity else {
         return remove_unrecorded_copy(publish_temp);
     };
-    match recovery_object_state(publish_temp, identity)? {
+    let identity = identity_of_copy(publish_temp, recorded)?;
+    match recovery_object_state(publish_temp, &identity)? {
         RecoveryObjectState::Missing => Ok(()),
         RecoveryObjectState::Matches => {
             if crash_recovery {
-                ensure_retract_path_matches(publish_temp, identity)?;
+                ensure_retract_path_matches(publish_temp, &identity)?;
             }
-            remove_path_if_matches(publish_temp, identity).map_err(Into::into)
+            remove_path_if_matches(publish_temp, &identity).map_err(Into::into)
         }
         RecoveryObjectState::Changed => Err(RecoveryOperationError::hard(format!(
             "Refusing to remove unverified extraction publish path: {}",
@@ -452,10 +467,11 @@ pub(super) fn verify_replace_publish_temp(
     let Some(publish_temp) = &record.publish_temp else {
         return Ok(());
     };
-    let Some(identity) = &record.publish_identity else {
+    let Some(recorded) = &record.publish_identity else {
         return remove_unrecorded_copy(publish_temp);
     };
-    match recovery_object_state(publish_temp, identity)? {
+    let identity = identity_of_copy(publish_temp, recorded)?;
+    match recovery_object_state(publish_temp, &identity)? {
         RecoveryObjectState::Missing | RecoveryObjectState::Matches => Ok(()),
         RecoveryObjectState::Changed => Err(RecoveryOperationError::hard(format!(
             "Refusing to remove unverified extraction publish path: {}",
@@ -630,7 +646,8 @@ pub(super) fn publish_temp_is_unplanned_or_verified(
     if !path_entry_exists(publish_temp)? {
         return Ok(false);
     }
-    Ok(recovery_object_state(publish_temp, identity)? == RecoveryObjectState::Matches)
+    let identity = identity_of_copy(publish_temp, identity)?;
+    Ok(recovery_object_state(publish_temp, &identity)? == RecoveryObjectState::Matches)
 }
 
 pub(super) fn rollback_target_local_record(
@@ -667,10 +684,11 @@ pub(super) fn rollback_target_local_record(
             remove_path_if_matches(&record.target, identity)?;
         }
         if temp_exists {
+            let identity = identity_of_copy(publish_temp, identity)?;
             if crash_recovery {
-                ensure_retract_path_matches(publish_temp, identity)?;
+                ensure_retract_path_matches(publish_temp, &identity)?;
             }
-            remove_path_if_matches(publish_temp, identity)?;
+            remove_path_if_matches(publish_temp, &identity)?;
         }
         return Ok(());
     }
@@ -1027,7 +1045,8 @@ pub(super) fn rollback_target_local_record_recovery(
         return settle_unpublished_record(record, mode);
     };
     let source_exists = path_entry_exists(&record.source)?;
-    let temp_state = recovery_object_state(publish_temp, identity)?;
+    let temp_state =
+        recovery_object_state(publish_temp, &identity_of_copy(publish_temp, identity)?)?;
     if temp_state == RecoveryObjectState::Changed {
         // A changed publish copy is not ours and must stop recovery even when
         // the source or target could otherwise be rolled back.
@@ -1160,6 +1179,7 @@ pub(super) fn rollback_move_records_report(
 ) -> RollbackReport {
     in_use::begin_step(in_use::TO_PUT_BACK);
     let mut report = RollbackReport::default();
+    let mut folders = std::collections::BTreeSet::new();
     if mode != RollbackMode::Strict {
         finish_deletions(destination, plan, &mut report);
     }
@@ -1183,6 +1203,9 @@ pub(super) fn rollback_move_records_report(
                 continue;
             }
         };
+        if !folder_is_gone {
+            folders.extend(record.target.parent());
+        }
         let outcome = if folder_is_gone {
             settle_record_without_folder(record).map_err(Into::into)
         } else if record.replaced.is_some() {
@@ -1215,6 +1238,17 @@ pub(super) fn rollback_move_records_report(
                 }
             }
         }
+    }
+    // Once for each folder, because on FAT32 this step writes everything on the drive.
+    let folders: Vec<_> = folders
+        .into_iter()
+        .filter(|folder| folder.is_dir())
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    if let Err(error) = crate::fs_secure::sync_directories(&folders) {
+        report.hard_errors.push(format!(
+            "The interrupted extraction was undone, but its folders could not be saved: {error}"
+        ));
     }
     report
 }
@@ -1283,16 +1317,6 @@ pub(crate) fn rollback_persisted_move_plan_recovery_missing_stage(
     )
 }
 
-/// Flush one destination parent after a persisted rollback. Windows volume roots
-/// use the existing mount-tolerant root policy; every other path is no-follow.
-pub(super) fn sync_recovery_target_parent(parent: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    if parent.parent().is_none() {
-        return crate::fs_secure::sync_directory(parent);
-    }
-    crate::fs_secure::sync_directory_nofollow(parent, Flush::Save)
-}
-
 pub(super) fn rollback_persisted_move_plan_recovery_mode(
     staged: &std::path::Path,
     destination: &std::path::Path,
@@ -1303,26 +1327,8 @@ pub(super) fn rollback_persisted_move_plan_recovery_mode(
     match load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)
         .map_err(RecoveryFailure::from)?
     {
-        Some(plan) => {
-            rollback_move_records_report(staged, destination, &plan, true, mode)
-                .into_recovery_result()?;
-            let mut parents = std::collections::HashSet::<&std::path::Path>::new();
-            for record in &plan {
-                let Some(parent) = record.target.parent() else {
-                    continue;
-                };
-                if !parents.insert(parent) || target_folder_is_gone(destination, &record.target)? {
-                    continue;
-                }
-                sync_recovery_target_parent(parent).map_err(|error| {
-                    RecoveryFailure::error(format!(
-                        "Recovery rolled back the interrupted extraction but could not flush its destination folder {} durably: {error}. The rollback checkpoint and cleanup were not recorded.",
-                        parent.display()
-                    ))
-                })?;
-            }
-            Ok(())
-        }
+        Some(plan) => rollback_move_records_report(staged, destination, &plan, true, mode)
+            .into_recovery_result(),
         None => Ok(()),
     }
 }

@@ -12,9 +12,9 @@ use super::super::commit::{
 };
 use super::super::journal::{
     cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, leave_stages_for_later,
-    mark_extract_journal_rolled_back_at, read_cleanup_journal_at, stage_folder_unreachable,
-    write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
-    ExtractJournalPhase,
+    mark_archive_journal_undone, mark_extract_journal_rolled_back_at, read_cleanup_journal_at,
+    stage_folder_unreachable, write_cleanup_journal_with_policy, ArchiveJournalPhase,
+    CleanupJournal, CleanupJournalGuard, ExtractJournalPhase,
 };
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
@@ -172,7 +172,7 @@ fn output_folder_lost(plan: &CleanupPlan) -> bool {
         (None, Some((staged, _))) => staged.parent(),
         (None, None) => None,
     };
-    stage.is_some_and(stage_folder_unreachable)
+    stage.is_some_and(|stage| stage_folder_unreachable(stage, plan.stage_identity(stage)))
 }
 
 /// True when the folder with the private copy of the archive disappeared. The copy
@@ -181,7 +181,7 @@ fn archive_folder_lost(plan: &CleanupPlan) -> bool {
     plan.staged_input_archive
         .as_ref()
         .and_then(|archive| archive.parent())
-        .is_some_and(stage_folder_unreachable)
+        .is_some_and(|stage| stage_folder_unreachable(stage, plan.stage_identity(stage)))
 }
 
 /// Browse and test read a mismatched archive as its content type. A compound
@@ -432,15 +432,16 @@ fn settle_archive_scrub_failure_at(
                     "{error}; also failed to retract partial archive outputs: the recovery journal does not match the failed archive plan; staging and journal were preserved."
                 ));
             }
-            if let Err(rollback_error) = rollback_cleanup(plan) {
-                return Err(format!(
-                    "{error}; also failed to clean staging: {rollback_error}"
-                ));
-            }
             if let Err(retract_error) = rollback_archive_journal(&journal) {
                 return Err(format!(
                     "{error}; also failed to retract partial archive outputs: {}",
                     text_while_running(retract_error)
+                ));
+            }
+            mark_archive_journal_undone(journal_path, &journal);
+            if let Err(rollback_error) = rollback_cleanup(plan) {
+                return Err(format!(
+                    "{error}; also failed to clean staging: {rollback_error}"
                 ));
             }
             match clear_cleanup_journal_at(journal_path) {

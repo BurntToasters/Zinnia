@@ -47,6 +47,12 @@ updated one, a Replace, and each file that was added to an existing folder. ext4
 exFAT and both NTFS drivers do not need this.
 W14. The remedy for W13 writes everything on the drive. In a loop over many folders or files
 that takes minutes.
+W15. An old archive is put back, by the job itself or by the next start, and then the record of
+the job is deleted. Nothing flushes the name of the archive in between. After a power cut it can
+have its hidden name again, and nothing knows about it any more. No suite, because it takes a
+failed job and a power cut in a row.
+W16. The undo of a Replace flushes the folder after each file. On FAT32 with Linux each of these
+flushes writes everything on the drive (W14), so a large undo takes minutes. No suite measures it.
 
 ## Files that appear in a folder that was just published
 
@@ -141,6 +147,10 @@ its number is part of the comparison.
 D17. The user edits a file that the stopped job had already moved to its place, or puts
 another one there. Its content and its creation time or number must still tell them apart
 (`extract-fat-published-files-edited`).
+
+D18. On macOS and Windows every empty file gets the same number from Zinnia, because it has no
+place on the drive yet. Two different empty files then count as one, and a job is refused with
+"The output archive family would replace an archive selected as input".
 
 Known limits: Linux before 5.19 does not tell the creation time on FAT32, and drives that are
 connected through FUSE (`sshfs`, `exfat-fuse`) have neither lasting numbers nor a creation
@@ -282,7 +292,8 @@ fails the job at the very end.
 H2. The same with a file that goes into an existing folder, with the old file of a
 Replace, and with a new archive.
 H3. The file stays open for a long time. Zinnia must not wait forever, and the message
-must say that another program uses the file. It must name a file of the user.
+must say that another program uses the file. It must name a file of the user. That also goes for
+a volume of an archive that is updated, which is opened before anything is renamed.
 H4. A rename that can never work, such as one without permission, now takes seconds for
 each file. All waits of one job together need a limit.
 H5. Zinnia waits although the reason has nothing to do with another program, for example
@@ -425,7 +436,8 @@ S21. The user deletes the hidden folder and the log, or only the list of moves. 
 reports success, but new files stay, or old ones stay hidden
 (`extract-stage-and-log-deleted`, `extract-replace-plan-deleted`).
 S22. The start stopped in the middle of putting an archive back. A later start says that all
-files were left as they are, which is not true any more.
+files were left as they are, which is not true any more. A job that puts the old volumes back
+itself begins with the last one, and the start begins with the first.
 S23. The user moves the whole folder of the job and leaves a link to it. The start fails
 without Accept (`extract-replace-destination-linked`).
 S24. After Accept a hidden folder with unpacked files stays, and no text names it. Every case
@@ -455,9 +467,35 @@ hidden folder may still be on that drive, and a later start must delete it.
 S34. An update stopped before it moved the old archive aside, and the user has deleted that
 archive since. The check for S19 must not ask where it is (`create-old-archive-deleted`).
 
+Found by the next review of these fixes.
+
+S35. An update stopped when the old archive was already hidden, and the user deletes that hidden
+file. The new archive in the hidden folder is now the only one, but the message says that the
+folder can be deleted (`create-hidden-old-archive-deleted`,
+`create-split-old-volume-missing`).
+S36. The same with a split archive and a record of 0.7.x, which does not say how many old files
+were moved. The start reports success, keeps new volume 1 between old ones and deletes the other
+new ones (`create-split-old-volume-missing-0.7`).
+S37. An archive job was undone, but its hidden folder is still there. The user moves or deletes
+the old archive. The next start says that this archive is not complete and asks
+(`create-undone-archive-deleted`). The same happens to the next job when another program has
+stopped the clean-up (`held-files`).
+S38. A file is copied to a FAT or exFAT drive, because the hidden folder is on another drive.
+Zinnia stops while it writes the copy. The copy got another number with its first content, so
+the start takes it for a foreign file and blocks every job. Isolated test:
+`a_started_copy_with_another_number_is_deleted`. A copy on another drive, a link and a finished
+copy with other content must stay.
+S39. The drive of the job is not connected, but the folder where it appears is still there and
+empty, as with an entry in `fstab`. The start takes the hidden folder for deleted and forgets it.
+Isolated test: `an_empty_folder_of_a_missing_drive_does_not_count_as_clean`. When the folder is
+on the same drive or has files in it, the hidden folder was deleted.
+
 Known limits:
 
 - A new folder is in place, but a following step fails, such as its permissions or a
   flush. The job is reported as failed although the files are complete.
 - The old files of a complete Replace could not be deleted at two starts. Zinnia then
   gives up on them, also when they can be deleted later.
+- Somebody changes a hidden `.zinnia-publish-` file or folder after a crash, or Finder adds a
+  `.DS_Store` to such a folder. The start refuses every job until it is deleted by hand. The
+  message names it.

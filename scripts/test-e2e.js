@@ -36,6 +36,7 @@ import {
   deleteOldVolumeAfterCrash,
   deleteStageAfterCrash,
   emptyOutputFolderAfterCrash,
+  useJournalOf07AfterCrash,
   collectEvidence,
   corruptVerifiedJournalAfterCrash,
   crashCaseHasOrphanSweepRestart,
@@ -1269,6 +1270,7 @@ export async function runRecoveryScenarios({
     ["folderAfterCrash", changeFolderAfterCrash],
     ["deleteStageAfterCrash", deleteStageAfterCrash],
     ["userArchiveAfterCrash", replaceArchiveAfterCrash],
+    ["journalOf07AfterCrash", useJournalOf07AfterCrash],
     ["outputFolderEmptiedAfterCrash", emptyOutputFolderAfterCrash],
     ["oldVolumeDeletedAfterCrash", deleteOldVolumeAfterCrash],
     ["oldArchiveDeletedAfterCrash", deleteOldArchiveAfterCrash],
@@ -1385,8 +1387,7 @@ export async function runRecoveryScenarios({
             }
           }
           let fixtureChange = null;
-          for (const [field, change] of fixtureChanges) {
-            if (!runRecovery || !testCase[field]) continue;
+          const applyChange = (change) => {
             fixtureChange = change(profile, info);
             fs.writeFileSync(
               path.join(evidenceDir, `${testCase.id}.fixture.json`),
@@ -1404,6 +1405,9 @@ export async function runRecoveryScenarios({
               ...info,
               fixtureChange,
             });
+          };
+          for (const [field, change] of fixtureChanges) {
+            if (runRecovery && testCase[field]) applyChange(change);
           }
           if (runRecovery && testCase.userFilesAfterCrash) {
             fs.writeFileSync(
@@ -1438,6 +1442,9 @@ export async function runRecoveryScenarios({
               path.join(reportDir, log),
               (record) => processCleanup.push(record),
             );
+          }
+          if (runRecovery && testCase.oldArchiveDeletedAfterSecondCrash) {
+            applyChange(deleteOldArchiveAfterCrash);
           }
           if (runRecovery) {
             phase = "recovery";

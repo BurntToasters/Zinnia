@@ -1,5 +1,5 @@
 //! States after a crash that the E2E cases cannot make. Their failure modes are S22, S25 to
-//! S28 and S31 to S33 in `docs/validation/v080-engine.failure-modes.md`.
+//! S28, S31 to S33, S38 and S39 in `docs/validation/v080-engine.failure-modes.md`.
 
 use std::path::{Path, PathBuf};
 
@@ -25,13 +25,17 @@ const AS_IT_IS: Recorded = Recorded {
     file_offset: 0,
 };
 
+const WITH_ANOTHER_FILE_NUMBER: Recorded = Recorded {
+    drive_offset: 0,
+    file_offset: 1,
+};
+
 #[cfg(unix)]
 const WITH_ANOTHER_DRIVE_NUMBER: Recorded = Recorded {
     drive_offset: 1,
     file_offset: 0,
 };
 
-#[cfg(unix)]
 const ON_ANOTHER_DRIVE: Recorded = Recorded {
     drive_offset: 1,
     file_offset: 1,
@@ -39,9 +43,23 @@ const ON_ANOTHER_DRIVE: Recorded = Recorded {
 
 impl Recorded {
     fn of(self, mut identity: FileIdentity) -> FileIdentity {
-        if let FileIdentity::Unix { device, inode, .. } = &mut identity {
-            *device = device.wrapping_add(self.drive_offset);
-            *inode = inode.wrapping_add(self.file_offset);
+        match &mut identity {
+            FileIdentity::Unix { device, inode, .. } => {
+                *device = device.wrapping_add(self.drive_offset);
+                *inode = inode.wrapping_add(self.file_offset);
+            }
+            FileIdentity::Windows {
+                volume_serial_number,
+                file_index,
+                file_id_128,
+                ..
+            } => {
+                *volume_serial_number = volume_serial_number.wrapping_add(self.drive_offset as u32);
+                *file_index = file_index.wrapping_add(self.file_offset);
+                if let Some(id) = file_id_128 {
+                    id[0] = id[0].wrapping_add(self.file_offset as u8);
+                }
+            }
         }
         identity
     }
@@ -86,6 +104,13 @@ impl Interrupted {
     fn save_journal(&self, journal: &CleanupJournal) {
         let bytes = serde_json::to_vec(journal).expect("journal text");
         std::fs::write(self.journal_path(), bytes).expect("journal");
+    }
+
+    fn change_journal(&self, change: impl Fn(&mut CleanupJournal)) {
+        let text = std::fs::read(self.journal_path()).expect("journal");
+        let mut journal = serde_json::from_slice(&text).expect("journal text");
+        change(&mut journal);
+        self.save_journal(&journal);
     }
 
     fn recover(&self) -> Result<(), RecoveryFailure> {
@@ -308,6 +333,33 @@ fn a_half_restored_update_is_not_called_untouched() {
     assert_eq!(job.content(), before);
 }
 
+/// S22 for a job that puts the old volumes back itself. It begins with the last one.
+#[test]
+fn an_update_with_its_last_volume_back_is_not_called_untouched() {
+    let job = update("last-restored", AS_IT_IS);
+    for number in 1..=3 {
+        std::fs::remove_file(volume(&job.folder, number)).expect("not published yet");
+    }
+    std::fs::rename(archive_backup_path(&job.stage, 2), volume(&job.folder, 3))
+        .expect("put back by the job");
+    std::fs::write(volume(&job.folder, 2), "by the user").expect("added by the user");
+    job.change_journal(|journal| {
+        journal.previous_archive_moved = 3;
+        journal.next_archive_identities.fill(None);
+    });
+    let before = job.content();
+
+    let failure = job.recover().expect_err("the added volume must stay");
+
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    assert!(
+        failure.message.contains("only partly undone"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(job.content(), before);
+}
+
 /// S25. A batch has up to 256 records, which is more than 64 KB on Windows. A power cut can
 /// leave their place in the log without their content.
 #[test]
@@ -410,6 +462,17 @@ fn a_drive_with_another_number_is_recognized() {
     );
 }
 
+/// Notes the hidden folder for a later start.
+fn leave_for_a_later_start(job: &Interrupted, recorded: Recorded) {
+    let identity = path_identity(&job.stage).expect("stage identity");
+    register_pending_stage(&job.cache(), &job.stage, &identity).expect("waiting folder");
+    let list = super::super::journal::pending_stages_path(&job.cache());
+    let text = std::fs::read(&list).expect("list");
+    let mut waiting: serde_json::Value = serde_json::from_slice(&text).expect("list text");
+    waiting[0]["identity"] = serde_json::to_value(recorded.of(identity)).expect("identity");
+    std::fs::write(&list, waiting.to_string()).expect("list");
+}
+
 /// S27 for a folder that waits for a later start.
 #[cfg(unix)]
 #[test]
@@ -419,16 +482,7 @@ fn a_waiting_folder_on_a_drive_with_another_number_is_deleted() {
         ".zinnia-extract-33333333333333333333333333333333",
     );
     std::fs::write(job.stage.join("unpacked.txt"), "unpacked").expect("unpacked file");
-    let identity = path_identity(&job.stage).expect("stage identity");
-    register_pending_stage(&job.cache(), &job.stage, &identity).expect("waiting folder");
-    let list = super::super::journal::pending_stages_path(&job.cache());
-    let mut waiting: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&list).expect("list")).expect("list text");
-    let device = waiting
-        .pointer_mut("/0/identity/device")
-        .expect("recorded drive number");
-    *device = (device.as_u64().expect("number") + 1).into();
-    std::fs::write(&list, waiting.to_string()).expect("list");
+    leave_for_a_later_start(&job, WITH_ANOTHER_DRIVE_NUMBER);
 
     cleanup_orphan_stages_at(&job.cache()).expect("clean up");
 
@@ -575,14 +629,18 @@ fn a_noted_folder_is_deleted_only_when_it_is_an_empty_one_of_zinnia() {
 /// stage, and its drive is not connected at the next start.
 #[test]
 fn a_new_folder_on_a_missing_drive_needs_no_answer() {
-    let job = Interrupted::new(
-        "missing-drive",
-        ".zinnia-extract-55555555555555555555555555555555",
-    );
+    new_folder_on_a_missing_drive("missing-drive", AS_IT_IS, false);
+    // S39. The empty folder is on the drive of the system, which has another number.
+    #[cfg(unix)]
+    new_folder_on_a_missing_drive("empty-folder", WITH_ANOTHER_DRIVE_NUMBER, true);
+}
+
+fn new_folder_on_a_missing_drive(name: &str, recorded: Recorded, leaves_empty_folder: bool) {
+    let job = Interrupted::new(name, ".zinnia-extract-55555555555555555555555555555555");
     std::fs::write(job.stage.join("unpacked.txt"), "unpacked").expect("unpacked file");
+    leave_for_a_later_start(&job, recorded);
     let identity = path_identity(&job.stage).expect("stage identity");
-    register_pending_stage(&job.cache(), &job.stage, &identity).expect("waiting folder");
-    let mut journal = empty_journal(&job, job.folder.join("new"), identity);
+    let mut journal = empty_journal(&job, job.folder.join("new"), recorded.of(identity));
     journal.extract_stage_placement = Some(ExtractStagePlacement::Sibling);
     journal.move_plan_sidecar = true;
     journal.extract_phase = Some(ExtractJournalPhase::InProgress);
@@ -591,13 +649,151 @@ fn a_new_folder_on_a_missing_drive_needs_no_answer() {
     std::fs::write(job.journal_path(), text.to_string()).expect("journal");
     let elsewhere = job.root.join("not connected");
     std::fs::rename(&job.folder, &elsewhere).expect("disconnect the drive");
+    if leaves_empty_folder {
+        std::fs::create_dir(&job.folder).expect("folder where the drive appears");
+    }
 
     job.recover()
-        .unwrap_or_else(|failure| panic!("{}", failure.message));
+        .unwrap_or_else(|failure| panic!("{name}: {}", failure.message));
     cleanup_orphan_stages_at(&job.cache()).expect("clean up without the drive");
-    assert!(!job.journal_path().exists());
+    assert!(!job.journal_path().exists(), "{name}");
 
+    if leaves_empty_folder {
+        std::fs::remove_dir(&job.folder).expect("folder where the drive appears");
+    }
     std::fs::rename(&elsewhere, &job.folder).expect("connect the drive");
     cleanup_orphan_stages_at(&job.cache()).expect("clean up with the drive");
-    assert_eq!(job.content(), Vec::<String>::new());
+    assert_eq!(job.content(), Vec::<String>::new(), "{name}");
+}
+
+/// S39. Without an empty folder of another drive, the hidden folder was deleted.
+#[cfg(unix)]
+#[test]
+fn an_empty_folder_of_a_missing_drive_does_not_count_as_clean() {
+    for (name, recorded, other_file, is_clean) in [
+        ("missing", WITH_ANOTHER_DRIVE_NUMBER, false, false),
+        ("same-drive", AS_IT_IS, false, true),
+        ("has-files", WITH_ANOTHER_DRIVE_NUMBER, true, true),
+    ] {
+        let job = Interrupted::new(name, ".zinnia-extract-66666666666666666666666666666666");
+        leave_for_a_later_start(&job, recorded);
+        std::fs::remove_dir(&job.stage).expect("the hidden folder is not there");
+        if other_file {
+            std::fs::write(job.folder.join("mine.txt"), "mine").expect("file of the user");
+        }
+
+        let all_gone = cleanup_orphan_stages_at(&job.cache()).expect("clean up");
+
+        assert_eq!(all_gone, is_clean, "{name}");
+    }
+}
+
+/// What Zinnia records for an empty file on a FAT drive.
+fn empty_on_fat(mut identity: FileIdentity) -> FileIdentity {
+    match &mut identity {
+        FileIdentity::Unix { inode, created, .. } => (*inode, *created) = (0, None),
+        FileIdentity::Windows {
+            file_index,
+            volume_serial_number_64,
+            file_id_128,
+            ..
+        } => (*file_index, *volume_serial_number_64, *file_id_128) = (1 << 63, None, None),
+    }
+    identity
+}
+
+/// An extraction that stopped while it wrote the content of a copy. `record` gives the identity
+/// that the copy had while it was empty.
+fn started_copy(
+    name: &str,
+    record: impl Fn(FileIdentity) -> FileIdentity,
+    has_old_file: bool,
+) -> Interrupted {
+    let job = Interrupted::new(name, ".zinnia-extract-77777777777777777777777777777777");
+    let (source, target) = (job.stage.join("a.txt"), job.folder.join("a.txt"));
+    std::fs::write(&source, "new content").expect("unpacked file");
+    let copy = job
+        .folder
+        .join(format!(".zinnia-publish-{}", "0".repeat(32)));
+    std::fs::write(&copy, "new").expect("started copy");
+    let replaced = has_old_file.then(|| {
+        std::fs::write(&target, "old").expect("old file");
+        ReplacedFile {
+            identity: path_identity_with_fingerprint(&target).expect("old file"),
+            backup: job
+                .folder
+                .join(format!(".zinnia-replaced-{}", "0".repeat(32))),
+            empty: false,
+            old_name: None,
+        }
+    });
+    let line = serde_json::json!({
+        "index": 0,
+        "publish_temp": &copy,
+        "identity": record(path_identity(&copy).expect("copy")),
+    });
+    let log_path = move_identity_log_path(&job.stage);
+    std::fs::write(&log_path, format!("{line}\n")).expect("log");
+    let plan = [MoveRecord {
+        source,
+        target,
+        publish_temp: Some(copy),
+        publish_identity: None,
+        replaced,
+    }];
+    let stage_identity = path_identity(&job.stage).expect("stage identity");
+    let mut journal = empty_journal(&job, job.folder.clone(), stage_identity);
+    if has_old_file {
+        journal.format_version = CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION;
+    }
+    journal.extract_stage_placement = Some(ExtractStagePlacement::InsideDestination);
+    journal.move_plan_sidecar = true;
+    journal.move_plan_identity = Some(write_move_plan(&job.stage, &plan).expect("plan"));
+    journal.move_identity_log_identity =
+        Some(regular_file_identity_with_fingerprint(&log_path).expect("log identity"));
+    journal.extract_phase = Some(ExtractJournalPhase::InProgress);
+    job.save_journal(&journal);
+    job
+}
+
+/// S38. On a FAT drive, the copy had another number while it was empty.
+#[test]
+fn a_started_copy_with_another_number_is_deleted() {
+    for (name, has_old_file) in [("new-file", false), ("replace", true)] {
+        let job = started_copy(name, empty_on_fat, has_old_file);
+
+        job.recover()
+            .unwrap_or_else(|failure| panic!("{name}: {}", failure.message));
+
+        let expected: &[&str] = if has_old_file { &["a.txt: old"] } else { &[] };
+        assert_eq!(job.content(), expected, "{name}");
+        assert!(!job.journal_path().exists(), "{name}");
+    }
+}
+
+/// S38. What is under the name of the copy now is not what Zinnia has written.
+#[test]
+fn a_started_copy_that_is_something_else_now_is_kept() {
+    let another_file = |identity| WITH_ANOTHER_FILE_NUMBER.of(identity);
+    let another_drive = |identity| ON_ANOTHER_DRIVE.of(empty_on_fat(identity));
+    let mut jobs = vec![
+        started_copy("other-file", another_file, false),
+        started_copy("other-drive", another_drive, false),
+    ];
+    #[cfg(unix)]
+    {
+        let job = started_copy("link", empty_on_fat, false);
+        let copy = job
+            .folder
+            .join(format!(".zinnia-publish-{}", "0".repeat(32)));
+        let own = job.folder.join("mine.txt");
+        std::fs::rename(&copy, &own).expect("file of the user");
+        std::os::unix::fs::symlink(&own, &copy).expect("link");
+        jobs.push(job);
+    }
+    for job in jobs.drain(..) {
+        let before = job.content();
+        let failure = job.recover().expect_err("this is not the copy of Zinnia");
+        assert_eq!(job.content(), before, "{}", failure.message);
+    }
 }

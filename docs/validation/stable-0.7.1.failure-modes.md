@@ -79,7 +79,8 @@ is fine. When 7-Zip was already done, a complete extraction is thrown away.
 D8. The user sees only the cleanup failure and not that the job failed.
 D9. The mount folder remains after the drive is gone, so the parent is there but
 empty. This counts as cleaned and drops the pending record, and the stage stays
-on the drive. Known limit: nothing tells an empty folder from an unmounted one.
+on the drive. Since 0.8.0-beta.1 the empty folder is recognized by its drive, which is
+not the one of the stage (S39 in `v080-engine.failure-modes.md`).
 D10. The drive comes back with another device number, so the identity of the
 stage no longer matches. The stage must then stay. It is never removed by its
 name alone. Since 0.8.0-beta.1 it is removed when it still has its file number
