@@ -171,47 +171,47 @@ describe("ui surfaces", function () {
     assert.equal(await domText("#basic-extract-archive-name"), "hello.7z");
   });
 
-  it("keeps a destination typed in Basic after a round trip through Power", async () => {
+  it("keeps a destination chosen in Basic after a round trip through Power", async () => {
     const hello = process.env.ZINNIA_E2E_HELLO_TXT;
-    const typedOutput = path.join(ROOT, "typed-output.7z");
-    const typedExtract = path.join(ROOT, "typed-extract");
+    const chosenOutput = path.join(ROOT, "chosen-output.7z");
+    const chosenExtract = path.join(ROOT, "chosen-extract");
     await dismissToasts();
     await waitForArchiveIdle();
 
     await applyIncomingPaths([hello], "compress");
-    await setInputValue("#basic-output-path", typedOutput);
+    await setInputValue("#basic-output-path", chosenOutput);
     await switchToPowerWorkspace();
     assert.equal(
       await domValue("#output-path"),
-      typedOutput,
-      "Power did not receive the compress destination typed in Basic",
+      chosenOutput,
+      "Power did not receive the compress destination chosen in Basic",
     );
     await switchToBasicWorkspace();
     assert.equal(
       await domValue("#basic-output-path"),
-      typedOutput,
-      "Basic lost its typed compress destination after visiting Power",
+      chosenOutput,
+      "Basic lost its chosen compress destination after visiting Power",
     );
 
     await applyIncomingPaths([HELLO], "extract");
-    await setInputValue("#basic-extract-path", typedExtract);
+    await setInputValue("#basic-extract-path", chosenExtract);
     await switchToPowerWorkspace();
     assert.equal(
       await domValue("#extract-path"),
-      typedExtract,
-      "Power did not receive the extract destination typed in Basic",
+      chosenExtract,
+      "Power did not receive the extract destination chosen in Basic",
     );
     await switchToBasicWorkspace();
     assert.equal(
       await domValue("#basic-extract-path"),
-      typedExtract,
-      "Basic lost its typed extract destination after visiting Power",
+      chosenExtract,
+      "Basic lost its chosen extract destination after visiting Power",
     );
 
     writeEvidence(EVIDENCE_DIR, "basic-destination-round-trip", {
       scenario: "basic-destination-round-trip",
-      compressDestination: typedOutput,
-      extractDestination: typedExtract,
+      compressDestination: chosenOutput,
+      extractDestination: chosenExtract,
     });
     await browser.execute(() => {
       for (const id of [

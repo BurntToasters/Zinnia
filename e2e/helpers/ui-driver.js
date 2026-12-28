@@ -220,10 +220,43 @@ export async function waitForDomText(selector, expected, timeoutMsg) {
   });
 }
 
+// Basic shows these paths as text. A button next to each one changes it.
+const CHANGE_BUTTONS = {
+  "#basic-output-path": "#basic-change-save-location",
+  "#basic-extract-path": "#basic-change-extract-folder",
+};
+
+/** Sets a field the way a user does: by typing, or with its Change button. */
 export async function setInputValue(selector, value) {
+  if (Object.hasOwn(CHANGE_BUTTONS, selector)) {
+    await changeBasicPath(selector, value);
+    return;
+  }
   const el = await $(selector);
   await el.waitForExist({ timeout: 10_000 });
+  await openFoldedSection(selector);
   await el.setValue(value);
+}
+
+/** Opens the "More options" part that a field is in, if it is still closed. */
+async function openFoldedSection(selector) {
+  await browser.execute((target) => {
+    const section = document.querySelector(target)?.closest("details");
+    if (section && !section.open) section.querySelector("summary").click();
+  }, selector);
+}
+
+async function changeBasicPath(selector, value) {
+  const button = await $(CHANGE_BUTTONS[selector]);
+  await button.waitForClickable({ timeout: 10_000 });
+  await queueDialogResult(value);
+  await browser.execute((target) => {
+    document.querySelector(target).click();
+  }, CHANGE_BUTTONS[selector]);
+  await browser.waitUntil(async () => (await domValue(selector)) === value, {
+    timeout: 10_000,
+    timeoutMsg: `the Change button did not set ${selector} to ${value}`,
+  });
 }
 
 export async function setSelectValue(selector, value) {
@@ -405,7 +438,7 @@ export async function startPowerBatchExtract(archives, dest, options = {}) {
   });
 }
 
-/** Load an archive into Basic extract mode with a typed destination. */
+/** Load an archive into Basic extract mode and choose its destination. */
 export async function prepareBasicExtract(archive, dest) {
   await switchToBasicWorkspace();
   await waitForArchiveIdle();

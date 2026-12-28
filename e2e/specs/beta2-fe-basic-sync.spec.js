@@ -398,7 +398,8 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     });
   });
 
-  it("keeps a typed Basic Extract password through a workspace round trip and extracts the encrypted archive", async function () {
+  // Basic has no password field for extraction. It asks when it needs one.
+  it("uses an extract password typed in Power after a return to Basic", async function () {
     const started = Date.now();
     const { archive, payloadName, payload } = buildEncryptedArchive(
       "basic-extract-secret",
@@ -408,29 +409,15 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     mkdirFresh(dest);
 
     await openBasicExtract(archive, dest);
-    await setInputValue("#basic-extract-password", PASSWORD);
-    const powerAfterTyping = await fieldValue("extract-password");
-
     await switchToPowerWorkspace();
-    const powerInPower = await fieldValue("extract-password");
+    await setInputValue("#extract-password", PASSWORD);
     await switchToBasicWorkspace();
     await waitForBasicView("extract");
     const basicAfterToggle = await fieldValue("basic-extract-password");
-
-    assert.equal(
-      powerAfterTyping === PASSWORD,
-      true,
-      "typing in Basic Extract did not reach Power #extract-password",
-    );
-    assert.equal(
-      powerInPower === PASSWORD,
-      true,
-      "Power #extract-password lost the Basic password before the toggle",
-    );
     assert.equal(
       basicAfterToggle === PASSWORD,
       true,
-      "the workspace round trip replaced the Basic extract password",
+      "Basic did not take over the password typed in Power",
     );
 
     await clickRun("extract");
@@ -467,12 +454,10 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     assert.equal(completion.title, "Extraction complete", completion.body);
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-basic-sync-extract-password", {
-      scenario: "extract-password-survives-workspace-round-trip",
+      scenario: "extract-password-typed-in-power-reaches-basic",
       archive,
       destination: dest,
-      mirroredToPowerAfterTyping: powerAfterTyping === PASSWORD,
-      powerHeldBeforeToggle: powerInPower === PASSWORD,
-      basicKeptAfterToggle: basicAfterToggle === PASSWORD,
+      basicTookPassword: basicAfterToggle === PASSWORD,
       promptShown,
       completionTitle: completion.title,
       tree: treeManifest(dest),
@@ -565,8 +550,11 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     const output = path.join(ROOT, "ctrl-empty", "never.7z");
     mkdirFresh(path.dirname(output));
 
-    await openBasicCompress([]);
+    await openBasicCompress([HELLO_TXT]);
     await setInputValue("#basic-output-path", output);
+    await browser.execute(() => {
+      document.getElementById("basic-clear-inputs").click();
+    });
     await dispatchKeyOnField("basic-output-path", "Enter", true);
     const completion = await waitForCompletion(
       "compress",

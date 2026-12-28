@@ -341,7 +341,7 @@ describe("Archive operation flows", function () {
     });
   });
 
-  it("keeps the Basic password when a typed destination's Replace is declined", async () => {
+  it("keeps the Basic password when Replace is declined for a chosen destination", async () => {
     const dir = freshDir("basic-declined-replace");
     const input = writeInput(dir);
     const existing = makeArchive(dir, "existing.7z", {
@@ -360,7 +360,7 @@ describe("Archive operation flows", function () {
       {
         timeout: 60_000,
         timeoutMsg:
-          "typed Basic destination did not keep Zinnia's Replace confirm",
+          "chosen Basic destination did not keep Zinnia's Replace confirm",
       },
     );
     await waitForArchiveIdle();
@@ -393,7 +393,10 @@ describe("Archive operation flows", function () {
     const titlesBefore = await confirmTitleCount();
 
     await enterBasicCompress(input);
-    await setInputValue("#basic-output-path", "");
+    // Basic fills this in unless the input is a whole drive.
+    await browser.execute(() => {
+      document.getElementById("basic-output-path").value = "";
+    });
     await queueDialogResult(existing);
     await clickId("basic-run-compress");
     await browser.waitUntil(

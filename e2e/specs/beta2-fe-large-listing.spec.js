@@ -393,14 +393,11 @@ describe("beta2 fe large listing", function () {
     assert.equal(second.lastRowIsNotice, true);
     assert.equal(second.unconvertedIcons, 0);
 
-    await browser.execute(() => {
-      const button = document.querySelector(
-        "#browse-tbody [data-browse-show-more]",
-      );
-      for (let step = 0; step < 100 && button && !button.hidden; step += 1) {
-        button.click();
-      }
-    });
+    // One call per click. All of them together exceed the script time limit.
+    for (let rows = 2 * BROWSE_PAGE; rows < largeMemberCount;) {
+      await clickShowMore("browse-tbody");
+      rows += BROWSE_PAGE;
+    }
     const final = await tableState("browse-tbody");
     assert.equal(
       final.dataRows,
