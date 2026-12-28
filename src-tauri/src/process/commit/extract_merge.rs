@@ -2071,6 +2071,15 @@ fn recovery_conflict_message(conflicts: &[RecoveryConflict]) -> String {
     )
 }
 
+/// A plain record is published by moving its staged object. While that object is
+/// still staged, whatever has the target name does not come from Zinnia.
+fn direct_record_was_never_published(
+    record: &MoveRecord,
+    identity: &FileIdentity,
+) -> Result<bool, String> {
+    Ok(recovery_object_state(&record.source, identity)? == RecoveryObjectState::Matches)
+}
+
 /// Strict live rollback of a plain (not replaced) record.
 fn rollback_direct_record(
     record: &MoveRecord,
@@ -2103,6 +2112,11 @@ fn rollback_direct_record(
                 record.target.display()
             )));
         };
+        if recovery_object_state(&record.target, identity)? == RecoveryObjectState::Changed
+            && direct_record_was_never_published(record, identity)?
+        {
+            return Ok(());
+        }
         if crash_recovery {
             ensure_retract_path_matches(&record.target, identity)?;
         }
@@ -2188,6 +2202,9 @@ fn rollback_direct_record_recovery(
             }
             Ok(RollbackRecordOutcome::RolledBack)
         }
+        RecoveryObjectState::Changed if direct_record_was_never_published(record, identity)? => {
+            Ok(RollbackRecordOutcome::RolledBack)
+        }
         RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
             RecoveryConflict::changed_target(&record.target, None),
         )),
@@ -2236,12 +2253,14 @@ fn rollback_target_local_record_recovery(
     if source_exists {
         // A target-local publish is a copy, so the source remains until the
         // whole stage is committed. Remove only the recorded objects, but keep
-        // and report a target the user changed.
+        // and report a target the user changed. A copy that still has its
+        // temporary name was never published, so that target is not Zinnia's.
         match target_state {
             RecoveryObjectState::Missing => {}
             RecoveryObjectState::Matches => {
                 remove_retracted_target(record, identity, crash_recovery, mode)?;
             }
+            RecoveryObjectState::Changed if temp_state == RecoveryObjectState::Matches => {}
             RecoveryObjectState::Changed => {
                 return Ok(RollbackRecordOutcome::Conflict(
                     RecoveryConflict::changed_target(&record.target, None),
@@ -3549,6 +3568,7 @@ mod batch_merge_tests {
             error.contains("Extraction destination changed during commit"),
             "{error}"
         );
+        assert!(!error.contains("rollback also failed"), "{error}");
         let planted = planted_name.lock().expect("name lock").clone();
         assert_eq!(entry_names(&destination), {
             let mut expected = vec!["keep.txt".to_string(), planted.clone()];
@@ -4626,6 +4646,39 @@ mod batch_merge_tests {
             b"staged new\n"
         );
         assert!(!publish_temp.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Failure case U6 of docs/validation/stable-0.7.1.failure-modes.md.
+    #[test]
+    fn recovery_removes_an_unpublished_copy_and_keeps_the_file_at_its_target() {
+        let root = temp_root("zinnia-recovery-copy-unpublished");
+        let destination = root.join("out");
+        let staged = destination.join(format!(".zinnia-extract-{}", "6".repeat(32)));
+        std::fs::create_dir_all(&staged).expect("stage");
+        let source = staged.join("copy.txt");
+        std::fs::write(&source, "staged new\n").expect("staged copy");
+        let publish_temp = destination.join(format!(".zinnia-publish-{}", "7".repeat(32)));
+        std::fs::write(&publish_temp, "staged new\n").expect("publish copy");
+        let target = destination.join("copy.txt");
+        std::fs::write(&target, "user file\n").expect("user file");
+        let plan = vec![MoveRecord {
+            source,
+            target: target.clone(),
+            publish_temp: Some(publish_temp.clone()),
+            publish_identity: Some(
+                path_identity_with_fingerprint(&publish_temp).expect("publish identity"),
+            ),
+            replaced: None,
+        }];
+
+        recovery_rollback_plan(&staged, &destination, &plan)
+            .expect("a copy that kept its temporary name was never published");
+        assert_eq!(
+            std::fs::read(&target).expect("user file kept"),
+            b"user file\n"
+        );
+        assert!(!publish_temp.exists(), "the temporary copy was left behind");
         let _ = std::fs::remove_dir_all(root);
     }
 

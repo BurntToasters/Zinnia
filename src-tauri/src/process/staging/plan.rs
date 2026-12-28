@@ -6,12 +6,17 @@ use crate::process::extract_disk_reserve_bytes;
 use crate::process::quota::free_space_for_path;
 use crate::process::CleanupPlan;
 
+/// Allowed for every archive. Zeros, as in a new disk image, shrink far more than
+/// 1000 times, and this much output is harmless.
+const MIN_EXTRACT_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 /// Extracted-byte ceiling for an archive of `archive_bytes`: 1000 times its
-/// compressed size, capped at 1 TiB.
+/// compressed size, but at least 1 GiB and at most 1 TiB.
 pub(crate) fn extract_ratio_limit(archive_bytes: u64) -> u64 {
-    archive_bytes.saturating_mul(1000).min(MAX_EXTRACT_BYTES)
+    archive_bytes
+        .saturating_mul(1000)
+        .clamp(MIN_EXTRACT_LIMIT_BYTES, MAX_EXTRACT_BYTES)
 }
 
 /// Splits the destination's free space into the extract budget and the reserve.

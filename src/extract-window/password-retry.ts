@@ -86,6 +86,7 @@ export async function runWithPasswordRetry(
   expectedArchiveIdentity?: string,
   signal?: AbortSignal,
   includeIoDiagnostics = false,
+  waitForOpenQuestion?: () => Promise<unknown>,
 ): Promise<Run7zResult> {
   const invokeArgs = {
     args,
@@ -98,6 +99,7 @@ export async function runWithPasswordRetry(
   // A password that was already sent is known to be wrong when 7-Zip asks again.
   let passwordSent = false;
   while (result.code > 1 && isPasswordRequiredResult(result)) {
+    await waitForOpenQuestion?.();
     if (shouldAbort() || signal?.aborted) {
       return result;
     }

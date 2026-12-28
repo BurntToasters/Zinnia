@@ -3,6 +3,7 @@ import { listenForStopRequests, listenToOwnWindow } from "../window-events";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { validateArchivePaths } from "../archive-rules";
 import { confirmExtractDestination } from "../extract-destination";
+import { confirmChoice } from "../prompt-modal";
 import { deriveExtractDestinationPath } from "../extract-path";
 import {
   describe7zError,
@@ -189,7 +190,27 @@ export async function runExtractWindow(): Promise<void> {
       void closeWindowSafely();
     });
   }
-  void listenForStopRequests(armCancelForClose).catch((err) => {
+  // The question and the password prompt share one dialog, so a password that
+  // is needed while the question is open has to wait for the answer.
+  let stopQuestion: Promise<unknown> = Promise.resolve();
+  void listenForStopRequests({
+    confirm: (question) => {
+      const answer = confirmChoice(question);
+      stopQuestion = answer;
+      return answer;
+    },
+    beforeStop: armCancelForClose,
+    onStopFailed: () => {
+      if (operationFinished) {
+        // Another window owns the job that runs by now.
+        void closeWindowSafely();
+        return;
+      }
+      showCancelFailed(
+        "The extraction is still running. Choose Cancel to try again.",
+      );
+    },
+  }).catch((err) => {
     console.warn(`Could not register extraction stop listener: ${String(err)}`);
   });
 
@@ -225,6 +246,21 @@ export async function runExtractWindow(): Promise<void> {
     } else {
       delete detailEl.dataset.copyExtra;
     }
+  };
+
+  /** The run goes on after a cancel, so Cancel and Close must work again. */
+  const showCancelFailed = (detail: string) => {
+    if (operationFinished) return;
+    cancelBtn.disabled = false;
+    closeBtn.disabled = false;
+    $("extract-error").hidden = false;
+    const title = $("extract-error").querySelector<HTMLElement>(
+      ".extract-error-title",
+    );
+    if (title) title.textContent = "Could not cancel safely";
+    setErrorDetail(detail);
+    $("extract-status").textContent =
+      "Cancel requested; waiting for the current phase to stop";
   };
 
   /**
@@ -268,6 +304,8 @@ export async function runExtractWindow(): Promise<void> {
     allowAutoClose = true,
   ) => {
     operationFinished = true;
+    // A cancel that failed at first left its message there.
+    if (!asError) $("extract-error").hidden = true;
     $("extract-status").textContent = status;
     announceExtract(
       asError ? "Failed" : asCancelled ? "Cancelled" : "Finished",
@@ -426,22 +464,7 @@ export async function runExtractWindow(): Promise<void> {
     try {
       await invoke<boolean>("cancel_7z");
     } catch (err) {
-      // All three buttons were disabled above before the cancel request. A
-      // failed cancel means extraction is still running, so re-opening the
-      // (not-yet-final) destination still doesn't make sense, but leaving
-      // Cancel/`closeBtn` disabled stranded the window with only the titlebar
-      // close as an escape hatch. Re-enable cancel (to retry) and close.
-      cancelBtn.disabled = false;
-      closeBtn.disabled = false;
-      const detail = err instanceof Error ? err.message : String(err);
-      $("extract-error").hidden = false;
-      const title = $("extract-error").querySelector<HTMLElement>(
-        ".extract-error-title",
-      );
-      if (title) title.textContent = "Could not cancel safely";
-      setErrorDetail(detail);
-      $("extract-status").textContent =
-        "Cancel requested; waiting for the current phase to stop";
+      showCancelFailed(err instanceof Error ? err.message : String(err));
     }
   });
 
@@ -645,6 +668,7 @@ export async function runExtractWindow(): Promise<void> {
         expectedArchiveIdentity,
         extractAbort.signal,
         debugMode,
+        () => stopQuestion,
       );
       await removeProgressListeners();
 

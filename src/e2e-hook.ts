@@ -10,6 +10,7 @@ import {
   queueE2eDialogResult,
   readE2eConfirmTitles,
 } from "./e2e-dialog";
+import { offerE2eUpdate, takeE2eUpdateTargets } from "./e2e-update-check";
 import { installWdioGuestPluginIfEnabled } from "./e2e-wdio-plugin";
 import type {
   ArchiveBenchmarkRequest,
@@ -40,6 +41,8 @@ export type E2eHook = {
    * test-only event bus cannot emit from the frontend, so specs use this.
    */
   dispatchAppMenuAction: (action: string) => void;
+  takeUpdateTargets: () => string[];
+  offerUpdate: (version: string | null, downloadMs?: number) => void;
   runArchiveBenchmarkOperation: (
     request: ArchiveBenchmarkRequest,
   ) => Promise<ArchiveBenchmarkResult>;
@@ -68,6 +71,8 @@ export async function installE2eHookIfEnabled(): Promise<void> {
     readConfirmTitles: readE2eConfirmTitles,
     flushPendingSettingsPersistence,
     dispatchAppMenuAction: handleAppMenuAction,
+    takeUpdateTargets: takeE2eUpdateTargets,
+    offerUpdate: offerE2eUpdate,
     runArchiveBenchmarkOperation,
   };
 }

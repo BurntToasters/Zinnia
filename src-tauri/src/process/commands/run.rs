@@ -11,7 +11,7 @@ use super::super::commit::{
 };
 use super::super::journal::{
     cleanup_journal_path, clear_cleanup_journal_at, file_identities_match,
-    mark_extract_journal_rolled_back_at, read_cleanup_journal_at,
+    mark_extract_journal_rolled_back_at, read_cleanup_journal_at, stage_folder_unreachable,
     write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
     ExtractJournalPhase,
 };
@@ -157,6 +157,18 @@ fn rollback_unpublished_extract(
         }
     }
     rollback_cleanup(plan)
+}
+
+const OUTPUT_FOLDER_LOST_MESSAGE: &str = "The destination folder is no longer available, so nothing was saved. Its drive may have been disconnected.";
+
+/// True when the folder that receives the result disappeared during the job.
+fn output_folder_lost(plan: &CleanupPlan) -> bool {
+    let stage = match (&plan.staged_extract, &plan.staged_archive) {
+        (Some((stage, _)), _) => Some(stage.as_path()),
+        (None, Some((staged, _))) => staged.parent(),
+        (None, None) => None,
+    };
+    stage.is_some_and(stage_folder_unreachable)
 }
 
 /// Browse and test read a mismatched archive as its content type. A compound
@@ -2244,6 +2256,7 @@ pub(super) async fn run_7z_inner(
     let finalization_publish_strategy = Arc::new(Mutex::new(None::<PublishStrategy>));
     let publish_strategy_slot = finalization_publish_strategy.clone();
     let finalization_started = std::time::Instant::now();
+    let cancelled_by_user = was_cancelled && abort_reason.is_none();
     let finalize_join = tokio::task::spawn_blocking(move || {
     // Exit 1 is usually partial data. Publish only the narrow metadata-only
     // warning class identified above; every other warning rolls back.
@@ -2252,9 +2265,15 @@ pub(super) async fn run_7z_inner(
     // released (for example a commit error followed by a successful scrub).
     let commit_ok = !was_cancelled
         && (exit_code == 0 || warning_code.is_some() || accepted_skip || accepted_create_skip);
-    if !commit_ok {
+    // Checked before publishing starts. From then on a lost folder can hold
+    // originals, and the journal has to stay for them. A safety check can stop
+    // the job first, because it cannot read the folder either.
+    let output_lost = !cancelled_by_user && output_folder_lost(&finalize_plan);
+    if !commit_ok || output_lost {
         if let Err(error) = rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
             Err(format!("7z operation ended, but rollback failed: {error}"))
+        } else if output_lost {
+            Ok(Err(OUTPUT_FOLDER_LOST_MESSAGE.to_string()))
         } else if create_nothing_readable && !was_cancelled {
             Ok(Err(NOTHING_READABLE_MESSAGE.to_string()))
         } else {
@@ -3551,6 +3570,26 @@ Warnings: 1
             !journal_path.exists(),
             "matched journal was not cleared after retraction"
         );
+    }
+
+    /// Failure case D4 of docs/validation/stable-0.7.1.failure-modes.md.
+    #[test]
+    fn archive_scrub_on_a_missing_drive_keeps_the_journal() {
+        let drive = TestRoot::new("archive-scrub-drive");
+        let cache = TestRoot::new("archive-scrub-cache");
+        let (plan, _stage, _destination) = archive_plan(&drive);
+        let journal_path = cache.join("active-transaction.json");
+        write_journal(&journal_path, &mut journal_for_plan(&plan));
+
+        std::fs::rename(&*drive, cache.join("away")).expect("take the drive away");
+        settle_archive_scrub_failure_at(
+            &plan,
+            true,
+            Some(&journal_path),
+            "Could not publish archive output".to_string(),
+        )
+        .expect_err("the original may wait on the missing drive");
+        assert!(journal_path.exists(), "the recovery journal was cleared");
     }
 
     #[test]

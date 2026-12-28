@@ -34,17 +34,20 @@ import {
   deleteVerifiedPublishedItem,
   expectedRecoverySuiteCount,
   journalPathForProfile,
+  hasPauseCase,
   loadRecoveryPlan,
+  moveDestinationBack,
   moveVerifiedOutputFolderAway,
   moveVerifiedStageAsideAndInstallChangedDestination,
-  prepareCancelRace,
   prepareCrashCase,
+  preparePauseCase,
   preparePendingRegistry,
   prepareNewerJournal,
   prepareOlderJournal,
   removeVerifiedEmptyExtractStage,
   writeUserFilesAfterCrash,
   renameVerifiedStageToMissingDestination,
+  rollBackVerifiedJournalAndMoveDestinationAway,
 } from "../e2e/helpers/recovery-harness.js";
 export { reserveE2eWebdriverPort };
 
@@ -55,11 +58,6 @@ import { requireHostSidecar, run7z } from "./archive-fixtures.js";
 const EXTRACT_WINDOW_AUTO_CLOSE_SECONDS = 10;
 // Crash launches are retried only for a startup timeout before #app (see runRecoveryScenarios).
 const CRASH_LAUNCH_ATTEMPTS = 3;
-// Scenario specs that hold the app at a pause point, then cancel inside it.
-const CANCEL_RACE_SPECS = new Set([
-  "./specs/cancel-race.spec.js",
-  "./specs/cancel-race-compound.spec.js",
-]);
 // Specs that only run through a dedicated --only path, not through the
 // recovery plan's scenario loop. Keep every e2e/specs/*.spec.js registered in
 // either the plan or this list; assertEveryE2eSpecRegistered enforces it.
@@ -365,9 +363,11 @@ export function e2eWrapperTimeoutMs(
 ) {
   const suiteTimeoutFallback =
     platform === "win32" ? 20 * 60 * 1000 : 15 * 60 * 1000;
+  // The factors only size the limit for the whole run. 122 suites took up to
+  // 103 minutes on Linux, and there are more by now.
   return (
     2 * positiveTimeout(env.ZINNIA_E2E_BUILD_TIMEOUT_MS, E2E_BUILD_TIMEOUT_MS) +
-    2 * positiveTimeout(env.ZINNIA_E2E_SUITE_TIMEOUT_MS, suiteTimeoutFallback) +
+    4 * positiveTimeout(env.ZINNIA_E2E_SUITE_TIMEOUT_MS, suiteTimeoutFallback) +
     60_000
   );
 }
@@ -754,7 +754,15 @@ async function reexecUnderXvfb() {
     ],
     {
       cwd: REPO_ROOT,
-      env: { ...process.env, ZINNIA_E2E_XVFB: "1" },
+      env: {
+        ...process.env,
+        ZINNIA_E2E_XVFB: "1",
+        // GTK asks the session bus for accessibility and portal services. With
+        // no desktop to answer, an app start can wait for the 25 second D-Bus
+        // timeout.
+        NO_AT_BRIDGE: "1",
+        GTK_USE_PORTAL: "0",
+      },
       timeoutMs: e2eWrapperTimeoutMs(),
     },
   );
@@ -1212,6 +1220,22 @@ export async function runRecoveryScenarios({
     hooks.corruptJournal ?? corruptVerifiedJournalAfterCrash;
   const moveOutputFolderAway =
     hooks.moveOutputFolderAway ?? moveVerifiedOutputFolderAway;
+  // Plan field to between-launch fixture change, in the order they are applied.
+  const fixtureChanges = [
+    ["deleteEmptyStageAfterCrash", applyFixtureChange],
+    ["deletePublishedItemBetweenLaunches", deletePublishedItem],
+    ["renameStageToMissingDestination", renameStageToDestination],
+    [
+      "moveStageAsideAndInstallChangedDestination",
+      moveStageAsideAndInstallDestination,
+    ],
+    ["moveOutputFolderAwayAfterCrash", moveOutputFolderAway],
+    ["corruptJournalAfterCrash", corruptJournal],
+    [
+      "rollBackAndMoveDestinationAwayAfterCrash",
+      rollBackVerifiedJournalAndMoveDestinationAway,
+    ],
+  ];
   if (expectedRecoverySuiteCount(plan) !== plan.suiteCount) {
     throw new Error(
       "e2e/recovery-plan.json suiteCount does not match its crash cases and scenario specs.",
@@ -1307,109 +1331,10 @@ export async function runRecoveryScenarios({
               );
             }
           }
-          if (runRecovery && testCase.deleteEmptyStageAfterCrash) {
-            const fixtureChange = applyFixtureChange(profile, info);
-            fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.fixture.json`),
-              `${JSON.stringify(
-                {
-                  scenario: testCase.id,
-                  phase: "fixture-change",
-                  ...fixtureChange,
-                },
-                null,
-                2,
-              )}\n`,
-            );
-            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
-              ...info,
-              fixtureChange,
-            });
-          }
-          if (runRecovery && testCase.deletePublishedItemBetweenLaunches) {
-            const fixtureChange = deletePublishedItem(profile, info);
-            fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.fixture.json`),
-              `${JSON.stringify(
-                {
-                  scenario: testCase.id,
-                  phase: "fixture-change",
-                  ...fixtureChange,
-                },
-                null,
-                2,
-              )}\n`,
-            );
-            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
-              ...info,
-              fixtureChange,
-            });
-          }
-          if (runRecovery && testCase.renameStageToMissingDestination) {
-            const fixtureChange = renameStageToDestination(profile, info);
-            fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.fixture.json`),
-              `${JSON.stringify(
-                {
-                  scenario: testCase.id,
-                  phase: "fixture-change",
-                  ...fixtureChange,
-                },
-                null,
-                2,
-              )}\n`,
-            );
-            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
-              ...info,
-              fixtureChange,
-            });
-          }
-          if (
-            runRecovery &&
-            testCase.moveStageAsideAndInstallChangedDestination
-          ) {
-            const fixtureChange = moveStageAsideAndInstallDestination(
-              profile,
-              info,
-            );
-            fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.fixture.json`),
-              `${JSON.stringify(
-                {
-                  scenario: testCase.id,
-                  phase: "fixture-change",
-                  ...fixtureChange,
-                },
-                null,
-                2,
-              )}\n`,
-            );
-            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
-              ...info,
-              fixtureChange,
-            });
-          }
-          if (runRecovery && testCase.moveOutputFolderAwayAfterCrash) {
-            const fixtureChange = moveOutputFolderAway(profile, info);
-            fs.writeFileSync(
-              path.join(evidenceDir, `${testCase.id}.fixture.json`),
-              `${JSON.stringify(
-                {
-                  scenario: testCase.id,
-                  phase: "fixture-change",
-                  ...fixtureChange,
-                },
-                null,
-                2,
-              )}\n`,
-            );
-            caseEnv.ZINNIA_E2E_CASE = JSON.stringify({
-              ...info,
-              fixtureChange,
-            });
-          }
-          if (runRecovery && testCase.corruptJournalAfterCrash) {
-            const fixtureChange = corruptJournal(profile, info);
+          let fixtureChange = null;
+          for (const [field, change] of fixtureChanges) {
+            if (!runRecovery || !testCase[field]) continue;
+            fixtureChange = change(profile, info);
             fs.writeFileSync(
               path.join(evidenceDir, `${testCase.id}.fixture.json`),
               `${JSON.stringify(
@@ -1453,6 +1378,9 @@ export async function runRecoveryScenarios({
               caseEnv,
             );
             if (crashCaseHasOrphanSweepRestart(testCase)) {
+              if (testCase.rollBackAndMoveDestinationAwayAfterCrash) {
+                moveDestinationBack(info, fixtureChange);
+              }
               phase = "orphan-sweep";
               await runPhase(
                 profile,
@@ -1541,8 +1469,8 @@ export async function runRecoveryScenarios({
           envOverrides = {
             ZINNIA_E2E_CASE: JSON.stringify(preparePendingRegistry(profile)),
           };
-        } else if (CANCEL_RACE_SPECS.has(spec)) {
-          const info = prepareCancelRace(
+        } else if (hasPauseCase(path.basename(spec, ".spec.js"))) {
+          const info = preparePauseCase(
             profile,
             path.basename(spec, ".spec.js"),
           );

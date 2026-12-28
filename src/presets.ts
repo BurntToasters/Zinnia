@@ -1,5 +1,8 @@
 import { $ } from "./utils";
-import { getCompressionSecuritySupport } from "./compression-security";
+import {
+  getCompressionSecuritySupport,
+  syncTimestampsOption,
+} from "./compression-security";
 import { state } from "./state";
 import { MAX_CUSTOM_PRESETS, type CustomPreset } from "./settings-model";
 
@@ -118,6 +121,7 @@ function updateSecurityControlsForFormat(format: string) {
       ? ""
       : `${format.toUpperCase()} archives do not support file-name encryption.`;
   }
+  syncTimestampsOption($<HTMLInputElement>("store-timestamps"), format);
 }
 
 export function updateCompressionOptionsForFormat(format: string) {

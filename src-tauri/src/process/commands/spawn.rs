@@ -2,7 +2,7 @@
 
 use shared_child::SharedChild;
 use std::io::Write;
-use std::process::Stdio;
+use std::process::{ChildStdin, Stdio};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -216,6 +216,7 @@ fn stdin_closed_by_child(error: &std::io::Error) -> bool {
 
 /// Secret still owed to 7-Zip stdin after the child is registered for cancel.
 pub(crate) struct PendingPassword {
+    stdin: ChildStdin,
     password: String,
     /// Create/update need password + confirmation. Extract/list/test need one
     /// prompt answer. Avoid pre-writing three large copies into a small pipe.
@@ -343,11 +344,14 @@ fn assign_child_to_kill_on_close_job(pid: u32) {
     }
 }
 
+/// Output events, the child, and its input when that was piped.
+type SpawnedChild = (Receiver<CommandEvent>, Arc<SharedChild>, Option<ChildStdin>);
+
 fn spawn_child_output(
     command: &mut std::process::Command,
     state: &RunningProcess,
     options: SpawnOutputConfig,
-) -> Result<(Receiver<CommandEvent>, Arc<SharedChild>), String> {
+) -> Result<SpawnedChild, String> {
     let SpawnOutputConfig {
         listfile,
         exclusion_listfile,
@@ -367,9 +371,11 @@ fn spawn_child_output(
         let stderr = child
             .take_stderr()
             .ok_or_else(|| "Could not capture 7-Zip stderr.".to_string())?;
-        Ok::<_, String>((stdout, stderr))
+        // The wait thread below closes an input that is still attached to the
+        // child, and a fast 7-Zip can exit before its password is written.
+        Ok::<_, String>((child.take_stdin(), stdout, stderr))
     })();
-    let (stdout, stderr) = match setup {
+    let (stdin, stdout, stderr) = match setup {
         Ok(streams) => streams,
         Err(error) => {
             return Err(match terminate_registered_child(state, &child) {
@@ -511,7 +517,7 @@ fn spawn_child_output(
         }
     });
     drop(tx);
-    Ok((rx, child))
+    Ok((rx, child, stdin))
 }
 
 #[cfg(test)]
@@ -532,7 +538,7 @@ pub(crate) fn spawn_child_output_for_test(
     let state = RunningProcess::new();
     let (child_waited_tx, child_waited_rx) = std::sync::mpsc::channel();
     let (output_finished_tx, output_finished_rx) = std::sync::mpsc::channel();
-    let (rx, child) = spawn_child_output(
+    let (rx, child, _stdin) = spawn_child_output(
         command,
         &state,
         SpawnOutputConfig {
@@ -554,6 +560,7 @@ fn complete_password_transport_blocking(
     pending: PendingPassword,
 ) -> Result<(), String> {
     let PendingPassword {
+        mut stdin,
         password,
         prompt_writes,
     } = pending;
@@ -561,9 +568,6 @@ fn complete_password_transport_blocking(
     let (password_tx, password_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = (|| {
-            let mut stdin = child_for_password
-                .take_stdin()
-                .ok_or_else(|| "Could not open 7-Zip password input.".to_string())?;
             for _ in 0..prompt_writes.max(1) {
                 match stdin
                     .write_all(password.as_bytes())
@@ -685,16 +689,11 @@ pub(crate) fn spawn_7z_with_linked_exclusions(
     // then guarantees that no unexpected prompt can leave the process waiting.
     let seven_zip_command = args.first().cloned();
     let password = prepare_password_transport(&mut args)?;
-    let has_password = password.is_some();
     let prompt_writes = if matches!(seven_zip_command.as_deref(), Some("a" | "u")) {
         2
     } else {
         1
     };
-    let pending_password = password.map(|password| PendingPassword {
-        password,
-        prompt_writes,
-    });
     // Always use a private response list for caller-selected paths. Besides
     // avoiding platform-specific execve/command-line ceilings, this keeps the
     // path transport identical across Windows, macOS, and Linux.
@@ -709,7 +708,7 @@ pub(crate) fn spawn_7z_with_linked_exclusions(
         .args(args);
     let mut command: std::process::Command = plugin_command.into();
     command
-        .stdin(if has_password {
+        .stdin(if password.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -718,7 +717,7 @@ pub(crate) fn spawn_7z_with_linked_exclusions(
         .stderr(Stdio::piped());
     // The shared helper starts pipe readers before returning, so deferred
     // password transport can begin only after stdout/stderr are being drained.
-    let (rx, child) = spawn_child_output(
+    let (rx, child, stdin) = spawn_child_output(
         &mut command,
         state,
         SpawnOutputConfig {
@@ -728,6 +727,13 @@ pub(crate) fn spawn_7z_with_linked_exclusions(
             test_hooks: None,
         },
     )?;
+    let pending_password = password
+        .zip(stdin)
+        .map(|(password, stdin)| PendingPassword {
+            stdin,
+            password,
+            prompt_writes,
+        });
     Ok((rx, child, pending_password))
 }
 pub(crate) struct CollectedOutput {

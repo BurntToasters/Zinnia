@@ -614,6 +614,49 @@ fn rollback_cleanup_reports_pending_registry_failure() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Failure cases D1, D3, D6 and D7 of docs/validation/stable-0.7.1.failure-modes.md.
+#[test]
+fn rollback_leaves_stages_on_a_missing_drive_for_a_later_start() {
+    let root = temp_root("zinnia-rollback-missing-drive");
+    let cache = root.join("cache");
+    let drive = root.join("drive");
+    let away = root.join("away");
+    std::fs::create_dir_all(&cache).expect("cache directory");
+    std::fs::create_dir_all(&drive).expect("drive");
+    let stages = ["extract", "archive", "input"].map(|purpose| {
+        create_private_stage_dir(&drive.join("output"), purpose, Some(&cache))
+            .expect("registered stage")
+    });
+    let paths = stages.each_ref().map(|stage| stage.path.clone());
+    let plan = CleanupPlan {
+        staged_extract: Some((paths[0].clone(), drive.join("output"))),
+        staged_archive: Some((paths[1].join("new.7z"), drive.join("new.7z"))),
+        expected_archive_family: Vec::new(),
+        staged_input_archive: Some(paths[2].join("source.7z")),
+        snapshot_strategy: None,
+        cache_dir: Some(cache.clone()),
+        stage_identities: stages
+            .into_iter()
+            .map(|stage| (stage.path, stage.identity))
+            .collect(),
+        max_extract_bytes: None,
+        min_free_bytes: None,
+        extract_destination_preexisting: false,
+    };
+
+    std::fs::rename(&drive, &away).expect("take the drive away");
+    rollback_cleanup(&plan).expect("a missing drive must not block the next job");
+    assert_eq!(read_pending_stages(&cache).expect("registry").len(), 3);
+
+    std::fs::rename(&away, &drive).expect("bring the drive back");
+    cleanup_orphan_stages_at(&cache).expect("later start");
+    for path in &paths {
+        assert!(!path.exists(), "{} stayed on the drive", path.display());
+    }
+    assert!(read_pending_stages(&cache).expect("registry").is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn extract_injects_snld10_for_nested_framework_symlinks() {
     let mut args = vec![
@@ -4876,8 +4919,10 @@ fn extraction_quota_uses_complete_split_archive_size() {
     std::fs::create_dir_all(&root).expect("root");
     let first = root.join("archive.z01");
     let final_volume = root.join("archive.zip");
-    std::fs::write(&first, b"12345").expect("first");
-    std::fs::write(&final_volume, b"67890").expect("final");
+    // One part alone stays below the 1 GiB that every archive may expand to.
+    let part = vec![0u8; 600 * 1024];
+    std::fs::write(&first, &part).expect("first");
+    std::fs::write(&final_volume, &part).expect("final");
     let destination = root.join("output");
     let args = vec![
         "x".to_string(),
@@ -4888,7 +4933,7 @@ fn extraction_quota_uses_complete_split_archive_size() {
 
     let plan = prepare_cleanup_plan(&args, None, Some(&extract_identity(&final_volume)))
         .expect("cleanup plan");
-    assert_eq!(plan.max_extract_bytes, Some(10_000));
+    assert_eq!(plan.max_extract_bytes, Some(2 * 600 * 1024 * 1000));
     rollback_cleanup(&plan).expect("rollback");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -7853,7 +7898,7 @@ fn slt_preflight_enforces_declared_size_for_pathless_record() {
         .expect_err("declared size above the limit must fail");
     assert_eq!(
         err,
-        "Not enough free space: this archive needs about 0.0 GiB, and the free space on the destination volume could not be read."
+        "Not enough free space: this archive needs about 98 KiB, and the free space on the destination volume could not be read."
     );
     let err = assert_slt_archive_members_safe("Size = lots\n\n", "/tmp/payload.bin.xz")
         .expect_err("invalid size must fail");
@@ -8268,7 +8313,7 @@ fn missing_stage_sibling_matching_destination_is_acknowledgeable() {
 }
 
 #[test]
-fn missing_stage_sibling_changed_destination_is_blocked() {
+fn missing_stage_sibling_changed_destination_is_acknowledgeable() {
     let root = temp_root("zinnia-ack-sibling-changed");
     std::fs::create_dir_all(&root).expect("root");
     let destination = root.join("destination");
@@ -8291,12 +8336,12 @@ fn missing_stage_sibling_changed_destination_is_blocked() {
     .expect("write journal");
 
     let failure = super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
-        .expect_err("a changed sibling destination cannot be accepted");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
+        .expect_err("a changed sibling destination waits for an explicit Accept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
     assert!(matches!(failure.kind, RecoveryKind::Ambiguous));
     assert!(
-        failure.message.contains("cannot be accepted") || failure.message.contains("Restore"),
-        "blocked guidance must explain the missing action: {}",
+        failure.message.contains("Accept") && failure.message.contains("without changing files"),
+        "guidance must offer the action and say what it does: {}",
         failure.message
     );
     assert_eq!(
@@ -8305,7 +8350,7 @@ fn missing_stage_sibling_changed_destination_is_blocked() {
     );
     assert!(
         journal_path.exists(),
-        "the blocked journal must be preserved"
+        "the journal must stay until the user accepts"
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -13023,8 +13068,43 @@ mod rollback_checkpoint_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Failure case D13 of docs/validation/stable-0.7.1.failure-modes.md.
+    #[cfg(unix)]
     #[test]
-    fn in_progress_sibling_missing_stage_existing_destination_still_refuses() {
+    fn rolled_back_checkpoint_on_an_unreadable_drive_recovers_cleanly() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root can read every folder.
+        }
+        let root = temp_root("zinnia-checkpoint-unreadable");
+        let drive = root.join("drive");
+        let folder = drive.join("folder");
+        std::fs::create_dir_all(&folder).expect("folder on the drive");
+        let (_destination, stage, _, journal) =
+            sibling_destination_fixture(&folder, ExtractJournalPhase::RolledBack);
+        let journal_path = root.join("active-transaction.json");
+        write_journal(&journal_path, &journal);
+
+        let set_mode = |mode| {
+            std::fs::set_permissions(&drive, std::fs::Permissions::from_mode(mode))
+                .expect("drive permissions");
+        };
+        set_mode(0o000);
+        let kind = std::fs::symlink_metadata(&stage).map_err(|error| error.kind());
+        let recovered = recover_journal_path_at(&journal_path);
+        set_mode(0o700);
+
+        assert_eq!(kind.err(), Some(std::io::ErrorKind::PermissionDenied));
+        recovered.expect("a finished rollback must not wait for the drive");
+        assert!(!journal_path.exists(), "the recovered journal is cleared");
+        assert!(stage.exists(), "the stage waits for a later start");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn in_progress_sibling_missing_stage_existing_destination_needs_acceptance() {
         let root = temp_root("zinnia-checkpoint-control");
         let (destination, stage, journal_path, journal) =
             sibling_destination_fixture(&root, ExtractJournalPhase::InProgress);
@@ -13032,8 +13112,8 @@ mod rollback_checkpoint_tests {
         std::fs::remove_dir(&stage).expect("crash before any checkpoint");
 
         let failure = recover_journal_path_at(&journal_path)
-            .expect_err("without a checkpoint the sibling state stays refused");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
+            .expect_err("without a checkpoint the sibling state waits for an explicit Accept");
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(journal_path.exists(), "the journal is preserved");
         assert_eq!(
             std::fs::read(destination.join("keep.txt")).expect("user file"),

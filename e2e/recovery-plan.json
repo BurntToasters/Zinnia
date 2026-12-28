@@ -1,5 +1,5 @@
 {
-  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs a crash launch with ZINNIA_E2E_CRASH_AT and a clean relaunch on one profile; entries with orphanSweepRestart run a third launcher on that same profile after acknowledgment. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
+  "description": "Crash-injection matrix and scenario specs for transaction recovery. Each crashCases entry runs a crash launch with ZINNIA_E2E_CRASH_AT and a clean relaunch on one profile; entries with orphanSweepRestart run a third launcher on that same profile. suiteCount is the exact number of wdio suites the runner records; CI checks it.",
   "crashCases": [
     {
       "id": "extract-after-journal",
@@ -29,7 +29,16 @@
       "point": "before-promote",
       "destination": "absent",
       "moveStageAsideAndInstallChangedDestination": true,
-      "expect": "ambiguous-blocked"
+      "expect": "acknowledgeable-changed"
+    },
+    {
+      "id": "extract-rolled-back-parent-missing",
+      "operation": "extract",
+      "point": "before-promote",
+      "destination": "preexisting",
+      "rollBackAndMoveDestinationAwayAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing"
     },
     {
       "id": "extract-mid-promotion",
@@ -195,7 +204,7 @@
       "point": "mid-batch",
       "destination": "preexisting",
       "entries": 300,
-      "userFilesAfterCrash": ["out/hello.txt"],
+      "userFilesAfterCrash": ["@logged-unpublished", "@unlogged"],
       "expect": "rolled-back"
     },
     {
@@ -205,7 +214,7 @@
       "destination": "replace-all",
       "entries": 300,
       "policy": "replace",
-      "userFilesAfterCrash": ["out/hello.txt"],
+      "userFilesAfterCrash": ["@logged-unpublished", "@unlogged"],
       "expect": "rolled-back"
     },
     {
@@ -295,7 +304,16 @@
     "./specs/stable-replace-existing.spec.js",
     "./specs/stable-locked-archive.spec.js",
     "./specs/stable-volume-root.spec.js",
-    "./specs/stable-final-app.spec.js"
+    "./specs/stable-final-app.spec.js",
+    "./specs/quick-extract-stop.spec.js",
+    "./specs/password-race.spec.js",
+    "./specs/drive-loss.spec.js",
+    "./specs/small-archive-expansion.spec.js",
+    "./specs/main-window-relaunch.spec.js",
+    "./specs/timestamps-option.spec.js",
+    "./specs/basic-compressed-tar.spec.js",
+    "./specs/update-channel-check.spec.js",
+    "./specs/fat-drives.spec.js"
   ],
-  "suiteCount": 122
+  "suiteCount": 134
 }

@@ -568,6 +568,13 @@ export function toggleSettingsModal() {
   }
 }
 
+let onSettingsClosed: (() => void) | null = null;
+
+/** Runs `listener` after Settings closed, saved or not. */
+export function setSettingsClosedListener(listener: () => void): void {
+  onSettingsClosed = listener;
+}
+
 export function closeSettingsModal(options: CloseSettingsOptions = {}) {
   if (
     !options.saved &&
@@ -592,4 +599,5 @@ export function closeSettingsModal(options: CloseSettingsOptions = {}) {
   if (modal) releaseFocusTrap(modal);
   const trigger = document.getElementById("open-settings");
   trigger?.focus();
+  onSettingsClosed?.();
 }

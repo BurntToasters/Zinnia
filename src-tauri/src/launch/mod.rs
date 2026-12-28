@@ -144,6 +144,7 @@ pub use extract_window::first_extract_window;
 pub use extract_window::leave_extract_warm;
 #[cfg(target_os = "macos")]
 pub(crate) use extract_window::open_main_from_extract_warm;
+pub(crate) use extract_window::reveal_window;
 pub use extract_window::{
     cancel_owner_and_wait, choose_extract_destination, clear_extract_window_bindings,
     close_extract_window, enter_extract_warm_idle, get_extract_paths, has_extract_windows,
@@ -155,11 +156,13 @@ pub use open_path::{
     get_initial_mode, get_initial_paths, open_path, register_extract_open_path,
     remember_openable_directory,
 };
+#[cfg(target_os = "macos")]
+pub use open_routing::emit_open_paths;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use open_routing::emit_open_urls;
 pub(crate) use open_routing::resolve_open_args_against_cwd;
 pub use open_routing::{
-    collect_cli_context, emit_open_paths, get_shell_handoff_error,
+    collect_cli_context, get_shell_handoff_error, handle_second_start,
     resolve_cli_context_with_handoffs,
 };
 

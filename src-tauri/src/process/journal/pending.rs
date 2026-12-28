@@ -294,6 +294,15 @@ pub(crate) fn plan_stage_dirs(plan: &CleanupPlan) -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// True when the folder that holds `stage` cannot be reached, as after its drive
+/// was unplugged. Nothing there can be removed now. The pending record then stays,
+/// so a later start removes the stage once the folder is back.
+pub(crate) fn stage_folder_unreachable(stage: &std::path::Path) -> bool {
+    stage
+        .parent()
+        .is_none_or(|parent| std::fs::symlink_metadata(parent).is_err())
+}
+
 pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), String> {
     let Some(cache_dir) = &plan.cache_dir else {
         return Ok(());
@@ -313,6 +322,7 @@ pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), St
                 "Cleaned stage still exists and remains registered: {}",
                 stage.display()
             )),
+            Err(_) if stage_folder_unreachable(&stage) => {}
             Err(error) => failures.push(format!(
                 "Could not verify cleaned stage {} before unregistering it: {error}",
                 stage.display()

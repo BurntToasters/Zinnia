@@ -8,9 +8,10 @@ use super::journal::{
     check_journal_format_supported, cleanup_journal_path, clear_acknowledged_cleanup_journal_at,
     clear_cleanup_journal_at, ensure_path_identity, ensure_recovery_path_unchanged,
     file_identities_match, is_safe_stage_dir_name, move_plan_path, read_bounded_nofollow_bytes,
-    remove_recovery_regular_file_if_matches, ArchiveJournalPhase, CleanupJournal,
-    ExtractJournalPhase, FileIdentity, RecoveryAcknowledgmentBasis as AcknowledgmentBasis,
-    RecoveryFailure, RecoveryKind, RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
+    remove_recovery_regular_file_if_matches, stage_folder_unreachable, ArchiveJournalPhase,
+    CleanupJournal, ExtractJournalPhase, FileIdentity,
+    RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
+    RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
 };
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -184,16 +185,6 @@ fn archive_original_backup_hint(journal: &CleanupJournal) -> String {
     )
 }
 
-/// An archive stage is missing and so is the folder that holds it. That is
-/// how an unplugged or reformatted drive looks, and the recovery steps below
-/// cannot read the folder without failing.
-fn archive_stage_parent_missing(journal: &CleanupJournal) -> bool {
-    match journal.stage.parent() {
-        Some(parent) => std::fs::symlink_metadata(parent).is_err(),
-        None => true,
-    }
-}
-
 fn archive_drive_missing_failure(journal: &CleanupJournal) -> RecoveryFailure {
     RecoveryFailure::acknowledgeable(format!(
         "The folder that held the archive is missing or its drive is disconnected, so the interrupted archive could not be checked; preserving the recovery journal. Reconnect the drive and reopen Zinnia before accepting. The original archive may be there as {}.backup-N, where N is the volume number counting from 0.",
@@ -275,7 +266,13 @@ fn recover_missing_extract_stage_failure(
         // Rollback finished before the crash or the prior launch. Only owned
         // stage and sidecars remain, and a previously interrupted cleanup
         // resumes by verified identities instead of refusing a log-only state.
-        cleanup_extract_journal_artifacts(journal).map_err(RecoveryFailure::from)?;
+        // On a missing drive they wait for a later start, through their pending
+        // record, instead of blocking every job until the drive is back.
+        if let Err(error) = cleanup_extract_journal_artifacts(journal) {
+            if !stage_folder_unreachable(&journal.stage) {
+                return Err(error.into());
+            }
+        }
         return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
     }
 
@@ -369,11 +366,9 @@ fn recover_missing_extract_stage_failure(
                     failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
                     return Err(failure);
                 }
-                let failure = RecoveryFailure::new(
-                    RecoveryKind::Ambiguous,
-                    "Extraction stage is missing before its sibling publish was durably committed, and the destination no longer matches the transaction's recorded stage identity. The destination and recovery journal were preserved. Restore the original destination or reconnect the drive, then restart Zinnia; this state cannot be accepted.",
-                );
-                return Err(failure);
+                return Err(RecoveryFailure::acknowledgeable(
+                    "Extraction stage is missing before its sibling publish was durably committed, and the destination no longer matches the transaction's recorded stage identity. The destination and recovery journal were preserved. Accept to clear the recovery marker without changing files and continue.",
+                ));
             }
             // A durable commit marker authorizes cleanup of Zinnia's sidecars,
             // but never removal, movement, or ownership claims for destination.
@@ -1071,7 +1066,7 @@ fn recover_loaded_journal(
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && journal.archive
-                && archive_stage_parent_missing(journal) =>
+                && stage_folder_unreachable(&journal.stage) =>
         {
             return Err(archive_drive_missing_failure(journal));
         }
@@ -1096,6 +1091,14 @@ fn recover_loaded_journal(
                 rollback_archive_journal(journal)?;
             }
             return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
+        }
+        // A drive that is gone does not always answer with "not found".
+        Err(_)
+            if !journal.archive
+                && extract_journal_is_rolled_back(journal)
+                && stage_folder_unreachable(&journal.stage) =>
+        {
+            return recover_missing_extract_stage_failure(journal, path);
         }
         Err(error) => {
             if destination_missing_or_unreachable(journal) {

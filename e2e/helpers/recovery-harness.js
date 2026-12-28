@@ -203,12 +203,19 @@ export function prepareCrashCase(profile, testCase) {
     );
   }
   if (
-    (testCase.corruptJournalAfterCrash !== undefined ||
-      testCase.orphanSweepRestart !== undefined) &&
+    testCase.corruptJournalAfterCrash !== undefined &&
     testCase.operation !== "create"
   ) {
     throw new Error(
-      `crash case ${testCase.id}: journal fixture changes apply only to create`,
+      `crash case ${testCase.id}: corruptJournalAfterCrash applies only to create`,
+    );
+  }
+  if (
+    testCase.rollBackAndMoveDestinationAwayAfterCrash !== undefined &&
+    (testCase.operation !== "extract" || testCase.destination !== "preexisting")
+  ) {
+    throw new Error(
+      `crash case ${testCase.id}: rollBackAndMoveDestinationAwayAfterCrash needs an extraction into an existing folder`,
     );
   }
   if (
@@ -221,10 +228,11 @@ export function prepareCrashCase(profile, testCase) {
   }
   if (
     testCase.orphanSweepRestart !== undefined &&
-    testCase.corruptJournalAfterCrash !== true
+    testCase.corruptJournalAfterCrash !== true &&
+    testCase.rollBackAndMoveDestinationAwayAfterCrash !== true
   ) {
     throw new Error(
-      `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash`,
+      `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash or rollBackAndMoveDestinationAwayAfterCrash`,
     );
   }
   const root = path.join(profile.work, "cases", testCase.id);
@@ -336,18 +344,90 @@ function compareManifestPaths(left, right) {
   return a.length - b.length;
 }
 
+// Names a mid-batch case reads from the move plan and identity log. Which files
+// these are depends on the order in which the file system lists the stage.
+const LOGGED_UNPUBLISHED = "@logged-unpublished";
+const UNLOGGED = "@unlogged";
+
+/** Indexes of the move plan records whose identity the job has logged. */
+function readLoggedIndexes(info, identityLogPath) {
+  const loggedIndexes = new Set();
+  for (const line of fs.readFileSync(identityLogPath, "utf8").split("\n")) {
+    if (line.trim() === "") continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      throw new Error(
+        `crash case ${info.id}: identity log holds a malformed record`,
+      );
+    }
+    if (!Number.isInteger(record.index) || record.identity == null) {
+      throw new Error(
+        `crash case ${info.id}: identity log record is incomplete`,
+      );
+    }
+    loggedIndexes.add(record.index);
+  }
+  if (loggedIndexes.size === 0) {
+    throw new Error(`crash case ${info.id}: identity log is empty`);
+  }
+  return loggedIndexes;
+}
+
+/**
+ * Turns the two placeholder names into real ones. Both are files the stopped job
+ * had planned but not moved: `@logged-unpublished` is already in the identity
+ * log, `@unlogged` is not.
+ */
+function resolveUserFileNames(info, names) {
+  if (!names.some((name) => name.startsWith("@"))) return names;
+  const stage = readJsonIfPresent(info.journal)?.stage;
+  if (typeof stage !== "string") {
+    throw new Error(`crash case ${info.id}: journal does not name a stage`);
+  }
+  const plan = JSON.parse(fs.readFileSync(`${stage}.move-plan.json`, "utf8"));
+  const logged = readLoggedIndexes(info, `${stage}.move-identities.jsonl`);
+  const root = realPath(info.root);
+  const waiting = plan
+    .map((record, index) => ({ record, index }))
+    .filter(({ record }) => fs.existsSync(record.source));
+  const pick = (wantLogged) => {
+    const found = waiting.findLast(
+      ({ index }) => logged.has(index) === wantLogged,
+    );
+    if (!found) {
+      throw new Error(
+        `crash case ${info.id}: no unpublished file ${wantLogged ? "in" : "outside"} the identity log`,
+      );
+    }
+    const { target } = found.record;
+    const file = path.join(
+      realPath(path.dirname(target)),
+      pathBasename(target),
+    );
+    return path.relative(root, file).split(path.sep).join("/");
+  };
+  return names.map((name) => {
+    if (name === LOGGED_UNPUBLISHED) return pick(true);
+    if (name === UNLOGGED) return pick(false);
+    return name;
+  });
+}
+
 /**
  * Inter-launch fixture change: the user writes files into the case after the
  * crash and before the next start. Recovery must leave them as they are, so they
  * become part of the expected state in the pre-state manifest.
  */
-export function writeUserFilesAfterCrash(info, relativePaths) {
+export function writeUserFilesAfterCrash(info, names) {
   const expected = readJsonIfPresent(info.preManifestFile);
   if (!Array.isArray(expected)) {
     throw new Error(`crash case ${info.id}: pre-state manifest is missing`);
   }
   const root = realPath(info.root);
-  const written = relativePaths.map((relative) => {
+  const relativePaths = resolveUserFileNames(info, names);
+  const written = relativePaths.map((relative, position) => {
     const file = path.join(root, relative);
     if (
       !isInside(root, file) ||
@@ -372,7 +452,11 @@ export function writeUserFilesAfterCrash(info, relativePaths) {
       file,
       `written by the user after the crash: ${relative}\n`,
     );
-    return { path: relative, existedBefore: Boolean(known) };
+    return {
+      path: relative,
+      chosenAs: names[position],
+      existedBefore: Boolean(known),
+    };
   });
   const merged = [
     ...expected.filter((entry) => !relativePaths.includes(entry.path)),
@@ -998,27 +1082,7 @@ export function deleteVerifiedPublishedItem(profile, info) {
       `crash case ${info.id}: identity log is not a regular file: ${identityLogPath}`,
     );
   }
-  const loggedIndexes = new Set();
-  for (const line of fs.readFileSync(identityLogPath, "utf8").split("\n")) {
-    if (line.trim() === "") continue;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      throw new Error(
-        `crash case ${info.id}: identity log holds a malformed record`,
-      );
-    }
-    if (!Number.isInteger(record.index) || record.identity == null) {
-      throw new Error(
-        `crash case ${info.id}: identity log record is incomplete`,
-      );
-    }
-    loggedIndexes.add(record.index);
-  }
-  if (loggedIndexes.size === 0) {
-    throw new Error(`crash case ${info.id}: identity log is empty`);
-  }
+  const loggedIndexes = readLoggedIndexes(info, identityLogPath);
   const published = plan
     .map((record, index) => ({ record, index }))
     .filter(({ record, index }) => {
@@ -1409,6 +1473,93 @@ export function corruptVerifiedJournalAfterCrash(profile, info) {
 const OUTPUT_FOLDER_AWAY_SUFFIX = "-unplugged";
 
 /**
+ * Between-launch fixture change for an extraction that stopped before it
+ * published anything: write the rollback checkpoint that Zinnia records when such
+ * a job fails, then rename the destination that holds its stage. This is the
+ * state a drive leaves when it disappears during an extraction and Zinnia is
+ * closed. The journal and the stage are verified first, and every path must stay
+ * inside the isolated profile work dir. Returns JSON-ready evidence.
+ */
+export function rollBackVerifiedJournalAndMoveDestinationAway(profile, info) {
+  const journal = readJsonIfPresent(info.journal);
+  if (
+    !journal ||
+    journal.archive !== false ||
+    journal.extract_phase !== "in_progress" ||
+    journal.extract_stage_placement !== "inside_destination" ||
+    typeof journal.stage !== "string"
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal is not an uncommitted extraction with its stage inside the destination`,
+    );
+  }
+  // Reject a link at the stage name before resolving any parent symlinks.
+  const recordedStage = path.resolve(journal.stage);
+  const stageStat = fs.lstatSync(recordedStage);
+  if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not a real directory: ${recordedStage}`,
+    );
+  }
+  const work = realPath(profile.work);
+  const destination = realPath(info.destination);
+  const stage = realPath(recordedStage);
+  if (
+    !isInside(work, stage) ||
+    !samePath(path.dirname(stage), destination) ||
+    !EXTRACT_STAGE_NAME.test(pathBasename(stage))
+  ) {
+    throw new Error(
+      `crash case ${info.id}: journal stage is not Zinnia's stage inside its own destination: ${stage}`,
+    );
+  }
+  if (fs.existsSync(`${stage}.move-plan.json`)) {
+    throw new Error(
+      `crash case ${info.id}: the job had already started to publish`,
+    );
+  }
+  const movedDestination = `${destination}${OUTPUT_FOLDER_AWAY_SUFFIX}`;
+  if (fs.existsSync(movedDestination)) {
+    throw new Error(
+      `crash case ${info.id}: destination already exists: ${movedDestination}`,
+    );
+  }
+  // Same fields that mark_extract_journal_rolled_back_at writes.
+  writeJson(info.journal, {
+    ...journal,
+    format_version: 3,
+    extract_phase: "rolled_back",
+  });
+  fs.renameSync(destination, movedDestination);
+  return {
+    kind: "roll-back-and-move-destination-away",
+    destination,
+    movedDestination,
+    stage,
+    stageName: pathBasename(stage),
+    stageEntries: fs
+      .readdirSync(path.join(movedDestination, pathBasename(stage)))
+      .sort(),
+    movedManifest: treeManifest(movedDestination),
+    pendingRegistryPath: path.join(
+      path.dirname(info.journal),
+      "pending-stages.json",
+    ),
+  };
+}
+
+/** Puts the destination from the fixture above back, as a reconnected drive. */
+export function moveDestinationBack(info, fixtureChange) {
+  const { destination, movedDestination } = fixtureChange;
+  if (fs.existsSync(destination) || !fs.existsSync(movedDestination)) {
+    throw new Error(
+      `crash case ${info.id}: the moved destination cannot go back to ${destination}`,
+    );
+  }
+  fs.renameSync(movedDestination, destination);
+}
+
+/**
  * Between-launch fixture change for an interrupted Create over an existing
  * archive: rename the archive's output folder to a sibling name, which is how an
  * unplugged drive looks to the next launch. The journal, the stage inside the
@@ -1715,10 +1866,11 @@ export function preparePendingRegistry(profile) {
   };
 }
 
-// Pause point and archive for each cancel-race spec. The pause is long enough
-// for WebDriver to click Cancel while the app is held at the point.
-export const CANCEL_RACE_PAUSE_MS = 4000;
-const CANCEL_RACE_CASES = {
+// The pause is long enough for WebDriver to click Cancel while the app is held.
+const PAUSE_MS = 4000;
+
+// Scenario specs that run with the app held at a pause point, by spec name.
+const PAUSE_CASES = {
   "cancel-race": {
     point: "member-preflight-spawned",
     source: (profile) => profile.copies["hello.7z"],
@@ -1727,19 +1879,44 @@ const CANCEL_RACE_CASES = {
     point: "compound-tar-spawned",
     source: () => path.join(REPO_ROOT, "zips", "hello.tar.gz"),
   },
+  // Listing this ZIP needs no password, so 7-Zip exits during the pause.
+  "password-race": {
+    point: "member-preflight-spawned",
+    source: () => path.join(REPO_ROOT, "zips", "encrypted-aes.zip"),
+  },
+  // The app stops waiting for a stop after 15 s, and the spec needs that to
+  // happen while the run is still held.
+  "quick-extract-stop": {
+    point: "run-spawned",
+    pauseMs: 30_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  "basic-compressed-tar": {
+    point: "compound-tar-spawned",
+    source: () => path.join(REPO_ROOT, "zips", "hello.tar.gz"),
+  },
+  "drive-loss": {
+    point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
 };
 
+/** Whether a scenario spec needs a pause point in its launch environment. */
+export function hasPauseCase(caseId) {
+  return Object.hasOwn(PAUSE_CASES, caseId);
+}
+
 /**
- * Lay out one cancel-race case under the profile work dir. The pause marker
- * lives in the work dir, outside the case root, so it is not scanned for
- * leftovers, and it is removed so a stale file cannot satisfy the wait.
+ * Lay out one pause case under the profile work dir. The pause marker lives in
+ * the work dir, outside the case root, so it is not scanned for leftovers, and
+ * it is removed so a stale file cannot satisfy the wait.
  */
-export function prepareCancelRace(profile, caseId) {
-  const testCase = CANCEL_RACE_CASES[caseId];
-  if (!testCase) throw new Error(`unknown cancel-race case ${caseId}`);
+export function preparePauseCase(profile, caseId) {
+  const testCase = PAUSE_CASES[caseId];
+  if (!testCase) throw new Error(`unknown pause case ${caseId}`);
   const source = testCase.source(profile);
   if (!fs.existsSync(source)) {
-    throw new Error(`cancel-race fixture is missing: ${source}`);
+    throw new Error(`pause case fixture is missing: ${source}`);
   }
   const root = path.join(profile.work, caseId);
   const srcDir = path.join(root, "src");
@@ -1751,7 +1928,7 @@ export function prepareCancelRace(profile, caseId) {
   return {
     id: caseId,
     point: testCase.point,
-    pauseMs: CANCEL_RACE_PAUSE_MS,
+    pauseMs: testCase.pauseMs ?? PAUSE_MS,
     marker,
     root,
     archive,
@@ -1759,6 +1936,7 @@ export function prepareCancelRace(profile, caseId) {
     destination: path.join(root, "cancelled-out"),
     rerunDestination: path.join(root, "rerun-out"),
     payloadFile: profile.manifest.payloadFile,
+    password: profile.manifest.password,
   };
 }
 

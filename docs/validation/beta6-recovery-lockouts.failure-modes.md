@@ -121,9 +121,10 @@ Never after `commit_cleanup` has started.
     (stage missing). Both assert the destination bytes are unchanged and the
     journal is cleared.
 20. B6-F5b: The control. The same sibling, missing stage, pre-existing
-    destination state without a checkpoint still refuses, so the change is
-    limited to journals this build wrote. Covered by
-    `in_progress_sibling_missing_stage_existing_destination_still_refuses`.
+    destination state without a checkpoint is not recovered on its own, so the
+    change is limited to journals this build wrote. Since 0.7.1 the user can
+    accept this state. Covered by
+    `in_progress_sibling_missing_stage_existing_destination_needs_acceptance`.
 21. B6-F5c: A journal this operation does not own (`CleanupJournalGuard` inactive
     or no guard) must never change. Covered by
     `unpublished_checkpoint_ignores_journal_not_owned_by_this_operation`.

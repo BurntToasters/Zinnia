@@ -13,6 +13,18 @@ use super::{
 pub(crate) const MAX_EXTRACT_ENTRIES: u64 = 1_000_000;
 pub(crate) const MAX_EXTRACT_PATH_BYTES: u64 = 32 * 1024 * 1024;
 
+/// A size for messages, in the largest unit that does not make it read as 0.0.
+pub(crate) fn readable_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    match bytes {
+        GIB.. => format!("{:.1} GiB", bytes as f64 / GIB as f64),
+        MIB.. => format!("{:.1} MiB", bytes as f64 / MIB as f64),
+        _ => format!("{} KiB", bytes.div_ceil(KIB)),
+    }
+}
+
 fn existing_extract_parent(path: &std::path::Path) -> Result<&std::path::Path, String> {
     // Do not follow directory symlinks: free-space for a redirected mount could
     // disagree with where staged output actually lands.
@@ -222,8 +234,8 @@ pub(crate) fn staged_tree_usage(
             }
             if bytes > max_bytes {
                 return Err(format!(
-                    "Extraction exceeded its {:.1} GiB safety limit.",
-                    max_bytes as f64 / 1_073_741_824.0
+                    "Extraction exceeded its {} safety limit.",
+                    readable_size(max_bytes)
                 ));
             }
             if metadata.is_dir() {
@@ -285,12 +297,10 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
         let free_path = staged.clone();
         let free_space = tokio::task::spawn_blocking(move || free_space_for_path(&free_path)).await;
         let low_space_reason = match free_space {
-            Ok(Ok(Some(bytes)))
-                if bytes <= min_free_bytes.saturating_add(headroom) =>
-            {
+            Ok(Ok(Some(bytes))) if bytes <= min_free_bytes.saturating_add(headroom) => {
                 Some(format!(
-                    "Extraction stopped near its free-space reserve ({:.1} GiB plus transient headroom).",
-                    min_free_bytes as f64 / 1_073_741_824.0
+                    "Extraction stopped near its free-space reserve ({} plus transient headroom).",
+                    readable_size(min_free_bytes)
                 ))
             }
             Ok(Err(error)) => Some(format!("Extraction disk-space check failed: {error}")),

@@ -208,8 +208,14 @@ function looksLikeRaw7zOutput(detail: string): boolean {
   return false;
 }
 
+// Starts the refusal that `run_7z` returns until a recovery is finished.
+const RECOVERY_REFUSAL =
+  "A previous archive transaction still requires recovery:";
+
 /** User-visible text for a rejected backend `invoke`; never raw 7-Zip output. */
 export function userFacingBackendError(detail: string): string {
+  // It names the state and the way out, which a general hint would hide.
+  if (detail.startsWith(RECOVERY_REFUSAL)) return detail;
   const hint = describe7zError("", detail);
   if (hint) return hint;
   if (looksLikeRaw7zOutput(detail)) {

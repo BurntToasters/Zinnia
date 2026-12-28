@@ -789,7 +789,10 @@ function clearPowerOnlyRunFields(): () => void {
 
   return () => {
     if (updateMode) updateMode.checked = updateModeWas;
-    if (storeTimestamps) storeTimestamps.checked = storeTimestampsWas;
+    // The run may have chosen a format that turns this option off.
+    if (storeTimestamps) {
+      storeTimestamps.checked = storeTimestampsWas && !storeTimestamps.disabled;
+    }
     if (extraArgs) extraArgs.value = extraArgsWas;
     if (extractExtraArgs) extractExtraArgs.value = extractExtraArgsWas;
   };

@@ -223,20 +223,6 @@ pub(super) fn no_room_message(
     }
 }
 
-/// Removes a stage and its registration. Same steps as the staging rollback.
-fn cleanup_stage(
-    stage: &super::staging::CreatedStageDir,
-    cache_dir: Option<&std::path::Path>,
-) -> Result<(), String> {
-    // Hard-link handles from a failed attempt must not keep the source locked.
-    release_snapshot_handles(&stage.path);
-    super::journal::remove_directory_if_matches(&stage.path, &stage.identity)?;
-    if let Some(cache) = cache_dir {
-        super::unregister_pending_stage(cache, &stage.path)?;
-    }
-    Ok(())
-}
-
 /// Rolls back a stage and returns the error to report. A rollback failure is
 /// appended, the same as every other preparation failure.
 fn discard_stage(
@@ -244,7 +230,7 @@ fn discard_stage(
     cache_dir: Option<&std::path::Path>,
     message: String,
 ) -> super::staging::PreparationPlanError {
-    match cleanup_stage(stage, cache_dir) {
+    match super::staging::cleanup_owned_stage(&stage.path, &stage.identity, cache_dir) {
         Ok(()) => super::staging::PreparationPlanError::from(message),
         Err(cleanup_error) => super::staging::preparation_cleanup_failed(message, cleanup_error),
     }
@@ -402,7 +388,9 @@ where
     }
     // The first stage goes before the retry, so no snapshot sits beside the
     // source and in the cache at once. A cleanup failure stays final.
-    if let Err(cleanup_error) = cleanup_stage(&primary, cache_dir) {
+    if let Err(cleanup_error) =
+        super::staging::cleanup_owned_stage(&primary.path, &primary.identity, cache_dir)
+    {
         return Err(super::staging::preparation_cleanup_failed(
             source_only,
             cleanup_error,

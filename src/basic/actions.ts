@@ -19,6 +19,7 @@ import {
   looksLikePasswordRequiredError,
   parseArchiveListing,
 } from "../archive";
+import { isCompoundTarName } from "../archive/args";
 import { runActionAfterNativeSave } from "../archive/ops";
 import { browsedArchivePasswordFor } from "../archive/inspection";
 import {
@@ -472,6 +473,9 @@ export async function handleBasicCompressAction(): Promise<void> {
 export async function isArchiveEncrypted(
   archivePath: string,
 ): Promise<boolean | null> {
+  // A compressed TAR cannot be encrypted, and listing one unpacks its whole
+  // outer layer first. A wrong name still gets the prompt of the run.
+  if (isCompoundTarName(archivePath)) return false;
   const cached = state.browseArchiveInfoByPath.get(archivePath);
   const cachedIdentity = state.browseArchiveIdentityByPath.get(archivePath);
   if (cached && cachedIdentity) {

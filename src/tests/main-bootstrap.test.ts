@@ -141,6 +141,7 @@ vi.mock("../settings", () => ({
   closeSettingsModal: mocks.settings.closeSettingsModal,
   toggleSettingsModal: mocks.settings.toggleSettingsModal,
   populateSettingsModal: mocks.settings.populateSettingsModal,
+  setSettingsClosedListener: vi.fn(),
   syncSettingsSecurityControlsForFormat:
     mocks.settings.syncSettingsSecurityControlsForFormat,
   syncSettingsMethodForSelectedFormat:
@@ -212,6 +213,7 @@ vi.mock("../updater", () => ({
   checkUpdates: mocks.updater.checkUpdates,
   autoCheckUpdates: mocks.updater.autoCheckUpdates,
   discardPendingUpdate: mocks.updater.discardPendingUpdate,
+  discardUpdateOfOtherChannel: vi.fn(),
 }));
 
 vi.mock("../licenses", () => ({

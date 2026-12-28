@@ -217,13 +217,14 @@ operations:
 - Cancel/close keeps the global operation slot locked until the child has exited
   and staging cleanup has completed.
 - Extraction growth is limited by both expansion ratio and current free disk
-  space. Zinnia keeps back a reserve of one tenth of the free space, from 64 MiB
-  to 512 MiB, for the OS and other applications. Free space is polled throughout
-  extraction. Live size scans are skipped only for link-free archives whose listed
-  sizes are well under the limits. Single-stream formats (gzip, bzip2, xz, zstd)
-  and compressed TAR names are always scanned because their listed size comes
-  from data the archive author controls. The final pre-publication scan always
-  enforces the ratio limit.
+  space. An archive may expand to 1 GiB, or to 1000 times its own size when that
+  is more, and never to more than 1 TiB. Zinnia keeps back a reserve of one tenth
+  of the free space, from 64 MiB to 512 MiB, for the OS and other applications.
+  Free space is polled throughout extraction. Live size scans are skipped only
+  for link-free archives whose listed sizes are well under the limits.
+  Single-stream formats (gzip, bzip2, xz, zstd) and compressed TAR names are
+  always scanned because their listed size comes from data the archive author
+  controls. The final pre-publication scan always enforces the ratio limit.
 
 These checks are defense in depth around 7-Zip's own path sanitization. They do
 not make untrusted archives harmless: users should still keep Zinnia and its

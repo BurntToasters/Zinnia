@@ -14,6 +14,7 @@ import {
   waitForArchiveIdle,
   waitForAppShell,
   waitForE2eHook,
+  waitForFile,
 } from "../helpers/ui-driver.js";
 import {
   findLeftovers,
@@ -469,6 +470,55 @@ function assertPendingRecordPreservesStage(fixture) {
   };
 }
 
+/** Pending-stage records that name the stage of the drive-gone fixture. */
+function pendingRecordsForStage(fixture) {
+  const records = readJsonIfPresent(fixture.pendingRegistryPath) ?? [];
+  return records.filter(
+    (record) => path.basename(record.path) === fixture.stageName,
+  );
+}
+
+/** Clicks Accept, confirms, and waits until the journal is reported cleared. */
+async function acceptRecovery() {
+  await queueConfirmResult(true);
+  await browser.execute(() => {
+    document.getElementById("startup-recovery-banner-acknowledge")?.click();
+  });
+  await browser.waitUntil(() => !fs.existsSync(CASE.journal), {
+    timeout: 30_000,
+    timeoutMsg: "Accept did not clear the recovery journal",
+  });
+  await browser.waitUntil(
+    async () => /recovery journal was cleared/.test((await bannerState()).text),
+    {
+      timeout: 15_000,
+      timeoutMsg: "Accept did not report the cleared recovery journal",
+    },
+  );
+  const banner = await bannerState();
+  assert.equal(
+    banner.acknowledgeVisible,
+    false,
+    "Accept left the acknowledge button visible",
+  );
+  return banner;
+}
+
+/** Extracts the case archive to a new folder and checks the payload. */
+async function assertNextExtractionWorks() {
+  await startPowerExtract(CASE.archive, CASE.afterOperation);
+  const extracted = `${CASE.afterOperation}/hello.txt`;
+  await waitForFile(extracted);
+  assert.equal(fs.readFileSync(extracted, "utf8"), CASE.payloadText);
+  await waitForArchiveIdle();
+  assert.deepEqual(
+    findLeftovers(CASE.afterOperation),
+    [],
+    "the next job left stage files",
+  );
+  return extracted;
+}
+
 function assertDestinationState(preManifest, currentManifest) {
   if (CASE.operation === "extract") {
     if (CASE.expect === "committed") {
@@ -544,6 +594,46 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     await waitForAppShell();
     await waitForE2eHook();
   });
+
+  if (
+    CASE?.launchPhase === "orphan-sweep" &&
+    CASE.expect === "cleared-parent-missing"
+  ) {
+    it("removes the leftover stage once its folder is back", async () => {
+      const status = await awaitStartupRecoveryStatus();
+      assert.deepEqual(
+        status,
+        { value: null },
+        "the restart reported recovery",
+      );
+      const fixture = CASE.fixtureChange;
+      const preManifest = readJsonIfPresent(CASE.preManifestFile);
+      const currentManifest = treeManifest(CASE.root);
+      assert.deepEqual(
+        subtree(currentManifest, "out"),
+        subtree(preManifest, "out"),
+        "the reconnected folder still holds the stage, or lost a file",
+      );
+      assert.deepEqual(
+        pendingRecordsForStage(fixture),
+        [],
+        "the removed stage is still registered",
+      );
+      assert.deepEqual(findLeftovers(CASE.root), []);
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.orphan-sweep`, {
+        scenario: CASE.id,
+        phase: "folder-back-restart",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        removedStage: fixture.stageName,
+        destination: subtree(currentManifest, "out"),
+        preDestination: subtree(preManifest, "out"),
+      });
+    });
+    return;
+  }
 
   if (CASE?.launchPhase === "orphan-sweep") {
     it("completes startup orphan sweep after the unreadable acknowledgment", async () => {
@@ -711,6 +801,54 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       });
       return;
     }
+    if (CASE.expect === "cleared-parent-missing") {
+      const fixture = CASE.fixtureChange;
+      assert.equal(
+        status.value,
+        null,
+        `a rolled back extraction on a missing drive was reported: ${JSON.stringify(status.value)}`,
+      );
+      const banner = await bannerState();
+      assert.equal(
+        banner.visible,
+        false,
+        `a banner was shown although nothing is at stake: ${banner.text}`,
+      );
+      assert.equal(
+        fs.existsSync(CASE.journal),
+        false,
+        "the journal of a rolled back extraction was kept",
+      );
+      assert.equal(
+        fs.existsSync(fixture.destination),
+        false,
+        "recovery recreated the missing folder",
+      );
+      assert.deepEqual(
+        treeManifest(fixture.movedDestination),
+        fixture.movedManifest,
+        "recovery changed the folder that was moved away",
+      );
+      assert.equal(
+        pendingRecordsForStage(fixture).length,
+        1,
+        "the leftover stage is no longer registered for a later start",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
+        scenario: CASE.id,
+        phase: "folder-missing-cleared",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        expect: CASE.expect,
+        startupRecovery: status.value,
+        bannerVisible: banner.visible,
+        journalPresent: false,
+        stageStillRegistered: true,
+        stageEntries: fixture.stageEntries,
+        movedManifestPreserved: true,
+      });
+      return;
+    }
     if (CASE.expect === "acknowledgeable-preserved") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");
@@ -818,7 +956,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       });
       return;
     }
-    if (CASE.expect === "ambiguous-blocked") {
+    if (CASE.expect === "acknowledgeable-changed") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");
       assert.notEqual(
@@ -829,20 +967,27 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.equal(status.value.kind, "ambiguous");
       assert.equal(
         status.value.canAcknowledge,
-        false,
-        "a changed destination identity must not offer acknowledgment",
+        true,
+        "a changed destination must offer acknowledgment",
       );
       assert.match(
         status.value.message,
         /destination no longer matches the transaction's recorded stage identity/,
       );
-      assert.match(status.value.message, /cannot be accepted/);
+      assert.match(
+        status.value.message,
+        /The destination and recovery journal were preserved\. Accept to clear the recovery marker without changing files/,
+      );
       const banner = await bannerState();
-      assert.equal(banner.visible, true, "blocked-publish banner is missing");
+      assert.equal(
+        banner.visible,
+        true,
+        "changed-destination banner is missing",
+      );
       assert.equal(
         banner.acknowledgeVisible,
-        false,
-        "blocked-publish banner must not offer Accept",
+        true,
+        "changed-destination banner has no Accept button",
       );
       assert.match(
         banner.text,
@@ -880,12 +1025,12 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.equal(
         fs.existsSync(CASE.journal),
         true,
-        "a blocked sibling publish must keep the journal",
+        "a changed destination must keep the journal until Accept",
       );
       assert.equal(
         sha256File(CASE.journal),
         fixture.journalSha256AfterChange,
-        "startup recovery changed the blocked journal",
+        "startup recovery changed the journal before Accept",
       );
       const currentManifest = treeManifest(CASE.root);
       const preManifest = readJsonIfPresent(CASE.preManifestFile);
@@ -902,7 +1047,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.deepEqual(
         currentManifest,
         fixture.postManifest,
-        "startup recovery changed a blocked sibling fixture",
+        "startup recovery changed the case before Accept",
       );
       assert.deepEqual(
         treeManifest(CASE.destination),
@@ -920,7 +1065,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       );
       writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
         scenario: CASE.id,
-        phase: "ambiguous-blocked",
+        phase: "changed-destination-acknowledgeable",
         operation: CASE.operation,
         crashPoint: CASE.point,
         expect: CASE.expect,
@@ -1145,7 +1290,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     assert.equal(
       status.value,
       null,
-      `startup recovery reported an error: ${status.value}`,
+      `startup recovery reported an error: ${JSON.stringify(status.value)}`,
     );
     const banner = await bannerState();
     assert.equal(
@@ -1546,7 +1691,30 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       });
       return;
     }
-    if (CASE.expect === "ambiguous-blocked") {
+    if (CASE.expect === "cleared-parent-missing") {
+      const fixture = CASE.fixtureChange;
+      const extracted = await assertNextExtractionWorks();
+      assert.deepEqual(
+        treeManifest(fixture.movedDestination),
+        fixture.movedManifest,
+        "the next job changed the folder that was moved away",
+      );
+      assert.equal(
+        pendingRecordsForStage(fixture).length,
+        1,
+        "the next job dropped the record of the leftover stage",
+      );
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
+        scenario: CASE.id,
+        phase: "next-job-with-folder-missing",
+        operation: CASE.operation,
+        output: extracted,
+        sha256: sha256File(extracted),
+        stageStillRegistered: true,
+      });
+      return;
+    }
+    if (CASE.expect === "acknowledgeable-changed") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");
       const preManifest = readJsonIfPresent(CASE.preManifestFile);
@@ -1570,7 +1738,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.equal(
         fs.existsSync(blockedDestination),
         false,
-        "an archive job ran while the sibling publish was blocked",
+        "an archive job ran before the recovery was accepted",
       );
       assert.equal(
         fs.existsSync(CASE.journal),
@@ -1596,30 +1764,40 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
           "the blocked job left new stage files in the case root",
         );
       }
-      const banner = await bannerState();
-      assert.equal(banner.visible, true, "the blocked banner disappeared");
-      assert.equal(
-        banner.acknowledgeVisible,
-        false,
-        "the blocked banner gained an Accept button",
+      const banner = await acceptRecovery();
+      assert.deepEqual(
+        treeManifest(CASE.root),
+        beforeBlocked,
+        "Accept changed the user's files",
+      );
+      const extracted = await assertNextExtractionWorks();
+      assert.deepEqual(
+        treeManifest(CASE.destination),
+        fixture.destinationManifest,
+        "the next job changed the folder at the old destination",
+      );
+      assert.deepEqual(
+        findLeftovers(CASE.root),
+        expectedLeftovers,
+        "the next job left new stage files in the case root",
       );
       writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
         scenario: CASE.id,
-        phase: "blocked-mutation",
+        phase: "accepted-changed-destination",
         operation: CASE.operation,
-        journalPresent: true,
+        journalPresent: false,
         banner: banner.text,
-        bannerVisible: banner.visible,
-        acknowledgeVisible: banner.acknowledgeVisible,
         blockedDestination,
-        blockedJobRan: false,
-        filesUnchanged: true,
+        jobRefusedBeforeAccept: true,
+        filesUnchangedByAccept: true,
         inputSnapshot: snapshotEvidence(snapshot),
         expectedLeftovers,
         caseRootLeftovers: findLeftovers(CASE.root),
         controlSha256: fixture.controlSha256,
         movedAsideStage: fixture.movedAsideStage,
         movedAsideStageExists: fs.existsSync(fixture.movedAsideStage),
+        nextJobOutput: extracted,
+        nextJobSha256: sha256File(extracted),
       });
       return;
     }

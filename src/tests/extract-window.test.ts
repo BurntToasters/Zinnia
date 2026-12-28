@@ -1090,7 +1090,7 @@ describe("extract-window", () => {
   });
 
   it("re-enables Cancel after a failed cancel_7z so the user can retry", async () => {
-    await setupAndRun(
+    const { invokeMock } = await setupAndRun(
       async (cmd) => {
         if (cmd === "get_extract_paths") return ["/tmp/archive.7z"];
         if (cmd === "run_7z") {
@@ -1110,6 +1110,9 @@ describe("extract-window", () => {
       "cancel-btn",
     ) as HTMLButtonElement;
     const closeBtn = document.getElementById("close-btn") as HTMLButtonElement;
+    await vi.waitFor(() =>
+      expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toContain("run_7z"),
+    );
     cancelBtn.click();
     await flushAsync();
     await flushAsync();

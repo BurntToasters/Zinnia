@@ -187,8 +187,8 @@ fn validate_staged_tree_impl(
                     bytes = bytes.saturating_add(meta.len());
                     if bytes > max_bytes {
                         return Err(format!(
-                            "Archive exceeds its {:.1} GiB expanded-size safety limit.",
-                            max_bytes as f64 / 1_073_741_824.0
+                            "Archive exceeds its {} expanded-size safety limit.",
+                            crate::process::quota::readable_size(max_bytes)
                         ));
                     }
                 }

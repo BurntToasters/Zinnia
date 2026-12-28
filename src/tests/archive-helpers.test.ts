@@ -19,6 +19,7 @@ import {
   withLiveProgress,
 } from "../archive/runtime";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
+import { userFacingBackendError } from "../error-hints";
 import { state } from "../state";
 import { clearDebugConsole, setDebugEnabled } from "../debug-mode";
 
@@ -179,6 +180,14 @@ describe("truncateForDialog", () => {
 
   it("handles empty string", () => {
     expect(truncateForDialog("")).toBe("");
+  });
+});
+
+describe("userFacingBackendError", () => {
+  it("keeps a recovery refusal, which names the state and the way out", () => {
+    const refusal =
+      "A previous archive transaction still requires recovery: Extraction stage is unreachable (Permission denied (os error 13)) and so is its destination; preserving the recovery journal.";
+    expect(userFacingBackendError(refusal)).toBe(refusal);
   });
 });
 

@@ -447,15 +447,27 @@ pub(super) fn remove_plan_stage_if_owned(
         } else {
             (None, None, Vec::new())
         };
-    super::journal::cleanup_transaction_artifacts(
+    let removed = super::journal::cleanup_transaction_artifacts(
         stage,
         Some(identity),
         move_plan_identity.as_ref(),
         move_identity_log_identity.as_ref(),
         &archive_backup_identities,
-    )
+    );
+    match removed {
+        Err(error) if super::journal::stage_folder_unreachable(stage) => {
+            eprintln!(
+                "Leaving {} for a later start because its folder is not reachable: {error}",
+                stage.display()
+            );
+            Ok(())
+        }
+        other => other,
+    }
 }
 
+/// Removes the stages of a job. A stage on a missing drive is left to a later
+/// start, so this alone does not prove that nothing waits there.
 pub(crate) fn rollback_cleanup(plan: &CleanupPlan) -> Result<(), String> {
     let mut failures = Vec::new();
     if let Some((staged, _)) = &plan.staged_extract {

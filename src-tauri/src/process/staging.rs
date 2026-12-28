@@ -277,7 +277,7 @@ pub(crate) struct CreatedStageDir {
     pub(crate) identity: FileIdentity,
 }
 
-fn cleanup_owned_stage(
+pub(super) fn cleanup_owned_stage(
     stage: &std::path::Path,
     identity: &FileIdentity,
     cache_dir: Option<&std::path::Path>,
@@ -289,7 +289,11 @@ fn cleanup_owned_stage(
     // source before direct rollback so an aborted preparation cannot retain a
     // write/delete lock for the lifetime of the process.
     super::release_snapshot_handles(stage);
-    super::journal::remove_directory_if_matches(stage, identity)?;
+    match super::journal::remove_directory_if_matches(stage, identity) {
+        // The pending record stays, so a later start removes the stage.
+        Err(_) if super::journal::stage_folder_unreachable(stage) => return Ok(()),
+        removed => removed?,
+    }
     if let Some(cache_dir) = cache_dir {
         unregister_pending_stage(cache_dir, stage)?;
     }
@@ -689,6 +693,27 @@ mod tests {
         );
         let (message, recovery_required) = error.into_parts();
         assert!(recovery_required, "{message}");
+    }
+
+    /// Failure case D11 of docs/validation/stable-0.7.1.failure-modes.md.
+    #[test]
+    fn preparation_leaves_a_stage_on_a_missing_drive_for_a_later_start() {
+        let root = preparation_temp_root("zinnia-preparation-missing-drive");
+        let cache = root.join("cache");
+        let drive = root.join("drive");
+        std::fs::create_dir_all(&cache).expect("cache directory");
+        std::fs::create_dir_all(&drive).expect("drive");
+        let stage = super::create_private_stage_dir(&drive.join("a.7z"), "input", Some(&cache))
+            .expect("registered stage");
+
+        std::fs::rename(&drive, root.join("away")).expect("take the drive away");
+        super::cleanup_owned_stage(&stage.path, &stage.identity, Some(&cache))
+            .expect("a missing drive must not need a restart");
+        assert_eq!(
+            crate::process::journal::read_pending_stages(&cache).expect("registry"),
+            [stage.path.to_string_lossy()]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
