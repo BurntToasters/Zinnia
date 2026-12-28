@@ -140,8 +140,12 @@ fn read(folder: &Path) -> io::Result<Option<PassedOn>> {
     }
     let handle = directory.as_raw_handle();
 
+    // Windows wants an alignment of 8 here, and the type alone has only 4.
+    #[repr(C, align(8))]
+    struct Aligned(FILE_REMOTE_PROTOCOL_INFO);
+
     // Only a folder on another computer has an answer to this.
-    let mut remote = FILE_REMOTE_PROTOCOL_INFO::default();
+    let mut remote = Aligned(FILE_REMOTE_PROTOCOL_INFO::default());
     // SAFETY: `handle` is open for the call, and `remote` is a writable buffer of the passed size.
     let is_remote = unsafe {
         GetFileInformationByHandleEx(

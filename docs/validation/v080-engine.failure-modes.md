@@ -151,6 +151,10 @@ M15. After a Replace, the folder is flushed again for each old file that is dele
 That takes longer than everything else in the job. One flush for each folder at the end
 is enough, because a file that comes back after a power cut is deleted by recovery.
 
+M16. Windows refuses a question about a folder when the buffer for the answer has the
+wrong alignment. Whether it has depends on the build. Zinnia then copies every file and
+says nothing. Found by `nested-merge` on one of two builds.
+
 ## A drive that is completely full
 
 Suite: `full-drive`.
