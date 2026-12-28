@@ -397,10 +397,6 @@ impl CommitError {
         self.visible_but_unconfirmed
     }
 
-    pub(crate) fn message(&self) -> &str {
-        &self.message
-    }
-
     pub(crate) fn into_message(self) -> String {
         self.message
     }
@@ -429,6 +425,11 @@ impl From<super::journal::JournalWriteFailure> for CommitError {
     fn from(failure: super::journal::JournalWriteFailure) -> Self {
         Self::from_journal_write(failure)
     }
+}
+
+/// For the log, so that it says which folder is still there.
+fn could_not_delete(stage: &std::path::Path, error: &str) -> String {
+    format!("Could not delete {}: {error}", stage.display())
 }
 
 pub(super) fn remove_plan_stage_if_owned(

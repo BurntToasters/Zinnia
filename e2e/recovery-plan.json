@@ -366,7 +366,8 @@
     "./specs/fat-drives.spec.js",
     "./specs/published-folder-touched.spec.js",
     "./specs/nested-merge.spec.js",
-    "./specs/full-drive.spec.js"
+    "./specs/full-drive.spec.js",
+    "./specs/cleanup-retry.spec.js"
   ],
-  "suiteCount": 147
+  "suiteCount": 148
 }

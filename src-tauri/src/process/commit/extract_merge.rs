@@ -18,7 +18,7 @@ use self::publish_records::{
 use self::replaced::{remove_committed_backups, target_folders};
 use self::rollback::rollback_move_records_impl;
 use super::super::journal::{
-    ensure_path_identity, file_identities_match, path_entry_identity,
+    ensure_path_identity, file_identities_match, leave_stages_for_later, path_entry_identity,
     path_identity_with_fingerprint, sync_directory, unregister_plan_stages,
     unregister_plan_stages_strict, FileIdentity, JournalWriteFailure,
 };
@@ -60,9 +60,11 @@ pub(crate) struct CommitOutcome {
     pub(crate) existing_replaced: Option<RunNotice>,
     /// Backups of replaced files that could not be deleted after the commit.
     pub(crate) replaced_backup_kept: Option<RunNotice>,
-    /// True when backups of replaced files could not be deleted after the commit.
-    /// The journal, plan and stage stay for the next attempt.
+    /// True when only the recovery can delete what is left after the commit, such as
+    /// backups of replaced files. The journal, plan and stage stay for it.
     pub(crate) journal_retained: bool,
+    /// Why a stage could not be deleted after the commit.
+    pub(crate) files_left: Option<String>,
 }
 
 /// What one merge reports back: the published targets, the strategy, what
@@ -77,6 +79,8 @@ pub(crate) struct MergeOutcome {
     pub(crate) journal_retained: bool,
     /// Backups that could not be deleted after the commit.
     pub(crate) kept_backups: Vec<std::path::PathBuf>,
+    /// Why the stage could not be deleted after the commit.
+    pub(crate) files_left: Option<String>,
 }
 
 #[cfg(windows)]
@@ -281,6 +285,7 @@ where
             replaced: ExistingReplaced::default(),
             journal_retained: false,
             kept_backups: Vec::new(),
+            files_left: None,
         });
     }
     assert_real_directory(destination)?;
@@ -506,24 +511,21 @@ where
             replaced,
             journal_retained: true,
             kept_backups: kept.into_iter().map(|(backup, _)| backup).collect(),
+            files_left: None,
         });
     }
 
-    // The journal now records a durable extraction commit. Cleanup remains an
-    // owned recovery operation: return failure while preserving publication so
-    // the journal, pending record, and process slot stay available for retry.
-    super::super::journal::cleanup_transaction_artifacts(
+    // Every file is in its place, and the journal says so. A stage that cannot be
+    // deleted now does not change that.
+    let files_left = super::super::journal::cleanup_transaction_artifacts(
         staged,
         Some(expected_stage_identity),
         Some(&move_plan_identity),
         Some(&move_identity_log_identity),
         &[],
     )
-    .map_err(|error| {
-        format!(
-            "Extraction was committed, but recovery artifact cleanup failed; published files were preserved: {error}"
-        )
-    })?;
+    .err()
+    .map(|error| super::could_not_delete(staged, &error));
     Ok(MergeOutcome {
         promoted,
         strategy: publish_strategy,
@@ -531,6 +533,7 @@ where
         replaced,
         journal_retained: false,
         kept_backups: Vec::new(),
+        files_left,
     })
 }
 
@@ -666,13 +669,26 @@ fn commit_cleanup_at_with_approval(
     let mut existing_skipped = None;
     let mut existing_replaced = None;
     let mut journal_retained = false;
+    let mut files_left = None;
     let mut replaced_backup_kept = None;
     let input_only = plan.staged_input_archive.is_some()
         && plan.staged_extract.is_none()
         && plan.staged_archive.is_none();
+    let mut copy_left = None;
     if let Some(staged) = &plan.staged_input_archive {
-        remove_plan_stage_if_owned(plan, staged.parent().unwrap_or(staged))
-            .map_err(|e| format!("Could not remove archive input snapshot: {e}"))?;
+        let stage = staged.parent().unwrap_or(staged);
+        if let Err(error) = remove_plan_stage_if_owned(plan, stage) {
+            // 7-Zip has read it, so it can stay while something else holds it. It
+            // stays registered for the next job. A folder that is not ours is an error.
+            let ours = plan.stage_identity(stage).is_some_and(|expected| {
+                super::super::journal::path_identity(stage)
+                    .is_ok_and(|found| file_identities_match(&found, expected))
+            });
+            if !ours {
+                return Err(format!("Could not remove archive input snapshot: {error}").into());
+            }
+            copy_left = Some(super::could_not_delete(stage, &error));
+        }
         if input_only {
             super::super::journal::unregister_plan_stages(plan);
         }
@@ -711,6 +727,7 @@ fn commit_cleanup_at_with_approval(
             ));
         }
         journal_retained = outcome.journal_retained;
+        files_left = outcome.files_left;
         if !outcome.kept_backups.is_empty() {
             let examples: Vec<String> = outcome
                 .kept_backups
@@ -735,7 +752,7 @@ fn commit_cleanup_at_with_approval(
         let stage_identity = plan
             .stage_identity(stage)
             .ok_or_else(|| "Archive stage has no creation-bound ownership identity.".to_string())?;
-        let archive_strategy = promote_archive_family_with_commit(
+        let (archive_strategy, archive_files_left) = promote_archive_family_with_commit(
             staged,
             destination,
             &plan.expected_archive_family,
@@ -759,15 +776,14 @@ fn commit_cleanup_at_with_approval(
             || super::super::journal::mark_archive_journal_committed_at(journal_path, plan),
         )?;
         publish_strategy = Some(archive_strategy);
+        files_left = archive_files_left;
     }
+    files_left = files_left.or(copy_left);
     if journal_retained {
         // The stage and its plan stay until the backups are gone, so the pending record stays too.
     } else if plan.staged_extract.is_some() || plan.staged_archive.is_some() {
-        unregister_plan_stages_strict(plan).map_err(|error| {
-            CommitError::rollback_safe(format!(
-                "Transaction was committed, but recovery artifact cleanup failed; published output was preserved: {error}"
-            ))
-        })?;
+        files_left = files_left.or_else(|| unregister_plan_stages_strict(plan).err());
+        journal_retained = files_left.is_some() && !leave_stages_for_later(plan);
     } else {
         unregister_plan_stages(plan);
     }
@@ -777,6 +793,7 @@ fn commit_cleanup_at_with_approval(
         existing_replaced,
         replaced_backup_kept,
         journal_retained,
+        files_left,
     })
 }
 

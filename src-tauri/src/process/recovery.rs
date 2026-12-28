@@ -875,6 +875,41 @@ pub fn recover_interrupted_transaction(app: &tauri::AppHandle) -> Result<(), Rec
     recover_journal_at(app, &path)
 }
 
+/// True after a job that could not clean up, until a later job has done it.
+static FILES_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `src/error-hints.ts` knows this text too.
+const FILES_LEFT_NOTE: &str =
+    "Some files of this job could not be cleaned up yet. Zinnia tries again before the next job.";
+
+/// For a job that ends but whose files are still there. Call it before the slot is
+/// released. The journal and the pending stages must stay for the next job.
+pub(crate) fn remember_files_left() {
+    FILES_LEFT.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn with_files_left_note(message: &str) -> String {
+    let end = if message.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{message}{end} {FILES_LEFT_NOTE}")
+}
+
+/// Finishes what earlier jobs left, so that a new one can change files.
+pub(crate) fn recover_before_job(app: &tauri::AppHandle) -> Result<(), RecoveryFailure> {
+    recover_interrupted_transaction(app)?;
+    // Not before every job, because a stage can wait on a slow network drive.
+    if FILES_LEFT.load(std::sync::atomic::Ordering::Acquire) {
+        match super::journal::cleanup_orphan_stages(app) {
+            Ok(all_gone) => FILES_LEFT.store(!all_gone, std::sync::atomic::Ordering::Release),
+            Err(error) => eprintln!("Could not delete the files of an earlier job: {error}"),
+        }
+    }
+    Ok(())
+}
+
 /// Finalize one failure from the exact journal bytes that the loader read and
 /// classified. The basis is carried from the origin decision; this never
 /// re-reads or re-evaluates the live journal. A hard `Error` stays blocked.

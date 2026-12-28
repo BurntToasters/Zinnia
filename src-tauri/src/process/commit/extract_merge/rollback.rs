@@ -679,6 +679,28 @@ pub(super) struct RollbackReport {
     pub(super) conflicts: Vec<RecoveryConflict>,
 }
 
+/// The first few different errors. A drive that fails gives the same one for each file.
+fn first_errors(errors: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown: Vec<&str> = Vec::new();
+    let mut more = 0usize;
+    for error in errors {
+        if shown.contains(&error.as_str()) {
+            continue;
+        }
+        if shown.len() < SHOWN {
+            shown.push(error);
+        } else {
+            more += 1;
+        }
+    }
+    let text = shown.join("; ");
+    match more {
+        0 => text,
+        _ => format!("{text}; and {more} more"),
+    }
+}
+
 impl RollbackReport {
     pub(super) fn text(&self) -> String {
         let mut parts = self.hard_errors.clone();
@@ -688,7 +710,7 @@ impl RollbackReport {
                 .iter()
                 .map(|conflict| conflict.detail.clone()),
         );
-        parts.join("; ")
+        first_errors(&parts)
     }
 
     pub(super) fn conflict_details(&self) -> Vec<String> {
@@ -714,14 +736,16 @@ impl RollbackReport {
         if !self.hard_errors.is_empty() {
             // Keep conflict paths out of this message: classification never
             // inspects text. The details field carries the full list.
-            return Err(RecoveryFailure::error(self.hard_errors.join("; ")).with_details(details));
+            return Err(
+                RecoveryFailure::error(first_errors(&self.hard_errors)).with_details(details)
+            );
         }
         if !self.unsupported_errors.is_empty() {
             return Err(RecoveryFailure::acknowledgeable(format!(
                 "Recovery could not complete because the filesystem does not support a required \
                  operation; the recovery journal was preserved. Accept to clear the recovery \
                  marker without changing files and continue. {}",
-                self.unsupported_errors.join("; ")
+                first_errors(&self.unsupported_errors)
             ))
             .with_details(details));
         }

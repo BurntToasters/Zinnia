@@ -7,6 +7,7 @@ import { confirmChoice } from "../prompt-modal";
 import { deriveExtractDestinationPath } from "../extract-path";
 import {
   describe7zError,
+  FILES_LEFT_NOTE,
   PERMISSION_DENIED_HINT,
   userFacingBackendError,
 } from "../error-hints";
@@ -22,6 +23,7 @@ import {
 import {
   completionWithNotices,
   describeRunNotices,
+  filesLeftCause,
   finderMetadataOmittedCount,
   redactSensitiveText,
 } from "../utils";
@@ -344,6 +346,11 @@ export async function runExtractWindow(): Promise<void> {
     }
   };
 
+  const finishCancelled = (filesLeft = false) => {
+    const status = filesLeft ? `Cancelled. ${FILES_LEFT_NOTE}` : "Cancelled";
+    finish(status, 0, false, false, true);
+  };
+
   const copyErrorBtn = document.getElementById(
     "copy-error-detail",
   ) as HTMLButtonElement | null;
@@ -509,7 +516,7 @@ export async function runExtractWindow(): Promise<void> {
     try {
       const proceed = await confirmExtractDestination(destination, archivePath);
       if (!proceed || cancelRequested) {
-        finish("Cancelled", 0, false, false, true);
+        finishCancelled();
         return;
       }
       $("extract-status").textContent = "Starting extraction…";
@@ -521,7 +528,7 @@ export async function runExtractWindow(): Promise<void> {
 
     startIndeterminateProgress();
     if (cancelRequested) {
-      finish("Cancelled", 0, false, false, true);
+      finishCancelled();
       return;
     }
 
@@ -548,7 +555,7 @@ export async function runExtractWindow(): Promise<void> {
       return;
     }
     if (cancelRequested) {
-      finish("Cancelled", 0, false, false, true);
+      finishCancelled();
       return;
     }
 
@@ -645,7 +652,7 @@ export async function runExtractWindow(): Promise<void> {
 
     if (cancelRequested) {
       await removeProgressListeners();
-      finish("Cancelled", 0, false, false, true);
+      finishCancelled();
       return;
     }
 
@@ -672,8 +679,9 @@ export async function runExtractWindow(): Promise<void> {
       );
       await removeProgressListeners();
 
+      const filesLeft = filesLeftCause(result) !== null;
       if (cancelRequested && result.code !== 0) {
-        finish("Cancelled", 0, false, false, true);
+        finishCancelled(filesLeft);
         return;
       }
 
@@ -688,7 +696,7 @@ export async function runExtractWindow(): Promise<void> {
             ? "Extraction stopped because of a problem in the archive. No files were changed."
             : "Extraction failed. Copy the details for more information.");
         showError(
-          userMessage,
+          filesLeft ? `${userMessage} ${FILES_LEFT_NOTE}` : userMessage,
           { args, result },
           true,
           `Exit code: ${result.code}`,
@@ -697,6 +705,7 @@ export async function runExtractWindow(): Promise<void> {
       }
 
       const noticeLines = describeRunNotices(result);
+      if (filesLeft) noticeLines.push(FILES_LEFT_NOTE);
       const finderOmitted = finderMetadataOmittedCount(result) > 0;
       const markFinderIncomplete = () => {
         if (!finderOmitted) return;
@@ -747,13 +756,9 @@ export async function runExtractWindow(): Promise<void> {
       finish("Done", 100);
     } catch (err) {
       await removeProgressListeners();
-      if (cancelRequested) {
-        finish("Cancelled", 0, false, false, true);
-        return;
-      }
       const raw = err instanceof Error ? err.message : String(err);
       if (cancelRequested || raw === EXTRACT_PASSWORD_PROMPT_CANCELLED) {
-        finish("Cancelled", 0, false, false, true);
+        finishCancelled(raw.endsWith(FILES_LEFT_NOTE));
         return;
       }
       showError(

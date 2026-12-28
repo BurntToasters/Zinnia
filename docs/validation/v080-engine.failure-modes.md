@@ -184,17 +184,50 @@ the next start finishes it. No suite, because the moment is too short to hit.
 
 ## Another program has a file open
 
-Suite: `held-files` (Windows only).
+Suite: `held-files`. Only Windows refuses to rename or delete an open file. The other
+systems run the suite as a control.
 
 A virus scanner, the search index or a preview opens new files for a moment. Windows
 refuses to rename such a file, and also every folder above it.
 
 H1. Extraction into a new folder is one rename of the whole folder. One open file in it
-fails the job at the very end, and the recovery blocks the next job.
+fails the job at the very end.
 H2. The same with a file that goes into an existing folder, with the old file of a
 Replace, and with a new archive.
 H3. The file stays open for a long time. Zinnia must not wait forever, and the message
-must say what is wrong.
-H4. Cancel does not work while Zinnia waits.
-H5. A rename that can never work, such as one without permission, now takes seconds for
-each file.
+must say that another program uses the file.
+H4. A rename that can never work, such as one without permission, now takes seconds for
+each file. All waits of one job together need a limit.
+H5. Zinnia waits although the reason has nothing to do with another program, for example
+because the target name is taken.
+
+## A cleanup that does not work at once
+
+Suite: `cleanup-retry`.
+
+The files of a failed or cancelled job cannot always be deleted right away: another
+program has one open, or the folder is read-only for a moment. The recovery at the
+start of the next job could finish it, but the job slot stays taken.
+
+R1. Every later job stops with "Another archive operation is already running", also
+opening an archive, until the user restarts Zinnia.
+R2. The next job, for example the next archive of a batch, starts while the old files
+still cannot be deleted. Its result must not depend on them, because the folder that is
+left holds nothing of the user. The first job after that deletes it, and no hidden folder
+stays.
+R3. A failed job that had started to move files is treated as finished. Only the
+recovery may decide that. The record must stay until it has worked, and until then the
+next job must stop and say why.
+R4. Windows: Zinnia itself still holds the copy of the archive open, so the recovery can
+never delete it.
+R5. The user sees only the cleanup problem and not why the job failed, or reads
+"restart Zinnia" although that is not needed.
+R6. An update of Zinnia starts while files wait for the cleanup. The new version must
+finish it at its start, as after a crash.
+R7. The job has worked, and only its own folder cannot be deleted at the end. Zinnia
+reports the job as failed although every file is there.
+R8. Only the copy of the archive that Zinnia reads cannot be deleted, for example while a
+virus scanner looks at it. An extraction that was finished is undone, and opening an
+archive shows an error instead of its files.
+R9. Each file fails for the same reason, and the message repeats it for each file. The log
+says that something is left but not where.

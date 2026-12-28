@@ -212,10 +212,18 @@ function looksLikeRaw7zOutput(detail: string): boolean {
 const RECOVERY_REFUSAL =
   "A previous archive transaction still requires recovery:";
 
+/** Ends the backend's error text when files of the job are still there. */
+export const FILES_LEFT_NOTE =
+  "Some files of this job could not be cleaned up yet. Zinnia tries again before the next job.";
+
 /** User-visible text for a rejected backend `invoke`; never raw 7-Zip output. */
 export function userFacingBackendError(detail: string): string {
   // It names the state and the way out, which a general hint would hide.
   if (detail.startsWith(RECOVERY_REFUSAL)) return detail;
+  if (detail.endsWith(FILES_LEFT_NOTE)) {
+    const reason = detail.slice(0, -FILES_LEFT_NOTE.length).trimEnd();
+    return `${userFacingBackendError(reason)} ${FILES_LEFT_NOTE}`;
+  }
   const hint = describe7zError("", detail);
   if (hint) return hint;
   if (looksLikeRaw7zOutput(detail)) {

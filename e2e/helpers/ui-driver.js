@@ -1183,14 +1183,14 @@ export async function waitForPauseMarker(marker, point, timeout = 60_000) {
   return heldAt;
 }
 
-/** Click Cancel on the running Power extract and return the click time. */
-export async function cancelDuringPause() {
-  const clicked = await browser.execute(() => {
-    const button = document.getElementById("extract-cancel");
+/** Click Cancel on the running Power job and return the click time. */
+export async function cancelDuringPause(id = "extract-cancel") {
+  const clicked = await browser.execute((target) => {
+    const button = document.getElementById(target);
     if (!button || button.hidden || button.disabled) return false;
     button.click();
     return true;
-  });
+  }, id);
   if (!clicked) {
     throw new Error(
       `Cancel was not available during the pause; ${await uiDiagnostics()}`,
