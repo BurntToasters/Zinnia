@@ -67,6 +67,37 @@ aside, before it is deleted, and once more while it is deleted. The second and t
 third check go. An old file that another program changed after it was recorded must
 still not be deleted. Covered by the Rust tests of the batch merge.
 
+## FAT and exFAT drives on Windows
+
+Suite: `fat-drives` (virtual disks; seen failing on the 0.7.1 commit in CI).
+
+Windows has no file IDs on FAT32 and exFAT. It makes one from the place of the
+directory entry, so every rename changes it. Zinnia compares IDs after a rename to
+prove that a file is still the same one. macOS uses the first cluster of the file
+instead, which stays the same.
+
+D1. Extraction into a new folder ends with an error after the last rename, although
+every file is there. The recovery journal then blocks every later job. This is the
+case that CI found.
+D2. Zinnia renames a file of its own before it deletes it, and then refuses it. Old
+files of a Replace, the private copy of an archive and the recovery files stay on
+the drive.
+D3. Replace no longer recognizes the old file under its temporary name and puts it
+back.
+D4. An empty file has no cluster. Its ID still changes with every rename, and once
+more when the first byte is written. macOS has the same rule already.
+D5. A cluster of a deleted file is used again, and a foreign file is taken for the
+old one. The content must match too before Zinnia deletes anything.
+D6. The first cluster cannot be read: the drive is shared over the network, or it is
+a virtual drive that only calls itself FAT32, such as a cloud drive. The content is
+compared after the rename. Gap: Replace refuses its job there and changes nothing.
+D7. A small NTFS file has no cluster of its own and gets one when it grows. The rule
+must apply only to drives that are named FAT, FAT32 or exFAT.
+D8. 0.7.x left a journal on such a drive with the old kind of ID. Recovery must not
+delete anything, and the user can accept the state.
+D9. The suite leaves its virtual disk attached, and the next group cannot start. On
+CI this hid the results for exFAT.
+
 ## Extracting into folders that already exist
 
 Suite: `nested-merge`.
