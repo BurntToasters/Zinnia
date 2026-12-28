@@ -2653,7 +2653,7 @@ test("keep-going summary names every failed and not-run suite", () => {
   }
 });
 
-test("CI sets keep-going on the GUI E2E step and the quality-gate step only", () => {
+test("CI sets keep-going on every step that runs the GUI E2E suites", () => {
   const workflow = readFileSync(
     new URL("../.github/workflows/ci.yml", import.meta.url),
     "utf8",
@@ -2664,8 +2664,12 @@ test("CI sets keep-going on the GUI E2E step and the quality-gate step only", ()
     const next = workflow.indexOf("\n      - ", start + marker.length);
     return workflow.slice(start, next < 0 ? undefined : next);
   };
-  for (const marker of ["- name: Unpackaged GUI E2E", "- name: Quality gate"]) {
+  for (const marker of [
+    "- name: Unpackaged GUI E2E",
+    "- name: Quality gate",
+    "- name: Selected E2E suites",
+  ]) {
     assert.match(stepAfter(marker), /ZINNIA_E2E_KEEP_GOING: "1"/, marker);
   }
-  assert.equal(workflow.match(/ZINNIA_E2E_KEEP_GOING/g)?.length, 2);
+  assert.equal(workflow.match(/ZINNIA_E2E_KEEP_GOING/g)?.length, 3);
 });

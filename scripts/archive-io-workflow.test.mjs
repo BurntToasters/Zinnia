@@ -1359,9 +1359,9 @@ test("workflow Rust version derives from the pinned toolchain", () => {
   assert.ok(!workflow.includes(pinned));
   assert.equal(
     (workflow.match(/uses:\s*dtolnay\/rust-toolchain/g) ?? []).length,
-    7,
+    8,
   );
-  assert.equal((workflow.match(/id:\s*rust-pin/g) ?? []).length, 7);
+  assert.equal((workflow.match(/id:\s*rust-pin/g) ?? []).length, 8);
   assert.match(workflow, /shell:\s*bash/);
   assert.match(workflow, /node scripts\/rust-toolchain\.mjs/);
   assert.match(workflow, /echo "version=\$version" >> "\$GITHUB_OUTPUT"/);
@@ -1399,6 +1399,45 @@ test("workflow Rust version derives from the pinned toolchain", () => {
     benchmarkWorkflow,
     /toolchain:\s*\$\{\{ steps\.rust-pin\.outputs\.version \}\}/,
   );
+});
+
+// Failure inventory: docs/validation/ci-harness.failure-modes.md (H13).
+test("a manual run of single E2E suites never passes the gate", () => {
+  const workflow = read(".github/workflows/ci.yml");
+  const jobs = new Map(
+    workflow
+      .slice(workflow.indexOf("\njobs:\n"))
+      .split(/\n(?= {2}[a-z0-9-]+:\r?\n)/)
+      .slice(1)
+      .map((job) => [job.match(/^ {2}([a-z0-9-]+):/)[1], job]),
+  );
+  const gate = jobs.get("ci-gate");
+  const required = [...gate.matchAll(/^ {6}- ([a-z0-9-]+)$/gm)].map(
+    ([, name]) => name,
+  );
+  const onlyForPullRequests = [
+    "commit-message-policy",
+    "archive-io-promotion-benchmark",
+  ];
+  assert.ok(required.length > 8);
+  for (const name of required) {
+    assert.match(
+      jobs.get(name),
+      onlyForPullRequests.includes(name)
+        ? /^ {4}if:[^#]*github\.event_name == 'pull_request'/m
+        : /^ {4}if: \$\{\{ !inputs\.suites \}\}$/m,
+      name,
+    );
+  }
+  assert.match(gate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
+  assert.match(gate, /test "\$QUALITY_GATE" = success/);
+  assert.match(workflow, /^ {2}group: ci-.*\$\{\{ inputs\.suites \}\}$/m);
+
+  const selected = jobs.get("selected-e2e");
+  assert.match(selected, /^ {4}if: \$\{\{ inputs\.suites \}\}$/m);
+  assert.match(selected, /^ {10}SUITES: \$\{\{ inputs\.suites \}\}$/m);
+  assert.match(selected, /test-e2e\.js --only "\$SUITES"$/m);
+  assert.equal(selected.match(/inputs\.suites/g).length, 2);
 });
 
 test("CI smoke build and dev audit review keep their documented contracts", () => {
