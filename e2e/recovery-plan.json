@@ -528,6 +528,7 @@
     "./specs/held-files.spec.js",
     "./specs/written-to-disk.spec.js",
     "./specs/cloud-folder.spec.js",
+    "./specs/many-jobs.spec.js",
     "./specs/unreadable-settings.spec.js",
     "./specs/open-queue.spec.js",
     "./specs/quick-extract-results.spec.js",
@@ -538,5 +539,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 191
+  "suiteCount": 192
 }

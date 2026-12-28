@@ -118,20 +118,25 @@ async function waitForCompressRunning(timeout = 180_000) {
 }
 
 /**
- * Waits until the backend has claimed the archive slot for this window. The UI
+ * Waits until the backend has claimed the archive slot for the job. The UI
  * turns busy at the click, but run_7z sets `preparing` and the owner label
  * under one lock only after its preflight. The close handler in main.rs defers
- * a close only when the owner matches and the slot is busy, and `is_7z_running`
- * reports that same busy state, so a close sent before this wait can get no
- * prompt.
+ * a close only when the owner matches and the slot is busy, so a close sent
+ * before this wait can get no prompt. The short check of 7-Zip at the start uses
+ * the slot too. Only the job has a hidden folder next to its archive.
  */
-async function waitForBackendJobClaimed(timeout = 180_000) {
+async function waitForBackendJobClaimed(dir, timeout = 180_000) {
+  const hasStage = () =>
+    outputDirListing(dir).some((name) => name.startsWith(".zinnia-archive-"));
   await withDiagnosticsOnTimeout(() =>
-    browser.waitUntil(() => invokeBackend("is_7z_running"), {
-      timeout,
-      interval: 50,
-      timeoutMsg: "the backend never claimed the compress slot",
-    }),
+    browser.waitUntil(
+      async () => hasStage() && (await invokeBackend("is_7z_running")),
+      {
+        timeout,
+        interval: 50,
+        timeoutMsg: "the backend never claimed the compress slot",
+      },
+    ),
   );
   return true;
 }
@@ -159,7 +164,7 @@ async function startLongCompress(name) {
     document.getElementById("run-action")?.click();
   });
   await waitForCompressRunning();
-  const backendClaimed = await waitForBackendJobClaimed();
+  const backendClaimed = await waitForBackendJobClaimed(dir);
   return { dir, input, output, backendClaimed };
 }
 

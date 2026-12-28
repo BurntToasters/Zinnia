@@ -567,6 +567,7 @@ export async function startPowerExtract(archive, dest, options = {}) {
     await setInputValue("#extract-password", options.password);
   }
   await setInputValue("#extract-path", dest);
+  if (options.run === false) return;
   await browser.execute(() => {
     document.getElementById("extract-run")?.click();
   });
