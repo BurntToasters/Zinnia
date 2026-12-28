@@ -12,6 +12,7 @@ import {
   dispatchDocumentKey,
   domText,
   dismissToasts,
+  invokeBackend,
   openBrowseArchive,
   queueConfirmResult,
   queueDialogResult,
@@ -320,18 +321,10 @@ function replaceArchiveFile(from, target) {
 }
 
 async function managedTempSnapshot() {
-  const reserved = await browser.executeAsync((done) => {
-    window.__TAURI__.core
-      .invoke("reserve_temp_extract_path")
-      .then((value) => done({ value }))
-      .catch((err) => done({ error: String(err) }));
-  });
-  if (reserved.error) {
-    throw new Error(`reserve_temp_extract_path failed: ${reserved.error}`);
-  }
-  const base = path.dirname(reserved.value);
+  const reserved = await invokeBackend("reserve_temp_extract_path");
+  const base = path.dirname(reserved);
   return {
-    reserved: reserved.value,
+    reserved,
     entries: fs.existsSync(base) ? fs.readdirSync(base).sort() : [],
   };
 }

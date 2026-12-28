@@ -37,19 +37,26 @@ export async function waitForE2eHook() {
   );
 }
 
-export async function applyIncomingPaths(paths, mode) {
+/**
+ * Hands paths to the app and waits for what it starts with them. Files that the
+ * system opens come with `{ autoStart: true }`.
+ */
+export async function applyIncomingPaths(paths, mode, options = {}) {
   await waitForE2eHook();
-  const error = await browser.executeAsync(
-    (nextPaths, nextMode, done) => {
-      window.__ZINNIA_E2E__
-        .applyIncomingPaths(nextPaths, nextMode)
-        .then(() => done(null))
-        .catch((err) => done(err instanceof Error ? err.message : String(err)));
+  const failed = await browser.execute(
+    async (...request) => {
+      try {
+        await window.__ZINNIA_E2E__.applyIncomingPaths(...request);
+        return null;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
     },
     paths,
     mode,
+    options,
   );
-  if (error) throw new Error(String(error));
+  if (failed !== null) throw new Error(failed);
 }
 
 export async function startIncomingPaths(paths, mode) {
@@ -617,20 +624,28 @@ export async function waitForFile(file, timeout = 60_000) {
 
 /** Runs one backend command from the current window and returns its result. */
 export async function invokeBackend(command, args = {}) {
-  const result = await browser.executeAsync(
-    (name, payload, done) => {
-      window.__TAURI__.core
-        .invoke(name, payload)
-        .then((value) => done({ value: value ?? null }))
-        .catch((error) => done({ error: String(error) }));
+  // WebDriver takes a result with the key "error" for its own error.
+  const { value, failed } = await browser.execute(
+    async (name, payload) => {
+      try {
+        return { value: await window.__TAURI__.core.invoke(name, payload) };
+      } catch (error) {
+        return { failed: String(error) };
+      }
     },
     command,
     args,
   );
-  if (result.error !== undefined) {
-    throw new Error(`${command} failed: ${result.error}`);
-  }
-  return result.value;
+  if (failed !== undefined) throw new Error(`${command} failed: ${failed}`);
+  return value;
+}
+
+export async function waitForWindowMaximized(expected, timeoutMsg) {
+  await browser.waitUntil(
+    async () =>
+      (await invokeBackend("plugin:window|is_maximized")) === expected,
+    { timeout: 10_000, interval: 100, timeoutMsg },
+  );
 }
 
 /**
@@ -714,12 +729,7 @@ export async function waitForMinimized(label, expected) {
 
 /** Resolve when the native startup recovery pass has finished. */
 export async function awaitStartupRecoveryStatus() {
-  return browser.executeAsync((done) => {
-    window.__TAURI__.core
-      .invoke("get_startup_recovery_status")
-      .then((value) => done({ value: value ?? null }))
-      .catch((err) => done({ error: String(err) }));
-  });
+  return { value: await invokeBackend("get_startup_recovery_status") };
 }
 
 export async function bannerState() {
@@ -740,12 +750,7 @@ export async function bannerState() {
 }
 
 export async function invokeLoadSettingsRaw() {
-  return browser.executeAsync((done) => {
-    window.__TAURI__.core
-      .invoke("load_settings")
-      .then((raw) => done({ raw: raw ?? "{}" }))
-      .catch((err) => done({ error: String(err) }));
-  });
+  return (await invokeBackend("load_settings")) ?? "{}";
 }
 
 export async function reloadMainWindow(timeout = 60_000) {
@@ -939,15 +944,6 @@ export async function deleteSelectedCustomPreset() {
   });
 }
 
-export async function invokeGetOsIntegrationStatus() {
-  return browser.executeAsync((done) => {
-    window.__TAURI__.core
-      .invoke("get_os_integration_status")
-      .then((value) => done({ value: value ?? null }))
-      .catch((err) => done({ error: String(err) }));
-  });
-}
-
 const PLATFORM_LABELS = {
   macos: "macOS",
   windows: "Windows",
@@ -978,11 +974,7 @@ export async function openOsIntegrationSettingsTab() {
 }
 
 export async function assertOsIntegrationTabMatchesBackend() {
-  const backend = await invokeGetOsIntegrationStatus();
-  if (backend.error) {
-    throw new Error(`get_os_integration_status failed: ${backend.error}`);
-  }
-  const status = backend.value;
+  const status = await invokeBackend("get_os_integration_status");
   const expectedPlatform =
     PLATFORM_LABELS[status.platform] ?? String(status.platform);
   const platform = await domText("#os-platform-label");
@@ -1092,15 +1084,6 @@ export async function openBasicBrowseForArchive(
   );
 }
 
-export async function invokeGetLogDir() {
-  return browser.executeAsync((done) => {
-    window.__TAURI__.core
-      .invoke("get_log_dir")
-      .then((value) => done({ value: value ?? null }))
-      .catch((err) => done({ error: String(err) }));
-  });
-}
-
 /** Log directory path shown under Settings → Diagnostics (from get_log_dir). */
 export async function waitForSettingsLogDirectory(timeoutMsg) {
   await openSettingsModal();
@@ -1115,9 +1098,7 @@ export async function waitForSettingsLogDirectory(timeoutMsg) {
       ) {
         return false;
       }
-      const backend = await invokeGetLogDir();
-      if (backend.error) return false;
-      return shown === backend.value;
+      return shown === (await invokeBackend("get_log_dir"));
     },
     { timeout: 30_000, timeoutMsg },
   );

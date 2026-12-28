@@ -6,6 +6,7 @@ import {
   activityLogText,
   bannerState,
   cancelDuringPause,
+  invokeBackend,
   startPowerExtract,
   toastTexts,
   uiDiagnostics,
@@ -36,16 +37,8 @@ async function waitForNoChildren(timeout) {
   });
 }
 
-async function invokeRun7z(request) {
-  const outcome = await browser.executeAsync((requestJson, done) => {
-    window.__TAURI_INTERNALS__.invoke("run_7z", { requestJson }).then(
-      (result) => done({ result }),
-      (error) => done({ error: String(error) }),
-    );
-  }, JSON.stringify(request));
-  assert.equal(outcome.error, undefined, `run_7z failed: ${outcome.error}`);
-  return outcome.result;
-}
+const invokeRun7z = (request) =>
+  invokeBackend("run_7z", { requestJson: JSON.stringify(request) });
 
 describe(`cancel during the ${CASE?.point ?? "(missing)"} pause, compound TAR`, function () {
   this.timeout(10 * 60_000);

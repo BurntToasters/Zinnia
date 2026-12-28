@@ -405,7 +405,7 @@ describe("Main-window chrome beta 2", function () {
       baseline,
       "the settings file changed after Cancel",
     );
-    const loaded = JSON.parse((await invokeLoadSettingsRaw()).raw);
+    const loaded = JSON.parse(await invokeLoadSettingsRaw());
     assert.equal(loaded.basicWindowEffects, baseline.basicWindowEffects);
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-chrome-preview-cancel", {

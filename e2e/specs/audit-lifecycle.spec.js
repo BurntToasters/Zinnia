@@ -12,6 +12,7 @@ import {
   applyIncomingPaths,
   confirmDialogTitles,
   flushPendingSettingsWrites,
+  invokeBackend,
   invokeLoadSettingsRaw,
   queueConfirmResult,
   startPowerCompress,
@@ -21,6 +22,7 @@ import {
   waitForE2eHook,
   waitForMainWindow,
   waitForToastContaining,
+  waitForWindowMaximized,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
@@ -125,25 +127,11 @@ async function waitForCompressRunning(timeout = 180_000) {
  */
 async function waitForBackendJobClaimed(timeout = 180_000) {
   await withDiagnosticsOnTimeout(() =>
-    browser.waitUntil(
-      async () => {
-        const state = await browser.executeAsync((done) => {
-          window.__TAURI_INTERNALS__
-            .invoke("is_7z_running")
-            .then((value) => done({ value: value === true }))
-            .catch((error) => done({ error: String(error) }));
-        });
-        if (state.error) {
-          throw new Error(`is_7z_running failed: ${state.error}`);
-        }
-        return state.value;
-      },
-      {
-        timeout,
-        interval: 50,
-        timeoutMsg: "the backend never claimed the compress slot",
-      },
-    ),
+    browser.waitUntil(() => invokeBackend("is_7z_running"), {
+      timeout,
+      interval: 50,
+      timeoutMsg: "the backend never claimed the compress slot",
+    }),
   );
   return true;
 }
@@ -246,22 +234,7 @@ function windowStateSettings(raw) {
 
 async function readSavedPowerSize() {
   await flushPendingSettingsWrites();
-  const result = await invokeLoadSettingsRaw();
-  assert.ok(!result.error, `load_settings failed: ${result.error}`);
-  return windowStateSettings(result.raw);
-}
-
-async function waitForWindowMaximized(expected, timeoutMsg) {
-  await browser.waitUntil(
-    async () =>
-      browser.executeAsync((want, done) => {
-        window.__TAURI__.core
-          .invoke("plugin:window|is_maximized")
-          .then((value) => done(value === want))
-          .catch(() => done(false));
-      }, expected),
-    { timeout: 10_000, interval: 100, timeoutMsg },
-  );
+  return windowStateSettings(await invokeLoadSettingsRaw());
 }
 
 async function windowInnerSize() {
@@ -394,12 +367,7 @@ describe("Zinnia window lifecycle and incoming paths", function () {
     const beforeSaved = await readSavedPowerSize();
     const normal = await windowInnerSize();
 
-    await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|maximize")
-        .then(() => done(null))
-        .catch((err) => done(String(err)));
-    });
+    await invokeBackend("plugin:window|maximize");
     await waitForWindowMaximized(true, "window did not maximize");
     await browser.pause(1_500);
     const maximized = await windowInnerSize();
@@ -416,26 +384,11 @@ describe("Zinnia window lifecycle and incoming paths", function () {
     );
 
     // The double-click path. Without core:window:allow-internal-toggle-maximize
-    // this invoke is rejected, so a rejection here is the regression.
-    const toggleError = await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|internal_toggle_maximize")
-        .then(() => done(null))
-        .catch((err) => done(String(err)));
-    });
-    assert.equal(
-      toggleError,
-      null,
-      `titlebar double-click toggle was rejected: ${toggleError}`,
-    );
+    // this call fails, so a failure here is the regression.
+    await invokeBackend("plugin:window|internal_toggle_maximize");
     await waitForWindowMaximized(false, "double-click toggle did not restore");
 
-    await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|unmaximize")
-        .then(() => done(null))
-        .catch((err) => done(String(err)));
-    });
+    await invokeBackend("plugin:window|unmaximize");
     await waitForWindowMaximized(false, "window did not unmaximize");
     await browser.pause(1_500);
     const restored = await windowInnerSize();

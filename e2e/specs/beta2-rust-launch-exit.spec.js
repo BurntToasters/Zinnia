@@ -1,24 +1,9 @@
 import assert from "node:assert/strict";
-import { $, browser } from "@wdio/globals";
-import { waitForMainWindow } from "../helpers/ui-driver.js";
+import { $ } from "@wdio/globals";
+import { invokeBackend, waitForMainWindow } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
-
-function invokeTauri(command) {
-  return browser.executeAsync((name, done) => {
-    const invoke = window.__TAURI__?.core?.invoke;
-    if (typeof invoke !== "function") {
-      done({ error: "Tauri invoke is unavailable" });
-      return;
-    }
-    invoke(name, {})
-      .then((value) => done({ value }))
-      .catch((error) =>
-        done({ error: error instanceof Error ? error.message : String(error) }),
-      );
-  }, command);
-}
 
 describe("beta2 rust launch and exit", function () {
   this.timeout(120_000);
@@ -28,21 +13,16 @@ describe("beta2 rust launch and exit", function () {
   });
 
   it("cold launch without argv carries no open request", async () => {
-    const mode = await invokeTauri("get_initial_mode");
-    assert.ok(!mode.error, `get_initial_mode failed: ${mode.error}`);
+    const mode = await invokeBackend("get_initial_mode");
     assert.equal(
-      mode.value,
+      mode,
       "",
       "a cold launch without argv must not inherit an open mode",
     );
 
-    const handoffError = await invokeTauri("get_shell_handoff_error");
-    assert.ok(
-      !handoffError.error,
-      `get_shell_handoff_error failed: ${handoffError.error}`,
-    );
+    const handoffError = await invokeBackend("get_shell_handoff_error");
     assert.equal(
-      handoffError.value,
+      handoffError,
       null,
       "a cold launch without argv must not report a shell handoff error",
     );
@@ -53,8 +33,8 @@ describe("beta2 rust launch and exit", function () {
     writeEvidence(EVIDENCE_DIR, "beta2-rust-launch-exit-cold-idle", {
       scenario: "beta2-rust-launch-exit-cold-idle",
       launchArgv: [],
-      initialMode: mode.value,
-      shellHandoffError: handoffError.value,
+      initialMode: mode,
+      shellHandoffError: handoffError,
       mainWorkspaceVisible: mainVisible,
     });
   });

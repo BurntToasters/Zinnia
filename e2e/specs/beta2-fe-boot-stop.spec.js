@@ -6,6 +6,7 @@ import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   confirmDialogTitles,
+  invokeBackend,
   queueConfirmResult,
   startPowerBatchExtract,
   switchToBasicWorkspace,
@@ -13,6 +14,7 @@ import {
   uiDiagnostics,
   waitForE2eHook,
   waitForMainWindow,
+  waitForWindowMaximized,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
@@ -183,19 +185,6 @@ async function waitForNewConfirmPrompt(
   );
 }
 
-async function waitForWindowMaximized(expected, timeoutMsg) {
-  await browser.waitUntil(
-    async () =>
-      browser.executeAsync((want, done) => {
-        window.__TAURI__.core
-          .invoke("plugin:window|is_maximized")
-          .then((value) => done(value === want))
-          .catch(() => done(false));
-      }, expected),
-    { timeout: 10_000, interval: 100, timeoutMsg },
-  );
-}
-
 async function maximizeButtonState() {
   return browser.execute(() => {
     const button = document.getElementById("titlebar-max");
@@ -250,12 +239,7 @@ describe("Zinnia main window boot, stop and maximize", function () {
     );
     const maximized = await maximizeButtonState();
 
-    await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|internal_toggle_maximize")
-        .then(() => done(null))
-        .catch((err) => done(String(err)));
-    });
+    await invokeBackend("plugin:window|internal_toggle_maximize");
     await waitForWindowMaximized(false, "double-click toggle did not restore");
     await waitForMaximizeLabel(
       "Maximize",
@@ -271,12 +255,7 @@ describe("Zinnia main window boot, stop and maximize", function () {
       "Restore",
       "second maximize kept the Maximize label",
     );
-    await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|unmaximize")
-        .then(() => done(null))
-        .catch((err) => done(String(err)));
-    });
+    await invokeBackend("plugin:window|unmaximize");
     await waitForWindowMaximized(false, "window did not unmaximize");
     await waitForMaximizeLabel(
       "Maximize",
@@ -289,12 +268,7 @@ describe("Zinnia main window boot, stop and maximize", function () {
       document.getElementById("titlebar-max")?.click();
     });
     await browser.pause(500);
-    const basicMaximized = await browser.executeAsync((done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|is_maximized")
-        .then((value) => done(value))
-        .catch(() => done(null));
-    });
+    const basicMaximized = await invokeBackend("plugin:window|is_maximized");
     assert.equal(basic.ariaLabel, "Maximize", "Basic showed Restore");
     assert.equal(basic.title, MAXIMIZE_TOOLTIP_BASIC, "Basic lost its tooltip");
     assert.equal(basicMaximized, false, "Basic maximize was not ignored");

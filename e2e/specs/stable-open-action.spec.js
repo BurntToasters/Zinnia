@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   clickSettingsSave,
   closeSettingsModalViaUi,
   dismissToasts,
@@ -69,25 +70,6 @@ async function returnToIdle(timeout = 90_000) {
   );
 }
 
-/**
- * Same entry the queued OS open ends in. The hook resolves after the hand-off
- * and any browse it started, so the caller reads the settled state.
- */
-async function handOff(paths, mode) {
-  await waitForE2eHook();
-  const error = await browser.executeAsync(
-    (nextPaths, nextMode, done) => {
-      window.__ZINNIA_E2E__
-        .applyIncomingPaths(nextPaths, nextMode, {})
-        .then(() => done(null))
-        .catch((err) => done(err instanceof Error ? err.message : String(err)));
-    },
-    paths,
-    mode,
-  );
-  if (error) throw new Error(String(error));
-}
-
 async function routingUiState() {
   return browser.execute(() => {
     const app = document.getElementById("app");
@@ -127,9 +109,8 @@ async function saveOpenArchiveAction(value) {
 }
 
 async function savedOpenArchiveAction() {
-  const result = await invokeLoadSettingsRaw();
-  if (result.error) throw new Error(result.error);
-  return JSON.parse(result.raw).archiveOpenAction ?? "(unset)";
+  const raw = await invokeLoadSettingsRaw();
+  return JSON.parse(raw).archiveOpenAction ?? "(unset)";
 }
 
 async function shownOpenArchiveAction() {
@@ -171,7 +152,7 @@ describe("stable open action", function () {
     await reloadMainWindow();
     const shownAfterReload = await shownOpenArchiveAction();
 
-    await handOff([archive], "");
+    await applyIncomingPaths([archive], "");
     await waitForBrowseMembers(MEMBERS, "the archive did not open in Browse");
     const ui = await routingUiState();
     await waitForArchiveIdle();
@@ -228,7 +209,7 @@ describe("stable open action", function () {
     const second = buildArchive(scenario, "second", ["two.txt"]);
 
     await saveOpenArchiveAction("browse");
-    await handOff([first, second], "");
+    await applyIncomingPaths([first, second], "");
     await browser.waitUntil(
       async () => (await routingUiState()).inputs.length === 2,
       {

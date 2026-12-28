@@ -7,6 +7,7 @@ import {
   applyIncomingPaths,
   closeSettingsModalViaUi,
   dismissToasts,
+  invokeBackend,
   openSettingsModal,
   openBasicBrowseForArchive,
   openBasicRecentsMenu,
@@ -83,19 +84,9 @@ function windowInnerSize() {
 }
 
 async function setWindowInnerSize(width, height) {
-  const error = await browser.executeAsync(
-    (nextWidth, nextHeight, done) => {
-      window.__TAURI__.core
-        .invoke("plugin:window|set_size", {
-          value: { Logical: { width: nextWidth, height: nextHeight } },
-        })
-        .then(() => done(null))
-        .catch((err) => done(err instanceof Error ? err.message : String(err)));
-    },
-    width,
-    height,
-  );
-  if (error) throw new Error(`set_size ${width}x${height} failed: ${error}`);
+  await invokeBackend("plugin:window|set_size", {
+    value: { Logical: { width, height } },
+  });
   try {
     await browser.waitUntil(
       async () => {

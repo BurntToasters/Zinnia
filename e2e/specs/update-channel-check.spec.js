@@ -54,9 +54,7 @@ const chooseCheckInMenu = () =>
   });
 
 async function savedChannel() {
-  const { raw, error } = await invokeLoadSettingsRaw();
-  assert.equal(error, undefined);
-  return JSON.parse(raw).updateChannel;
+  return JSON.parse(await invokeLoadSettingsRaw()).updateChannel;
 }
 
 async function saveChannel(channel) {

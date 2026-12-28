@@ -16,7 +16,6 @@ function socketAddress() {
 async function waitForBenchmarkHook() {
   await $("#app").waitForExist({ timeout: 30_000 });
   await $("#basic-workspace").waitForDisplayed({ timeout: 30_000 });
-  await browser.setTimeout({ script: 300_000 });
   await browser.waitUntil(
     async () =>
       browser.execute(() =>
@@ -30,26 +29,33 @@ async function waitForBenchmarkHook() {
 }
 
 async function executeRequest(request) {
-  const response = await browser.executeAsync((nextRequest, done) => {
-    const hook = window.__ZINNIA_E2E__;
-    if (!hook?.runArchiveBenchmarkOperation) {
-      done({ ok: false, error: "Archive benchmark hook is unavailable" });
-      return;
-    }
-    hook
-      .runArchiveBenchmarkOperation(nextRequest)
-      .then((result) => done({ ok: true, result }))
-      .catch((error) =>
-        done({
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
+  // The page keeps the result. A script that waits for it would be asked for it
+  // every 50 ms, in the middle of what is measured.
+  await browser.execute((nextRequest) => {
+    const keep = (outcome) => (window.__zinniaBenchmark = outcome);
+    keep(null);
+    window.__ZINNIA_E2E__.runArchiveBenchmarkOperation(nextRequest).then(
+      (result) => keep({ result }),
+      (error) =>
+        keep({
+          failed: error instanceof Error ? error.message : String(error),
         }),
-      );
+    );
   }, request);
-  if (!response?.ok) {
-    throw new Error(String(response?.error || "Archive benchmark failed"));
-  }
-  const result = response.result;
+  let outcome;
+  await browser.waitUntil(
+    async () => {
+      outcome = await browser.execute(() => window.__zinniaBenchmark);
+      return outcome !== null;
+    },
+    {
+      timeout: 300_000,
+      interval: 500,
+      timeoutMsg: "Archive benchmark did not end",
+    },
+  );
+  if (outcome.failed !== undefined) throw new Error(outcome.failed);
+  const { result } = outcome;
   assert.ok(
     result && Number.isFinite(result.durationMs),
     "benchmark result must contain in-webview durationMs",
@@ -164,8 +170,8 @@ async function runSocketSession() {
         socket.destroy();
         return;
       }
-      // Chain every request so browser.executeAsync calls cannot overlap even
-      // if a future harness sends more than one line in one write.
+      // Chain every request so operations cannot overlap even if a future
+      // harness sends more than one line in one write.
       if (message.close === true) {
         processing = processing
           .then(() => processMessage(message))

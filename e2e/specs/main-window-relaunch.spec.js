@@ -13,6 +13,7 @@ import {
   waitForFile,
   waitForMainWindow,
   waitForMinimized,
+  waitForWindowMaximized,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
@@ -29,17 +30,11 @@ function startAgain(...args) {
   sendOpenRequest({ argv: ["zinnia", ...args] });
 }
 
-async function waitForMaximized(expected) {
-  await browser.waitUntil(
-    async () =>
-      (await invokeBackend("plugin:window|is_maximized")) === expected,
-    {
-      timeout: 10_000,
-      interval: 100,
-      timeoutMsg: `the main window is ${expected ? "not " : ""}maximized`,
-    },
+const waitForMaximized = (expected) =>
+  waitForWindowMaximized(
+    expected,
+    `the main window is ${expected ? "not " : ""}maximized`,
   );
-}
 
 // On Windows the driver gets no answer from the app in a window that was closed
 // and opened again, because it registers only once for each name. Its own list

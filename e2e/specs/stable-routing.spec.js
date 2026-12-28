@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   clearPowerExtractSession,
   confirmDialogTitles,
   dismissToasts,
+  invokeBackend,
   queueConfirmResult,
   queueDialogResult,
   switchToBasicWorkspace,
@@ -133,20 +135,11 @@ async function startBackendBusyRun(archive) {
         },
       );
   }, archive);
-  await browser.waitUntil(
-    () =>
-      browser.executeAsync((done) => {
-        window.__TAURI_INTERNALS__
-          .invoke("is_7z_running")
-          .then((running) => done(running === true))
-          .catch(() => done(false));
-      }),
-    {
-      timeout: STEP_TIMEOUT_MS,
-      interval: 50,
-      timeoutMsg: "the backend never reported the busy run",
-    },
-  );
+  await browser.waitUntil(() => invokeBackend("is_7z_running"), {
+    timeout: STEP_TIMEOUT_MS,
+    interval: 50,
+    timeoutMsg: "the backend never reported the busy run",
+  });
 }
 
 async function busyRunState() {
@@ -348,27 +341,6 @@ async function resetForScenario() {
   await clearPowerExtractSession();
 }
 
-/**
- * Same entry the OS handoff uses. The hook resolves after the handoff and any
- * run it started, so the caller reads the settled state. `options` is passed
- * through as the third hook argument (`{ autoStart: true }` for OS batches).
- */
-async function handOff(paths, mode, options = {}) {
-  await waitForE2eHook();
-  const error = await browser.executeAsync(
-    (nextPaths, nextMode, nextOptions, done) => {
-      window.__ZINNIA_E2E__
-        .applyIncomingPaths(nextPaths, nextMode, nextOptions)
-        .then(() => done(null))
-        .catch((err) => done(err instanceof Error ? err.message : String(err)));
-    },
-    paths,
-    mode,
-    options,
-  );
-  if (error) throw new Error(String(error));
-}
-
 async function routingUiState() {
   return browser.execute(() => {
     const app = document.getElementById("app");
@@ -470,7 +442,7 @@ describe("stable routing", function () {
     const docx = buildDocx(path.join(scenario, "memo.docx"), zip);
 
     await resetForScenario();
-    await handOff([docx], "");
+    await applyIncomingPaths([docx], "");
     const ui = await routingUiState();
 
     assert.equal(ui.mode, "add", `a .docx opened the wrong mode; ${ui.mode}`);
@@ -505,7 +477,7 @@ describe("stable routing", function () {
     );
 
     await resetForScenario();
-    await handOff([zip], "");
+    await applyIncomingPaths([zip], "");
     await waitForBrowseMember("hello.txt", "the .zip did not list its member");
     const ui = await routingUiState();
 
@@ -630,7 +602,7 @@ describe("stable routing", function () {
 
     await resetForScenario();
     const titlesBefore = (await confirmDialogTitles()).length;
-    await handOff([alpha, bravo], "extract", { autoStart: true });
+    await applyIncomingPaths([alpha, bravo], "extract", { autoStart: true });
     await waitForFilesAndIdle(
       expected,
       "the two sibling folders were not created",
@@ -674,7 +646,7 @@ describe("stable routing", function () {
     const delta = buildNamedArchive(scenario, "delta");
 
     await resetForScenario();
-    await handOff([alpha, bravo], "extract", { autoStart: true });
+    await applyIncomingPaths([alpha, bravo], "extract", { autoStart: true });
     await waitForFilesAndIdle(
       [
         path.join(scenario, "alpha", "alpha.txt"),
@@ -685,7 +657,7 @@ describe("stable routing", function () {
     const firstTree = listNames(scenario);
     const titlesBefore = (await confirmDialogTitles()).length;
 
-    await handOff([charlie, delta], "extract", { autoStart: true });
+    await applyIncomingPaths([charlie, delta], "extract", { autoStart: true });
     await waitForFilesAndIdle(
       [
         path.join(scenario, "charlie", "charlie.txt"),
@@ -732,7 +704,7 @@ describe("stable routing", function () {
     const bravo = buildNamedArchive(scenario, "bravo");
 
     await resetForScenario();
-    await handOff([alpha, bravo], "extract");
+    await applyIncomingPaths([alpha, bravo], "extract");
     await browser.pause(QUIET_WINDOW_MS);
     await waitForArchiveIdle();
     const ui = await routingUiState();
@@ -774,7 +746,7 @@ describe("stable routing", function () {
     );
 
     await resetForScenario();
-    await handOff([zip, docx], "extract", { autoStart: true });
+    await applyIncomingPaths([zip, docx], "extract", { autoStart: true });
     await browser.pause(QUIET_WINDOW_MS);
     await waitForArchiveIdle();
     const ui = await routingUiState();
@@ -916,7 +888,7 @@ describe("stable routing", function () {
     await switchToBasicWorkspace();
     // Fill Basic without the OS option, then extract by hand into the
     // derived folder: nothing in the destination field is typed or picked.
-    await handOff([alpha], "extract");
+    await applyIncomingPaths([alpha], "extract");
     await waitForBasicRouting(
       "basic-extract",
       1,
@@ -961,7 +933,7 @@ describe("stable routing", function () {
       },
     );
 
-    await handOff([bravo], "extract", { autoStart: true });
+    await applyIncomingPaths([bravo], "extract", { autoStart: true });
     await waitForFilesAndIdle(
       [bravoFile],
       "the hand-off after a manual Basic extraction did not start by itself",
@@ -1126,7 +1098,9 @@ describe("stable routing", function () {
 
     await resetForScenario();
     await clearDestinationFields();
-    await handOff([untouchedArchive], "extract", { autoStart: true });
+    await applyIncomingPaths([untouchedArchive], "extract", {
+      autoStart: true,
+    });
     const untouchedFile = path.join(scenario, "untouched", "untouched.txt");
     await waitForFilesAndIdle(
       [untouchedFile],
@@ -1188,7 +1162,7 @@ describe("stable routing", function () {
 
     await resetForScenario();
     await switchToBasicWorkspace();
-    await handOff([linksArchive, damagedArchive], "extract");
+    await applyIncomingPaths([linksArchive, damagedArchive], "extract");
     await setDestinationField("basic-extract-path", mixedDest);
     const beforeRun = await basicCompletionState();
     await browser.execute(() => {
@@ -1234,7 +1208,7 @@ describe("stable routing", function () {
 
     await resetForScenario();
     await switchToBasicWorkspace();
-    await handOff([cleanArchive], "extract");
+    await applyIncomingPaths([cleanArchive], "extract");
     const cleanDest = path.join(scenario, "clean-out");
     await setDestinationField("basic-extract-path", cleanDest);
     await browser.execute(() => {

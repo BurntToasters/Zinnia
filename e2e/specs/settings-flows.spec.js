@@ -67,9 +67,7 @@ function writeSettingsFileObject(obj) {
 }
 
 async function loadSettingsObject() {
-  const result = await invokeLoadSettingsRaw();
-  if (result.error) throw new Error(result.error);
-  return JSON.parse(result.raw);
+  return JSON.parse(await invokeLoadSettingsRaw());
 }
 
 function assertNoLegacyKeys(rawJson, label) {

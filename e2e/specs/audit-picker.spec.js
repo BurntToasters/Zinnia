@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   flushPendingSettingsWrites,
   expandSelectiveFolder,
   confirmSelectiveExtract,
@@ -309,35 +310,21 @@ describe("audit picker", function () {
     // renders a one-item input list, so the probe stays cheap.
     const chunks = LOG_PROBE_CALLS / LOG_PROBE_CHUNK;
     for (let chunk = 0; chunk < chunks; chunk += 1) {
-      const error = await browser.executeAsync((count, done) => {
-        (async () => {
-          for (let i = 0; i < count; i += 1) {
-            await window.__ZINNIA_E2E__.applyIncomingPaths(
-              ["e2e-log-probe"],
-              "compress",
-            );
-          }
-        })().then(
-          () => done(null),
-          (err) => done(err instanceof Error ? err.message : String(err)),
-        );
+      await browser.execute(async (count) => {
+        for (let i = 0; i < count; i += 1) {
+          await window.__ZINNIA_E2E__.applyIncomingPaths(
+            ["e2e-log-probe"],
+            "compress",
+          );
+        }
       }, LOG_PROBE_CHUNK);
-      assert.equal(error, null, `log probe chunk ${chunk} failed: ${error}`);
     }
 
     // A distinct final line proves the log still accepts writes after the cap.
-    const finalError = await browser.executeAsync((done) => {
-      window.__ZINNIA_E2E__
-        .applyIncomingPaths(
-          ["e2e-log-probe", "e2e-log-probe-2", "e2e-log-probe-3"],
-          "compress",
-        )
-        .then(
-          () => done(null),
-          (err) => done(err instanceof Error ? err.message : String(err)),
-        );
-    });
-    assert.equal(finalError, null, `final log probe failed: ${finalError}`);
+    await applyIncomingPaths(
+      ["e2e-log-probe", "e2e-log-probe-2", "e2e-log-probe-3"],
+      "compress",
+    );
 
     const lines = await browser.execute(() =>
       (document.getElementById("log")?.textContent ?? "")
