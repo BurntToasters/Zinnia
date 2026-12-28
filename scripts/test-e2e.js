@@ -15,6 +15,7 @@ import {
   windowsProcessCleanupFailureKind,
 } from "../e2e/helpers/archive-benchmark.js";
 import {
+  STARTUP_TIMEOUT_MS,
   startWindowsFencedCommand,
   waitForWindowsFencedCommand,
 } from "../e2e/helpers/windows-fenced-launcher.js";
@@ -537,7 +538,7 @@ export async function runBoundedCommand(command, args, options = {}) {
         env: commandEnv,
         stdio: commandStdio,
         shell: usesWindowsCmdShell(command),
-        startupTimeoutMs: Math.min(timeoutMs, 20_000),
+        startupTimeoutMs: Math.min(timeoutMs, STARTUP_TIMEOUT_MS),
         readWindowsProcessTable:
           windowsProcessOptions.readWindowsProcessTable ??
           readWindowsProcessTable,

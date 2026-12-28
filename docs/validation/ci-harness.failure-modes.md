@@ -168,7 +168,7 @@ those suites run, for example on Windows. Everything else is skipped.
    Covered by the same test.
 5. A misspelled suite name passes without a test. `test-e2e.js --only` refuses
    unknown names.
-6. The run stops before the first suite, because the first process listing on a cold
-   Windows 11 ARM runner takes longer than its limit. It is stopped, and the next one
-   starts cold again. Measured: 5.7 s for the first and 0.6 s for later ones. Checked by
-   any run of single suites on `windows-11-arm`.
+6. The run stops before the first suite, because the first PowerShell on a cold
+   Windows 11 ARM runner takes longer than the limit of the process listing or of the
+   launcher that waits for it. Measured on five runners: 5 to 22 s for the first listing
+   and 0.6 s for later ones. Checked by any run of single suites on `windows-11-arm`.

@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  STARTUP_TIMEOUT_MS,
   startWindowsFencedCommand,
   waitForWindowsFencedCommand,
 } from "./windows-fenced-launcher.js";
@@ -622,8 +623,7 @@ function runWindowsPowerShell(command, env = process.env, timeoutMs = 5_000) {
   });
 }
 
-// The first listing on a cold machine takes many times longer than the next ones.
-export async function readWindowsProcessTable(timeoutMs = 20_000) {
+export async function readWindowsProcessTable(timeoutMs = STARTUP_TIMEOUT_MS) {
   const command = [
     "$ErrorActionPreference = 'Stop'",
     "Add-Type -AssemblyName System.Management",
@@ -1397,7 +1397,7 @@ export async function runArchiveBenchmarkBuildCommand(
       env: mergedEnv,
       stdio: "inherit",
       shell,
-      startupTimeoutMs: Math.min(buildTimeoutMs, 20_000),
+      startupTimeoutMs: Math.min(buildTimeoutMs, STARTUP_TIMEOUT_MS),
       readWindowsProcessTable:
         windowsProcessOptions.readWindowsProcessTable ??
         readWindowsProcessTable,
