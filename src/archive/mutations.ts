@@ -29,6 +29,7 @@ import {
   releaseIncomingPathLock,
 } from "../incoming-paths";
 import { ensureArchivePaths } from "../archive-rules";
+import { knownPassword, rememberPassword } from "../known-password";
 import {
   getCompressionSecuritySupport,
   normalizeCompressionSecurityOptions,
@@ -47,7 +48,7 @@ import {
   inspectArchiveOutputSelection,
   type ArchiveOutputSelection,
 } from "./output-selection";
-import { browseArchive, browsedArchivePasswordFor } from "./inspection";
+import { browseArchive } from "./inspection";
 import { getCachedArchiveInfo } from "./browse-selective-helpers";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import {
@@ -228,9 +229,6 @@ export async function addFilesToArchive(): Promise<void> {
   let refreshAfterRun = false;
   // Password fields are cleared only once 7-Zip has started for this run.
   let sevenZipStarted = false;
-  // A password entered in the prompt is shown in the Browse field only once
-  // 7-Zip starts, so the listing that follows a successful add can use it.
-  let promptedPassword: string | null = null;
   state.cancelRequested = false;
   state.batchCancelled = false;
   setRunning(true);
@@ -273,20 +271,23 @@ export async function addFilesToArchive(): Promise<void> {
         "This ZIP still has ZipCrypto members. Convert it to a new AES-256 ZIP instead of adding files in place.",
       );
     }
-    let archivePassword = $<HTMLInputElement>("browse-password").value;
+    const passwordCarry = {
+      value: $<HTMLInputElement>("browse-password").value,
+    };
     // An encrypted archive must not gain unencrypted members, so ask for its
-    // password when the field is empty.
-    if (!archivePassword && cached?.encrypted) {
-      const entered = await promptAddFilesPassword();
-      if (entered === null) {
+    // password when none is known.
+    if (!passwordCarry.value && cached?.encrypted) {
+      const password =
+        knownPassword(archive, validation.identity) ||
+        (await promptAddFilesPassword());
+      if (password === null) {
         setStatus("Cancelled", 2000);
         return;
       }
-      archivePassword = entered;
-      promptedPassword = entered;
+      passwordCarry.value = password;
     }
-    if (archivePassword) args.push(`-p${archivePassword}`);
-    if (archivePassword && zipDest) args.push("-mem=AES256");
+    if (passwordCarry.value) args.push(`-p${passwordCarry.value}`);
+    if (passwordCarry.value && zipDest) args.push("-mem=AES256");
     if (zipDest) args.push("-mcu=on");
     if (threads) args.push(`-mmt=${threads}`);
     args.push(archive, "--", ...files);
@@ -295,14 +296,12 @@ export async function addFilesToArchive(): Promise<void> {
     debugLogCommand(args);
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
-      if (promptedPassword !== null) {
-        $<HTMLInputElement>("browse-password").value = promptedPassword;
-      }
       return runWithPasswordRetry(
         args,
         true,
         "Add files",
         outputSelectionToken,
+        passwordCarry,
       );
     });
     if (state.cancelRequested && result.code !== 0) {
@@ -343,6 +342,12 @@ export async function addFilesToArchive(): Promise<void> {
     if (noticeLines.length > 0) {
       showToast(noticeLines.join(" "), "info", 0);
     }
+    // The archive is another file now, and its new listing needs the password.
+    rememberPassword(
+      archive,
+      result.archiveIdentityAfter ?? "",
+      passwordCarry.value,
+    );
     refreshAfterRun = true;
   } catch (err) {
     if (state.cancelRequested) {
@@ -363,13 +368,9 @@ export async function addFilesToArchive(): Promise<void> {
   } finally {
     setRunning(false);
     hideProgress();
-    // A successful add keeps the Browse password for the listing that follows.
-    if (sevenZipStarted && !refreshAfterRun) clearPasswordFields();
+    if (sevenZipStarted) clearPasswordFields();
   }
-  if (refreshAfterRun) {
-    await browseArchive();
-    clearPasswordFields();
-  }
+  if (refreshAfterRun) await browseArchive();
 }
 
 // ── Convert dialog ────────────────────────────────────────────────────────
@@ -736,15 +737,6 @@ function askConvertOptions(
   });
 }
 
-/** Source archive password: typed in Browse, else remembered from listing, else Extract. */
-async function sourcePasswordFor(archive: string): Promise<string> {
-  const typed = $<HTMLInputElement>("browse-password").value;
-  if (typed) return typed;
-  const remembered = await browsedArchivePasswordFor(archive);
-  if (remembered) return remembered;
-  return $<HTMLInputElement>("extract-password").value;
-}
-
 /**
  * Listing answers whether the source is encrypted. A cached listing is reused
  * only for the same file identity. A failed or cancelled listing returns null.
@@ -895,7 +887,13 @@ export async function convertArchive(): Promise<void> {
     // already-created empty conversion directory.
     tempDir = await invoke<string>("reserve_temp_extract_path");
 
-    const password = await sourcePasswordFor(archive);
+    const typedPassword = $<HTMLInputElement>("browse-password").value;
+    const passwordCarry = {
+      value:
+        typedPassword ||
+        knownPassword(archive, sourceIdentity) ||
+        $<HTMLInputElement>("extract-password").value,
+    };
 
     setStatus("Extracting for conversion");
     const extractArgs = [
@@ -906,12 +904,18 @@ export async function convertArchive(): Promise<void> {
       "-bsp1",
       "-spd",
     ];
-    if (password) extractArgs.push(`-p${password}`);
+    if (typedPassword) extractArgs.push(`-p${typedPassword}`);
     extractArgs.push("--", archive);
     debugLogCommand(extractArgs);
     const extract = await withLiveProgress(() => {
       sevenZipStarted = true;
-      return runWithPasswordRetry(extractArgs, true, "Extract", sourceIdentity);
+      return runWithPasswordRetry(
+        extractArgs,
+        true,
+        "Extract",
+        sourceIdentity,
+        passwordCarry,
+      );
     });
     if (state.cancelRequested) {
       setStatus("Cancelled", 2000);
@@ -936,6 +940,7 @@ export async function convertArchive(): Promise<void> {
       showOperationError(extract.code, extract.stdout, extract.stderr);
       return;
     }
+    rememberPassword(archive, sourceIdentity, passwordCarry.value);
     const finderOmitted = finderMetadataOmittedCount(extract);
     if (finderOmitted > 0) {
       throw new Error(

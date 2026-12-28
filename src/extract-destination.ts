@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { confirmWithE2eQueue } from "./e2e-dialog";
+import { confirmWithE2eQueue, showsE2eQuestions } from "./e2e-dialog";
 import { isE2eFrontend } from "./e2e-env";
 import {
   deriveExtractDestinationPath,
@@ -153,7 +153,7 @@ function confirmExistingDestinations(
   const replace = policy === "replace";
   const title = replace ? REPLACE_TITLE : EXISTS_TITLE;
   return confirmWithE2eQueue(async () => {
-    if (isE2eFrontend()) return true;
+    if (isE2eFrontend() && !showsE2eQuestions()) return true;
     return confirmChoice({
       title,
       message,

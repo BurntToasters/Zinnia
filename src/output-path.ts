@@ -1,0 +1,28 @@
+import { $ } from "./utils";
+import { state } from "./state";
+import { resolveOutputArchiveAutofill } from "./extract-path";
+
+// Where Power saves the next archive. The place follows the list until the user types one.
+
+/** Derives the place from the list, the name and the format. A typed place stays. */
+export function fillOutputPath(): void {
+  const output = $<HTMLInputElement>("output-path");
+  const name = $<HTMLInputElement>("archive-name").value;
+  const next = resolveOutputArchiveAutofill(
+    output.value,
+    state.lastAutoOutputPath,
+    state.inputs,
+    $<HTMLSelectElement>("format").value,
+    name === "" ? undefined : name,
+  );
+  if (!next) return;
+  output.value = next;
+  state.lastAutoOutputPath = next;
+}
+
+/** Forgets the name and the place of the last archive, so the next list gets its own. */
+export function resetOutputPath(): void {
+  state.lastAutoOutputPath = null;
+  $<HTMLInputElement>("output-path").value = "";
+  $<HTMLInputElement>("archive-name").value = "";
+}

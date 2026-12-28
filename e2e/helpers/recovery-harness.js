@@ -1936,6 +1936,10 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  "quick-extract-results": {
+    point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
   // The program that holds the file needs some seconds to start on Windows.
   "held-files": {
     point: "run-spawned,compound-tar-spawned",

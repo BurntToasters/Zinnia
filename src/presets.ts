@@ -22,7 +22,7 @@ function isBuiltInPresetName(name: string): boolean {
   return Object.hasOwn(PRESETS, name);
 }
 
-function currentConfig(): PresetConfig {
+export function readCompressionConfig(): PresetConfig {
   return {
     format: $<HTMLSelectElement>("format").value,
     level: $<HTMLSelectElement>("level").value,
@@ -230,19 +230,21 @@ export function applyPreset(name: string) {
   if (!preset && name.startsWith(CUSTOM_PRESET_PREFIX)) {
     preset = getCustomPreset(name.slice(CUSTOM_PRESET_PREFIX.length));
   }
-  if (!preset) return;
+  if (preset) applyCompressionConfig(preset);
+}
 
-  $<HTMLSelectElement>("format").value = preset.format;
-  updateCompressionOptionsForFormat(preset.format);
-  $<HTMLSelectElement>("method").value = preset.method;
+export function applyCompressionConfig(config: PresetConfig): void {
+  $<HTMLSelectElement>("format").value = config.format;
+  updateCompressionOptionsForFormat(config.format);
+  $<HTMLSelectElement>("method").value = config.method;
   // Dictionary and word-size enablement depend on the method (ZIP has a
   // dictionary only with LZMA), so refresh them once the method is set.
-  updateCompressionOptionsForFormat(preset.format);
-  $<HTMLSelectElement>("level").value = preset.level;
-  $<HTMLSelectElement>("dict").value = preset.dict;
-  $<HTMLSelectElement>("word-size").value = preset.wordSize;
+  updateCompressionOptionsForFormat(config.format);
+  $<HTMLSelectElement>("level").value = config.level;
+  $<HTMLSelectElement>("dict").value = config.dict;
+  $<HTMLSelectElement>("word-size").value = config.wordSize;
   const solidSelect = $<HTMLSelectElement>("solid");
-  solidSelect.value = solidOptionOrOff(solidSelect, preset.solid);
+  solidSelect.value = solidOptionOrOff(solidSelect, config.solid);
 }
 
 function configsMatch(a: PresetConfig, b: PresetConfig): boolean {
@@ -257,7 +259,7 @@ function configsMatch(a: PresetConfig, b: PresetConfig): boolean {
 }
 
 export function detectPreset(): string {
-  const config = currentConfig();
+  const config = readCompressionConfig();
 
   for (const [name, p] of Object.entries(PRESETS)) {
     if (configsMatch(p, config)) return name;
@@ -289,7 +291,7 @@ export function saveCustomPreset(name: string): CustomPreset {
     );
   }
 
-  const preset: CustomPreset = { name: trimmed, ...currentConfig() };
+  const preset: CustomPreset = { name: trimmed, ...readCompressionConfig() };
   const updated = [...customPresets];
   if (existingIndex >= 0) {
     updated[existingIndex] = preset;

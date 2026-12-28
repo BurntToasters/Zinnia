@@ -19,6 +19,7 @@ import {
   setRunning,
 } from "../ui";
 import { ensureArchivePaths } from "../archive-rules";
+import { knownPassword, rememberPassword } from "../known-password";
 import { confirmExtractDestinationConsent } from "../extract-destination";
 import { showToast } from "../toast";
 import {
@@ -109,9 +110,12 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       state.lastAutoExtractDestination = null;
     }
 
-    const browsePassword = $<HTMLInputElement>("browse-password").value;
-    const extractPassword = $<HTMLInputElement>("extract-password").value;
-    const password = extractPassword || browsePassword;
+    const typedPassword =
+      $<HTMLInputElement>("extract-password").value ||
+      $<HTMLInputElement>("browse-password").value;
+    const passwordCarry = {
+      value: typedPassword || knownPassword(archive, browsedIdentity),
+    };
 
     const selectedPaths = getCurrentArchiveSelectionPaths(archive, info);
     if (selectedPaths.length === 0) {
@@ -165,7 +169,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
     const args = buildExtractArgsFor(
       archive,
       selectedPaths,
-      password,
+      typedPassword,
       destination,
       destinationDecision.policy,
     );
@@ -194,7 +198,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
         true,
         "Extract",
         browsedIdentity,
-        undefined,
+        passwordCarry,
         destinationDecision.replaceConsent
           ? { replaceConsent: destinationDecision.replaceConsent }
           : undefined,
@@ -224,6 +228,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       hideProgress();
       showOperationError(result.code, result.stdout, result.stderr);
     } else {
+      rememberPassword(archive, browsedIdentity, passwordCarry.value);
       const acceptedWarning = isAcceptedWarningResult(result);
       const warningLine = acceptedWarning ? ACCEPTED_METADATA_WARNING : null;
       const noticeLines = describeRunNotices(result);

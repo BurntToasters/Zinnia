@@ -1,0 +1,45 @@
+import { validateArchivePaths } from "./archive-rules";
+import { state } from "./state";
+
+/**
+ * Passwords that opened an archive of the list. They are kept in memory only,
+ * until the archive leaves the list or its file changes.
+ */
+const accepted = new Map<string, { identity: string; password: string }>();
+
+export function rememberPassword(
+  archive: string,
+  identity: string,
+  password: string,
+): void {
+  if (!password || !identity || !state.inputs.includes(archive)) return;
+  accepted.set(archive, { identity, password });
+}
+
+/** The password that opened exactly this file, or "". */
+export function knownPassword(archive: string, identity: string): string {
+  const entry = accepted.get(archive);
+  if (!entry) return "";
+  if (identity && entry.identity === identity) return entry.password;
+  accepted.delete(archive);
+  return "";
+}
+
+/** Like `knownPassword`, for callers that have not checked the file yet. */
+export async function findKnownPassword(archive: string): Promise<string> {
+  if (!accepted.has(archive)) return "";
+  let identity = "";
+  try {
+    const [current] = await validateArchivePaths([archive], true);
+    if (current?.valid) identity = current.identity ?? "";
+  } catch {
+    // Without an identity, the password is forgotten.
+  }
+  return knownPassword(archive, identity);
+}
+
+export function forgetUnlistedPasswords(): void {
+  for (const archive of accepted.keys()) {
+    if (!state.inputs.includes(archive)) accepted.delete(archive);
+  }
+}

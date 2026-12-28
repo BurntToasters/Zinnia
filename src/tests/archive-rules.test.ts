@@ -284,7 +284,7 @@ describe("ensureArchivePaths", () => {
           reason: "File does not exist.",
         },
       ]),
-    ).rejects.toThrow(/File does not exist/);
+    ).rejects.toThrow(/^"notes\.txt" no longer exists\./);
   });
 
   it("accepts valid paths", async () => {

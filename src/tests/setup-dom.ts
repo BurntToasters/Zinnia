@@ -19,6 +19,10 @@ afterAll(() => {
   for (const timer of startedTimers) window.clearTimeout(timer);
 });
 
+// ── Layout ──
+// jsdom has none, so it cannot scroll either.
+Element.prototype.scrollIntoView = () => {};
+
 // ── Tauri API mocks ──
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockResolvedValue(""),
@@ -216,6 +220,7 @@ addEl("button", "save-preset");
 addEl("button", "delete-preset");
 
 // Compression form inputs
+addEl("input", "archive-name");
 addEl("input", "output-path");
 addEl("input", "threads");
 addEl("input", "password");

@@ -16,7 +16,6 @@ import { installWdioGuestPluginIfEnabled } from "../e2e-wdio-plugin";
 import { normalizeAutoCloseDelay, parseSettingsRaw } from "../settings-model";
 import { basename } from "../path-display";
 import {
-  formatEta as formatSharedEta,
   SAFE_COPY_PROGRESS_LABEL,
   type ProgressUpdate,
 } from "../progress-update";
@@ -53,6 +52,7 @@ import {
 import {
   runWithPasswordRetry,
   EXTRACT_PASSWORD_PROMPT_CANCELLED,
+  extractTimeLeft,
   isExtractRunInFlight,
   type Run7zResult,
 } from "./password-retry";
@@ -308,7 +308,9 @@ export async function runExtractWindow(): Promise<void> {
     operationFinished = true;
     // A cancel that failed at first left its message there.
     if (!asError) $("extract-error").hidden = true;
-    $("extract-status").textContent = status;
+    const statusEl = $("extract-status");
+    statusEl.textContent = status;
+    statusEl.classList.add("extract-status--result");
     announceExtract(
       asError ? "Failed" : asCancelled ? "Cancelled" : "Finished",
     );
@@ -335,6 +337,7 @@ export async function runExtractWindow(): Promise<void> {
     } else {
       closeBtn.focus();
     }
+    if (!asError) statusEl.scrollIntoView({ block: "nearest" });
 
     if (!asError && !asCancelled && allowAutoClose && autoCloseDelay >= 0) {
       if (autoCloseDelay === 0) {
@@ -372,6 +375,18 @@ export async function runExtractWindow(): Promise<void> {
   const hideRecoveryActions = () => {
     retryBtn.hidden = true;
     chooseFolderBtn.hidden = true;
+  };
+
+  /** Shows what can be done after a run without a result. The first is recommended. */
+  const offerNextSteps = (
+    ...steps: [HTMLButtonElement, ...HTMLButtonElement[]]
+  ) => {
+    for (const step of steps) {
+      step.disabled = false;
+      step.hidden = false;
+    }
+    setRecommendedAction(steps[0]);
+    steps[0].focus();
   };
 
   const showError = (
@@ -431,19 +446,9 @@ export async function runExtractWindow(): Promise<void> {
       if (titleEl) titleEl.textContent = PERMISSION_FAILURE_TITLE;
     }
     finish("Failed", 100, true, false);
-    const recommended = offerRecovery
-      ? permission
-        ? chooseFolderBtn
-        : retryBtn
-      : null;
-    setRecommendedAction(recommended);
-    if (offerRecovery) {
-      retryBtn.disabled = false;
-      retryBtn.hidden = false;
-      chooseFolderBtn.disabled = false;
-      chooseFolderBtn.hidden = false;
-      (permission ? chooseFolderBtn : retryBtn).focus();
-    }
+    if (!offerRecovery) return;
+    if (permission) offerNextSteps(chooseFolderBtn, retryBtn);
+    else offerNextSteps(retryBtn, chooseFolderBtn);
   };
 
   const showChooseError = (detail: string) => {
@@ -453,10 +458,7 @@ export async function runExtractWindow(): Promise<void> {
     );
     if (titleEl) titleEl.textContent = "Could not choose another folder";
     setErrorDetail(userFacingBackendError(detail));
-    retryBtn.hidden = false;
-    chooseFolderBtn.hidden = false;
-    setRecommendedAction(chooseFolderBtn);
-    chooseFolderBtn.focus();
+    offerNextSteps(chooseFolderBtn, retryBtn);
   };
 
   cancelBtn.addEventListener("click", async () => {
@@ -517,12 +519,14 @@ export async function runExtractWindow(): Promise<void> {
       const proceed = await confirmExtractDestination(destination, archivePath);
       if (!proceed || cancelRequested) {
         finishCancelled();
+        if (!cancelRequested) offerNextSteps(chooseFolderBtn, retryBtn);
         return;
       }
       $("extract-status").textContent = "Starting extraction…";
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       showError(userFacingBackendError(raw), { rawDetail: raw });
+      offerNextSteps(chooseFolderBtn, retryBtn);
       return;
     }
 
@@ -561,7 +565,6 @@ export async function runExtractWindow(): Promise<void> {
 
     let sawStructuredPercent = false;
 
-    const startedAt = Date.now();
     let lastFile = "";
 
     const registerProgressListener = <T>(registration: Promise<T>) =>
@@ -605,7 +608,7 @@ export async function runExtractWindow(): Promise<void> {
           if (progressBar) progressBar.dataset.sawStructuredPercent = "true";
           setDeterminateProgress(Math.min(99, update.percent));
           announceProgressStep(Math.min(99, update.percent));
-          eta = formatSharedEta(Date.now() - startedAt, update.percent);
+          eta = extractTimeLeft(update.percent);
         }
         if (update?.currentFile) {
           const clean = sanitizeStatusFileName(basename(update.currentFile));
@@ -759,6 +762,7 @@ export async function runExtractWindow(): Promise<void> {
       const raw = err instanceof Error ? err.message : String(err);
       if (cancelRequested || raw === EXTRACT_PASSWORD_PROMPT_CANCELLED) {
         finishCancelled(raw.endsWith(FILES_LEFT_NOTE));
+        if (!cancelRequested) offerNextSteps(retryBtn);
         return;
       }
       showError(
@@ -792,6 +796,7 @@ export async function runExtractWindow(): Promise<void> {
     cancelBtn.disabled = false;
     setButtons(true, false, false);
     $("extract-status").textContent = "Starting extraction…";
+    $("extract-status").classList.remove("extract-status--result");
     announceExtract("Started");
     try {
       await runExtractionSteps();

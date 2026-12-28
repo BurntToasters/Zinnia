@@ -44,7 +44,6 @@ export {
   togglePasswordVisibility,
   beginBasicPreparation,
   finishBasicPreparation,
-  isBasicInteractionLocked,
   isBasicPreparationCurrent,
   replaceBasicInputs,
   type BasicPreparation,

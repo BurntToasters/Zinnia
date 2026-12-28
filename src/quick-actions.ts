@@ -8,7 +8,7 @@ import {
 } from "./archive";
 import { applyPreset, onCompressionOptionChange } from "./presets";
 import { getCompressionSecuritySupport } from "./compression-security";
-import { resolveOutputArchiveAutofill } from "./extract-path";
+import { fillOutputPath } from "./output-path";
 import { state } from "./state";
 import { getMode, setMode } from "./ui";
 import type { ArchiveFormat } from "./settings-model";
@@ -59,22 +59,6 @@ function getReplayTarget(
   return action as QuickActionKey;
 }
 
-function rederiveQuickPresetOutput(): void {
-  const format = $<HTMLSelectElement>("format").value;
-  const output = $<HTMLInputElement>("output-path");
-  const archiveName = $<HTMLInputElement>("archive-name").value || undefined;
-  const next = resolveOutputArchiveAutofill(
-    output.value,
-    state.lastAutoOutputPath,
-    state.inputs,
-    format,
-    archiveName,
-  );
-  if (!next) return;
-  output.value = next;
-  state.lastAutoOutputPath = next;
-}
-
 /**
  * A Repeat button is enabled only when its mode has an action to replay. The
  * same rule applies to every mode, so `setRunning` can apply it without
@@ -106,13 +90,13 @@ async function runQuickAction(
     case "add-run-balanced":
       applyPreset("balanced");
       onCompressionOptionChange();
-      rederiveQuickPresetOutput();
+      fillOutputPath();
       await runAction();
       return true;
     case "add-run-ultra":
       applyPreset("ultra");
       onCompressionOptionChange();
-      rederiveQuickPresetOutput();
+      fillOutputPath();
       await runAction();
       return true;
     case "add-encrypt-run": {
@@ -152,8 +136,6 @@ async function runQuickAction(
         );
         return false;
       }
-      const passwordField = $<HTMLInputElement>("extract-password");
-      const password = passwordField.value;
       const result = await testArchive();
       if (result !== "passed") {
         setQuickActionFeedback(
@@ -161,14 +143,7 @@ async function runQuickAction(
         );
         return false;
       }
-      // testArchive clears password fields. Keep the password only in this
-      // local composed action and restore it for the immediate extraction.
-      passwordField.value = password;
-      try {
-        await runAction();
-      } finally {
-        passwordField.value = "";
-      }
+      await runAction();
       return true;
     }
     case "extract-selective":

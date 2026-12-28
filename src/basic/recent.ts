@@ -1,4 +1,5 @@
 import { validateArchivePaths } from "../archive-rules";
+import { MISSING_FILE_REASON } from "../path-display";
 import { basename } from "../path-display";
 import { looksLikeWindowsPath } from "../extract-path";
 import { isKeyHandled, markKeyHandled } from "../utils";
@@ -50,10 +51,6 @@ export function saveRecentArchives(paths: string[]): void {
   }
 }
 
-function isMissingPathReason(reason: string | undefined): boolean {
-  return reason === "File does not exist.";
-}
-
 /** Drop recent entries whose paths are gone from disk; persist the pruned list. */
 export async function pruneMissingRecentArchives(): Promise<string[]> {
   const recent = loadRecentArchives();
@@ -68,7 +65,7 @@ export async function pruneMissingRecentArchives(): Promise<string[]> {
     const kept = recent.filter((path) => {
       const result = byPath.get(path);
       if (!result) return true;
-      return !isMissingPathReason(result.reason);
+      return result.reason !== MISSING_FILE_REASON;
     });
     if (kept.length !== recent.length) {
       saveRecentArchives(kept);

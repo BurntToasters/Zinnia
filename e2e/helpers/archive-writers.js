@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import zlib from "node:zlib";
+import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 
 // Minimal stored-only ZIP and ustar writers for hostile fixtures. 7-Zip's CLI
 // will not create `..`, absolute, or escaping-link member names, so these
@@ -145,4 +148,52 @@ export function buildUstarTar(entries) {
   }
   parts.push(Buffer.alloc(1024, 0));
   return Buffer.concat(parts);
+}
+
+const SLOW_TEXT_MB = 48;
+
+/**
+ * Writes `slow.txt` and packs it so that unpacking takes some seconds on a fast
+ * computer too. Returns the archive.
+ */
+export function writeSlowArchive(folder, name = "slow.7z", options = []) {
+  const file = path.join(folder, "slow.txt");
+  if (!fs.existsSync(file)) {
+    let seed = 7;
+    const next = () => (seed = (seed * 48271) % 2147483647);
+    const words = Array.from({ length: 4096 }, () =>
+      next()
+        .toString(36)
+        .slice(0, 3 + (next() % 6)),
+    );
+    const text = fs.openSync(file, "w");
+    for (let written = 0; written < SLOW_TEXT_MB; written += 1) {
+      let part = "";
+      while (part.length < 1 << 20) part += `${words[next() % 4096]} `;
+      fs.writeSync(text, part.slice(0, 1 << 20));
+    }
+    fs.closeSync(text);
+  }
+  const archive = path.join(folder, name);
+  const args = ["a", "-m0=PPMd:o=6:mem=64m", ...options, archive, "slow.txt"];
+  run7z(requireHostSidecar(), args, { cwd: folder });
+  return archive;
+}
+
+/** The seconds in a text such as "~1m 05s left". */
+export function secondsLeft(text) {
+  const match = /(?:(\d+)m )?(\d+)s left/.exec(text);
+  return match ? Number(match[1] ?? 0) * 60 + Number(match[2]) : null;
+}
+
+/** Fails if an update promised far more time than was left. Late ones are always small. */
+export function wrongTimesLeft(updates) {
+  const shown = updates.filter(
+    ({ percent, shownLeft }) =>
+      percent >= 20 && percent <= 60 && shownLeft !== null,
+  );
+  if (shown.length === 0) return ["no time left was shown"];
+  return shown.filter(
+    ({ shownLeft, reallyLeft }) => shownLeft > 3 * reallyLeft + 3,
+  );
 }

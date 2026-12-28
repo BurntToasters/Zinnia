@@ -41,10 +41,10 @@ import {
   parseArchiveOutputSelection,
 } from "../archive/output-selection";
 import {
-  currentBrowsedArchivePassword,
-  forgetBrowsedArchivePassword,
-  restoreBrowsedArchivePassword,
-} from "../archive/inspection";
+  forgetUnlistedPasswords,
+  knownPassword,
+  rememberPassword,
+} from "../known-password";
 import { state } from "../state";
 import type { ArchiveInfo } from "../browse-model";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
@@ -3386,7 +3386,8 @@ describe("stable browse listing state", () => {
 
 describe("stable browse Test password carry", () => {
   beforeEach(() => {
-    forgetBrowsedArchivePassword();
+    state.inputs = [];
+    forgetUnlistedPasswords();
   });
 
   function routeTestRun(archive: string, runArgs: string[][]): void {
@@ -3417,11 +3418,7 @@ describe("stable browse Test password carry", () => {
     app.dataset.mode = "browse";
     state.inputs = [archive];
     (document.getElementById("browse-password") as HTMLInputElement).value = "";
-    restoreBrowsedArchivePassword({
-      archive,
-      identity: `identity:${archive}`,
-      password: "remembered-secret",
-    });
+    rememberPassword(archive, `identity:${archive}`, "remembered-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs);
 
@@ -3429,20 +3426,19 @@ describe("stable browse Test password carry", () => {
 
     expect(result).toBe("passed");
     expect(runArgs[0]).toContain("-premembered-secret");
-    expect(currentBrowsedArchivePassword()).toBeNull();
+    expect(knownPassword(archive, `identity:${archive}`)).toBe(
+      "remembered-secret",
+    );
   });
 
-  it("V-test-carry-other-archive: ignores a record for another archive", async () => {
+  it("V-test-carry-other-archive: ignores the password of another archive", async () => {
     const archive = uniqueArchivePath("test-carry-other");
+    const other = uniqueArchivePath("other-archive");
     const app = document.getElementById("app") as HTMLElement;
     app.dataset.mode = "browse";
-    state.inputs = [archive];
+    state.inputs = [archive, other];
     (document.getElementById("browse-password") as HTMLInputElement).value = "";
-    restoreBrowsedArchivePassword({
-      archive: uniqueArchivePath("other-archive"),
-      identity: `identity:${archive}`,
-      password: "other-secret",
-    });
+    rememberPassword(other, `identity:${archive}`, "other-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs);
 
@@ -3452,17 +3448,13 @@ describe("stable browse Test password carry", () => {
     expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
   });
 
-  it("V-test-carry-other-identity: ignores a record for another identity", async () => {
+  it("V-test-carry-other-identity: ignores the password of another identity", async () => {
     const archive = uniqueArchivePath("test-carry-identity");
     const app = document.getElementById("app") as HTMLElement;
     app.dataset.mode = "browse";
     state.inputs = [archive];
     (document.getElementById("browse-password") as HTMLInputElement).value = "";
-    restoreBrowsedArchivePassword({
-      archive,
-      identity: "identity:changed",
-      password: "stale-secret",
-    });
+    rememberPassword(archive, "identity:changed", "stale-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs);
 
@@ -3472,25 +3464,21 @@ describe("stable browse Test password carry", () => {
     expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
   });
 
-  it("V-test-carry-extract-mode: does not use the browse record", async () => {
+  it("V-test-carry-extract-mode: uses a password from Browse in Extract too", async () => {
     const archive = uniqueArchivePath("test-carry-extract");
     const app = document.getElementById("app") as HTMLElement;
     app.dataset.mode = "extract";
     state.inputs = [archive];
     (document.getElementById("extract-password") as HTMLInputElement).value =
       "";
-    restoreBrowsedArchivePassword({
-      archive,
-      identity: `identity:${archive}`,
-      password: "browse-secret",
-    });
+    rememberPassword(archive, `identity:${archive}`, "browse-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs);
 
     const result = await testArchive();
 
     expect(result).toBe("passed");
-    expect(runArgs[0].some((arg) => arg.startsWith("-p"))).toBe(false);
+    expect(runArgs[0]).toContain("-pbrowse-secret");
   });
 });
 

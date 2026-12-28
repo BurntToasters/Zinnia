@@ -194,6 +194,13 @@ html[data-window-fx="basic"] body {
   color: var(--text-secondary);
 }
 
+/* A result can name files, so it needs more than the one line of a running job. */
+.extract-status--result {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .extract-error {
   min-width: 0;
   background: var(--danger-bg);

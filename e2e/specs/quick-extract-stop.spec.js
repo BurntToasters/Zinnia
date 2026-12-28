@@ -17,6 +17,15 @@ import {
   waitForPauseMarker,
 } from "../helpers/ui-driver.js";
 import {
+  clickQuickExtract,
+  closeFromTitleBar,
+  closeQuickExtracts,
+  quickExtractState,
+  switchToMain,
+  waitForQuickExtract,
+  waitForWindowClosed,
+} from "../helpers/quick-extract.js";
+import {
   findLeftovers,
   sevenZipProcesses,
   writeEvidence,
@@ -42,63 +51,13 @@ const question = (action) => ({
   cancel: "Keep running",
 });
 
-/** `problem` is not named `error`: WebDriver takes that key for a failed command. */
-async function windowState() {
-  return browser.execute(() => {
-    const text = (id) => document.getElementById(id)?.textContent ?? "";
-    const usable = (id) => {
-      const button = document.getElementById(id);
-      return Boolean(button && !button.hidden && !button.disabled);
-    };
-    const error = document.getElementById("extract-error");
-    return {
-      heading: document.querySelector("h1")?.textContent ?? "",
-      status: text("extract-status"),
-      question: document.getElementById("input-modal-overlay").hidden
-        ? null
-        : {
-            title: text("input-modal-title"),
-            message: text("input-modal-label"),
-            confirm: text("input-modal-confirm"),
-            cancel: text("input-modal-cancel"),
-          },
-      problem: error.hidden
-        ? null
-        : `${error.querySelector(".extract-error-title").textContent}: ${text("error-detail")}`,
-      cancelUsable: usable("cancel-btn"),
-    };
-  });
-}
-
-async function waitForState(matches, description, timeout) {
-  let state;
-  try {
-    await browser.waitUntil(
-      async () => {
-        state = await windowState();
-        return matches(state);
-      },
-      { timeout, interval: 100 },
-    );
-  } catch {
-    throw new Error(`${description}; window shows ${JSON.stringify(state)}`);
-  }
-  return state;
-}
-
 async function waitForQuestion(action) {
-  const state = await waitForState(
+  const state = await waitForQuickExtract(
     (current) => current.question !== null,
     `no question before the ${action}`,
     5_000,
   );
   assert.deepEqual(state.question, question(action));
-}
-
-function click(id) {
-  return browser.execute((target) => {
-    document.getElementById(target).click();
-  }, id);
 }
 
 /** Quits the way Cmd+Q does. The app may be gone before it could answer. */
@@ -111,14 +70,14 @@ function requestQuit() {
 }
 
 async function declineAndKeepRunning() {
-  await click("input-modal-cancel");
-  const state = await waitForState(
+  await clickQuickExtract("input-modal-cancel");
+  const state = await waitForQuickExtract(
     (current) => current.question === null,
     "the declined question stayed open",
     5_000,
   );
   assert.equal(state.heading, "Extracting", "declining ended the extraction");
-  assert.equal(state.cancelUsable, true, "declining disabled Cancel");
+  assert.ok(state.buttons.includes("cancel-btn"), "declining disabled Cancel");
   assert.equal(
     await invokeBackend("is_7z_running"),
     true,
@@ -143,18 +102,6 @@ function assertNothingLeft() {
   assert.deepEqual(sevenZipProcesses(), [], "7-Zip is still running");
 }
 
-async function switchToMain() {
-  await browser.switchToWindow("main");
-  await browser.tauri.switchWindow("main");
-}
-
-async function waitForWindowClosed(label, timeout) {
-  await browser.waitUntil(
-    async () => !(await browser.tauri.listWindows()).includes(label),
-    { timeout, interval: 100, timeoutMsg: `${label} did not close` },
-  );
-}
-
 describe("stopping a quick extract", function () {
   this.timeout(5 * 60_000);
 
@@ -172,13 +119,7 @@ describe("stopping a quick extract", function () {
         timeoutMsg: "the previous extraction is still running",
       },
     );
-    for (const label of await browser.tauri.listWindows()) {
-      if (!label.startsWith("extract-")) continue;
-      await browser.tauri.switchWindow(label);
-      await clickAndLoseWindow("close-btn");
-      await switchToMain();
-      await waitForWindowClosed(label, 10_000);
-    }
+    await closeQuickExtracts();
     fs.rmSync(CASE.marker, { force: true });
     fs.rmSync(DESTINATION, { recursive: true, force: true });
   });
@@ -187,11 +128,11 @@ describe("stopping a quick extract", function () {
     const label = await openQuickExtract(CASE.archive);
     const heldAt = await waitForPauseMarker(CASE.marker, CASE.point);
 
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await waitForQuestion("close");
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await browser.pause(500);
-    assert.deepEqual((await windowState()).question, question("close"));
+    assert.deepEqual((await quickExtractState()).question, question("close"));
     await declineAndKeepRunning();
 
     await switchToMain();
@@ -202,23 +143,23 @@ describe("stopping a quick extract", function () {
     await waitForQuestion("quit");
     await declineAndKeepRunning();
 
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await waitForQuestion("close");
-    await click("input-modal-confirm");
+    await clickQuickExtract("input-modal-confirm");
     const acceptedAfterMs = Date.now() - heldAt;
     assert.ok(
       acceptedAfterMs < CASE.pauseMs - STOP_WAIT_MS - 3_000,
       `the window was closed ${acceptedAfterMs} ms into the hold, too late to see a stop fail`,
     );
-    const failed = await waitForState(
+    const failed = await waitForQuickExtract(
       (current) => current.problem !== null,
       "a stop that took too long was not shown",
       STOP_WAIT_MS + 3_000,
     );
     assert.match(failed.problem, /^Could not cancel safely: .*still running/);
-    assert.equal(failed.cancelUsable, true, "Cancel stayed disabled");
+    assert.ok(failed.buttons.includes("cancel-btn"), "Cancel stayed disabled");
 
-    const ended = await waitForState(
+    const ended = await waitForQuickExtract(
       (current) => current.heading === "Extraction cancelled",
       "the stopped extraction did not end as cancelled",
       CASE.pauseMs,
@@ -241,9 +182,9 @@ describe("stopping a quick extract", function () {
     const label = await openQuickExtract(CASE.archive);
     const heldAt = await waitForPauseMarker(CASE.marker, CASE.point);
     await waitUntilStopCanFinish(heldAt);
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await waitForQuestion("close");
-    await click("input-modal-confirm");
+    await clickQuickExtract("input-modal-confirm");
     await switchToMain();
     await waitForWindowClosed(label, STOP_WAIT_MS + 5_000);
     const closedAfterMs = Date.now() - heldAt;
@@ -265,7 +206,7 @@ describe("stopping a quick extract", function () {
     fs.copyFileSync(path.join(REPO_ROOT, "zips", "encrypted-aes.zip"), archive);
     await openQuickExtract(archive);
     await waitForPauseMarker(CASE.marker, CASE.point);
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await waitForQuestion("close");
     await browser.waitUntil(
       async () => !(await invokeBackend("is_7z_running")),
@@ -275,17 +216,17 @@ describe("stopping a quick extract", function () {
       },
     );
     await browser.pause(500);
-    const waiting = await windowState();
+    const waiting = await quickExtractState();
     assert.deepEqual(waiting.question, question("close"));
     assert.equal(waiting.heading, "Extracting", "the extraction was given up");
 
-    await click("input-modal-cancel");
+    await clickQuickExtract("input-modal-cancel");
     const label = await waitForInputModalLabel(
       "Enter password",
       "the password was not asked for after the question",
     );
-    await click("input-modal-cancel");
-    await waitForState(
+    await clickQuickExtract("input-modal-cancel");
+    await waitForQuickExtract(
       (current) => current.heading === "Extraction cancelled",
       "cancelling the password did not end the extraction",
       5_000,
@@ -301,9 +242,9 @@ describe("stopping a quick extract", function () {
   it("closes a finished window although another job runs by then", async () => {
     const label = await openQuickExtract(CASE.archive);
     await waitForPauseMarker(CASE.marker, CASE.point);
-    await click("titlebar-close");
+    await closeFromTitleBar();
     await waitForQuestion("close");
-    await waitForState(
+    await waitForQuickExtract(
       (current) => current.heading === "Extraction complete",
       "the extraction behind the question did not finish",
       CASE.pauseMs + 10_000,
@@ -341,7 +282,7 @@ describe("stopping a quick extract", function () {
     await waitForQuestion("quit");
     // The app ends here, so the teardown must not ask it to quit once more.
     globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;
-    await click("input-modal-confirm");
+    await clickQuickExtract("input-modal-confirm");
     await browser.waitUntil(
       async () =>
         browser

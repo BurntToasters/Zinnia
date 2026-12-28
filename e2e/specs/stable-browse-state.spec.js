@@ -23,6 +23,7 @@ import {
   waitForMainWindow,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
+import { basicState, openBasicView } from "../helpers/basic.js";
 import { treeManifest, writeEvidence } from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -660,4 +661,43 @@ describe("stable browse state", function () {
       durationMs: Date.now() - started,
     });
   });
+
+  for (const [view, button] of [
+    ["browse", "basic-browse-test"],
+    ["extract", "basic-browse-contents"],
+  ]) {
+    it(`E8 says why a job from the ${view} view ended when the archive is gone`, async function () {
+      const scenario = path.join(ROOT, "e8");
+      writeTextFile(path.join(scenario, "src", "gone.txt"), "gone\n");
+      const archive = buildArchive(
+        path.join(scenario, "gone.7z"),
+        path.join(scenario, "src"),
+        ["gone.txt"],
+      );
+      await resetForScenario();
+      await openBasicBrowseForArchive(archive);
+      await waitForArchiveIdle();
+      await openBasicView(view);
+      fs.rmSync(archive);
+      await browser.execute((id) => {
+        document.getElementById(id).click();
+      }, button);
+      // The click only starts the job.
+      await browser.pause(500);
+      await waitForArchiveIdle();
+      const status = await browser.execute(() => {
+        const line = document.getElementById("basic-browse-status");
+        return { text: line.textContent, classes: line.className };
+      });
+      const shown = await basicState();
+      writeEvidence(EVIDENCE_DIR, `stable-browse-state-e8-${view}`, {
+        scenario: `stable-browse-state-e8-${view}`,
+        status,
+        shown,
+      });
+      assert.equal(shown.view, "browse");
+      assert.match(status.text, /no longer exists/);
+      assert.match(status.classes, /is-error/);
+    });
+  }
 });

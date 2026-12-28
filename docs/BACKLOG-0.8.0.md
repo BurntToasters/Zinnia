@@ -83,4 +83,3 @@ not set an order or a release.
   removed counts as success, so a leftover package is not reported.
 - **Old menu entry from 0.5.x on Windows:** the duplicate `ZinniaOpen` entry of
   those versions is no longer cleaned up.
-- **Password after Test:** "Test, then extract" asks for the same password twice.

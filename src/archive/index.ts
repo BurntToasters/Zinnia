@@ -40,7 +40,6 @@ export { runSelectiveExtractFromModal } from "./selective-run";
 
 export {
   truncateForDialog,
-  formatBatchEta,
   type Run7zResult,
   type ArchiveTestResult,
   addFilesToArchive,

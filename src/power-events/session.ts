@@ -14,6 +14,7 @@ import {
   openSelectiveExtractModal,
 } from "../archive";
 import { chooseOutput, chooseExtract, addFiles, addFolder } from "../files";
+import { resetOutputPath } from "../output-path";
 import { wireShortcutsEvents } from "../power-shortcuts";
 
 export function wireSessionEvents(): void {
@@ -28,10 +29,8 @@ export function wireSessionEvents(): void {
       return;
     }
     state.inputs.length = 0;
-    state.lastAutoOutputPath = null;
+    resetOutputPath();
     renderInputs();
-    $<HTMLInputElement>("output-path").value = "";
-    $<HTMLInputElement>("archive-name").value = "";
     const bc = document.getElementById("browse-contents");
     if (bc) bc.hidden = true;
   });

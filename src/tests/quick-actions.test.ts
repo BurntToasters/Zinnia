@@ -195,7 +195,7 @@ describe("executeQuickAction", () => {
     );
   });
 
-  it("preserves an extract password only between test and extract", async () => {
+  it("does not put a typed password back between test and extract", async () => {
     const app = document.getElementById("app") as HTMLElement;
     app.dataset.mode = "extract";
     const password = document.getElementById(
@@ -207,11 +207,12 @@ describe("executeQuickAction", () => {
       return "passed";
     });
     mocks.runAction.mockImplementationOnce(async () => {
-      expect(password.value).toBe("transient-secret");
+      expect(password.value).toBe("");
     });
 
     await executeQuickAction("extract-test-then-extract");
 
+    expect(mocks.runAction).toHaveBeenCalledTimes(1);
     expect(password.value).toBe("");
   });
 

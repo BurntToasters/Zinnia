@@ -852,7 +852,7 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     );
     assert.match(
       completion.body,
-      /does not exist/i,
+      /no longer exists/i,
       "the failure panel does not name the missing archive",
     );
     assert.equal(

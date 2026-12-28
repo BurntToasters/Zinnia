@@ -1,0 +1,230 @@
+import fs from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { browser } from "@wdio/globals";
+import {
+  parseSltMemberPaths,
+  requireHostSidecar,
+  run7z,
+} from "../../scripts/archive-fixtures.js";
+import {
+  clickBasicRecentArchive,
+  confirmDialogTitles,
+  dismissToasts,
+  openBasicRecentsMenu,
+  queueConfirmResult,
+  queueDialogResult,
+  setInputValue,
+  switchToBasicWorkspace,
+  switchToPowerWorkspace,
+  toastTexts,
+  waitForArchiveIdle,
+  waitForE2eHook,
+  waitForMainWindow,
+} from "../helpers/ui-driver.js";
+import {
+  basicState,
+  dropFiles,
+  openBasicView,
+  waitForBasicResult,
+} from "../helpers/basic.js";
+import { writeEvidence } from "../helpers/recovery-harness.js";
+import { removeFolder, writeFiles } from "../helpers/files.js";
+
+// Files that are dropped while Compress is open in Basic are added to its list.
+// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A10).
+
+const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
+const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-drop");
+const NAMES = ["a.txt", "b.txt", "c.txt", "d.txt"];
+const LIMIT = 4096;
+
+const inRoot = (...names) => names.map((name) => path.join(ROOT, name));
+
+function record(name, details) {
+  const scenario = `basic-drop-${name}`;
+  writeEvidence(EVIDENCE_DIR, scenario, { scenario, ...details });
+}
+
+async function compressTo(archive) {
+  await setInputValue("#basic-output-path", archive);
+  await browser.execute(() =>
+    document.getElementById("basic-run-compress").click(),
+  );
+  return waitForBasicResult();
+}
+
+function membersOf(archive) {
+  const listing = run7z(requireHostSidecar(), ["l", "-slt", archive]);
+  return parseSltMemberPaths(listing.stdout).sort();
+}
+
+describe("files that are dropped on Basic", function () {
+  this.timeout(4 * 60_000);
+
+  before(async () => {
+    await waitForMainWindow();
+    await waitForE2eHook();
+  });
+
+  beforeEach(async () => {
+    await switchToBasicWorkspace();
+    await dismissToasts();
+    removeFolder(ROOT);
+    writeFiles(ROOT, Object.fromEntries(NAMES.map((name) => [name, name])));
+    for (const name of ["one.7z", "two.7z"]) {
+      fs.copyFileSync(process.env.ZINNIA_E2E_HELLO_7Z, path.join(ROOT, name));
+    }
+    await openBasicView("compress");
+    await browser.execute(() =>
+      document.getElementById("basic-clear-inputs").click(),
+    );
+  });
+
+  it("are added to the list of Compress", async () => {
+    const first = await dropFiles(inRoot("a.txt"));
+    const second = await dropFiles(inRoot("b.txt", "a.txt"));
+    const archive = path.join(ROOT, "new.7z");
+    const result = await compressTo(archive);
+    const members = fs.existsSync(archive) ? membersOf(archive) : null;
+    record("added", { first, second, result, members });
+    assert.deepEqual([first.view, first.files], ["compress", ["a.txt"]]);
+    assert.deepEqual(second.files, ["a.txt", "b.txt"]);
+    assert.deepEqual(members, ["a.txt", "b.txt"]);
+  });
+
+  it("are added without a question when an archive is among them", async () => {
+    const asked = await confirmDialogTitles();
+    const alone = await dropFiles(inRoot("one.7z"));
+    // Without an answer, a question would wait for a person.
+    await queueConfirmResult(true);
+    await openBasicView("compress");
+    const mixed = await dropFiles(inRoot("c.txt", "two.7z"));
+    const askedNow = await confirmDialogTitles();
+    record("archives", { alone, mixed, asked, askedNow });
+    assert.deepEqual([alone.view, alone.files], ["compress", ["one.7z"]]);
+    assert.equal(mixed.view, "compress");
+    assert.deepEqual(mixed.files, ["one.7z", "c.txt", "two.7z"]);
+    assert.deepEqual(askedNow, asked);
+  });
+
+  it("start a new list while the last archive is reported as finished", async () => {
+    await dropFiles(inRoot("a.txt", "b.txt"));
+    const result = await compressTo(path.join(ROOT, "new.7z"));
+    const next = await dropFiles(inRoot("d.txt"));
+    record("after-success", { result, next });
+    assert.equal(result.title, "Archive created");
+    assert.deepEqual([next.view, next.files], ["compress", ["d.txt"]]);
+    assert.equal(next.result, null);
+  });
+
+  it("are added to the list of a job that failed", async () => {
+    await dropFiles(inRoot("a.txt"));
+    const result = await compressTo(path.join(ROOT, "missing", "new.7z"));
+    const next = await dropFiles(inRoot("b.txt"));
+    record("after-failure", { result, next });
+    assert.notEqual(result.title, "Archive created");
+    assert.deepEqual([next.view, next.files], ["compress", ["a.txt", "b.txt"]]);
+    assert.equal(next.result, null);
+  });
+
+  it("are left out when the list is full, and the user is told", async () => {
+    const many = Array.from({ length: LIMIT + 2 }, (_, i) => `many/${i}.txt`);
+    writeFiles(ROOT, Object.fromEntries(many.map((name) => [name, ""])));
+    const files = inRoot(...many);
+    await dropFiles(files.slice(0, LIMIT - 1));
+    const full = await dropFiles(files.slice(LIMIT - 1));
+    const toasts = await toastTexts();
+    const count = full.files.length;
+    const isLastInSight = await browser.execute(() => {
+      const row = document.getElementById("basic-input-list").lastElementChild;
+      const { x, y, width, height } = row.getBoundingClientRect();
+      return row.contains(
+        document.elementFromPoint(x + width / 2, y + height / 2),
+      );
+    });
+    record("limit", { count, last: full.files.at(-1), isLastInSight, toasts });
+    assert.equal(count, LIMIT);
+    assert.equal(full.files.at(-1), `${LIMIT - 1}.txt`);
+    assert.equal(isLastInSight, true);
+    assert.match(toasts.join("\n"), /4,096.*2 more items were not added/);
+  });
+
+  it("replace the list outside of Compress", async () => {
+    await dropFiles(inRoot("a.txt"));
+    await openBasicView("home");
+    const fromHome = await dropFiles(inRoot("b.txt"));
+    await openBasicView("home");
+    await dropFiles(inRoot("one.7z", "two.7z"));
+    fs.copyFileSync(path.join(ROOT, "one.7z"), path.join(ROOT, "three.7z"));
+    const onExtract = await dropFiles(inRoot("two.7z", "three.7z"));
+    record("other-views", { fromHome, onExtract });
+    assert.deepEqual([fromHome.view, fromHome.files], ["compress", ["b.txt"]]);
+    assert.equal(onExtract.view, "extract");
+    assert.deepEqual(onExtract.files, ["two.7z", "three.7z"]);
+  });
+
+  for (const workspace of ["Basic", "Power"]) {
+    it(`can be taken out again when they come from Add files in ${workspace}`, async () => {
+      const [list, add] =
+        workspace === "Basic"
+          ? ["#basic-input-list", "basic-add-files"]
+          : ["#input-list", "add-files"];
+      if (workspace === "Power") await switchToPowerWorkspace();
+      const rows = () =>
+        browser.execute((selector) => {
+          const buttons = document.querySelectorAll(
+            `${selector} button[aria-label^="Remove "]`,
+          );
+          return [...buttons].map((button) => ({
+            name: button
+              .getAttribute("aria-label")
+              .split(/[ /\\\\]/)
+              .at(-1),
+            enabled: !button.disabled,
+          }));
+        }, list);
+      const waitForRows = (count) =>
+        browser.waitUntil(async () => (await rows()).length === count, {
+          timeout: 10_000,
+          timeoutMsg: `the list did not get ${count} rows`,
+        });
+      await queueDialogResult(inRoot("a.txt", "b.txt"));
+      await browser.execute((id) => document.getElementById(id).click(), add);
+      await waitForRows(2);
+      await waitForArchiveIdle();
+      const added = await rows();
+      record(`add-files-${workspace}`, { added });
+      assert.deepEqual(added, [
+        { name: "a.txt", enabled: true },
+        { name: "b.txt", enabled: true },
+      ]);
+      await browser.execute(
+        (selector) => document.querySelector(`${selector} button`).click(),
+        list,
+      );
+      await waitForRows(1);
+      assert.equal((await rows())[0].name, "b.txt");
+    });
+  }
+
+  it("do not change how a recent archive is opened", async () => {
+    const archive = path.join(ROOT, "recent.7z");
+    await dropFiles(inRoot("a.txt"));
+    await compressTo(archive);
+    const before = await dropFiles(inRoot("b.txt"));
+    await openBasicRecentsMenu();
+    await clickBasicRecentArchive(archive);
+    await browser.waitUntil(
+      async () => {
+        const { view, busy } = await basicState();
+        return view === "browse" && !busy;
+      },
+      { timeout: 30_000, timeoutMsg: "the recent archive was not opened" },
+    );
+    const recent = await basicState();
+    record("recent", { before, recent });
+    assert.deepEqual([before.view, before.files], ["compress", ["b.txt"]]);
+    assert.equal(recent.card, "recent.7z");
+  });
+});

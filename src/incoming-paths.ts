@@ -19,6 +19,7 @@ import {
 import { handleBasicExtractAction, setBasicView } from "./basic";
 import { showToast } from "./toast";
 import { isBlockingModalOpen } from "./power-helpers";
+import { refreshInputButtons } from "./input-lock";
 import {
   resolveExtractDestinationAutofill,
   shouldAutofillExtractDestination,
@@ -168,15 +169,6 @@ export function isIncomingPathBusy(): boolean {
   return isIncomingPathMutationBlocked() || state.incomingPathsApplying;
 }
 
-function refreshIncomingPathMutationControls(): void {
-  const locked =
-    state.running || state.operationPreparing || state.incomingPathsApplying;
-  for (const id of ["add-files", "add-folder", "clear-inputs"]) {
-    const el = document.getElementById(id) as HTMLButtonElement | null;
-    if (el) el.disabled = locked;
-  }
-}
-
 async function pauseBeforeNextCheck(): Promise<void> {
   if (isIncomingPathMutationBlocked()) markBackendWaitBegun();
   await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
@@ -194,7 +186,7 @@ export async function acquireIncomingPathLock(): Promise<void> {
     }
     state.incomingPathsApplying = true;
     if (!isIncomingPathMutationBlocked()) {
-      refreshIncomingPathMutationControls();
+      refreshInputButtons();
       return;
     }
     state.incomingPathsApplying = false;
@@ -203,7 +195,7 @@ export async function acquireIncomingPathLock(): Promise<void> {
 
 export function releaseIncomingPathLock(): void {
   state.incomingPathsApplying = false;
-  refreshIncomingPathMutationControls();
+  refreshInputButtons();
 }
 
 /** Wait until jobs/prep/applying clear without taking the lock. */

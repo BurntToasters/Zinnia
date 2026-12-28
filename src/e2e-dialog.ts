@@ -45,3 +45,11 @@ export function readE2eConfirmTitles(): string[] {
   if (!isE2eFrontend()) return [];
   return [...recordedConfirmTitles];
 }
+
+/**
+ * E2E builds answer some questions by themselves. A test can ask for the real one,
+ * also in a window without a test hook.
+ */
+export function showsE2eQuestions(): boolean {
+  return localStorage.getItem("zinnia-e2e-questions") === "show";
+}

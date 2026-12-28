@@ -13,7 +13,9 @@ import {
 import { formatBatchNameList, pluralArchives } from "../archive/ops";
 import { clearPasswordFields, runWithPasswordRetry } from "../archive/runtime";
 import { runWithPasswordRetry as runExtractWindowRetry } from "../extract-window/password-retry";
-import { clearBrowsePasswordFields, onBrowseSecretsForget } from "../ui/inputs";
+import { clearBrowsePasswordFields } from "../ui/inputs";
+import { knownPassword, rememberPassword } from "../known-password";
+import { state } from "../state";
 import { refreshIcons } from "../icons";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 
@@ -334,19 +336,20 @@ describe("V-runtime and V-extract-window: retry loop converts a rejected passwor
   });
 });
 
-describe("V-clear-password-fields and V-clear-browse-fields: remembered browse password (M5)", () => {
-  it("V-clear-password-fields: clearing password fields after a run runs the forget listeners", () => {
-    const forget = vi.fn();
-    onBrowseSecretsForget(forget);
-    clearPasswordFields();
-    expect(forget).toHaveBeenCalled();
+describe("V-clear-password-fields and V-clear-browse-fields: known password (M5)", () => {
+  beforeEach(() => {
+    state.inputs = ["/tmp/known.7z"];
+    rememberPassword("/tmp/known.7z", "identity", "secret");
   });
 
-  it("V-clear-browse-fields: clearing the browse password fields runs the forget listeners", () => {
-    const forget = vi.fn();
-    onBrowseSecretsForget(forget);
+  it("V-clear-password-fields: clearing the fields after a run keeps a known password", () => {
+    clearPasswordFields();
+    expect(knownPassword("/tmp/known.7z", "identity")).toBe("secret");
+  });
+
+  it("V-clear-browse-fields: clearing the browse fields keeps a known password", () => {
     clearBrowsePasswordFields();
-    expect(forget).toHaveBeenCalled();
+    expect(knownPassword("/tmp/known.7z", "identity")).toBe("secret");
   });
 });
 

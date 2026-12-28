@@ -34,7 +34,7 @@ import {
 } from "../presets";
 import { discardPendingUpdate, discardUpdateOfOtherChannel } from "../updater";
 import { syncBasicWorkspaceFromPower } from "../basic";
-import { resumeBasicView, syncBasicSecretsToPower } from "../basic/sync";
+import { resumeBasicView, syncBasicChoicesToPower } from "../basic/sync";
 import { resetRuntimeStateForFirstRun } from "../power-helpers";
 import { showToast } from "../toast";
 import { runSetupWizardFlow } from "./setup-wizard-flow";
@@ -87,7 +87,7 @@ export function wireSettingsEvents(): void {
       getWorkspaceMode() === "basic" &&
       state.currentSettings.workspaceMode === "power"
     ) {
-      syncBasicSecretsToPower();
+      syncBasicChoicesToPower();
     }
     setWorkspaceMode(state.currentSettings.workspaceMode, { persist: false });
     void syncWorkspaceWindowFx();

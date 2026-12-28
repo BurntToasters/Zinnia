@@ -7,7 +7,7 @@ import {
   setUiDensity,
 } from "../ui";
 import { setBasicView, syncBasicWorkspaceFromPower } from "../basic";
-import { resumeBasicView, syncBasicSecretsToPower } from "../basic/sync";
+import { resumeBasicView, syncBasicChoicesToPower } from "../basic/sync";
 import { refreshQuickActionRepeatState } from "../quick-actions";
 
 export function wireWorkspaceChromeEvents(): void {
@@ -21,7 +21,7 @@ export function wireWorkspaceChromeEvents(): void {
           btn.dataset.workspaceModeBtn === "power" ? "power" : "basic";
         const previousMode = getWorkspaceMode();
         if (previousMode === "basic" && mode === "power") {
-          syncBasicSecretsToPower();
+          syncBasicChoicesToPower();
         }
         setWorkspaceMode(mode);
         if (mode === "basic") {

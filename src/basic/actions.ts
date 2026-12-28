@@ -21,7 +21,8 @@ import {
 } from "../archive";
 import { isCompoundTarName } from "../archive/args";
 import { runActionAfterNativeSave } from "../archive/ops";
-import { browsedArchivePasswordFor } from "../archive/inspection";
+import { findKnownPassword } from "../known-password";
+import { MISSING_FILE_REASON, missingFilesMessage } from "../path-display";
 import {
   clearPasswordFields,
   ensureRuntimeReady,
@@ -42,6 +43,7 @@ import {
   chooseBasicExtractDestination,
   chooseBasicOutputPath,
   renderBasicDestinations,
+  resetBasicOutput,
 } from "./sync";
 import {
   showBasicProgress,
@@ -51,6 +53,8 @@ import {
 } from "./progress";
 import { showToast } from "../toast";
 import { waitUntilIncomingPathsApplyingClear } from "../incoming-paths";
+import { addInputPaths } from "../files";
+import { isInputListLocked } from "../input-lock";
 import { confirmWithE2eQueue, takeE2eDialogResult } from "../e2e-dialog";
 import { userFacingBackendError } from "../error-hints";
 
@@ -179,14 +183,8 @@ export interface BasicPreparation {
 
 let basicPreparationGeneration = 0;
 
-export function isBasicInteractionLocked(): boolean {
-  return (
-    state.running || state.operationPreparing || state.incomingPathsApplying
-  );
-}
-
 export function beginBasicPreparation(): BasicPreparation | null {
-  if (isBasicInteractionLocked() || getWorkspaceMode() !== "basic") return null;
+  if (isInputListLocked() || getWorkspaceMode() !== "basic") return null;
   const preparation: BasicPreparation = {
     generation: ++basicPreparationGeneration,
     inputs: [...state.inputs],
@@ -329,6 +327,41 @@ export async function handleBasicDrop(paths: string[]): Promise<void> {
   }
 }
 
+/** Starts a new list, without the name and the place of the last archive. */
+export function resetBasicCompress(): void {
+  state.inputs.length = 0;
+  resetBasicOutput();
+  renderInputs();
+}
+
+/**
+ * Adds dropped files to the list of Compress, archives too. After a finished job they
+ * start a new list. After a failed one they join its list, as its Close button keeps it.
+ */
+function addToBasicCompress(paths: string[]): void {
+  const result = document.getElementById("basic-compress-completion");
+  const again = document.getElementById("basic-compress-again");
+  const isFinished =
+    result?.classList.contains("is-active") === true &&
+    again?.dataset.completionAction === "reset";
+  if (isFinished) resetBasicCompress();
+  hideBasicCompletion("compress");
+  addInputPaths(paths);
+  document
+    .getElementById("basic-input-list")
+    ?.lastElementChild?.scrollIntoView({ block: "nearest" });
+}
+
+async function handleDroppedFiles(paths: string[]): Promise<void> {
+  // Queue behind OS handoffs instead of silently discarding.
+  await waitUntilIncomingPathsApplyingClear();
+  if (getBasicView() === "compress" && !isInputListLocked()) {
+    addToBasicCompress(paths);
+  } else {
+    await handleBasicDrop(paths);
+  }
+}
+
 async function handleBasicCompressActionOnce(
   preparation: BasicPreparation,
 ): Promise<void> {
@@ -434,7 +467,7 @@ async function handleBasicCompressActionOnce(
   }
 
   setMode("add");
-  const restorePowerOnlyFields = syncBasicBeforeRun();
+  const restorePowerForm = syncBasicBeforeRun();
   try {
     // Re-validate immediately before unlocking prep and starting the job so a
     // late input mutation cannot slip past the post-save check.
@@ -450,7 +483,7 @@ async function handleBasicCompressActionOnce(
       await runAction();
     }
   } finally {
-    restorePowerOnlyFields();
+    restorePowerForm();
   }
 }
 
@@ -533,7 +566,6 @@ async function handleBasicExtractActionOnce(
   // (busy backend, truncated listing, IPC error). Do not prompt upfront then:
   // the run prompts when 7-Zip reports that a password is required, so a
   // plaintext archive is never blocked by a failed check.
-  const carriedPassword = browsedArchivePasswordFor(archive);
   const encryptionCheck = await isArchiveEncrypted(archive);
   if (!isBasicPreparationCurrent(preparation)) return;
   if (encryptionCheck === null) {
@@ -556,14 +588,16 @@ async function handleBasicExtractActionOnce(
     const [validation] = validations;
     if (!isBasicPreparationCurrent(preparation)) return;
     if (!validation?.valid) {
+      const reason = validation?.reason?.trim();
       showBasicCompletion(
         "extract",
         false,
         "Check your choices",
-        userFacingBackendError(
-          validation?.reason?.trim() ??
-            "This archive path is not supported for extraction.",
-        ),
+        reason === MISSING_FILE_REASON
+          ? missingFilesMessage([archive])
+          : userFacingBackendError(
+              reason ?? "This archive path is not supported for extraction.",
+            ),
       );
       return;
     }
@@ -572,11 +606,16 @@ async function handleBasicExtractActionOnce(
       "debug",
     );
   }
-  // Reuse the password that opened this archive in Browse, if it still matches.
-  let password = (await carriedPassword) ?? typedBrowsePassword ?? "";
-  if (!isBasicPreparationCurrent(preparation)) return;
-
-  if (encryptionCheck === true && !password) {
+  const basicPasswordInput = document.getElementById(
+    "basic-extract-password",
+  ) as HTMLInputElement | null;
+  let password = typedBrowsePassword ?? basicPasswordInput?.value ?? "";
+  // The run finds a known password itself, so it never gets into a field.
+  if (
+    encryptionCheck === true &&
+    !password &&
+    !(await findKnownPassword(archive))
+  ) {
     while (!password) {
       const input = await promptInput({
         title: "Password required",
@@ -590,6 +629,7 @@ async function handleBasicExtractActionOnce(
       password = input;
     }
   }
+  if (!isBasicPreparationCurrent(preparation)) return;
 
   // 2. Respect a destination already entered in Basic. Open the picker only
   // when the field is empty; typed paths must not unexpectedly trigger a
@@ -633,13 +673,9 @@ async function handleBasicExtractActionOnce(
     return;
   }
 
-  // 3. Populate the fields only for the immediate extraction run. A password
-  // typed into the field stays when nothing was prompted (unknown encryption
-  // state), and the run cleanup clears both fields once 7-Zip has started.
+  // 3. Populate the fields only for the immediate extraction run. Its cleanup
+  // clears both fields once 7-Zip has started.
   if (password) {
-    const basicPasswordInput = document.getElementById(
-      "basic-extract-password",
-    ) as HTMLInputElement | null;
     if (basicPasswordInput) {
       basicPasswordInput.value = password;
     }
@@ -654,7 +690,7 @@ async function handleBasicExtractActionOnce(
   if (!derivedDestination) chooseBasicExtractDestination(output);
 
   setMode("extract");
-  const restorePowerOnlyFields = syncBasicBeforeRun();
+  const restorePowerForm = syncBasicBeforeRun();
   try {
     // Re-validate immediately before unlocking prep and starting the job so a
     // late input mutation cannot apply a verified password to another archive.
@@ -666,7 +702,7 @@ async function handleBasicExtractActionOnce(
     finishBasicPreparation(preparation);
     await runAction();
   } finally {
-    restorePowerOnlyFields();
+    restorePowerForm();
   }
 }
 
@@ -732,14 +768,11 @@ export function handleBasicDragDrop(type: string, paths?: string[]): void {
   if (type === "drop") {
     dropzone?.classList.remove("is-drag-over");
     workspace?.classList.remove("is-drag-over");
-    if (paths && paths.length > 0) {
-      // Queue behind OS handoffs instead of silently discarding.
-      void handleBasicDrop(paths);
-    }
+    if (paths && paths.length > 0) void handleDroppedFiles(paths);
     return;
   }
 
-  if (isBasicInteractionLocked()) {
+  if (isInputListLocked()) {
     dropzone?.classList.remove("is-drag-over");
     workspace?.classList.remove("is-drag-over");
     return;

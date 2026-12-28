@@ -1,6 +1,7 @@
 import { listenToOwnWindow } from "../window-events";
 import {
   isSevenZipRunInFlight,
+  sevenZipTimeLeft,
   takeCompletionIncomplete,
   takeCompletionNotices,
   takeCompletionWarning,
@@ -15,19 +16,20 @@ import {
   setProgressPercentClass,
 } from "../progress-bar";
 import {
-  formatEta,
   SAFE_COPY_PROGRESS_LABEL,
   type ProgressUpdate,
 } from "../progress-update";
 import { basename } from "../path-display";
+import { isInputListButton, refreshInputButtons } from "../input-lock";
 import { looksLikeWindowsPath } from "../extract-path";
 import { rememberRecentArchive } from "./recent";
 
-/** Operation labels stay on screen for the whole run. */
+/** Operation labels stay on screen for the whole run, or for one archive of a batch. */
 const OPERATION_LABELS: Record<"compress" | "extract", string> = {
   compress: "Compressing…",
   extract: "Extracting…",
 };
+const BATCH_POSITION_PATTERN = /^Extracting \d+ of \d+$/;
 
 type BasicProgressDetailValues = {
   percent?: string;
@@ -77,6 +79,15 @@ function setBasicProgressDetail(
   }
 }
 
+function startBasicProgressStep(
+  section: "compress" | "extract",
+  label: string,
+): void {
+  const status = document.getElementById(`basic-${section}-status`);
+  if (status) status.textContent = label;
+  setBasicProgressDetail(section, { percent: "", eta: "", file: "" });
+}
+
 export function showBasicProgress(section: "compress" | "extract"): void {
   const progress = document.getElementById(`basic-${section}-progress`);
   const completion = document.getElementById(`basic-${section}-completion`);
@@ -85,9 +96,7 @@ export function showBasicProgress(section: "compress" | "extract"): void {
     progress.setAttribute("aria-busy", "true");
   }
   if (completion) completion.classList.remove("is-active");
-  const status = document.getElementById(`basic-${section}-status`);
-  if (status) status.textContent = OPERATION_LABELS[section];
-  setBasicProgressDetail(section, { percent: "", eta: "", file: "" });
+  startBasicProgressStep(section, OPERATION_LABELS[section]);
 
   const runBtn =
     section === "compress"
@@ -335,6 +344,7 @@ function updateBasicInteractionLock(active: boolean): void {
     .querySelectorAll<HTMLButtonElement>("#basic-workspace button")
     .forEach((button) => {
       if (button.matches("[data-workspace-mode-btn]")) return;
+      if (isInputListButton(button)) return;
       if (active && state.running && basicCancelIds.has(button.id)) {
         // Cancel stays usable during a run. Keep the pre-lock snapshot so the
         // idle value comes back when the Basic lock ends.
@@ -358,6 +368,8 @@ function updateBasicInteractionLock(active: boolean): void {
       setControlInteractionLock(control, active);
     });
 
+  refreshInputButtons();
+
   const dropzone = document.getElementById("basic-dropzone");
   if (dropzone) {
     dropzone.setAttribute("aria-disabled", String(active));
@@ -368,7 +380,6 @@ function updateBasicInteractionLock(active: boolean): void {
 function applyBasicProgressUpdate(
   section: "compress" | "extract",
   update: ProgressUpdate | undefined,
-  startedAt: number,
 ): void {
   if (!update) return;
   const currentFile = update.currentFile;
@@ -401,7 +412,7 @@ function applyBasicProgressUpdate(
     const shown = Math.min(99, Math.max(0, Math.round(percent)));
     setBasicBarDeterminate(section, shown);
     values.percent = `${shown}%`;
-    const eta = formatEta(Date.now() - startedAt, shown);
+    const eta = sevenZipTimeLeft(shown);
     values.eta = eta ? `· ${eta}` : "";
   }
   setBasicProgressDetail(section, values);
@@ -412,6 +423,8 @@ export function updateBasicPreparingState(active: boolean): void {
   if (getWorkspaceMode() !== "basic") return;
   updateBasicInteractionLock(active || state.running);
 }
+
+const BROWSE_WORKING = "Working…";
 
 export function updateBasicRunningState(active: boolean): void {
   if (getWorkspaceMode() !== "basic") return;
@@ -437,10 +450,10 @@ export function updateBasicRunningState(active: boolean): void {
       browseStatus.classList.toggle("is-loading", active);
       browseStatus.toggleAttribute("aria-busy", active);
       if (active && !browseStatus.classList.contains("is-error")) {
-        browseStatus.textContent = "Working…";
-      } else if (!active) {
-        browseStatus.classList.remove("is-loading");
-        browseStatus.removeAttribute("aria-busy");
+        browseStatus.textContent = BROWSE_WORKING;
+      } else if (!active && browseStatus.textContent === BROWSE_WORKING) {
+        // The job ended before it had a result.
+        browseStatus.textContent = "";
       }
     }
     if (basicProgressUnlisten) {
@@ -454,7 +467,6 @@ export function updateBasicRunningState(active: boolean): void {
 
   if (active) {
     const generation = ++basicProgressGeneration;
-    const startedAt = Date.now();
     showBasicProgress(section);
     resetBasicBar(section);
     // The focused Run control is hidden/disabled for the run; Cancel is the
@@ -465,7 +477,7 @@ export function updateBasicRunningState(active: boolean): void {
       "7z-progress-structured",
       (event) => {
         if (!isSevenZipRunInFlight()) return;
-        applyBasicProgressUpdate(section, event.payload, startedAt);
+        applyBasicProgressUpdate(section, event.payload);
       },
     )
       .then((unlisten) => {
@@ -721,6 +733,9 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
   } else if (text === "Cancelled") {
     hideBasicProgress(section);
     showBasicCancelled(section, errorDetail);
+  } else if (BATCH_POSITION_PATTERN.test(text)) {
+    startBasicProgressStep(section, `${text}…`);
+    resetBasicBar(section);
   } else if (text !== "Running" && text !== "Idle" && text.trim()) {
     // Mid-run notes such as "Cancelling..." go on the detail line.
     setBasicProgressDetail(section, { file: text });

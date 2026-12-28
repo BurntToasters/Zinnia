@@ -9,7 +9,6 @@ import {
   describe7zError,
   truncateForDialog,
   withPassword,
-  formatBatchEta,
 } from "../archive";
 import {
   isSevenZipRunInFlight,
@@ -20,6 +19,7 @@ import {
 } from "../archive/runtime";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 import { userFacingBackendError } from "../error-hints";
+import { formatEta } from "../progress-update";
 import { state } from "../state";
 import { clearDebugConsole, setDebugEnabled } from "../debug-mode";
 
@@ -670,15 +670,15 @@ describe("run_7z Replace approval", () => {
   });
 });
 
-describe("formatBatchEta", () => {
+describe("formatEta", () => {
   it("returns empty before progress or at completion", () => {
-    expect(formatBatchEta(0, 0)).toBe("");
-    expect(formatBatchEta(1000, 100)).toBe("");
+    expect(formatEta(0, 0)).toBe("");
+    expect(formatEta(1000, 100)).toBe("");
   });
 
   it("estimates seconds and minutes", () => {
-    expect(formatBatchEta(10_000, 50)).toBe("~10s left");
-    expect(formatBatchEta(18_000, 10)).toBe("~2m 42s left");
+    expect(formatEta(10_000, 50)).toBe("~10s left");
+    expect(formatEta(18_000, 10)).toBe("~2m 42s left");
   });
 });
 

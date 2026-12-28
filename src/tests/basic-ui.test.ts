@@ -95,7 +95,7 @@ const depMocks = vi.hoisted(() => ({
     entries: [],
   }),
   chooseOutput: vi.fn().mockResolvedValue(undefined),
-  chooseOutputIfCurrent: vi.fn().mockResolvedValue(undefined),
+  chooseOutputFor: vi.fn().mockResolvedValue(undefined),
   chooseExtract: vi.fn().mockResolvedValue(undefined),
   chooseExtractIfCurrent: vi.fn().mockResolvedValue(undefined),
   addFiles: vi.fn().mockResolvedValue(undefined),
@@ -127,6 +127,8 @@ vi.mock("../presets", () => ({
   applyPreset: depMocks.applyPreset,
   updateCompressionOptionsForFormat: depMocks.updateCompressionOptionsForFormat,
   onCompressionOptionChange: depMocks.onCompressionOptionChange,
+  readCompressionConfig: vi.fn(),
+  applyCompressionConfig: vi.fn(),
 }));
 
 vi.mock("../archive-rules", () => ({
@@ -148,8 +150,8 @@ vi.mock("../archive/ops", () => ({
   runActionAfterNativeSave: depMocks.runAction,
 }));
 
-vi.mock("../archive/inspection", () => ({
-  browsedArchivePasswordFor: vi.fn().mockResolvedValue(null),
+vi.mock("../known-password", () => ({
+  findKnownPassword: vi.fn().mockResolvedValue(""),
 }));
 
 vi.mock("../prompt-modal", () => ({
@@ -158,7 +160,7 @@ vi.mock("../prompt-modal", () => ({
 
 vi.mock("../files", () => ({
   chooseOutput: depMocks.chooseOutput,
-  chooseOutputIfCurrent: depMocks.chooseOutputIfCurrent,
+  chooseOutputFor: depMocks.chooseOutputFor,
   chooseExtract: depMocks.chooseExtract,
   chooseExtractIfCurrent: depMocks.chooseExtractIfCurrent,
   addFiles: depMocks.addFiles,
@@ -476,8 +478,8 @@ beforeEach(() => {
     entries: [],
   });
   depMocks.chooseOutput.mockReset();
-  depMocks.chooseOutputIfCurrent.mockReset();
-  depMocks.chooseOutputIfCurrent.mockResolvedValue(undefined);
+  depMocks.chooseOutputFor.mockReset();
+  depMocks.chooseOutputFor.mockResolvedValue(undefined);
   depMocks.chooseExtract.mockReset();
   depMocks.chooseExtractIfCurrent.mockReset();
   depMocks.chooseExtractIfCurrent.mockResolvedValue(undefined);
@@ -2160,7 +2162,8 @@ describe("basic-ui drag and init wiring", () => {
     expect(
       (document.getElementById("basic-preset") as HTMLSelectElement).value,
     ).toBe("ultra");
-    expect(depMocks.applyPreset).toHaveBeenCalledWith("ultra");
+    // Power keeps its own settings until a job needs the preset.
+    expect(depMocks.applyPreset).not.toHaveBeenCalled();
 
     state.inputs = ["/tmp/input.txt"];
     state.lastAutoOutputPath = "/tmp/output.7z";

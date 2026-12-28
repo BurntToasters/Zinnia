@@ -1,7 +1,6 @@
 import { $, isImeComposing, markKeyHandled } from "../utils";
 import { state } from "../state";
 import { setMode, renderInputs } from "../ui";
-import { applyPreset } from "../presets";
 import { cancelAction } from "../archive";
 import { chooseExtractIfCurrent } from "../files";
 import {
@@ -11,6 +10,7 @@ import {
   syncBasicExtractPasswordToPower,
   syncBasicExtractToPower,
   chooseBasicExtractDestination,
+  noteBasicChoice,
   renderBasicDestinations,
 } from "./sync";
 import { hideBasicCompletion } from "./progress";
@@ -22,6 +22,7 @@ import {
   beginBasicPreparation,
   finishBasicPreparation,
   isBasicPreparationCurrent,
+  resetBasicCompress,
 } from "./actions";
 
 async function changeBasicExtractFolder(): Promise<void> {
@@ -48,9 +49,7 @@ async function changeBasicExtractFolder(): Promise<void> {
 }
 
 function resetCompressCompletion(): void {
-  state.inputs.length = 0;
-  state.lastAutoOutputPath = null;
-  renderInputs();
+  resetBasicCompress();
   hideBasicCompletion("compress");
   setBasicView("home");
 }
@@ -67,8 +66,8 @@ export function wireBasicExtractEvents(): void {
   const extractPathInput = document.getElementById(
     "basic-extract-path",
   ) as HTMLInputElement | null;
-  // Mirror a typed destination to Power; see the matching output-path
-  // listener in wire.ts. Only real `input` events fire, so autofill is intact.
+  // Mirror a typed destination to Power. Only real `input` events fire, so
+  // autofill is intact.
   extractPathInput?.addEventListener("input", () => {
     $<HTMLInputElement>("extract-path").value = extractPathInput.value;
     renderBasicDestinations();
@@ -158,7 +157,7 @@ export function wireBasicExtractEvents(): void {
         ) as HTMLSelectElement | null;
         if (select && preset) {
           select.value = preset;
-          applyPreset(preset);
+          noteBasicChoice();
         }
       });
     });

@@ -11,7 +11,6 @@ import {
   setCancelAvailable,
   setStatus,
 } from "../ui";
-import { forgetBrowseSecrets } from "../ui/inputs";
 import {
   formatArchiveIoDiagnosticsForDebug,
   formatCommandOutputForLogs,
@@ -26,7 +25,7 @@ import {
 import { promptPassword, type PasswordPromptOutcome } from "../prompt-modal";
 import { withPassword } from "./args";
 import { basename } from "../path-display";
-import { formatEta, type ProgressUpdate } from "../progress-update";
+import { createRunClock, type ProgressUpdate } from "../progress-update";
 import { debugLog, isDebugEnabled } from "../debug-mode";
 import {
   invokeRun7z as invokeRun7zRequest,
@@ -36,8 +35,6 @@ import {
 } from "./backend-ipc";
 import { showToast } from "../toast";
 import { assertRunResult, filesLeftCause } from "../utils";
-
-export const formatBatchEta = formatEta;
 
 /**
  * `skipped` is set when the user chose "Skip this archive" in a batch.
@@ -161,7 +158,6 @@ export function clearPasswordFields(): void {
   for (const [inputId, toggleId] of PASSWORD_FIELD_TOGGLES) {
     resetPasswordFieldControl(inputId, toggleId);
   }
-  forgetBrowseSecrets();
 }
 
 export function logCommandResult(
@@ -266,6 +262,7 @@ export function invalidateRuntimeProbe(): void {
 
 /** True only while a `run_7z` invoke is in flight (not during a password prompt). */
 let sevenZipRunInFlight = false;
+const sevenZipRunClock = createRunClock();
 
 export function isSevenZipRunInFlight(): boolean {
   return sevenZipRunInFlight;
@@ -273,6 +270,12 @@ export function isSevenZipRunInFlight(): boolean {
 
 export function setSevenZipRunInFlight(active: boolean): void {
   sevenZipRunInFlight = active;
+  if (active) sevenZipRunClock.restart();
+}
+
+/** The time left of the current run. In a batch, this is one archive. */
+export function sevenZipTimeLeft(percent: number): string {
+  return sevenZipRunClock.timeLeft(percent);
 }
 
 export async function invokeGuardedRun7z(
@@ -281,7 +284,7 @@ export async function invokeGuardedRun7z(
   markOfTheWebSource?: string,
   replaceConsent?: ReplaceConsent,
 ): Promise<Run7zResult> {
-  sevenZipRunInFlight = true;
+  setSevenZipRunInFlight(true);
   try {
     const request: Run7zRequest = {
       args,
@@ -310,7 +313,7 @@ export async function invokeGuardedRun7z(
     }
     throw error;
   } finally {
-    sevenZipRunInFlight = false;
+    setSevenZipRunInFlight(false);
   }
 }
 
@@ -320,7 +323,6 @@ function reportFilesLeft(cause: string): void {
 }
 
 export async function withLiveProgress<T>(fn: () => Promise<T>): Promise<T> {
-  const startedAt = Date.now();
   let sawPercent = false;
   const unlisten = await listenToOwnWindow<ProgressUpdate>(
     "7z-progress-structured",
@@ -343,7 +345,7 @@ export async function withLiveProgress<T>(fn: () => Promise<T>): Promise<T> {
         return;
       }
       sawPercent = true;
-      const eta = formatBatchEta(Date.now() - startedAt, update.percent);
+      const eta = sevenZipTimeLeft(update.percent);
       const file = update.currentFile ? ` ${basename(update.currentFile)}` : "";
       setProgress(`${update.percent}%${file}${eta ? ` · ${eta}` : ""}`);
     },

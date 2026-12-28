@@ -371,7 +371,12 @@
     "./specs/held-files.spec.js",
     "./specs/written-to-disk.spec.js",
     "./specs/unreadable-settings.spec.js",
-    "./specs/open-queue.spec.js"
+    "./specs/open-queue.spec.js",
+    "./specs/quick-extract-results.spec.js",
+    "./specs/basic-batch.spec.js",
+    "./specs/basic-drop.spec.js",
+    "./specs/basic-keeps-power.spec.js",
+    "./specs/known-password.spec.js"
   ],
-  "suiteCount": 152
+  "suiteCount": 157
 }

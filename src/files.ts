@@ -80,10 +80,18 @@ function addFileDialogOptions(): { filters?: DialogFilter[] } {
 }
 
 export async function chooseOutput() {
-  await chooseOutputIfCurrent(() => true);
+  await chooseOutputFor($<HTMLSelectElement>("format"), (output) => {
+    $<HTMLInputElement>("output-path").value = output;
+    state.lastAutoOutputPath = null;
+  });
 }
 
-export async function chooseOutputIfCurrent(isCurrent: () => boolean) {
+/** Asks where to save. `use` gets the answer, unless the job has changed meanwhile. */
+export async function chooseOutputFor(
+  formatSelect: HTMLSelectElement,
+  use: (output: string) => void,
+  isCurrent: () => boolean = () => true,
+) {
   const underPrep = state.operationPreparing;
   if (underPrep) {
     if (state.running || state.incomingPathsApplying) return;
@@ -92,7 +100,7 @@ export async function chooseOutputIfCurrent(isCurrent: () => boolean) {
     await acquireIncomingPathLock();
   }
   const session = captureInputDialogSession();
-  const format = $<HTMLSelectElement>("format").value;
+  const format = formatSelect.value;
   try {
     const derived = deriveOutputArchivePath(state.inputs, format);
     const queued = takeE2eDialogResult();
@@ -112,10 +120,9 @@ export async function chooseOutputIfCurrent(isCurrent: () => boolean) {
       output &&
       isCurrent() &&
       inputDialogSessionIsCurrent(session) &&
-      $<HTMLSelectElement>("format").value === format
+      formatSelect.value === format
     ) {
-      $<HTMLInputElement>("output-path").value = output;
-      state.lastAutoOutputPath = null;
+      use(output);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -295,6 +302,12 @@ function afterInputsMerged(
   }
 }
 
+/** Adds paths to the list, up to the limit, and says how many did not fit. */
+export function addInputPaths(paths: string[]): void {
+  const { changed, previousPrimary, rejected } = mergeAddedPaths(paths);
+  afterInputsMerged(changed, previousPrimary, rejected);
+}
+
 export async function addFiles() {
   await addFilesIfCurrent(() => true);
 }
@@ -326,9 +339,7 @@ export async function addFilesIfCurrent(
       return;
     }
 
-    const newPaths = Array.isArray(selection) ? selection : [selection];
-    const { changed, previousPrimary, rejected } = mergeAddedPaths(newPaths);
-    afterInputsMerged(changed, previousPrimary, rejected);
+    addInputPaths(Array.isArray(selection) ? selection : [selection]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Could not open the add-files dialog: ${msg}`, "error");
@@ -377,8 +388,7 @@ export async function addFolderIfCurrent(
       return;
     }
 
-    const { changed, previousPrimary, rejected } = mergeAddedPaths([selection]);
-    afterInputsMerged(changed, previousPrimary, rejected);
+    addInputPaths([selection]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Could not open the add-folder dialog: ${msg}`, "error");

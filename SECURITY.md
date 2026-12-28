@@ -248,6 +248,11 @@ settings (redacted via `sanitizeCommandArgsForPreview` /
 `redactSensitiveText`). Passwords containing line breaks are rejected because
 the prompt transport is line-oriented.
 
+The main window keeps a password that was accepted for an archive, so it is not
+asked for again by the next test or extraction. It is kept in memory only, and
+only while the archive stays in the list and its file is unchanged. It is never
+used for another file, and no password field shows it.
+
 The password necessarily exists transiently in Zinnia and 7-Zip process memory
 and in the OS pipe buffer. A process with sufficient same-user debugging or
 memory-inspection access, a crash dump, or a compromised user session may still

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { MISSING_FILE_REASON, missingFilesMessage } from "./path-display";
 
 /**
  * Keep in sync with validation.rs is_allowed_method_switch / compress extras.
@@ -275,6 +276,9 @@ export async function ensureArchivePaths(
   }
   const invalid = results.filter((result) => !result.valid);
   if (invalid.length === 0) return results;
+  if (invalid.every(({ reason }) => reason === MISSING_FILE_REASON)) {
+    throw new Error(missingFilesMessage(invalid.map(({ path }) => path)));
+  }
 
   const sample = invalid
     .slice(0, 3)

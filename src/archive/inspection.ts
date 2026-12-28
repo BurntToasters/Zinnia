@@ -7,14 +7,13 @@ import {
 } from "../state";
 import {
   getMode,
-  getWorkspaceMode,
   hideProgress,
   log,
   setBrowsePasswordFieldVisible,
   setRunning,
   setStatus,
 } from "../ui";
-import { ensureArchivePaths, validateArchivePaths } from "../archive-rules";
+import { ensureArchivePaths } from "../archive-rules";
 import {
   describe7zError,
   looksLikePasswordRequiredError,
@@ -39,64 +38,10 @@ import {
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import type { ArchiveInfo } from "../browse-model";
 import { showToast } from "../toast";
-import { onBrowseSecretsForget } from "../ui/inputs";
+import { knownPassword, rememberPassword } from "../known-password";
+import { clearBrowsePasswordFields } from "../ui/inputs";
 
 export type ArchiveTestResult = "passed" | "failed" | "cancelled" | "error";
-
-/**
- * Password that opened the most recently browsed archive. Only one archive is
- * remembered, so the value never outlives the browse that needed it.
- */
-let browsedArchivePassword: {
-  archive: string;
-  identity: string;
-  password: string;
-} | null = null;
-
-/**
- * Password that opened `archive` in its last successful browse, or null when
- * the file changed since then. Basic "Extract all" uses it instead of asking
- * again.
- */
-export async function browsedArchivePasswordFor(
-  archive: string,
-): Promise<string | null> {
-  const remembered = browsedArchivePassword;
-  if (remembered?.archive !== archive) return null;
-  try {
-    const [current] = await validateArchivePaths([archive], true);
-    if (current?.valid && current.identity === remembered.identity) {
-      return remembered.password;
-    }
-  } catch {
-    // An unverifiable identity is never reused; fall through and forget it.
-  }
-  browsedArchivePassword = null;
-  return null;
-}
-
-export type BrowsedArchivePassword = {
-  archive: string;
-  identity: string;
-  password: string;
-};
-
-export function currentBrowsedArchivePassword(): BrowsedArchivePassword | null {
-  return browsedArchivePassword;
-}
-
-export function restoreBrowsedArchivePassword(
-  record: BrowsedArchivePassword | null,
-): void {
-  if (record === null) return;
-  browsedArchivePassword = { ...record };
-}
-
-export function forgetBrowsedArchivePassword(): void {
-  browsedArchivePassword = null;
-}
-
-onBrowseSecretsForget(forgetBrowsedArchivePassword);
 
 function requireFinalArchiveIdentity(
   result: { archiveIdentityAfter?: string },
@@ -124,13 +69,6 @@ export async function testArchive(): Promise<ArchiveTestResult> {
   state.batchCancelled = false;
   // Password fields are cleared only once 7-Zip has been started.
   let sevenZipStarted = false;
-  // Basic Browse keeps the password that unlocked the listing, so Extract all
-  // does not ask again after Test. Snapshot it before any clear and restore it
-  // in `finally` when the same archive is still the primary input.
-  const keptBrowseRecord =
-    getWorkspaceMode() === "basic" && getMode() === "browse"
-      ? currentBrowsedArchivePassword()
-      : null;
   try {
     const archive = state.inputs[0];
     if (!archive) {
@@ -152,25 +90,20 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       log(`Test archive validation failed: ${raw}`, "error");
-      showToast(userFacingBackendError(raw), "error", 0);
+      const message = userFacingBackendError(raw);
+      setStatus("Error", 3000, message);
+      showToast(message, "error", 0);
       return "failed";
     }
 
     const passwordField =
       getMode() === "browse" ? "browse-password" : "extract-password";
     const typedPassword = $<HTMLInputElement>(passwordField).value;
-    const passwordCarry = { value: typedPassword };
-    const remembered = browsedArchivePassword;
-    if (
-      !typedPassword &&
-      passwordField === "browse-password" &&
-      remembered?.archive === archive &&
-      remembered.identity === expectedArchiveIdentity
-    ) {
-      passwordCarry.value = remembered.password;
-    }
+    const passwordCarry = {
+      value: typedPassword || knownPassword(archive, expectedArchiveIdentity),
+    };
     const args = ["t", "-spd"];
-    if (passwordCarry.value) args.push(`-p${passwordCarry.value}`);
+    if (typedPassword) args.push(`-p${typedPassword}`);
     args.push("--", archive);
 
     if (!(await ensureRuntimeReady())) return "error";
@@ -189,6 +122,9 @@ export async function testArchive(): Promise<ArchiveTestResult> {
       return "cancelled";
     }
     requireFinalArchiveIdentity(result, expectedArchiveIdentity, "test");
+    if (result.code === 0) {
+      rememberPassword(archive, expectedArchiveIdentity, passwordCarry.value);
+    }
     logCommandResult(result.stdout, result.stderr, result.code);
     logTruncationNotice(result);
 
@@ -263,12 +199,6 @@ export async function testArchive(): Promise<ArchiveTestResult> {
     return "error";
   } finally {
     if (sevenZipStarted) clearPasswordFields();
-    if (
-      keptBrowseRecord !== null &&
-      state.inputs[0] === keptBrowseRecord.archive
-    ) {
-      restoreBrowsedArchivePassword(keptBrowseRecord);
-    }
     setRunning(false);
   }
 }
@@ -309,13 +239,15 @@ export async function browseArchive(
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       log(`Browse archive validation failed: ${raw}`, "error");
-      showToast(userFacingBackendError(raw), "error", 0);
+      const message = userFacingBackendError(raw);
+      setStatus("Error", 3000, message);
+      showToast(message, "error", 0);
       return null;
     }
 
-    const password = $<HTMLInputElement>("browse-password").value;
+    const typedPassword = $<HTMLInputElement>("browse-password").value;
     const args = ["l", "-slt", "-spd"];
-    if (password) args.push(`-p${password}`);
+    if (typedPassword) args.push(`-p${typedPassword}`);
     args.push("--", archive);
 
     if (!(await ensureRuntimeReady())) return null;
@@ -324,8 +256,9 @@ export async function browseArchive(
     debugLogCommand(args);
     // Prompt once for a password-required listing and retry in both modes.
     // Cancelling the prompt in Basic reveals the inline browse password field.
-    const passwordCarry = { value: password };
-    browsedArchivePassword = null;
+    const passwordCarry = {
+      value: typedPassword || knownPassword(archive, listingIdentity),
+    };
     const result = await runWithPasswordRetry(
       args,
       true,
@@ -416,13 +349,11 @@ export async function browseArchive(
     clearBrowseCache(archive);
     cacheBrowseInfo(archive, info);
     cacheBrowseIdentity(archive, afterListingIdentity);
-    browsedArchivePassword = passwordCarry.value
-      ? {
-          archive,
-          identity: afterListingIdentity,
-          password: passwordCarry.value,
-        }
-      : null;
+    if (info.encrypted) {
+      rememberPassword(archive, afterListingIdentity, passwordCarry.value);
+    }
+    // The prompt has replaced a wrong password. Later jobs must not read it.
+    if (passwordCarry.value !== typedPassword) clearBrowsePasswordFields();
     setBrowsePasswordFieldVisible(
       passwordCarry.value ? "unlocked" : info.encrypted ? "listed" : false,
     );

@@ -5,10 +5,10 @@ import {
   type ArchivePathValidation,
   validateArchivePaths,
 } from "../archive-rules";
-import {
-  resolveExtractDestinationAutofill,
-  resolveOutputArchiveAutofill,
-} from "../extract-path";
+import { resolveExtractDestinationAutofill } from "../extract-path";
+import { isInputListLocked } from "../input-lock";
+import { forgetUnlistedPasswords } from "../known-password";
+import { fillOutputPath } from "../output-path";
 import { getBasicHooks, triggerIconRefresh } from "./hooks";
 import { devLog } from "./log";
 import {
@@ -149,16 +149,6 @@ export function resetPasswordFieldControl(
   toggle.setAttribute("aria-pressed", "false");
 }
 
-const browseSecretForgetListeners: Array<() => void> = [];
-
-export function onBrowseSecretsForget(listener: () => void): void {
-  browseSecretForgetListeners.push(listener);
-}
-
-export function forgetBrowseSecrets(): void {
-  for (const listener of browseSecretForgetListeners) listener();
-}
-
 const browseListingInvalidateListeners: Array<() => void> = [];
 
 /** Runs on an input-signature change so a stale listing can be cleared. */
@@ -202,7 +192,6 @@ export function clearBrowsePasswordFields(): void {
     "basic-toggle-browse-password",
   );
   resetPasswordFieldControl("browse-password", "toggle-browse-password");
-  forgetBrowseSecrets();
 }
 
 export function setBrowsePasswordFieldVisible(
@@ -258,7 +247,6 @@ function clearBrowsePickerSessionState() {
     if (modal) releaseFocusTrap(modal);
     overlay.hidden = true;
   }
-  forgetBrowseSecrets();
 }
 
 export function setMode(
@@ -317,6 +305,7 @@ export function renderInputs() {
   if (signatureChanged) {
     clearBrowsePickerSessionState();
     clearBrowsePasswordFields();
+    forgetUnlistedPasswords();
     notifyBrowseListingInvalidate();
     state.lastInputsSignature = signature;
   }
@@ -354,32 +343,7 @@ export function renderInputs() {
     }
   }
 
-  if (mode === "add") {
-    const outputPathInput = document.getElementById(
-      "output-path",
-    ) as HTMLInputElement | null;
-    if (outputPathInput) {
-      const archiveNameInput = document.getElementById(
-        "archive-name",
-      ) as HTMLInputElement | null;
-      const format =
-        (document.getElementById("format") as HTMLSelectElement | null)
-          ?.value ?? "7z";
-      const rawName = archiveNameInput?.value;
-      const customName = rawName && rawName.length > 0 ? rawName : undefined;
-      const next = resolveOutputArchiveAutofill(
-        outputPathInput.value,
-        state.lastAutoOutputPath,
-        state.inputs,
-        format,
-        customName,
-      );
-      if (next) {
-        outputPathInput.value = next;
-        state.lastAutoOutputPath = next;
-      }
-    }
-  }
+  if (mode === "add") fillOutputPath();
 
   if (mode !== "browse" || state.inputs.length === 0) {
     setBrowsePasswordFieldVisible(false);
@@ -443,16 +407,9 @@ export function renderInputs() {
     remove.dataset.inputRemove = "";
     remove.setAttribute("aria-label", `Remove ${path}`);
     remove.innerHTML = '<i data-lucide="trash-2" class="lucide-icon"></i>';
-    remove.disabled =
-      state.running || state.operationPreparing || state.incomingPathsApplying;
+    remove.disabled = isInputListLocked();
     remove.addEventListener("click", () => {
-      if (
-        state.running ||
-        state.operationPreparing ||
-        state.incomingPathsApplying
-      ) {
-        return;
-      }
+      if (isInputListLocked()) return;
       const removedPrimary = index === 0;
       state.inputs.splice(index, 1);
       if (

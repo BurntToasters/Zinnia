@@ -37,6 +37,7 @@ import {
   getWorkspaceMode,
 } from "../ui";
 import { ensureArchivePaths, validateExtraArgs } from "../archive-rules";
+import { knownPassword, rememberPassword } from "../known-password";
 import { showToast } from "../toast";
 import { OVERWRITE_SWITCH_FOR_POLICY } from "../extract-policy";
 import {
@@ -66,7 +67,6 @@ import type { ProgressUpdate } from "../progress-update";
 import type { ReplaceConsent } from "./backend-ipc";
 import {
   ensureRuntimeReady,
-  formatBatchEta,
   truncateForDialog,
   logCommandResult,
   logTruncationNotice,
@@ -75,6 +75,7 @@ import {
   clearPasswordFields,
   showOperationError,
   isSevenZipRunInFlight,
+  sevenZipTimeLeft,
   describeRunNotices,
   setCompletionNotices,
   skippedInputCount,
@@ -82,7 +83,6 @@ import {
 
 export {
   ensureRuntimeReady,
-  formatBatchEta,
   logCommandResult,
   logTruncationNotice,
   runWithPasswordRetry,
@@ -132,6 +132,8 @@ async function runSingleOperation(outputConfirmed: boolean) {
   // Pre-run errors and declined confirms must leave what the user typed.
   let sevenZipStarted = false;
   let updateMode = false;
+  let archive = "";
+  const passwordCarry = { value: "" };
   try {
     if (!(await ensureRuntimeReady())) return;
     if (state.cancelRequested) {
@@ -143,7 +145,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
     let expectedArchiveIdentity: string | undefined;
     let replaceConsent: ReplaceConsent | undefined;
     if (mode === "extract") {
-      const archive = state.inputs[0];
+      archive = state.inputs[0] ?? "";
       if (!archive) throw new Error("Select an archive to extract.");
       const [validation] = await ensureArchivePaths(
         [archive],
@@ -166,12 +168,15 @@ async function runSingleOperation(outputConfirmed: boolean) {
         setStatus("Cancelled", 2000);
         return;
       }
+      const typedPassword = $<HTMLInputElement>("extract-password").value;
+      passwordCarry.value =
+        typedPassword || knownPassword(archive, expectedArchiveIdentity);
       // The resolved policy is fixed here. A missing destination became Keep
       // both, and Replace can only follow an authenticated directory.
       args = buildExtractArgsFor(
         archive,
         [],
-        undefined,
+        typedPassword,
         destination,
         decision.policy,
       );
@@ -252,7 +257,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
         mode === "extract",
         "Extract",
         expectedArchiveIdentity,
-        undefined,
+        passwordCarry,
         replaceConsent ? { replaceConsent } : undefined,
       );
     });
@@ -268,6 +273,9 @@ async function runSingleOperation(outputConfirmed: boolean) {
     devLog(`Exit code: ${result.code}`);
 
     if (result.code === 0) {
+      if (mode === "extract") {
+        rememberPassword(archive, expectedArchiveIdentity, passwordCarry.value);
+      }
       const acceptedWarning = isAcceptedWarningResult(result);
       const warningLine = acceptedWarning
         ? mode === "extract"
@@ -581,7 +589,6 @@ export async function runBatchExtract() {
     const failedReasons: string[] = [];
     const skippedNames: string[] = [];
     let current = 0;
-    let archiveStartedAt = Date.now();
     let sawPercent = false;
     passwordCarry.value = password;
 
@@ -604,7 +611,7 @@ export async function runBatchExtract() {
           return;
         }
         sawPercent = true;
-        const eta = formatBatchEta(Date.now() - archiveStartedAt, u.percent);
+        const eta = sevenZipTimeLeft(u.percent);
         const file = u.currentFile ? ` ${basename(u.currentFile)}` : "";
         setProgress(`${u.percent}% ${counter}${file}${eta ? ` · ${eta}` : ""}`);
       },
@@ -615,14 +622,19 @@ export async function runBatchExtract() {
 
       const archive = archives[i];
       current = i + 1;
-      archiveStartedAt = Date.now();
       sawPercent = false;
       setCancelAvailable(true);
       setStatus(`Extracting ${i + 1} of ${archives.length}`);
 
       try {
         const job = jobs[i];
+        const identity = identities[i] ?? "";
         if (!job) throw new Error("Could not confirm the destination folder.");
+        // A typed password is tried for the next archives too, a known one only
+        // for its own archive.
+        const isTyped = i === 0 && password !== "";
+        const known = isTyped ? "" : knownPassword(archive, identity);
+        const attempt = known ? { value: known } : passwordCarry;
         const args = [
           "x",
           `-o${job.destination}`,
@@ -631,7 +643,7 @@ export async function runBatchExtract() {
           "-bsp1",
           "-spd",
         ];
-        if (passwordCarry.value) args.push(`-p${passwordCarry.value}`);
+        if (attempt.value) args.push(`-p${attempt.value}`);
         args.push(...extraArgs);
         args.push("--", archive);
         devLog(`7z ${sanitizeCommandArgsForPreview(args).join(" ")}`);
@@ -645,14 +657,12 @@ export async function runBatchExtract() {
           args,
           true,
           "Extract",
-          identities[i],
-          passwordCarry,
-          // Archive 0 uses the field password the user typed for this run.
-          // Later archives only inherit a password from earlier archives.
+          identity,
+          attempt,
           {
             allowSkip: true,
             batch: true,
-            passwordIsCarried: i > 0,
+            passwordIsCarried: !isTyped,
             ...(job.replaceConsent
               ? { replaceConsent: job.replaceConsent }
               : {}),
@@ -671,6 +681,7 @@ export async function runBatchExtract() {
         if (result.code === 0) {
           // Published work still contributes its notices before a stop.
           succeeded++;
+          rememberPassword(archive, identity, attempt.value);
           const acceptedWarning = isAcceptedWarningResult(result);
           if (acceptedWarning) warningSuccesses++;
           addRunNoticeCounts(notices, result);

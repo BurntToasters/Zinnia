@@ -1,5 +1,6 @@
 import { $ } from "../utils";
 import { state, dom, type LastQuickActionByMode } from "../state";
+import { refreshInputButtons } from "../input-lock";
 import { getBasicHooks } from "./hooks";
 import { getMode } from "./inputs";
 import {
@@ -138,8 +139,6 @@ function quickActionUnavailable(
 
 export function setRunning(active: boolean) {
   state.running = active;
-  const mutationLocked =
-    active || state.operationPreparing || state.incomingPathsApplying;
   const mode = getMode();
   // Both modes' controls are reset, not only the current mode's, so a Cancel
   // button from another mode cannot stay visible after a run.
@@ -160,9 +159,6 @@ export function setRunning(active: boolean) {
   }
 
   for (const id of [
-    "add-files",
-    "add-folder",
-    "clear-inputs",
     "choose-output",
     "choose-extract",
     "open-settings",
@@ -175,12 +171,7 @@ export function setRunning(active: boolean) {
     "toggle-density",
   ]) {
     const el = document.getElementById(id) as HTMLButtonElement | null;
-    if (!el) continue;
-    if (id === "add-files" || id === "add-folder" || id === "clear-inputs") {
-      el.disabled = mutationLocked;
-    } else {
-      el.disabled = active;
-    }
+    if (el) el.disabled = active;
   }
 
   document
@@ -201,12 +192,7 @@ export function setRunning(active: boolean) {
       btn.disabled = active;
     });
 
-  dom.inputList
-    .querySelectorAll<HTMLButtonElement>("[data-input-remove]")
-    .forEach((button) => {
-      button.disabled = mutationLocked;
-    });
-
+  refreshInputButtons();
   getBasicHooks()?.onSetRunning(active);
 }
 

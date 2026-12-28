@@ -23,6 +23,9 @@ import {
 } from "../extract-path";
 import { getCompressionSecuritySupport } from "../compression-security";
 import { hideBasicCompletion, hideBasicProgress } from "./progress";
+import { borrowPowerForm } from "./power-form";
+import { isInputListLocked } from "../input-lock";
+import { resetOutputPath } from "../output-path";
 import { basename } from "../path-display";
 
 export { basename } from "../path-display";
@@ -128,6 +131,28 @@ export function setBasicView(view: BasicView): void {
   triggerIconRefresh();
 }
 
+/** The settings for a new archive that both workspaces show. */
+function readSharedSettings() {
+  return {
+    archiveName: $<HTMLInputElement>("archive-name").value,
+    format: $<HTMLSelectElement>("format").value,
+    encryptHeaders: $<HTMLInputElement>("encrypt-headers").checked,
+    splitSize: $<HTMLSelectElement>("split-size").value,
+    splitCustom: $<HTMLInputElement>("split-custom").value,
+  };
+}
+
+/** What Basic last saw in Power. It takes over only what has changed there since. */
+let seenInPower: ReturnType<typeof readSharedSettings> | null = null;
+/** True after a choice in Basic that Power does not have yet. */
+let hasNewChoice = false;
+
+/** Notes a choice in Basic. Power gets it when the user goes there. */
+export function noteBasicChoice(): void {
+  hasNewChoice = true;
+}
+
+/** Copies the form of Basic to Power, for a job or when the user goes there. */
 export function syncBasicToPower(): void {
   const basicPreset = document.getElementById(
     "basic-preset",
@@ -168,7 +193,9 @@ export function syncBasicToPower(): void {
   }
 
   if (basicOutputPath) {
-    $<HTMLInputElement>("output-path").value = basicOutputPath.value;
+    const output = basicOutputPath.value;
+    $<HTMLInputElement>("output-path").value = output;
+    state.lastAutoOutputPath = output === autoOutputPath ? output : null;
   }
 
   if (basicPassword) {
@@ -242,12 +269,23 @@ export function syncBasicExtractPasswordToPower(): void {
   }
 }
 
-export function syncBasicSecretsToPower(): void {
+/** Takes the passwords and the new choices along when the user goes to Power. */
+export function syncBasicChoicesToPower(): void {
+  if (hasNewChoice) {
+    syncBasicToPower();
+    seenInPower = readSharedSettings();
+    hasNewChoice = false;
+  }
   syncBasicPasswordToPower();
   syncBasicExtractPasswordToPower();
 }
 
 export function syncPowerToBasicCompress(): void {
+  const power = readSharedSettings();
+  const seen = seenInPower;
+  const isNew = (name: keyof typeof power) => seen?.[name] !== power[name];
+  seenInPower = power;
+
   const basicFormat = document.getElementById(
     "basic-format",
   ) as HTMLSelectElement | null;
@@ -264,13 +302,12 @@ export function syncPowerToBasicCompress(): void {
     "basic-split-size",
   ) as HTMLSelectElement | null;
 
-  if (basicArchiveName) {
-    basicArchiveName.value = $<HTMLInputElement>("archive-name").value;
+  if (basicArchiveName && isNew("archiveName")) {
+    basicArchiveName.value = power.archiveName;
   }
-  if (basicFormat) {
-    const powerFormat = $<HTMLSelectElement>("format").value;
-    const formatChanged = basicFormat.value !== powerFormat;
-    basicFormat.value = powerFormat;
+  if (basicFormat && isNew("format")) {
+    const formatChanged = basicFormat.value !== power.format;
+    basicFormat.value = power.format;
     if (formatChanged && basicFormat.value) {
       syncBasicOutputForFormat(basicFormat.value);
     }
@@ -281,12 +318,11 @@ export function syncPowerToBasicCompress(): void {
       $<HTMLInputElement>("password").value,
     );
   }
-  if (basicEncryptHeaders) {
-    basicEncryptHeaders.checked =
-      $<HTMLInputElement>("encrypt-headers").checked;
+  if (basicEncryptHeaders && isNew("encryptHeaders")) {
+    basicEncryptHeaders.checked = power.encryptHeaders;
   }
-  if (basicSplitSize) {
-    const powerSplit = $<HTMLSelectElement>("split-size").value;
+  if (basicSplitSize && (isNew("splitSize") || isNew("splitCustom"))) {
+    const powerSplit = power.splitSize;
     const known = [...basicSplitSize.options].some(
       (option) => option.value === powerSplit,
     );
@@ -295,7 +331,7 @@ export function syncPowerToBasicCompress(): void {
       "basic-split-custom",
     ) as HTMLInputElement | null;
     if (basicCustom && powerSplit === "custom") {
-      basicCustom.value = $<HTMLInputElement>("split-custom").value;
+      basicCustom.value = power.splitCustom;
     }
     updateBasicSplitCustomVisibility();
   }
@@ -396,32 +432,56 @@ export function resumeBasicView(): void {
   setBasicView(view);
 }
 
-export function updateBasicExtractInfo(): void {
-  const archivePath = state.inputs[0] ?? "";
-  const name = basename(archivePath) || "No archive selected";
-  const ext = archivePath
-    ? `${extension(archivePath).replace(".", "").toUpperCase()} archive`
-    : "Click to select an archive file";
-
-  const nameEl = document.getElementById("basic-extract-archive-name");
-  const metaEl = document.getElementById("basic-extract-archive-meta");
+function setBasicArchiveCard(
+  view: "extract" | "browse",
+  name: string,
+  meta: string,
+): void {
+  const nameEl = document.getElementById(`basic-${view}-archive-name`);
+  const metaEl = document.getElementById(`basic-${view}-archive-meta`);
   if (nameEl) nameEl.textContent = name;
-  if (metaEl) metaEl.textContent = ext;
+  if (metaEl) metaEl.textContent = meta;
+}
+
+function showFirstArchive(view: "extract" | "browse"): void {
+  const archive = state.inputs[0];
+  if (archive) {
+    const type = extension(archive).replace(".", "").toUpperCase();
+    setBasicArchiveCard(view, basename(archive), `${type} archive`);
+  } else {
+    setBasicArchiveCard(
+      view,
+      "No archive selected",
+      "Click to select an archive file",
+    );
+  }
+}
+
+export function updateBasicExtractInfo(): void {
+  // The card names a single archive. Several need a list, so that the user can check
+  // what will be extracted.
+  const several = state.inputs.length > 1;
+  if (several) {
+    setBasicArchiveCard(
+      "extract",
+      `${state.inputs.length} archives`,
+      "Click to select one other archive instead",
+    );
+  } else {
+    showFirstArchive("extract");
+  }
+  const list = document.getElementById("basic-extract-archive-list");
+  if (list) {
+    list.hidden = !several;
+    if (several) fillBasicInputList(list, "basic-extract-archive-info");
+    else list.replaceChildren();
+  }
 
   syncBasicExtractDestination();
 }
 
 export function updateBasicBrowseInfo(): void {
-  const archivePath = state.inputs[0] ?? "";
-  const name = basename(archivePath) || "No archive selected";
-  const ext = archivePath
-    ? `${extension(archivePath).replace(".", "").toUpperCase()} archive`
-    : "Click to select an archive file";
-
-  const nameEl = document.getElementById("basic-browse-archive-name");
-  const metaEl = document.getElementById("basic-browse-archive-meta");
-  if (nameEl) nameEl.textContent = name;
-  if (metaEl) metaEl.textContent = ext;
+  showFirstArchive("browse");
 }
 
 /** Keep the visible archive card in step with inputs replaced in place. */
@@ -431,53 +491,10 @@ export function refreshBasicArchiveInfo(): void {
   else if (currentBasicView === "browse") updateBasicBrowseInfo();
 }
 
-/** After a remove re-renders the list, keep keyboard focus on a Remove button. */
-function focusBasicInputRemove(index: number): void {
-  const list = document.getElementById("basic-input-list");
-  const buttons = list?.querySelectorAll<HTMLButtonElement>(
-    ".basic-file-item__remove",
-  );
-  const target = buttons?.[index] ?? buttons?.[buttons.length - 1];
-  if (target) {
-    target.focus();
-    return;
-  }
-  document.getElementById("basic-empty-input-picker")?.focus();
-}
-
-export function renderBasicInputs(): void {
-  if (getWorkspaceMode() !== "basic") return;
-  rederiveBasicDestinations();
-
-  const list = document.getElementById("basic-input-list");
-  if (!list) return;
-
-  list.replaceChildren();
-
-  if (state.inputs.length === 0) {
-    const empty = document.createElement("button");
-    empty.id = "basic-empty-input-picker";
-    empty.type = "button";
-    empty.className = "basic-archive-info basic-empty-input-picker";
-    empty.dataset.basicInputPicker = "";
-    empty.disabled =
-      state.running || state.operationPreparing || state.incomingPathsApplying;
-    empty.innerHTML = `
-      <span class="basic-archive-info__icon">
-        <i data-lucide="file-plus" class="lucide-icon"></i>
-      </span>
-      <div class="basic-archive-info__details">
-        <span class="basic-archive-info__name">No files added yet</span>
-        <span class="basic-archive-info__meta">Click to select files or folders</span>
-      </div>
-    `;
-    list.appendChild(empty);
-    triggerIconRefresh();
-    return;
-  }
-
-  for (let i = 0; i < state.inputs.length; i++) {
-    const path = state.inputs[i];
+/** Fills a list with one row and a Remove button for each input. */
+function fillBasicInputList(list: HTMLElement, focusWhenGone: string): void {
+  const locked = isInputListLocked();
+  const rows = state.inputs.map((path, index) => {
     const item = document.createElement("div");
     item.className = "basic-file-item";
 
@@ -488,29 +505,55 @@ export function renderBasicInputs(): void {
 
     const removeBtn = document.createElement("button");
     removeBtn.className = "basic-file-item__remove";
+    removeBtn.dataset.inputRemove = "";
     removeBtn.textContent = "\u00d7";
     removeBtn.title = "Remove";
     removeBtn.setAttribute("aria-label", `Remove ${basename(path)}`);
-    removeBtn.disabled =
-      state.running || state.operationPreparing || state.incomingPathsApplying;
-    const index = i;
+    removeBtn.disabled = locked;
     removeBtn.addEventListener("click", () => {
-      if (
-        state.running ||
-        state.operationPreparing ||
-        state.incomingPathsApplying
-      ) {
-        return;
-      }
+      if (isInputListLocked()) return;
       state.inputs.splice(index, 1);
       renderInputs();
-      focusBasicInputRemove(index);
+      // The list was drawn again, so keep the keyboard focus near this row.
+      const buttons = list.querySelectorAll<HTMLButtonElement>("button");
+      const next = buttons[index] ?? buttons[buttons.length - 1];
+      (next ?? document.getElementById(focusWhenGone))?.focus();
     });
 
-    item.appendChild(pathEl);
-    item.appendChild(removeBtn);
-    list.appendChild(item);
+    item.append(pathEl, removeBtn);
+    return item;
+  });
+  list.replaceChildren(...rows);
+}
+
+export function renderBasicInputs(): void {
+  if (getWorkspaceMode() !== "basic") return;
+  rederiveBasicDestinations();
+
+  const list = document.getElementById("basic-input-list");
+  if (!list) return;
+
+  if (state.inputs.length > 0) {
+    fillBasicInputList(list, "basic-empty-input-picker");
+    return;
   }
+  const empty = document.createElement("button");
+  empty.id = "basic-empty-input-picker";
+  empty.type = "button";
+  empty.className = "basic-archive-info basic-empty-input-picker";
+  empty.dataset.basicInputPicker = "";
+  empty.disabled = isInputListLocked();
+  empty.innerHTML = `
+      <span class="basic-archive-info__icon">
+        <i data-lucide="file-plus" class="lucide-icon"></i>
+      </span>
+      <div class="basic-archive-info__details">
+        <span class="basic-archive-info__name">No files added yet</span>
+        <span class="basic-archive-info__meta">Drop files or folders here, or click to select files</span>
+      </div>
+    `;
+  list.replaceChildren(empty);
+  triggerIconRefresh();
 }
 
 function inputsKey(): string {
@@ -523,7 +566,17 @@ function isExplicitPath(value: string, autoValue: string | null): boolean {
 
 export function setAutoOutputPath(path: string | null): void {
   autoOutputPath = path;
-  state.lastAutoOutputPath = path;
+}
+
+/** Forgets the name and the place of the last archive, so the next list gets its own. */
+export function resetBasicOutput(): void {
+  resetOutputPath();
+  setAutoOutputPath(null);
+  for (const id of ["basic-archive-name", "basic-output-path"]) {
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    if (field) field.value = "";
+  }
+  if (seenInPower) seenInPower = { ...seenInPower, archiveName: "" };
 }
 
 function setAutoExtractDestination(path: string | null): void {
@@ -755,75 +808,36 @@ export function updateBasicPasswordField(): void {
 
 const noop = (): void => undefined;
 
-/** Restore for the Power-only fields of the Basic run in progress, if any. */
-let pendingPowerOnlyRestore: (() => void) | null = null;
-
-/**
- * Clears the Power-only run fields and returns a function that puts the values
- * back. Writes use `.value` and `.checked`, so no input or change events run
- * and nothing is saved as a Power setting.
- */
-function clearPowerOnlyRunFields(): () => void {
-  const updateMode = document.getElementById(
-    "update-mode",
-  ) as HTMLInputElement | null;
-  const storeTimestamps = document.getElementById(
-    "store-timestamps",
-  ) as HTMLInputElement | null;
-  const extraArgs = document.getElementById(
-    "extra-args",
-  ) as HTMLInputElement | null;
-  const extractExtraArgs = document.getElementById(
-    "extract-extra-args",
-  ) as HTMLInputElement | null;
-
-  const updateModeWas = updateMode?.checked ?? false;
-  const storeTimestampsWas = storeTimestamps?.checked ?? false;
-  const extraArgsWas = extraArgs?.value ?? "";
-  const extractExtraArgsWas = extractExtraArgs?.value ?? "";
-
-  if (updateMode) updateMode.checked = false;
-  if (storeTimestamps) storeTimestamps.checked = false;
-  if (extraArgs) extraArgs.value = "";
-  if (extractExtraArgs) extractExtraArgs.value = "";
-
-  return () => {
-    if (updateMode) updateMode.checked = updateModeWas;
-    // The run may have chosen a format that turns this option off.
-    if (storeTimestamps) {
-      storeTimestamps.checked = storeTimestampsWas && !storeTimestamps.disabled;
-    }
-    if (extraArgs) extraArgs.value = extraArgsWas;
-    if (extractExtraArgs) extractExtraArgs.value = extractExtraArgsWas;
-  };
-}
+/** Restore for the form of Power that the Basic run in progress uses, if any. */
+let pendingPowerRestore: (() => void) | null = null;
 
 /**
  * Prepares Power state for a Basic run and returns the restore that the caller
- * runs in `finally`, once the run has settled. Basic does not expose the
- * Power-only run fields, so they are cleared for the run and put back after.
- * Only the outermost call snapshots and clears; a nested call returns a no-op
- * restore so it never captures values that are already cleared.
+ * runs in `finally`, once the run has settled. The run uses the choices of
+ * Basic, and Power has its own values back after it. Only the outermost call
+ * borrows the form; a nested call returns a no-op restore so it never captures
+ * the values of the run.
  */
 export function syncBasicBeforeRun(): () => void {
   if (getWorkspaceMode() !== "basic") return noop;
 
   let restore: () => void = noop;
-  if (pendingPowerOnlyRestore === null) {
-    const restoreValues = clearPowerOnlyRunFields();
+  if (pendingPowerRestore === null) {
+    const restoreForm = borrowPowerForm();
     let restored = false;
     restore = () => {
       if (restored) return;
       restored = true;
-      restoreValues();
-      pendingPowerOnlyRestore = null;
+      restoreForm();
+      pendingPowerRestore = null;
     };
-    pendingPowerOnlyRestore = restore;
+    pendingPowerRestore = restore;
   }
 
   const mode = getMode();
   if (mode === "add") {
     syncBasicToPower();
+    hasNewChoice = false;
   } else if (mode === "extract") {
     syncBasicExtractToPower();
   } else if (mode === "browse") {

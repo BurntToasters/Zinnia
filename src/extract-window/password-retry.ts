@@ -4,6 +4,7 @@ import {
   looksLikePasswordRequiredError,
 } from "../error-hints";
 import { withPassword } from "../password-args";
+import { createRunClock } from "../progress-update";
 import { invokeRun7z, type Run7zRequest } from "../archive/backend-ipc";
 import { assertRunResult } from "../utils";
 import { startIndeterminateProgress, stopProgressAt } from "./dom";
@@ -13,9 +14,14 @@ export const EXTRACT_PASSWORD_PROMPT_CANCELLED =
 
 /** True only while this window's `run_7z` invoke is in flight. */
 let extractRunInFlight = false;
+const extractRunClock = createRunClock();
 
 export function isExtractRunInFlight(): boolean {
   return extractRunInFlight;
+}
+
+export function extractTimeLeft(percent: number): string {
+  return extractRunClock.timeLeft(percent);
 }
 
 interface Run7zResult {
@@ -49,6 +55,7 @@ async function invokeExtractRun(
   includeIoDiagnostics = false,
 ): Promise<Run7zResult> {
   extractRunInFlight = true;
+  extractRunClock.restart();
   try {
     const result = await invokeRun7z<unknown>({
       ...args,

@@ -12,7 +12,7 @@ import {
 } from "../ui";
 import { cancelAction } from "../archive";
 import {
-  chooseOutputIfCurrent,
+  chooseOutputFor,
   addFilesIfCurrent,
   addFolderIfCurrent,
 } from "../files";
@@ -24,7 +24,7 @@ import {
 } from "../extract-path";
 import {
   setBasicView,
-  syncBasicToPower,
+  noteBasicChoice,
   updateBasicPasswordField,
   updateBasicSplitCustomVisibility,
   setBasicBrowsePasswordVisible,
@@ -52,10 +52,11 @@ import {
   parentDirForPath,
   beginBasicPreparation,
   finishBasicPreparation,
-  isBasicInteractionLocked,
   isBasicPreparationCurrent,
   replaceBasicInputs,
+  resetBasicCompress,
 } from "./actions";
+import { isInputListLocked } from "../input-lock";
 import { refreshRecentArchives, setRecentArchiveHandler } from "./recent";
 import { wireBasicBrowseEvents } from "./browse-events";
 import { wireBasicKeyboardEvents } from "./keyboard-events";
@@ -170,11 +171,9 @@ export function initBasicWorkspace(): void {
 
   if (compressCard) {
     compressCard.addEventListener("click", async () => {
-      if (isBasicInteractionLocked()) return;
-      state.inputs.length = 0;
-      state.lastAutoOutputPath = null;
+      if (isInputListLocked()) return;
+      resetBasicCompress();
       setMode("add");
-      renderInputs();
       setBasicView("compress");
     });
   }
@@ -284,14 +283,14 @@ export function initBasicWorkspace(): void {
   const tabHome = document.getElementById("basic-tab-home");
   if (tabHome) {
     tabHome.addEventListener("click", () => {
-      if (isBasicInteractionLocked()) return;
+      if (isInputListLocked()) return;
       setBasicView("home");
     });
   }
   const tabCompress = document.getElementById("basic-tab-compress");
   if (tabCompress) {
     tabCompress.addEventListener("click", () => {
-      if (isBasicInteractionLocked()) return;
+      if (isInputListLocked()) return;
       setBasicView("compress");
       setMode("add");
       renderInputs();
@@ -300,7 +299,7 @@ export function initBasicWorkspace(): void {
   const tabExtract = document.getElementById("basic-tab-extract");
   if (tabExtract) {
     tabExtract.addEventListener("click", () => {
-      if (isBasicInteractionLocked()) return;
+      if (isInputListLocked()) return;
       setBasicView("extract");
       setMode("extract");
       renderInputs();
@@ -309,7 +308,7 @@ export function initBasicWorkspace(): void {
   const tabBrowse = document.getElementById("basic-tab-browse");
   if (tabBrowse) {
     tabBrowse.addEventListener("click", () => {
-      if (isBasicInteractionLocked()) return;
+      if (isInputListLocked()) return;
       setBasicView("browse");
       setMode("browse");
       renderInputs();
@@ -348,21 +347,18 @@ async function activateBasicAddFiles(): Promise<void> {
 async function changeBasicSaveLocation(): Promise<void> {
   const preparation = beginBasicPreparation();
   if (!preparation) return;
-  const basicOutput = document.getElementById(
-    "basic-output-path",
-  ) as HTMLInputElement | null;
-  const before = basicOutput?.value ?? "";
-  let accepted = false;
   try {
-    syncBasicToPower();
-    await chooseOutputIfCurrent(() => isBasicPreparationCurrent(preparation));
-    accepted = isBasicPreparationCurrent(preparation);
+    await chooseOutputFor(
+      $<HTMLSelectElement>("basic-format"),
+      (output) => {
+        chooseBasicOutputPath(output);
+        noteBasicChoice();
+      },
+      () => isBasicPreparationCurrent(preparation),
+    );
   } finally {
     finishBasicPreparation(preparation);
   }
-  if (!accepted) return;
-  const outputVal = $<HTMLInputElement>("output-path").value;
-  if (outputVal && outputVal !== before) chooseBasicOutputPath(outputVal);
   renderBasicDestinations();
 }
 
@@ -400,24 +396,7 @@ export function wireBasicCompressEvents(): void {
   const clearBtn = document.getElementById("basic-clear-inputs");
   if (clearBtn) {
     clearBtn.addEventListener("click", () => {
-      if (
-        state.running ||
-        state.operationPreparing ||
-        state.incomingPathsApplying
-      ) {
-        return;
-      }
-      state.inputs.length = 0;
-      state.lastAutoOutputPath = null;
-      renderInputs();
-      const nameInput = document.getElementById(
-        "basic-archive-name",
-      ) as HTMLInputElement | null;
-      const outputInput = document.getElementById(
-        "basic-output-path",
-      ) as HTMLInputElement | null;
-      if (nameInput) nameInput.value = "";
-      if (outputInput) outputInput.value = "";
+      if (!isInputListLocked()) resetBasicCompress();
     });
   }
 
@@ -440,9 +419,7 @@ export function wireBasicCompressEvents(): void {
     "basic-preset",
   ) as HTMLSelectElement | null;
   if (presetSelect) {
-    presetSelect.addEventListener("change", () => {
-      syncBasicToPower();
-    });
+    presetSelect.addEventListener("change", noteBasicChoice);
   }
 
   const formatSelect = document.getElementById(
@@ -458,9 +435,9 @@ export function wireBasicCompressEvents(): void {
       // password resident in a hidden field even though the visible Basic
       // field was cleared right after.
       updateBasicPasswordField();
-      // Output first, so the mirror to Power carries the new extension.
+      syncBasicPasswordToPower();
       syncBasicOutputForFormat(formatSelect.value);
-      syncBasicToPower();
+      noteBasicChoice();
     });
   }
 
@@ -468,9 +445,7 @@ export function wireBasicCompressEvents(): void {
     "basic-encrypt-headers",
   ) as HTMLInputElement | null;
   if (encryptHeadersInput) {
-    encryptHeadersInput.addEventListener("change", () => {
-      syncBasicToPower();
-    });
+    encryptHeadersInput.addEventListener("change", noteBasicChoice);
   }
 
   const splitSizeSelect = document.getElementById(
@@ -479,7 +454,7 @@ export function wireBasicCompressEvents(): void {
   if (splitSizeSelect) {
     splitSizeSelect.addEventListener("change", () => {
       updateBasicSplitCustomVisibility();
-      syncBasicToPower();
+      noteBasicChoice();
     });
   }
 
@@ -487,9 +462,7 @@ export function wireBasicCompressEvents(): void {
     "basic-split-custom",
   ) as HTMLInputElement | null;
   if (splitCustomInput) {
-    splitCustomInput.addEventListener("input", () => {
-      syncBasicToPower();
-    });
+    splitCustomInput.addEventListener("input", noteBasicChoice);
   }
 
   const basicPasswordInput = document.getElementById(
@@ -505,11 +478,8 @@ export function wireBasicCompressEvents(): void {
     "basic-output-path",
   ) as HTMLInputElement | null;
   if (outputPathInput) {
-    // Mirror what the user types so Power sees the same destination after a
-    // round trip. Autofill and programmatic writes do not fire `input`, so they
-    // keep their existing handling.
     outputPathInput.addEventListener("input", () => {
-      $<HTMLInputElement>("output-path").value = outputPathInput.value;
+      noteBasicChoice();
       renderBasicDestinations();
     });
   }
@@ -545,6 +515,7 @@ export function wireBasicCompressEvents(): void {
       if (next) {
         basicOutput.value = next;
         setAutoOutputPath(next);
+        noteBasicChoice();
       }
     });
   }
@@ -586,22 +557,8 @@ export function wireBasicCompressEvents(): void {
   if (compressAgainBtn) {
     compressAgainBtn.addEventListener("click", () => {
       const isFailure = compressAgainBtn.dataset.completionAction === "dismiss";
-      if (isFailure) {
-        hideBasicCompletion("compress");
-      } else {
-        state.inputs.length = 0;
-        state.lastAutoOutputPath = null;
-        renderInputs();
-        hideBasicCompletion("compress");
-        const nameInput = document.getElementById(
-          "basic-archive-name",
-        ) as HTMLInputElement | null;
-        const outputInput = document.getElementById(
-          "basic-output-path",
-        ) as HTMLInputElement | null;
-        if (nameInput) nameInput.value = "";
-        if (outputInput) outputInput.value = "";
-      }
+      if (!isFailure) resetBasicCompress();
+      hideBasicCompletion("compress");
     });
   }
 

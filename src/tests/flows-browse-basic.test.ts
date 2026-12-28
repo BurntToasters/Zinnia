@@ -3,10 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { addFilesToArchive, testArchive } from "../archive";
 import {
-  currentBrowsedArchivePassword,
-  forgetBrowsedArchivePassword,
-  restoreBrowsedArchivePassword,
-} from "../archive/inspection";
+  forgetUnlistedPasswords,
+  knownPassword,
+  rememberPassword,
+} from "../known-password";
 import { invalidateRuntimeProbe } from "../archive/runtime";
 import { promptPassword } from "../prompt-modal";
 import { state } from "../state";
@@ -196,7 +196,7 @@ beforeEach(() => {
   state.browseArchiveInfoByPath.clear();
   state.browseArchiveIdentityByPath.clear();
   state.browseSelectionsByArchive.clear();
-  forgetBrowsedArchivePassword();
+  forgetUnlistedPasswords();
 
   setWorkspace("power", "add");
   (document.getElementById("browse-password") as HTMLInputElement).value = "";
@@ -342,82 +342,58 @@ describe("addFilesToArchive password for encrypted archives", () => {
   });
 });
 
-describe("Test from Basic Browse keeps the unlock password", () => {
-  it("F-basic-test-keeps-record: a passed Test sends the remembered password and keeps it", async () => {
-    const archive = uniqueArchivePath("basic-test-keeps");
-    setWorkspace("basic", "browse");
-    state.inputs = [archive];
-    const record = {
-      archive,
-      identity: `identity:${archive}`,
-      password: "remembered-secret",
-    };
-    restoreBrowsedArchivePassword(record);
-    const runArgs: string[][] = [];
-    routeTestRun(archive, runArgs, 0);
+describe("Test keeps a known password", () => {
+  it.each(["basic", "power"] as const)(
+    "F-test-keeps-record: a passed Test in %s sends the known password and keeps it",
+    async (workspace) => {
+      const archive = uniqueArchivePath("test-keeps");
+      setWorkspace(workspace, "browse");
+      state.inputs = [archive];
+      rememberPassword(archive, `identity:${archive}`, "remembered-secret");
+      const runArgs: string[][] = [];
+      routeTestRun(archive, runArgs, 0);
 
-    const result = await testArchive();
+      const result = await testArchive();
 
-    expect(result).toBe("passed");
-    expect(runArgs[0]).toContain("-premembered-secret");
-    expect(currentBrowsedArchivePassword()).toEqual(record);
-  });
+      expect(result).toBe("passed");
+      expect(runArgs[0]).toContain("-premembered-secret");
+      expect(knownPassword(archive, `identity:${archive}`)).toBe(
+        "remembered-secret",
+      );
+    },
+  );
 
-  it("F-basic-test-keeps-record-failure: a failed Test keeps the remembered record", async () => {
+  it("F-basic-test-keeps-record-failure: a failed Test keeps the known password", async () => {
     const archive = uniqueArchivePath("basic-test-fails");
     setWorkspace("basic", "browse");
     state.inputs = [archive];
-    const record = {
-      archive,
-      identity: `identity:${archive}`,
-      password: "remembered-secret",
-    };
-    restoreBrowsedArchivePassword(record);
+    rememberPassword(archive, `identity:${archive}`, "remembered-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs, 2);
 
     const result = await testArchive();
 
     expect(result).toBe("failed");
-    expect(currentBrowsedArchivePassword()).toEqual(record);
+    expect(knownPassword(archive, `identity:${archive}`)).toBe(
+      "remembered-secret",
+    );
   });
 
-  it("F-power-test-forgets-record: Power Test still forgets the remembered password", async () => {
-    const archive = uniqueArchivePath("power-test-forgets");
-    setWorkspace("power", "browse");
-    state.inputs = [archive];
-    restoreBrowsedArchivePassword({
-      archive,
-      identity: `identity:${archive}`,
-      password: "remembered-secret",
-    });
-    const runArgs: string[][] = [];
-    routeTestRun(archive, runArgs, 0);
-
-    const result = await testArchive();
-
-    expect(result).toBe("passed");
-    expect(currentBrowsedArchivePassword()).toBeNull();
-  });
-
-  it("F-basic-test-other-input: does not restore when the primary input changed during the run", async () => {
+  it("F-basic-test-other-input: does not keep it when the archive left the list during the run", async () => {
     const archive = uniqueArchivePath("basic-test-moved");
     const other = uniqueArchivePath("basic-test-other");
     setWorkspace("basic", "browse");
     state.inputs = [archive];
-    restoreBrowsedArchivePassword({
-      archive,
-      identity: `identity:${archive}`,
-      password: "remembered-secret",
-    });
+    rememberPassword(archive, `identity:${archive}`, "remembered-secret");
     const runArgs: string[][] = [];
     routeTestRun(archive, runArgs, 0, () => {
       state.inputs = [other];
+      forgetUnlistedPasswords();
     });
 
     const result = await testArchive();
 
     expect(result).toBe("passed");
-    expect(currentBrowsedArchivePassword()).toBeNull();
+    expect(knownPassword(archive, `identity:${archive}`)).toBe("");
   });
 });
