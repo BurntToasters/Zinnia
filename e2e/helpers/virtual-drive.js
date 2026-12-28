@@ -84,9 +84,15 @@ function connectMacDrive({ image, fileSystem, megabytes, label, root }) {
 /**
  * Connects an empty virtual disk that is stored in `folder`. Returns its root
  * and how to remove it, or `null` where that is not possible. On CI it must be
- * possible, so nobody mistakes a skipped suite for a tested one.
+ * possible, so nobody mistakes a skipped suite for a tested one. On macOS, the
+ * disk can appear at a folder of your choice (`root`).
  */
-export async function connectVirtualDrive({ folder, fileSystem, megabytes }) {
+export async function connectVirtualDrive({
+  folder,
+  fileSystem,
+  megabytes,
+  root,
+}) {
   if (!WINDOWS && process.platform !== "darwin") {
     console.warn("virtual drive: there is none for this system");
     return null;
@@ -98,8 +104,8 @@ export async function connectVirtualDrive({ folder, fileSystem, megabytes }) {
   const options = { fileSystem, megabytes, label };
   if (!WINDOWS) {
     const image = path.join(home, `${fileSystem}.sparseimage`);
-    const root = path.join(home, label);
-    return connectMacDrive({ ...options, image, root });
+    const mountPoint = root ?? path.join(home, label);
+    return connectMacDrive({ ...options, image, root: mountPoint });
   }
   try {
     const image = path.join(home, `${fileSystem}.vhdx`);

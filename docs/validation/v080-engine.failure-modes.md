@@ -128,12 +128,25 @@ cross drives.
 M6. A rename into a subfolder is not flushed, because today only the main folder
 and the folders of replaced files are.
 M7. The app stops between two of these renames. Recovery must put back every file,
-in every subfolder, also for Replace.
+in every subfolder, also for Replace. Covered by the crash cases `extract-nested-*`.
 M8. 0.7.x reads a journal that 0.8.0 left behind. It may refuse to finish it, but it
-must not delete anything.
+must not delete anything. 0.7.1 on Windows refuses each record of a moved file before
+it changes anything. macOS and Linux can finish it.
 M9. A subfolder has permissions that do not allow Zinnia to create files. The job
 must fail before the first file is moved. Covered by `stable-readonly-dirs`.
 M10. A file of the user appears at a target name after the check. It must not be
 overwritten. Covered by the Rust tests of the batch merge.
 M11. Permissions cannot be read (network shares, unknown file systems). The file is
 copied as today.
+M12. A new folder is moved with everything in it. 7-Zip sets the mode of each folder
+after it made it, and that removes the setgid bit and narrows a default access list on
+Linux. The rule from M4 must hold for every folder in the moved tree. On Linux, a tree
+that has a default access list is always copied.
+M13. A folder keeps the mode that the archive gives it, as everywhere else in Zinnia.
+The copy gave every folder the usual mode, so a private folder from the archive became
+readable for others. Only a moved folder is better here. A copied one stays as it was.
+M14. Windows does not show the audit rules of a folder without special rights. A moved
+file does not get audit rules that only the subfolder has. Known gap.
+M15. After a Replace, the folder is flushed again for each old file that is deleted.
+That takes longer than everything else in the job. One flush for each folder at the end
+is enough, because a file that comes back after a power cut is deleted by recovery.

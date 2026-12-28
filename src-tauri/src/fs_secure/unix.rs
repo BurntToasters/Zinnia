@@ -416,18 +416,24 @@ pub(crate) fn remove_system_sidecar(directory: &std::fs::File, name: &std::ffi::
     }
 }
 
+/// The short name of a file system, such as `apfs`.
 #[cfg(target_os = "macos")]
-fn volume_makes_sidecars(directory: &std::fs::File) -> bool {
-    let Ok(stat) = rustix::fs::fstatfs(directory) else {
-        return false;
-    };
-    let kind: Vec<u8> = stat
+pub(super) fn file_system_name(drive: &rustix::fs::StatFs) -> Option<String> {
+    let bytes: Vec<u8> = drive
         .f_fstypename
         .iter()
         .take_while(|&&byte| byte != 0)
         .map(|&byte| byte as u8)
         .collect();
-    matches!(kind.as_slice(), b"msdos" | b"exfat")
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn volume_makes_sidecars(directory: &std::fs::File) -> bool {
+    rustix::fs::fstatfs(directory)
+        .ok()
+        .and_then(|drive| file_system_name(&drive))
+        .is_some_and(|name| name == "msdos" || name == "exfat")
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

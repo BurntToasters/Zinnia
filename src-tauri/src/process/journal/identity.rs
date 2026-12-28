@@ -872,13 +872,13 @@ pub(crate) fn checked_state(metadata: &std::fs::Metadata) -> CheckedState {
 }
 
 /// Removes a file whose content was just compared. `checked` is its state from
-/// before that comparison.
+/// before that comparison. The caller flushes the folder.
 pub(crate) fn remove_checked_regular_file(
     path: &std::path::Path,
     expected: &FileIdentity,
     checked: Option<CheckedState>,
 ) -> Result<(), String> {
-    let removed = crate::fs_secure::quarantine_regular_file_if(path, |file, identity| {
+    let removed = crate::fs_secure::quarantine_regular_file_without_sync(path, |file, identity| {
         Ok(file_identities_match(identity, expected)
             && Some(checked_state(&file.metadata()?)) == checked)
     })

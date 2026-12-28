@@ -2,6 +2,7 @@
 
 use super::identity_log::hydrate_move_plan_identities;
 use super::replaced::validate_replaced_paths;
+use crate::fs_secure::{passed_on_to_new_entries, PassedOn};
 use crate::process::commit::staged_tree::is_publish_temp_name;
 use crate::process::commit::sync_file_best_effort;
 use crate::process::journal::{
@@ -9,8 +10,63 @@ use crate::process::journal::{
     move_plan_path, sync_directory, FileIdentity, MoveRecord, MAX_MOVE_IDENTITY_LOG_BYTES,
     MAX_MOVE_PLAN_BYTES,
 };
-use crate::process::quota::MAX_EXTRACT_ENTRIES;
+use crate::process::quota::{free_space_for_path, readable_size, MAX_EXTRACT_ENTRIES};
 use crate::process::staging::path_entry_exists;
+
+/// What each folder passes on, read once.
+#[derive(Default)]
+struct FolderRules(std::collections::HashMap<std::path::PathBuf, Option<PassedOn>>);
+
+impl FolderRules {
+    fn of(&mut self, folder: &std::path::Path) -> Option<&PassedOn> {
+        self.0
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| passed_on_to_new_entries(folder))
+            .as_ref()
+    }
+
+    /// True when an unpacked entry can be moved into `target_folder` and is then the
+    /// same as if it had been created there.
+    fn allow_move(
+        &mut self,
+        source: &std::path::Path,
+        is_folder: bool,
+        target_folder: &std::path::Path,
+    ) -> Result<bool, String> {
+        let Some(expected) = self.of(target_folder).cloned() else {
+            return Ok(false);
+        };
+        let source_folder = source
+            .parent()
+            .ok_or_else(|| "Extraction source has no parent directory.".to_string())?;
+        if self.of(source_folder) != Some(&expected) {
+            return Ok(false);
+        }
+        if !is_folder {
+            return Ok(true);
+        }
+        if !expected.suits_unpacked_folders() {
+            return Ok(false);
+        }
+        let mut pending = vec![source.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            if passed_on_to_new_entries(&folder).as_ref() != Some(&expected) {
+                return Ok(false);
+            }
+            for entry in std::fs::read_dir(&folder).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                if entry
+                    .file_type()
+                    .map_err(|error| error.to_string())?
+                    .is_dir()
+                {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Ok(true)
+    }
+}
 
 pub(super) fn prepare_target_local_publish_paths(
     plan: &mut [MoveRecord],
@@ -18,6 +74,7 @@ pub(super) fn prepare_target_local_publish_paths(
     allow_direct_root_rename: bool,
     destination: &std::path::Path,
 ) -> Result<(), String> {
+    let mut folder_rules = FolderRules::default();
     for record in plan {
         let metadata =
             std::fs::symlink_metadata(&record.source).map_err(|error| error.to_string())?;
@@ -28,14 +85,16 @@ pub(super) fn prepare_target_local_publish_paths(
         }
         if allow_direct_root_rename && record.target.parent() == Some(destination) {
             // Stage was created under destination after link-free member
-            // preflight. Root entries inherit destination policy already;
-            // nested collision records still use target-local copies.
+            // preflight. Root entries inherit destination policy already.
             continue;
         }
         let parent = record
             .target
             .parent()
             .ok_or_else(|| "Extraction target has no parent directory.".to_string())?;
+        if folder_rules.allow_move(&record.source, metadata.is_dir(), parent)? {
+            continue;
+        }
         let mut publish_temp = None;
         for _ in 0..32 {
             let mut candidate_name = String::from(".zinnia-publish-");
@@ -53,6 +112,54 @@ pub(super) fn prepare_target_local_publish_paths(
         })?;
         reserved.insert(publish_temp.clone());
         record.publish_temp = Some(publish_temp);
+    }
+    Ok(())
+}
+
+fn unpacked_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        total = total.saturating_add(unpacked_bytes(&entry?.path())?);
+    }
+    Ok(total)
+}
+
+/// Copied files need room a second time. Without it the job would stop in the middle,
+/// so this runs before anything is moved.
+pub(super) fn check_room_for_copies(plan: &[MoveRecord]) -> Result<(), String> {
+    // One folder of each drive, and what must fit there. Windows shows a folder that is
+    // another drive as a link, and links are refused.
+    let mut needed: std::collections::HashMap<u64, (&std::path::Path, u64)> =
+        std::collections::HashMap::new();
+    for record in plan.iter().filter(|record| record.publish_temp.is_some()) {
+        let Some(folder) = record.target.parent() else {
+            continue;
+        };
+        #[cfg(unix)]
+        let drive = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(folder)
+                .map_err(|error| error.to_string())?
+                .dev()
+        };
+        #[cfg(not(unix))]
+        let drive = 0;
+        let bytes = unpacked_bytes(&record.source).map_err(|error| error.to_string())?;
+        let (_, total) = needed.entry(drive).or_insert((folder, 0));
+        *total = total.saturating_add(bytes);
+    }
+    for (folder, bytes) in needed.into_values() {
+        if let Some(free) = free_space_for_path(folder)?.filter(|free| *free < bytes) {
+            return Err(format!(
+                "Not enough free space: some files must be copied into existing folders, which needs about {} but only {} is available on the destination volume.",
+                readable_size(bytes),
+                readable_size(free)
+            ));
+        }
     }
     Ok(())
 }
@@ -309,32 +416,6 @@ pub(crate) fn validate_move_record(
         {
             return Err("Refusing unsafe extraction publish path.".to_string());
         }
-    } else if record.publish_identity.is_some() {
-        #[cfg(windows)]
-        {
-            // New Windows publishes normally set publish_temp for non-link
-            // roots. The one safe exception is a link-free stage created
-            // directly under the existing destination: root entries inherit
-            // the validated destination policy and are intentionally renamed
-            // in place. Nested records still require target-local staging.
-            let allows_rename_publish = |path: &std::path::Path| -> bool {
-                std::fs::symlink_metadata(path)
-                    .map(|metadata| crate::path_safety::is_link_or_reparse(&metadata))
-                    .unwrap_or(false)
-            };
-            let allows_direct_root_rename =
-                staged.parent() == Some(destination) && record.target.parent() == Some(destination);
-            if !allows_rename_publish(&record.source)
-                && !allows_rename_publish(&record.target)
-                && !allows_direct_root_rename
-            {
-                return Err(
-                    "Refusing extraction publish identity without a publish path.".to_string(),
-                );
-            }
-        }
-        // Link-root and direct sibling renames still publish without
-        // publish_temp on Unix; validate_move_record allows that path.
     }
     Ok(())
 }

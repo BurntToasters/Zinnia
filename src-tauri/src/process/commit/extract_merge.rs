@@ -7,13 +7,15 @@ mod replaced;
 mod rollback;
 
 use self::identity_log::MoveIdentityLogWriter;
-use self::move_plan::{prepare_planned_links, prepare_target_local_publish_paths};
+use self::move_plan::{
+    check_room_for_copies, prepare_planned_links, prepare_target_local_publish_paths,
+};
 use self::publish_records::{
     direct_batch_end, journal_direct_batch, preflight_publish_target, publish_direct_record,
     publish_target_local_copy, rollback_after_publish_error, ExtractArtifactRecorder,
     MergeBatchEvent,
 };
-use self::replaced::{remove_committed_backups, sync_replaced_parents};
+use self::replaced::{remove_committed_backups, target_folders};
 use self::rollback::rollback_move_records_impl;
 use super::super::journal::{
     ensure_path_identity, file_identities_match, path_entry_identity,
@@ -300,6 +302,7 @@ where
         staged.parent() == Some(destination),
         destination,
     )?;
+    check_room_for_copies(&plan)?;
     let publish_strategy = if plan.iter().any(|record| record.publish_temp.is_some()) {
         PublishStrategy::TargetLocalCopy
     } else {
@@ -399,6 +402,10 @@ where
             if batch_index == index && end - index > 1 {
                 crate::process::e2e_crash::crash_point("mid-batch");
             }
+            #[cfg(feature = "e2e")]
+            if index > 0 && batch_index == index + (end - index) / 2 {
+                crate::process::e2e_crash::crash_point("later-batch");
+            }
         }
         index = end;
     }
@@ -425,16 +432,12 @@ where
         }
     };
     let promoted: Vec<_> = plan.iter().map(|record| record.target.clone()).collect();
-    let durability = sync_directory(destination).and_then(|()| {
-        if let Some(parent) = destination.parent() {
-            sync_directory(parent)?;
-        }
-        Ok(())
-    });
-    // Each backup rename is not synced on its own. The folders that changed are
-    // synced here, before the commit point, once each.
-    let durability = durability.and_then(|()| sync_replaced_parents(&plan));
-    if let Err(error) = durability {
+    // The renames are not synced one by one. The folders that changed are synced
+    // here, before the commit point, once each.
+    let mut changed = target_folders(plan.iter());
+    changed.extend(destination.parent().map(std::path::Path::to_path_buf));
+    changed.push(destination.to_path_buf());
+    if let Err(error) = crate::fs_secure::sync_directories(&changed) {
         let rollback =
             rollback_move_records_impl(staged, destination, &plan, true).and_then(|()| {
                 sync_directory(destination)?;

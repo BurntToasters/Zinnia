@@ -114,7 +114,31 @@ fn flat_fixture(prefix: &str, count: usize) -> Fixture {
     }
 }
 
-fn run_merge(fixture: &Fixture, recorder: &mut BatchRecorder) -> Result<(), String> {
+/// Gives a folder something that it passes on to new entries. Files are then
+/// copied into it, because a moved file would not get it.
+fn make_folder_special(folder: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o2755))
+            .expect("setgid folder");
+        let mode = std::fs::metadata(folder).expect("folder").permissions();
+        assert_ne!(mode.mode() & 0o2000, 0, "the system kept the setgid bit");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            SetFileAttributesW, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        };
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and alive for the call, which only reads it.
+        let set = unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) };
+        assert_ne!(set, 0, "the attribute was set");
+    }
+}
+
+fn run_merge(fixture: &Fixture, recorder: &mut BatchRecorder) -> Result<MergeOutcome, String> {
     run_merge_with(fixture, recorder, ExistingPolicy::KeepBoth)
 }
 
@@ -122,7 +146,7 @@ fn run_merge_with(
     fixture: &Fixture,
     recorder: &mut BatchRecorder,
     policy: ExistingPolicy,
-) -> Result<(), String> {
+) -> Result<MergeOutcome, String> {
     let stage_identity = path_identity(&fixture.staged)?;
     merge_staged_extract_recorded(
         &fixture.staged,
@@ -137,7 +161,6 @@ fn run_merge_with(
         recorder,
         || Ok(()),
     )
-    .map(|_| ())
     .map_err(CommitError::into_message)
 }
 
@@ -498,6 +521,7 @@ fn merge_mixes_target_local_and_batched_records() {
     std::fs::create_dir_all(destination.join("sub")).expect("existing sub");
     std::fs::write(destination.join("sub").join("existing.txt"), "existing\n")
         .expect("existing file");
+    make_folder_special(&destination.join("sub"));
     std::fs::write(destination.join("keep.txt"), "keep-me\n").expect("keep");
     std::fs::create_dir_all(staged.join("sub")).expect("staged sub");
     std::fs::write(staged.join("sub").join("new.txt"), "new\n").expect("nested new");
@@ -509,7 +533,8 @@ fn merge_mixes_target_local_and_batched_records() {
         destination,
     };
     let mut recorder = BatchRecorder::new(&fixture, no_hook());
-    run_merge(&fixture, &mut recorder).expect("mixed merge");
+    let outcome = run_merge(&fixture, &mut recorder).expect("mixed merge");
+    assert_eq!(outcome.strategy, PublishStrategy::TargetLocalCopy);
     assert_eq!(
         std::fs::read_to_string(fixture.destination.join("sub").join("new.txt"))
             .expect("nested published"),
@@ -849,22 +874,39 @@ fn recover_replace_twice(fixture: &Fixture, recorder: &BatchRecorder) {
     }
 }
 
-fn replace_event_count(entries: &[&str], existing: &[&str]) -> usize {
+fn replace_event_count(entries: &[&str], existing: &[&str], special: Option<&str>) -> usize {
     let fixture = replace_fixture("zinnia-replace-count", entries, existing);
+    if let Some(folder) = special {
+        make_folder_special(&fixture.destination.join(folder));
+    }
     let mut recorder = BatchRecorder::new(&fixture, no_hook());
     run_replace(&fixture, &mut recorder).expect("clean replace");
+    assert_eq!(
+        recorder.events.contains(&MergeBatchEvent::CopyReady),
+        special.is_some(),
+        "only a special folder needs copies"
+    );
     let count = recorder.events.len();
     fixture.remove();
     count
 }
 
 /// One crash per durable event of a clean run, each followed by two
-/// recovery runs. The events cover every journal write and every rename.
-fn replace_crash_at_every_step(prefix: &str, entries: &[&str], existing: &[&str]) {
-    let total = replace_event_count(entries, existing);
+/// recovery runs. The events cover every journal write and every rename. Files
+/// are copied into the `special` folder.
+fn replace_crash_at_every_step(
+    prefix: &str,
+    entries: &[&str],
+    existing: &[&str],
+    special: Option<&str>,
+) {
+    let total = replace_event_count(entries, existing, special);
     assert!(total > 0, "a replace run emits durable events");
     for nth in 1..=total {
         let fixture = replace_fixture(prefix, entries, existing);
+        if let Some(folder) = special {
+            make_folder_special(&fixture.destination.join(folder));
+        }
         let recorder = crash_at(&fixture, |_| true, nth);
         recover_replace_twice(&fixture, &recorder);
         assert_replace_restored(&fixture, entries, existing);
@@ -878,6 +920,17 @@ fn replace_crash_at_every_direct_step_recovers_old_bytes() {
         "zinnia-replace-direct",
         &["a.txt", "b.txt", "c.txt", "d.txt"],
         &["a.txt", "c.txt"],
+        None,
+    );
+}
+
+#[test]
+fn replace_crash_at_every_nested_step_recovers_old_bytes() {
+    replace_crash_at_every_step(
+        "zinnia-replace-nested",
+        &["sub/x.txt", "sub/y.txt", "sub/deep/z.txt", "top.txt"],
+        &["sub/x.txt", "sub/deep/z.txt", "top.txt"],
+        None,
     );
 }
 
@@ -887,6 +940,7 @@ fn replace_crash_at_every_target_local_step_recovers_old_bytes() {
         "zinnia-replace-copy",
         &["sub/x.txt", "sub/y.txt", "top.txt"],
         &["sub/x.txt", "top.txt"],
+        Some("sub"),
     );
 }
 
@@ -3064,6 +3118,7 @@ fn replace_backslash_name_crash_at_every_step_recovers_old_bytes() {
         "zinnia-replace-backslash-steps",
         &["dir\\f.txt"],
         &["dir\\f.txt"],
+        None,
     );
 }
 

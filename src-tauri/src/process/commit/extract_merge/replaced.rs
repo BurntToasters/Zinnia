@@ -305,7 +305,8 @@ pub(super) fn remove_committed_backups(
     }
     if removed_any {
         // The backups are gone already. A failed sync is reported, not kept.
-        if let Err(error) = sync_replaced_parents(plan) {
+        let replaced = plan.iter().filter(|record| record.replaced.is_some());
+        if let Err(error) = crate::fs_secure::sync_directories(&target_folders(replaced)) {
             eprintln!("Could not sync the folders of replaced files: {error}");
         }
     }
@@ -366,27 +367,16 @@ pub(super) fn remove_apple_double_sidecar(backup: &std::path::Path) -> Result<()
     }
 }
 
-/// The distinct folders that hold a replaced record's backup and target.
-pub(super) fn replaced_parents(plan: &[MoveRecord]) -> Vec<std::path::PathBuf> {
+/// The distinct folders of some records' targets.
+pub(super) fn target_folders<'a>(
+    records: impl Iterator<Item = &'a MoveRecord>,
+) -> Vec<std::path::PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    let mut parents: Vec<std::path::PathBuf> = Vec::new();
-    for record in plan.iter().filter(|record| record.replaced.is_some()) {
-        if let Some(parent) = record.target.parent() {
-            if seen.insert(parent.to_path_buf()) {
-                parents.push(parent.to_path_buf());
-            }
-        }
-    }
-    parents
-}
-
-/// One sync per folder that holds a replaced file. Each backup rename and its
-/// publish share that folder, so this covers every name the plan changed.
-pub(super) fn sync_replaced_parents(plan: &[MoveRecord]) -> Result<(), String> {
-    for parent in replaced_parents(plan) {
-        sync_directory(&parent)?;
-    }
-    Ok(())
+    records
+        .filter_map(|record| record.target.parent())
+        .filter(|folder| seen.insert(*folder))
+        .map(std::path::Path::to_path_buf)
+        .collect()
 }
 
 /// Recovery entry point: deletes the backups named by a persisted plan. A

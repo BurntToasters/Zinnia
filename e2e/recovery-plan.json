@@ -146,6 +146,56 @@
       "expect": "committed"
     },
     {
+      "id": "extract-nested-later-batch",
+      "operation": "extract",
+      "point": "later-batch",
+      "destination": "preexisting",
+      "entries": 400,
+      "nestedFolders": 3,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-replace-later-batch",
+      "operation": "extract",
+      "point": "later-batch",
+      "destination": "replace-all",
+      "entries": 400,
+      "nestedFolders": 3,
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-copy-mid-promotion",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-copy-after-backup",
+      "operation": "extract",
+      "point": "after-backup-rename",
+      "destination": "replace-all",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-replace-after-commit",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "replace-all",
+      "entries": 20,
+      "nestedFolders": 2,
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
       "id": "extract-replace-during-delete",
       "operation": "extract",
       "point": "during-backup-delete",
@@ -314,7 +364,8 @@
     "./specs/basic-compressed-tar.spec.js",
     "./specs/update-channel-check.spec.js",
     "./specs/fat-drives.spec.js",
-    "./specs/published-folder-touched.spec.js"
+    "./specs/published-folder-touched.spec.js",
+    "./specs/nested-merge.spec.js"
   ],
-  "suiteCount": 135
+  "suiteCount": 146
 }

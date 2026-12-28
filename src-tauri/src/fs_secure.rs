@@ -6,11 +6,13 @@ use std::path::Path;
 
 use crate::process::FileIdentity;
 
+mod passed_on;
 #[cfg(unix)]
 mod unix;
 #[cfg(any(windows, test))]
 mod windows;
 
+pub(crate) use passed_on::{passed_on_to_new_entries, PassedOn};
 #[cfg(unix)]
 pub use unix::apply_parent_directory_mode;
 #[cfg(target_os = "macos")]
@@ -232,7 +234,27 @@ fn quarantine_component() -> io::Result<String> {
 /// On Unix every namespace operation is relative to one held, no-follow parent.
 /// Windows uses the strongest available no-follow/path quarantine sequence but
 /// cannot claim descriptor-relative ancestor protection.
-pub(crate) fn quarantine_regular_file_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
+pub(crate) fn quarantine_regular_file_if<F>(path: &Path, verify: F) -> io::Result<bool>
+where
+    F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
+{
+    let removed = quarantine_regular_file_without_sync(path, verify)?;
+    #[cfg(unix)]
+    if removed {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory_nofollow(parent).map_err(io::Error::other)?;
+    }
+    Ok(removed)
+}
+
+/// The same for callers that remove many files and flush each folder once at the end.
+pub(crate) fn quarantine_regular_file_without_sync<F>(
+    path: &Path,
+    mut verify: F,
+) -> io::Result<bool>
 where
     F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
 {
@@ -311,7 +333,6 @@ where
         // the original name, only a sidecar that the system made is removed.
         unix::remove_apple_double_sibling(&directory, &quarantine);
         unix::remove_system_sidecar(&directory, &original);
-        sync_file_best_effort(&directory).map_err(io::Error::other)?;
         Ok(true)
     }
 
@@ -622,6 +643,32 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Flush several folders. On macOS, one flush of the drive at the end covers all of
+/// them, and that step is what takes the time.
+pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut last_on_drive = std::collections::HashMap::new();
+        for folder in folders {
+            let directory = std::fs::File::open(folder).map_err(|error| error.to_string())?;
+            let drive = directory.metadata().map_err(|error| error.to_string())?;
+            match rustix::fs::fsync(&directory).map_err(io::Error::from) {
+                Err(error) if !unix::is_unsupported_file_flush(&error) => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+            last_on_drive.insert(drive.dev(), directory);
+        }
+        last_on_drive.values().try_for_each(sync_file_best_effort)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    folders.iter().try_for_each(|folder| sync_directory(folder))
 }
 
 /// Flush a directory through a handle that refuses a link/reparse final component.

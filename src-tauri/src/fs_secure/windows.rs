@@ -1102,16 +1102,27 @@ pub(crate) fn open_directory_for_acl_verification(path: &Path) -> io::Result<std
 pub(crate) fn read_directory_security_descriptor(
     directory: &std::fs::File,
 ) -> io::Result<Vec<usize>> {
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    read_security_descriptor(
+        directory,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )
+}
+
+/// The `requested` parts of a security descriptor, in a buffer that is aligned for it.
+#[cfg(windows)]
+pub(super) fn read_security_descriptor(
+    directory: &std::fs::File,
+    requested: windows_sys::Win32::Security::OBJECT_SECURITY_INFORMATION,
+) -> io::Result<Vec<usize>> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    };
+    use windows_sys::Win32::Security::GetKernelObjectSecurity;
 
     let handle = directory.as_raw_handle() as HANDLE;
-    let requested = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0u32;
     let first =
         // SAFETY: `handle` is the live handle of `directory`, borrowed for this call. The null

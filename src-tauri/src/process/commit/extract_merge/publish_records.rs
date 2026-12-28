@@ -193,9 +193,6 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
     // Created under the final parent, so rename preserves inherited ACL/mode
     // and still refuses an existing destination.
     rename_file_no_replace(&publish_temp, &target)?;
-    if let Some(parent) = target.parent() {
-        sync_directory(parent)?;
-    }
     Ok(())
 }
 

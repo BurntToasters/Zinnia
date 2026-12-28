@@ -21,6 +21,7 @@ import {
   readJsonIfPresent,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
+import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 import { connectVirtualDrive } from "../helpers/virtual-drive.js";
 
 // Jobs on FAT32 and exFAT drives. Such a drive can give a file a new ID when it
@@ -37,30 +38,6 @@ const FILES = {
   "empty.txt": "",
   "sub/b.txt": "new b\n",
 };
-
-/** Windows keeps a file locked for a moment after its last use. */
-function removeFolder(folder) {
-  const options = { recursive: true, force: true };
-  fs.rmSync(folder, { ...options, maxRetries: 10, retryDelay: 200 });
-}
-
-function writeFiles(folder, files) {
-  for (const [name, content] of Object.entries(files)) {
-    const file = path.join(folder, name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, content);
-  }
-}
-
-/** Names of the files that are missing or have other content. */
-function wrongFiles(folder, files) {
-  return Object.keys(files).filter((name) => {
-    const file = path.join(folder, name);
-    return (
-      !fs.existsSync(file) || fs.readFileSync(file, "utf8") !== files[name]
-    );
-  });
-}
 
 /** The ID that the system gives a file or folder. Evidence only. */
 function entryId(entry) {
