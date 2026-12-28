@@ -167,7 +167,7 @@ async function assertRecovers(name, before, messages, { blocked } = {}) {
   const log = (await activityLogText()).trim().split("\n").slice(-6);
   const waiting = findLeftovers(ROOT);
   await dismissToasts();
-  await openBrowseArchive(MANY, "a/0.txt");
+  await openBrowseArchive(MANY, "a");
   const meanwhile = await smallJob("meanwhile");
   await endBlock();
   const next = await smallJob("next");

@@ -208,7 +208,7 @@ describe("extract flows", function () {
     const dest = path.join(ROOT, "selective-out");
     mkdirFresh(dest);
 
-    await openBrowseArchive(archive, "keep-me.txt");
+    await openBrowseArchive(archive, "keep");
     await openSelectiveExtractPicker();
     await toggleSelectiveMember("keep");
     await expandSelectiveFolder("skip");

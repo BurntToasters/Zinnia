@@ -502,7 +502,7 @@ describe("audit convert and add-files flows", function () {
     const archive = makeFinderMixedSource("finder-refusal");
     const dest = path.join(ROOT, "finder-refusal", "converted.7z");
     const sourceSha256Before = sha256File(archive);
-    await openBrowseArchive(archive, "project/readme.txt");
+    await openBrowseArchive(archive, "project");
 
     await clickBrowseConvert();
     await waitForConvertDialog();

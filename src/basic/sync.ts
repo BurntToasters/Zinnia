@@ -76,6 +76,11 @@ export function setBasicView(view: BasicView): void {
   ) {
     return;
   }
+  showBasicView(view);
+}
+
+/** Changes the view even while a job runs. */
+export function showBasicView(view: BasicView): void {
   const previousView = currentBasicView;
   currentBasicView = view;
   const views = document.querySelectorAll<HTMLElement>(

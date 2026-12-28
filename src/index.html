@@ -2321,23 +2321,73 @@
                 aria-live="polite"
                 aria-atomic="true"
               ></div>
-              <div
-                class="basic-browse-table-wrap"
-                tabindex="0"
-                role="region"
-                aria-label="Archive contents"
-              >
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Name</th>
-                      <th scope="col">Size</th>
-                      <th scope="col">Compressed</th>
-                      <th scope="col">Modified</th>
-                    </tr>
-                  </thead>
-                  <tbody id="basic-browse-tbody"></tbody>
-                </table>
+              <div class="browse-view" id="basic-browse-view" hidden>
+                <div class="browse-bar">
+                  <button
+                    type="button"
+                    class="browse-up"
+                    id="basic-browse-up"
+                    aria-label="Up one folder"
+                    title="Up one folder"
+                  >
+                    <i data-lucide="arrow-up" class="lucide-icon"></i>
+                  </button>
+                  <nav
+                    class="browse-path"
+                    id="basic-browse-path"
+                    aria-label="Folder"
+                  ></nav>
+                  <input
+                    type="search"
+                    class="browse-search"
+                    id="basic-browse-search"
+                    placeholder="Search archive"
+                    aria-label="Search this archive"
+                    spellcheck="false"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    autocomplete="off"
+                  />
+                </div>
+                <div
+                  class="basic-browse-table-wrap"
+                  tabindex="0"
+                  role="region"
+                  aria-label="Archive contents"
+                >
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">
+                          <button type="button" data-browse-sort="name">
+                            Name
+                          </button>
+                        </th>
+                        <th scope="col" class="size-col">
+                          <button type="button" data-browse-sort="size">
+                            Size
+                          </button>
+                        </th>
+                        <th scope="col" class="size-col">
+                          <button type="button" data-browse-sort="packed">
+                            Compressed
+                          </button>
+                        </th>
+                        <th scope="col">
+                          <button type="button" data-browse-sort="modified">
+                            Modified
+                          </button>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody id="basic-browse-tbody"></tbody>
+                  </table>
+                </div>
+                <div
+                  class="browse-count"
+                  id="basic-browse-count"
+                  role="status"
+                ></div>
               </div>
             </div>
             <div class="basic-field" id="basic-browse-password-field" hidden>
@@ -2378,6 +2428,12 @@
                 id="basic-browse-extract-all"
               >
                 Extract all
+              </button>
+              <button
+                class="basic-btn basic-btn--secondary"
+                id="basic-browse-selective"
+              >
+                Extract selected…
               </button>
               <button
                 class="basic-btn basic-btn--secondary"
@@ -2851,23 +2907,73 @@
                     aria-live="polite"
                     aria-atomic="true"
                   ></div>
-                  <div
-                    class="browse-table-wrap"
-                    tabindex="0"
-                    role="region"
-                    aria-label="Archive contents"
-                  >
-                    <table class="browse-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Name</th>
-                          <th scope="col">Size</th>
-                          <th scope="col">Compressed</th>
-                          <th scope="col">Modified</th>
-                        </tr>
-                      </thead>
-                      <tbody id="browse-tbody"></tbody>
-                    </table>
+                  <div class="browse-view" id="browse-view">
+                    <div class="browse-bar">
+                      <button
+                        type="button"
+                        class="browse-up"
+                        id="browse-up"
+                        aria-label="Up one folder"
+                        title="Up one folder"
+                      >
+                        <i data-lucide="arrow-up" class="lucide-icon"></i>
+                      </button>
+                      <nav
+                        class="browse-path"
+                        id="browse-path"
+                        aria-label="Folder"
+                      ></nav>
+                      <input
+                        type="search"
+                        class="browse-search"
+                        id="browse-search"
+                        placeholder="Search archive"
+                        aria-label="Search this archive"
+                        spellcheck="false"
+                        autocorrect="off"
+                        autocapitalize="off"
+                        autocomplete="off"
+                      />
+                    </div>
+                    <div
+                      class="browse-table-wrap"
+                      tabindex="0"
+                      role="region"
+                      aria-label="Archive contents"
+                    >
+                      <table class="browse-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">
+                              <button type="button" data-browse-sort="name">
+                                Name
+                              </button>
+                            </th>
+                            <th scope="col" class="size-col">
+                              <button type="button" data-browse-sort="size">
+                                Size
+                              </button>
+                            </th>
+                            <th scope="col" class="size-col">
+                              <button type="button" data-browse-sort="packed">
+                                Compressed
+                              </button>
+                            </th>
+                            <th scope="col">
+                              <button type="button" data-browse-sort="modified">
+                                Modified
+                              </button>
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody id="browse-tbody"></tbody>
+                      </table>
+                    </div>
+                    <div
+                      class="browse-count"
+                      id="browse-count"
+                      role="status"
+                    ></div>
                   </div>
                 </div>
 

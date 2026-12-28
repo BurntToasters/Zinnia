@@ -68,6 +68,7 @@ beforeEach(() => {
     onRenderInputs: () => {},
     onSetRunning: () => {},
     onSetStatus: () => {},
+    onExtractSelected: () => {},
   });
 });
 
@@ -776,6 +777,7 @@ describe("renderInputs", () => {
       onRenderInputs,
       onSetRunning: () => {},
       onSetStatus: () => {},
+      onExtractSelected: () => {},
     });
 
     state.inputs = [];

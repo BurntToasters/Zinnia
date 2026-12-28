@@ -8,7 +8,13 @@ import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 // build the raw container bytes directly. Callers verify the result with the
 // bundled sidecar listing before using it as a test input.
 
-const DOS_DATE_1980 = 0x21;
+/** The time and the date of a ZIP member. ZIP stores them without a time zone. */
+function dosTime([year, month, day, hour = 0, minute = 0, second = 0]) {
+  return Buffer.concat([
+    u16((hour << 11) | (minute << 5) | (second >> 1)),
+    u16(((year - 1980) << 9) | (month << 5) | day),
+  ]);
+}
 const UNIX_FILE_MODE = 0o100644;
 const UNIX_SYMLINK_MODE = 0o120777;
 
@@ -48,13 +54,13 @@ export function buildStoredZip(entries) {
     const dos = typeof entry.dosAttributes === "number";
     const versionMadeBy = dos ? 20 : (3 << 8) | 20;
     const external = dos ? entry.dosAttributes : (mode << 16) >>> 0;
+    const time = dosTime(entry.date ?? [1980, 1, 1]);
     const local = Buffer.concat([
       u32(0x04034b50),
       u16(20),
       u16(0x0800),
       u16(0),
-      u16(0),
-      u16(DOS_DATE_1980),
+      time,
       u32(crc),
       u32(data.length),
       u32(data.length),
@@ -69,8 +75,7 @@ export function buildStoredZip(entries) {
       u16(20),
       u16(0x0800),
       u16(0),
-      u16(0),
-      u16(DOS_DATE_1980),
+      time,
       u32(crc),
       u32(data.length),
       u32(data.length),

@@ -148,14 +148,17 @@ export function setRunning(active: boolean) {
     dom.extractCancelBtn,
     active && mode === "extract",
   );
-  if (mode !== "add" && mode !== "extract") {
-    $<HTMLButtonElement>("browse-list").disabled = active;
-    const browseCancel = $<HTMLButtonElement>("browse-cancel");
-    browseCancel.hidden = !active;
-    browseCancel.disabled = !active;
-    $<HTMLButtonElement>("browse-test").disabled = active;
-    $<HTMLButtonElement>("browse-extract").disabled = active;
-    $<HTMLButtonElement>("browse-selective").disabled = active;
+  const isBrowsing = active && mode === "browse";
+  const browseCancel = $<HTMLButtonElement>("browse-cancel");
+  browseCancel.hidden = !isBrowsing;
+  browseCancel.disabled = !isBrowsing;
+  for (const id of [
+    "browse-list",
+    "browse-test",
+    "browse-extract",
+    "browse-selective",
+  ]) {
+    $<HTMLButtonElement>(id).disabled = isBrowsing;
   }
 
   for (const id of [

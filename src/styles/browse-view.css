@@ -1,0 +1,262 @@
+/* The file view of Browse. Basic and Power have the same one. */
+
+.browse-view {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  container-type: inline-size;
+}
+
+.browse-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.browse-up {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.browse-up:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  background: var(--hover-overlay);
+}
+
+.browse-up:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.browse-up .lucide-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.browse-path {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.browse-path ol {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  font-size: 0.75rem;
+  list-style: none;
+}
+
+.browse-path li {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 2.5em;
+  color: var(--text-secondary);
+}
+
+.browse-path li + li::before {
+  flex: none;
+  padding: 0 2px;
+  content: "\203A";
+  content: "\203A" / "";
+}
+
+.browse-path button {
+  min-width: 0;
+  padding: 5px 4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.browse-path button:hover {
+  background: var(--hover-overlay);
+  color: var(--text);
+}
+
+.browse-path [aria-current] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.browse-search {
+  flex: 0 1 180px;
+  min-width: 0;
+}
+
+.browse-view [role="region"] {
+  flex: 1 1 0;
+  /* Three rows, so that a password field still fits into the window of Basic. */
+  min-height: 122px;
+  overflow: auto;
+  scroll-padding-top: 38px;
+}
+
+#browse-view [role="region"] {
+  min-height: 160px;
+}
+
+.browse-view table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.browse-view thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.browse-view :is(th, td) {
+  white-space: nowrap;
+}
+
+/* The names get all the space that the other columns do not need. */
+.browse-view :is(th, td):first-child {
+  width: 100%;
+  white-space: normal;
+}
+
+.browse-view .size-col {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.browse-view th button {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.browse-view th.size-col button {
+  flex-direction: row-reverse;
+}
+
+.browse-view th button:hover,
+.browse-view th[aria-sort] button {
+  color: var(--text);
+}
+
+.browse-view th button::after {
+  width: 1em;
+  content: "";
+}
+
+.browse-view th[aria-sort="ascending"] button::after {
+  content: "\2191";
+  content: "\2191" / "";
+}
+
+.browse-view th[aria-sort="descending"] button::after {
+  content: "\2193";
+  content: "\2193" / "";
+}
+
+.browse-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: center;
+}
+
+.browse-item .lucide-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.browse-name,
+.browse-place {
+  justify-self: start;
+  overflow-wrap: anywhere;
+}
+
+.browse-place {
+  grid-column: 2;
+  color: var(--text-secondary);
+}
+
+.browse-view .is-folder {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.is-folder .browse-name {
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: inherit;
+}
+
+.browse-view .is-folder td:first-child {
+  color: var(--accent-fg);
+  font-weight: 500;
+}
+
+.browse-count {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.browse-view button:focus-visible {
+  outline: 2px solid var(--accent-fg);
+  outline-offset: 1px;
+}
+
+/* Compressed is the first column to go, then Modified. */
+@container (max-width: 520px) {
+  .browse-view :is(th, td):nth-child(3) {
+    display: none;
+  }
+}
+
+@container (max-width: 360px) {
+  .browse-view :is(th, td):nth-child(4) {
+    display: none;
+  }
+
+  .browse-search {
+    flex-basis: 100%;
+  }
+}
+
+@media (forced-colors: active) {
+  .browse-up {
+    border-color: ButtonText;
+  }
+
+  .browse-view button:focus-visible {
+    outline-color: Highlight;
+  }
+}

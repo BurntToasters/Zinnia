@@ -78,10 +78,6 @@ html[data-window-fx="opaque"]
 html[data-window-fx="opaque"]
   #app[data-workspace-mode="basic"]
   .basic-browse-table-wrap,
-html[data-window-fx="opaque"]
-  #app[data-workspace-mode="basic"]
-  .basic-browse-table-wrap
-  th,
 html[data-window-fx="opaque"] #app[data-workspace-mode="basic"] input,
 html[data-window-fx="opaque"] #app[data-workspace-mode="basic"] select,
 html[data-window-fx="opaque"]
@@ -104,10 +100,6 @@ html:not([data-window-fx])
 html:not([data-window-fx])
   #app[data-workspace-mode="basic"]
   .basic-browse-table-wrap,
-html:not([data-window-fx])
-  #app[data-workspace-mode="basic"]
-  .basic-browse-table-wrap
-  th,
 html:not([data-window-fx]) #app[data-workspace-mode="basic"] input,
 html:not([data-window-fx]) #app[data-workspace-mode="basic"] select,
 html:not([data-window-fx]) #app[data-workspace-mode="basic"] .modal--settings,
@@ -129,10 +121,6 @@ html[data-window-fx="basic"] #app[data-workspace-mode="basic"] .basic-progress,
 html[data-window-fx="basic"]
   #app[data-workspace-mode="basic"]
   .basic-browse-table-wrap,
-html[data-window-fx="basic"]
-  #app[data-workspace-mode="basic"]
-  .basic-browse-table-wrap
-  th,
 html[data-window-fx="basic"] #app[data-workspace-mode="basic"] input,
 html[data-window-fx="basic"] #app[data-workspace-mode="basic"] select {
   backdrop-filter: none;
@@ -225,6 +213,7 @@ html[data-window-fx="basic"] #app[data-workspace-mode="basic"] .basic-dropzone {
 }
 
 #app[data-workspace-mode="basic"] input[type="text"],
+#app[data-workspace-mode="basic"] input[type="search"],
 #app[data-workspace-mode="basic"] input[type="password"],
 #app[data-workspace-mode="basic"] input[type="number"],
 #app[data-workspace-mode="basic"] select {
@@ -236,6 +225,7 @@ html[data-window-fx="basic"] #app[data-workspace-mode="basic"] .basic-dropzone {
 }
 
 #app[data-workspace-mode="basic"] input[type="text"]:focus,
+#app[data-workspace-mode="basic"] input[type="search"]:focus,
 #app[data-workspace-mode="basic"] input[type="password"]:focus,
 #app[data-workspace-mode="basic"] input[type="number"]:focus,
 #app[data-workspace-mode="basic"] select:focus {
@@ -326,6 +316,7 @@ html[data-window-fx="basic"]
 
 @media (forced-colors: active) {
   #app[data-workspace-mode="basic"] input[type="text"],
+  #app[data-workspace-mode="basic"] input[type="search"],
   #app[data-workspace-mode="basic"] input[type="password"],
   #app[data-workspace-mode="basic"] input[type="number"],
   #app[data-workspace-mode="basic"] select {
@@ -333,6 +324,7 @@ html[data-window-fx="basic"]
   }
 
   #app[data-workspace-mode="basic"] input[type="text"]:focus,
+  #app[data-workspace-mode="basic"] input[type="search"]:focus,
   #app[data-workspace-mode="basic"] input[type="password"]:focus,
   #app[data-workspace-mode="basic"] input[type="number"]:focus,
   #app[data-workspace-mode="basic"] select:focus {

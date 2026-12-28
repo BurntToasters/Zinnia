@@ -11,6 +11,7 @@ import { invalidateRuntimeProbe } from "../archive/runtime";
 import { promptPassword } from "../prompt-modal";
 import { state } from "../state";
 import type { ArchiveInfo } from "../browse-model";
+import { addBrowseViews } from "./browse-dom";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
 
 vi.mock("../prompt-modal", async (importOriginal) => ({
@@ -55,10 +56,7 @@ function ensureElement<T extends HTMLElement>(id: string, factory: () => T): T {
 }
 
 function ensureArchiveDom(): void {
-  ensureElement("browse-summary", () => document.createElement("div"));
-  ensureElement("browse-tbody", () => document.createElement("tbody"));
-  ensureElement("basic-browse-tbody", () => document.createElement("tbody"));
-  ensureElement("basic-browse-summary", () => document.createElement("div"));
+  addBrowseViews();
   ensureElement("basic-browse-status", () => document.createElement("div"));
   ensureElement("browse-password", () => document.createElement("input"));
   ensureElement("toggle-browse-password", () =>

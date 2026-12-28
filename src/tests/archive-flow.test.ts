@@ -52,6 +52,7 @@ import { MAX_ARCHIVE_TREE_DEPTH } from "../selective-extract";
 import { registerBasicHooks, renderInputs, setMode } from "../ui";
 import { updateBasicStatus } from "../basic/progress";
 import { decodeRun7zInvokePayload } from "./backend-ipc-test-utils";
+import { addBrowseViews } from "./browse-dom";
 import { invalidateRuntimeProbe } from "../archive/runtime";
 
 const invokeMock = vi.mocked(invoke);
@@ -97,10 +98,7 @@ function ensureElement<T extends HTMLElement>(id: string, factory: () => T): T {
 }
 
 function ensureArchiveDom(): void {
-  ensureElement("browse-summary", () => document.createElement("div"));
-  ensureElement("browse-tbody", () => document.createElement("tbody"));
-  ensureElement("basic-browse-tbody", () => document.createElement("tbody"));
-  ensureElement("basic-browse-summary", () => document.createElement("div"));
+  addBrowseViews();
   ensureElement("basic-browse-status", () => document.createElement("div"));
   ensureElement("browse-password", () => document.createElement("input"));
   ensureElement("toggle-browse-password", () =>
@@ -4293,6 +4291,7 @@ describe("F10 Basic batch extract that ends with some archives failed", () => {
       onRenderInputs: () => {},
       onSetRunning: () => {},
       onSetStatus: (text, errorDetail) => updateBasicStatus(text, errorDetail),
+      onExtractSelected: () => {},
     });
   });
 
@@ -4302,6 +4301,7 @@ describe("F10 Basic batch extract that ends with some archives failed", () => {
       onRenderInputs: () => {},
       onSetRunning: () => {},
       onSetStatus: () => {},
+      onExtractSelected: () => {},
     });
   });
 
@@ -4625,6 +4625,7 @@ function mountBasicCompletionForWarnings(): () => void {
     onRenderInputs: () => {},
     onSetRunning: () => {},
     onSetStatus: (text, errorDetail) => updateBasicStatus(text, errorDetail),
+    onExtractSelected: () => {},
   });
   return () => {
     holder.remove();
@@ -4632,6 +4633,7 @@ function mountBasicCompletionForWarnings(): () => void {
       onRenderInputs: () => {},
       onSetRunning: () => {},
       onSetStatus: () => {},
+      onExtractSelected: () => {},
     });
   };
 }

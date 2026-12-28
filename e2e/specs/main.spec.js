@@ -5,6 +5,12 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { browser, $, expect } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
+import {
+  browseView,
+  namesOf,
+  openFolder,
+  openInBrowse,
+} from "../helpers/browse.js";
 
 async function waitForMainWindow() {
   await $("#app").waitForExist({ timeout: 30_000 });
@@ -315,9 +321,7 @@ describe("Zinnia main window", () => {
     await browser
       .waitUntil(
         async () =>
-          String(await domText("#basic-browse-tbody"))
-            .replaceAll("\\", "/")
-            .includes("nested/hello.txt"),
+          String(await domText("#basic-browse-tbody")).includes("nested"),
         { timeout: 20_000 },
       )
       .catch(async () => {
@@ -501,23 +505,12 @@ describe("Zinnia main window", () => {
     );
   });
 
-  it("lists nested/hello.txt when browsing nested.zip", async () => {
-    const archive = process.env.ZINNIA_E2E_NESTED_ZIP;
-    await waitForArchiveIdle();
-    await applyIncomingPaths([archive], "");
-    const tbody = await $("#browse-tbody");
-    await tbody.waitForDisplayed({ timeout: 20_000 });
-    await browser.waitUntil(
-      async () =>
-        (await tbody.getText())
-          .replaceAll("\\", "/")
-          .includes("nested/hello.txt"),
-      {
-        timeout: 20_000,
-        timeoutMsg:
-          "nested zip browse listing did not include nested/hello.txt",
-      },
-    );
+  it("lists the folder of nested.zip and then hello.txt in it", async () => {
+    await openInBrowse("Power", process.env.ZINNIA_E2E_NESTED_ZIP);
+    const top = namesOf(await browseView());
+    await openFolder("nested");
+    const folder = namesOf(await browseView());
+    assert.deepEqual([top, folder], [["nested/"], ["hello.txt"]]);
   });
 
   it("lists member names that look like secrets without redacting them", async () => {

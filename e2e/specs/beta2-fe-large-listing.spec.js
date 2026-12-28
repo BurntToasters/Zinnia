@@ -34,6 +34,8 @@ const BROWSE_FOLDERS = 200;
 const FILES_PER_FOLDER = 200;
 const FILE_COUNT = BROWSE_FOLDERS * FILES_PER_FOLDER;
 const BROWSE_PAGE = 1_000;
+/** Files in one folder, for the tests that show it page by page. */
+const FLAT_COUNT = 2_500;
 const CLICK_BOUND_MS = 1_500;
 const FOLDER = "dir-000";
 const REMOVE_INDEX = 250;
@@ -104,13 +106,14 @@ async function openPowerBrowse(archive, fileCount) {
   });
   await waitForInputListCleared();
   await applyIncomingPaths([archive], "");
+  const count = ` ${await formatCount(fileCount)} file`;
   await browser.waitUntil(
     async () =>
-      browser.execute((count) => {
-        const pattern = new RegExp(`(^|\\D)${count} files?\\b`);
-        const summary = document.getElementById("browse-summary");
-        return pattern.test(summary?.textContent ?? "");
-      }, fileCount),
+      browser.execute(
+        (text) =>
+          document.getElementById("browse-summary")?.textContent.includes(text),
+        count,
+      ),
     {
       timeout: 240_000,
       interval: 250,
@@ -202,6 +205,7 @@ describe("beta2 fe large listing", function () {
 
   let largeArchive;
   let largeMemberCount;
+  let flatArchive;
   let folderArchive;
   let emptyArchive;
   let inputDir;
@@ -214,6 +218,17 @@ describe("beta2 fe large listing", function () {
     largeArchive = buildLargeArchive();
     largeMemberCount = countListedMembers(largeArchive);
     assert.equal(largeMemberCount >= FILE_COUNT, true);
+
+    flatArchive = path.join(ROOT, "flat.zip");
+    fs.writeFileSync(
+      flatArchive,
+      buildStoredZip(
+        Array.from({ length: FLAT_COUNT }, (_, index) => ({
+          name: `f-${pad(index, 4)}.txt`,
+          data: "x",
+        })),
+      ),
+    );
 
     folderArchive = path.join(ROOT, "folder-flag.zip");
     fs.writeFileSync(
@@ -366,16 +381,16 @@ describe("beta2 fe large listing", function () {
   });
 
   it("appends 1,000 rows per Show 1,000 more click in Power Browse", async () => {
-    await openPowerBrowse(largeArchive, FILE_COUNT);
+    await openPowerBrowse(flatArchive, FLAT_COUNT);
     const pageText = await formatCount(BROWSE_PAGE);
     const secondPageText = await formatCount(2 * BROWSE_PAGE);
-    const total = await formatCount(largeMemberCount);
+    const total = await formatCount(FLAT_COUNT);
 
     const initial = await tableState("browse-tbody");
     assert.equal(initial.dataRows, BROWSE_PAGE);
     assert.equal(
       initial.notice,
-      `Showing the first ${pageText} of ${total} entries. Use Extract selected to search for other entries.`,
+      `Showing the first ${pageText} of ${total} entries.`,
     );
     assert.equal(initial.buttonHidden, false);
     assert.equal(initial.lastRowIsNotice, true);
@@ -387,26 +402,15 @@ describe("beta2 fe large listing", function () {
     assert.equal(second.dataRows, 2 * BROWSE_PAGE);
     assert.equal(
       second.notice,
-      `Showing the first ${secondPageText} of ${total} entries. Use Extract selected to search for other entries.`,
+      `Showing the first ${secondPageText} of ${total} entries.`,
     );
     assert.equal(second.activeIsShowMore, true, "focus left the button");
     assert.equal(second.lastRowIsNotice, true);
     assert.equal(second.unconvertedIcons, 0);
 
-    await browser.execute(() => {
-      const button = document.querySelector(
-        "#browse-tbody [data-browse-show-more]",
-      );
-      for (let step = 0; step < 100 && button && !button.hidden; step += 1) {
-        button.click();
-      }
-    });
+    await clickShowMore("browse-tbody");
     const final = await tableState("browse-tbody");
-    assert.equal(
-      final.dataRows,
-      largeMemberCount,
-      "not every row was appended",
-    );
+    assert.equal(final.dataRows, FLAT_COUNT, "not every row was appended");
     assert.equal(final.buttonHidden, true);
     assert.equal(final.notice, `Showing all ${total} entries.`);
     assert.equal(final.unconvertedIcons, 0);
@@ -416,7 +420,7 @@ describe("beta2 fe large listing", function () {
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-large-listing-show-more-power", {
       scenario: "power-show-1000-more",
-      entries: largeMemberCount,
+      entries: FLAT_COUNT,
       pageSize: BROWSE_PAGE,
       rowsAfterFirstClick: second.dataRows,
       noticeAfterFirstClick: second.notice,
@@ -428,7 +432,7 @@ describe("beta2 fe large listing", function () {
   });
 
   it("appends 1,000 rows per Show 1,000 more click in Basic Browse", async () => {
-    await openBasicBrowseForArchive(largeArchive);
+    await openBasicBrowseForArchive(flatArchive);
     await browser.waitUntil(
       async () => Boolean((await tableState("basic-browse-tbody"))?.notice),
       {
@@ -439,7 +443,7 @@ describe("beta2 fe large listing", function () {
     );
     const pageText = await formatCount(BROWSE_PAGE);
     const secondPageText = await formatCount(2 * BROWSE_PAGE);
-    const total = await formatCount(largeMemberCount);
+    const total = await formatCount(FLAT_COUNT);
 
     const initial = await tableState("basic-browse-tbody");
     assert.equal(initial.dataRows, BROWSE_PAGE);
@@ -460,7 +464,7 @@ describe("beta2 fe large listing", function () {
 
     writeEvidence(EVIDENCE_DIR, "beta2-fe-large-listing-show-more-basic", {
       scenario: "basic-show-1000-more",
-      entries: largeMemberCount,
+      entries: FLAT_COUNT,
       rowsAfterClick: after.dataRows,
       noticeAfterClick: after.notice,
     });

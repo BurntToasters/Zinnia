@@ -728,7 +728,7 @@ describe("audit keyboard", function () {
       };
     });
 
-    await openBrowseArchive(HELLO_7Z, "hello");
+    await openBrowseArchive(HELLO_7Z, "hello.txt");
     const power = await browser.execute(() => {
       const wrap = document.querySelector(".browse-table-wrap");
       if (!wrap) return { found: false };

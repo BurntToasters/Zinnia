@@ -1,4 +1,9 @@
-import { $, completionWithNotices, isAcceptedWarningResult } from "../utils";
+import {
+  $,
+  completionWithNotices,
+  isAcceptedWarningResult,
+  pluralize,
+} from "../utils";
 import {
   state,
   cacheBrowseInfo,
@@ -21,11 +26,8 @@ import {
   userFacingBackendError,
 } from "../error-hints";
 import { parseArchiveListing } from "./listing";
-import {
-  clearBrowseListing,
-  registerBrowseArchiveLoader,
-  renderBrowseTable,
-} from "./browse-ui";
+import { registerBrowseArchiveLoader } from "./browse-ui";
+import { clearBrowseListing, renderBrowseTable } from "./browse-view";
 import {
   clearPasswordFields,
   describeRunNotices,
@@ -366,12 +368,8 @@ export async function browseArchive(
       for (const line of noticeLines) log(line);
       showToast(completionWithNotices(warningMessage, noticeLines), "info", 0);
     }
-    setStatus(
-      acceptedWarning
-        ? `${info.entries.length} entries listed with warnings`
-        : `${info.entries.length} entries listed`,
-      3000,
-    );
+    const listed = `${pluralize(info.entries.length, "entry", "entries")} listed`;
+    setStatus(acceptedWarning ? `${listed} with warnings` : listed, 3000);
     if (isDebugEnabled()) {
       debugLog(
         `Browse finished: ${info.entries.length} entries (encrypted=${info.encrypted}).`,

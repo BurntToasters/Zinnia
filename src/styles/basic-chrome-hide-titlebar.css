@@ -160,10 +160,7 @@ body.platform-macos #app[data-workspace-mode="basic"] .titlebar-logo {
 
 #basic-browse.is-active {
   min-height: 0;
-}
-
-#basic-browse .basic-browse-table-wrap {
-  flex: 1 1 auto;
+  overflow-y: auto;
 }
 
 #basic-home.is-active {

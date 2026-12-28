@@ -12,6 +12,8 @@ export type BasicHooks = {
   onRenderInputs: () => void;
   onSetRunning: (active: boolean) => void;
   onSetStatus: (text: string, errorDetail?: string) => void;
+  /** The files chosen in Browse are being extracted now. */
+  onExtractSelected: (destination: string) => void;
 };
 let basicHooks: BasicHooks | null = null;
 

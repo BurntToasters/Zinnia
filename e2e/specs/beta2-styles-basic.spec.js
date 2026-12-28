@@ -17,6 +17,7 @@ import {
   waitForInputListCleared,
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
+import { formatCount } from "../helpers/locale-format.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -164,14 +165,15 @@ async function openBasicBrowse(archive, expectedFiles) {
   await openBasicBrowseForArchive(archive);
   await clickById("basic-browse-contents");
   await waitForActiveView("basic-browse");
+  const count = ` ${await formatCount(expectedFiles)} file`;
   await browser.waitUntil(
     () =>
-      browser.execute((count) => {
+      browser.execute((text) => {
         const summary =
           document.getElementById("basic-browse-summary")?.textContent ?? "";
         const rows = document.querySelectorAll("#basic-browse-tbody tr").length;
-        return rows > 0 && summary.includes(`${count} file`);
-      }, expectedFiles),
+        return rows > 0 && summary.includes(text);
+      }, count),
     {
       timeout: RUN_TIMEOUT_MS,
       timeoutMsg: `Basic browse did not list ${expectedFiles} files; ${await uiDiagnostics()}`,

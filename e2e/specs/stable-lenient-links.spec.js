@@ -769,7 +769,7 @@ describeUnlessWindows("stable lenient links", () => {
       buildStoredZip(FINDER_MIXED_ENTRIES),
     );
     const dest = path.join(ROOT, "finder-selective", "out");
-    await openBrowseArchive(archive, "project/._config");
+    await openBrowseArchive(archive, "project");
     await openSelectiveExtractPicker();
     await expandSelectiveFolder("project");
     await toggleSelectiveMember("project/._config");
@@ -811,7 +811,7 @@ describeUnlessWindows("stable lenient links", () => {
       buildStoredZip(FINDER_MIXED_ENTRIES),
     );
     const dest = path.join(ROOT, "finder-selected-mixed", "out");
-    await openBrowseArchive(archive, "project/._config");
+    await openBrowseArchive(archive, "project");
     await openSelectiveExtractPicker();
     await expandSelectiveFolder("project");
     await toggleSelectiveMember("project/keep.txt");

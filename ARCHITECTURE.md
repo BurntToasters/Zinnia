@@ -125,7 +125,7 @@ communicate via direct calls and a few custom DOM events.
 
 | Path                       | Responsibility                                                                                                                                 |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `archive/`                 | 7z arg building, ops, browse UI; selective extract in `selective-run.ts`, `selective-tree-ui.ts`, `browse-selective-helpers.ts`                |
+| `archive/`                 | 7z arg building, ops; Browse in `browse-view.ts`; selective extract in `browse-ui.ts`, `selective-run.ts`, `selective-tree-ui.ts`              |
 | `basic/`                   | Basic workspace UI, Basic↔Power sync, recent archives, progress chrome                                                                         |
 | `ui/`                      | Shared Power/Basic chrome: hooks, logging, workspace mode, status/progress, inputs                                                             |
 | `power-events/`            | Main-window DOM wiring split by concern (`session`, `settings`, `presets`, …); `power-events.ts` re-exports `wireEvents`                       |
@@ -134,6 +134,7 @@ communicate via direct calls and a few custom DOM events.
 | `power-helpers.ts`         | Shared Power helpers (password toggles, editable-target, reset-for-first-run)                                                                  |
 | `power-shortcuts.ts`       | Keyboard shortcuts modal                                                                                                                       |
 | `power-logs.ts`            | Diagnostics log export / open / clear                                                                                                          |
+| `browse-folders.ts`        | Folders, search and order of a listing for Browse. Basic and Power always show the same place                                                  |
 | `selective-extract.ts`     | Pure tree/selection model for the picker                                                                                                       |
 | `os-integration.ts`        | Settings → OS Integration tab                                                                                                                  |
 | `notifications.ts`         | System notifications. `notify` asks for permission first; `notifyIfGranted` sends only when permission already exists (new in 0.7.0)           |

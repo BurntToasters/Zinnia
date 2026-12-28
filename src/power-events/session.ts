@@ -12,6 +12,7 @@ import {
   copyCommandPreview,
   closeCommandPreviewModal,
   openSelectiveExtractModal,
+  wireBrowseView,
 } from "../archive";
 import { chooseOutput, chooseExtract, addFiles, addFolder } from "../files";
 import { resetOutputPath } from "../output-path";
@@ -70,6 +71,7 @@ export function wireSessionEvents(): void {
 
   $("test-integrity").addEventListener("click", testArchive);
 
+  wireBrowseView();
   $("browse-list").addEventListener("click", browseArchive);
   $("browse-cancel").addEventListener("click", cancelAction);
   $("browse-test").addEventListener("click", testArchive);

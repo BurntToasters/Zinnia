@@ -82,10 +82,6 @@
 }
 
 .basic-browse-table-wrap {
-  flex: 1 1 auto;
-  min-height: 0;
-  max-height: none;
-  overflow: auto;
   background: var(--basic-glass-bg) !important;
   border: 1px solid var(--basic-glass-border) !important;
   border-radius: var(--basic-radius) !important;
@@ -106,26 +102,12 @@
 }
 
 .basic-browse-table-wrap table {
-  width: 100%;
-  border-collapse: collapse;
   font-size: var(--basic-label);
 }
 
-.basic-browse-table-wrap thead {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
-
 .basic-browse-table-wrap th {
-  background: color-mix(
-    in srgb,
-    var(--surface-alt) 80%,
-    transparent
-  ) !important;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  padding: 10px 12px !important;
+  background: var(--surface-alt);
+  padding: 8px 12px !important;
   text-align: left;
   font-weight: 600;
   color: var(--text-secondary);
@@ -137,7 +119,7 @@
 }
 
 .basic-browse-table-wrap td {
-  padding: 8px 12px !important;
+  padding: 6px 12px !important;
   border-bottom: 1px solid var(--basic-glass-border) !important;
   color: var(--text);
 }
@@ -150,20 +132,24 @@
   background: color-mix(in srgb, var(--accent) 10%, transparent) !important;
 }
 
-.basic-browse-table-wrap .browse-folder td {
-  color: var(--accent-fg);
-  font-weight: 500;
-}
-
 .basic-browse-summary {
   font-size: var(--basic-label);
   color: var(--text-secondary);
   padding: 4px 0;
 }
 
+/* A status line without a text must stay in the page, but it takes no space. */
+.basic-browse-summary:empty {
+  margin-top: -12px;
+  padding: 0;
+}
+
 #basic-browse > .basic-card {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 0 auto;
+}
+
+#basic-browse .basic-archive-info {
+  padding: 8px 14px;
 }
 
 .basic-browse-actions {
@@ -328,6 +314,23 @@
   height: 20px;
   background: var(--border-strong);
   margin: 0 4px;
+}
+
+@media (max-width: 420px) {
+  .basic-toolbar,
+  .basic-toolbar__nav {
+    gap: 2px;
+  }
+
+  .basic-toolbar__tab,
+  .basic-toolbar__back {
+    gap: 4px;
+    padding: 6px;
+  }
+
+  .basic-toolbar__separator {
+    margin: 0;
+  }
 }
 
 /* Scroll content wrapper */

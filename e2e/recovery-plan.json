@@ -377,7 +377,9 @@
     "./specs/basic-batch.spec.js",
     "./specs/basic-drop.spec.js",
     "./specs/basic-keeps-power.spec.js",
-    "./specs/known-password.spec.js"
+    "./specs/known-password.spec.js",
+    "./specs/browse-view.spec.js",
+    "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 158
+  "suiteCount": 160
 }

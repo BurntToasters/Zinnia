@@ -1,4 +1,4 @@
-import { formatSize, isImeComposing } from "../utils";
+import { $, formatSize, isImeComposing } from "../utils";
 import { state, cacheSelection } from "../state";
 import type { BrowseEntry } from "../browse-model";
 import {
@@ -56,6 +56,34 @@ function filteredFor(model: ListingModel, query: string): BrowseEntry[] {
 function treeFor(model: ListingModel): TreeNode[] {
   model.tree ??= buildEntryTree(model.entries, model.windowsPaths);
   return model.tree;
+}
+
+/**
+ * Expands the tree down to a folder, given by its names. Returns the path of the last
+ * one that was found.
+ */
+export function expandTreeTo(
+  entries: BrowseEntry[],
+  folder: string[],
+): string | null {
+  let nodes = folder.length > 0 ? treeFor(modelFor(entries)) : [];
+  let path: string | null = null;
+  const find = (name: string) =>
+    nodes.find((node) => node.isFolder && node.name === name);
+  const expand = (node: TreeNode) => {
+    state.selectiveExpandedFolders.add(node.path);
+    nodes = node.children;
+    path = node.path;
+  };
+  for (const name of folder) {
+    // An archive of a whole folder has everything in a folder named ".".
+    const whole = find(".");
+    if (whole && !find(name)) expand(whole);
+    const node = find(name);
+    if (!node) break;
+    expand(node);
+  }
+  return path;
 }
 
 type CheckStates = ReadonlyMap<TreeNode, NodeCheckState>;
@@ -530,6 +558,19 @@ function renderSelectiveEntryList(
     focusTarget.tabIndex = 0;
     if (focusedPath) queueMicrotask(() => focusTarget.focus());
   }
+}
+
+/** Scrolls a row of the tree to the top and makes it the place where the keys start. */
+export function revealTreeRow(path: string): void {
+  const list = $("selective-list");
+  const row = findRowByMemberPath(list, path);
+  if (row?.getAttribute("role") !== "treeitem") return;
+  for (const stop of list.querySelectorAll<HTMLElement>('[tabindex="0"]')) {
+    stop.tabIndex = -1;
+  }
+  row.tabIndex = 0;
+  list.scrollTop +=
+    row.getBoundingClientRect().top - list.getBoundingClientRect().top;
 }
 
 export function renderSelectiveExtractModal(): void {

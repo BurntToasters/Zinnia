@@ -69,10 +69,9 @@ describe("ui surfaces", function () {
     await clickBasicBrowseContentsAndAwaitLoading();
     const idle = await basicBrowseStatusState();
     assert.equal(idle.error, 0);
-    assert.ok(
-      idle.text.length > 0,
-      "Basic browse cleared without a status message",
-    );
+    // The view says what is in the archive, so the status line is empty again.
+    assert.equal(idle.text, "");
+    assert.match(await domText("#basic-browse-count"), /^1 file$/);
 
     const badArchive = path.join(ROOT, "corrupt.7z");
     fs.copyFileSync(HELLO, badArchive);

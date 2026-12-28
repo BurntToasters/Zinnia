@@ -34,7 +34,8 @@ full Power view. It uses the 7-Zip engine that ships inside the app.
 
 - Extract an archive to a folder from the app, from a double-click, or from the
   Finder or Explorer menu.
-- Browse an archive and extract only the items you pick.
+- Browse an archive folder by folder, search and sort it, and extract only the
+  items you pick.
 - Compress files and folders, with an optional password and split volumes.
 - Test archives, convert them to another format, and open password-protected
   archives.

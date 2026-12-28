@@ -11,6 +11,7 @@ import {
 import { chooseExtract } from "../files";
 import { wirePasswordToggle } from "../power-helpers";
 import { state } from "../state";
+import { syncBasicBeforeRun } from "../basic";
 
 /** A user close waits while a run owns the modal; the run closes it itself. */
 function closeUnlessRunning(): void {
@@ -29,7 +30,8 @@ export function wireSelectiveModalEvents(): void {
   $("selective-select-all").addEventListener("click", selectAllVisibleInPicker);
   $("selective-clear").addEventListener("click", clearPickerSelection);
   $("selective-confirm").addEventListener("click", () => {
-    void runSelectiveExtractFromModal();
+    const giveFormBack = syncBasicBeforeRun();
+    void runSelectiveExtractFromModal().finally(giveFormBack);
   });
   $("selective-overlay").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeUnlessRunning();

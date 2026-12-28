@@ -193,6 +193,7 @@ vi.mock("../archive", () => ({
   syncSelectiveDestinationAfterBrowseChoice:
     mocks.archive.syncSelectiveDestinationAfterBrowseChoice,
   syncDestinationWhilePickerOpen: mocks.archive.syncDestinationWhilePickerOpen,
+  wireBrowseView: vi.fn(),
 }));
 
 vi.mock("../archive-rules", () => ({
@@ -598,7 +599,9 @@ beforeEach(async () => {
   mocks.archive.setSelectiveExtractSearch.mockReset();
   mocks.archive.selectAllVisibleInPicker.mockReset();
   mocks.archive.clearPickerSelection.mockReset();
-  mocks.archive.runSelectiveExtractFromModal.mockReset();
+  mocks.archive.runSelectiveExtractFromModal
+    .mockReset()
+    .mockResolvedValue(undefined);
   mocks.archive.syncSelectiveDestinationAfterBrowseChoice.mockReset();
   mocks.archive.syncDestinationWhilePickerOpen.mockReset();
 

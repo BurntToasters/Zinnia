@@ -1,6 +1,14 @@
 import { setMode } from "../ui";
-import { cancelAction, testArchive } from "../archive";
-import { setBasicView, syncBasicBrowsePasswordToPower } from "./sync";
+import {
+  cancelAction,
+  openSelectiveExtractModal,
+  testArchive,
+} from "../archive";
+import {
+  setBasicView,
+  syncBasicBrowsePasswordToPower,
+  syncBasicExtractToPower,
+} from "./sync";
 import { handleBasicExtractAction } from "./actions";
 
 export function wireBasicBrowseEvents(): void {
@@ -18,6 +26,15 @@ export function wireBasicBrowseEvents(): void {
       void handleBasicExtractAction(typedPassword || undefined);
     });
   }
+
+  document
+    .getElementById("basic-browse-selective")
+    ?.addEventListener("click", () => {
+      // The list has the folder and the password of Power.
+      syncBasicExtractToPower();
+      syncBasicBrowsePasswordToPower();
+      void openSelectiveExtractModal();
+    });
 
   const testBtn = document.getElementById("basic-browse-test");
   if (testBtn) {

@@ -24,8 +24,8 @@ export {
   previewCommand,
 } from "./preview";
 
+export { renderBrowseTable, wireBrowseView } from "./browse-view";
 export {
-  renderBrowseTable,
   closeSelectiveExtractModal,
   setSelectiveExtractSearch,
   selectAllVisibleInPicker,

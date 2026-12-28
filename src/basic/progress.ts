@@ -331,6 +331,10 @@ function setControlInteractionLock(
   disabledBeforeBasicLock.delete(button);
 }
 
+/** Looking around in an archive does not disturb a job. */
+const isBrowseControl = (control: Element) =>
+  control.closest(".browse-view") !== null;
+
 function updateBasicInteractionLock(active: boolean): void {
   // Workspace mode buttons have no independent disabled state. Keep their
   // disabled property owned by this lock so a stale lock snapshot cannot leave
@@ -344,7 +348,7 @@ function updateBasicInteractionLock(active: boolean): void {
     .querySelectorAll<HTMLButtonElement>("#basic-workspace button")
     .forEach((button) => {
       if (button.matches("[data-workspace-mode-btn]")) return;
-      if (isInputListButton(button)) return;
+      if (isInputListButton(button) || isBrowseControl(button)) return;
       if (active && state.running && basicCancelIds.has(button.id)) {
         // Cancel stays usable during a run. Keep the pre-lock snapshot so the
         // idle value comes back when the Basic lock ends.
@@ -365,6 +369,7 @@ function updateBasicInteractionLock(active: boolean): void {
       "#basic-workspace input, #basic-workspace select, #basic-workspace textarea",
     )
     .forEach((control) => {
+      if (isBrowseControl(control)) return;
       setControlInteractionLock(control, active);
     });
 
@@ -433,6 +438,7 @@ export function updateBasicRunningState(active: boolean): void {
   const browsing = getMode() === "browse";
   for (const id of [
     "basic-browse-extract-all",
+    "basic-browse-selective",
     "basic-browse-test",
     "basic-browse-unlock",
   ]) {
@@ -443,19 +449,23 @@ export function updateBasicRunningState(active: boolean): void {
     "basic-browse-cancel",
   ) as HTMLButtonElement | null;
   if (browseCancel) browseCancel.hidden = !active || !browsing;
-  if (active && browsing) browseCancel?.focus();
+  // While the list of Extract selected is open, it keeps the focus.
+  const isListOpen =
+    document.getElementById("selective-overlay")?.hidden === false;
+  if (active && browsing && !isListOpen) browseCancel?.focus();
   const browseStatus = document.getElementById("basic-browse-status");
-  if (browsing) {
-    if (browseStatus) {
-      browseStatus.classList.toggle("is-loading", active);
-      browseStatus.toggleAttribute("aria-busy", active);
-      if (active && !browseStatus.classList.contains("is-error")) {
-        browseStatus.textContent = BROWSE_WORKING;
-      } else if (!active && browseStatus.textContent === BROWSE_WORKING) {
-        // The job ended before it had a result.
-        browseStatus.textContent = "";
-      }
+  if (browseStatus) {
+    const isLoading = active && browsing;
+    browseStatus.classList.toggle("is-loading", isLoading);
+    browseStatus.toggleAttribute("aria-busy", isLoading);
+    if (isLoading && !browseStatus.classList.contains("is-error")) {
+      browseStatus.textContent = BROWSE_WORKING;
+    } else if (!isLoading && browseStatus.textContent === BROWSE_WORKING) {
+      // The job ended before it had a result, or another view shows it.
+      browseStatus.textContent = "";
     }
+  }
+  if (browsing) {
     if (basicProgressUnlisten) {
       basicProgressUnlisten();
       basicProgressUnlisten = null;
@@ -591,7 +601,8 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       );
       return;
     }
-    if (text === "Cancelled") {
+    // The view itself says what is in the archive.
+    if (text === "Cancelled" || text.endsWith(" listed")) {
       setBasicBrowseStatusMessage("", "idle");
       return;
     }

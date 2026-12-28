@@ -8,9 +8,6 @@ not set an order or a release.
   list in `archive-formats.json` and new tests.
 - **Translation table and one glossary:** the UI strings are spread across
   files. One table and one glossary make translation and term checks possible.
-- **Folder navigation, locale dates and Extract selected in Basic Browse:** Basic
-  Browse cannot move between folders of an archive, shows dates in one fixed
-  format, and has no Extract selected action.
 - **Compound TAR extraction without a temporary `.tar`:** extracting `.tar.gz`
   and similar names first unpacks a temporary `.tar`, which costs time and disk
   space.

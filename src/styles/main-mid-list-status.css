@@ -16,6 +16,11 @@
   min-height: 72px;
 }
 
+/* Browse needs the space for the files in the archive. */
+[data-mode="browse"] .session-card--inputs .list {
+  min-height: 36px;
+}
+
 .list--dragover {
   border-color: var(--accent-fg);
   border-width: 2px;

@@ -307,8 +307,8 @@ export async function switchToBasicWorkspace() {
   );
 }
 
-/** Open an archive in browse mode and wait until `member` (written with `/`) is listed. */
-export async function openBrowseArchive(archive, member, timeout = 30_000) {
+/** Open an archive in browse mode and wait for a file or folder at its top. */
+export async function openBrowseArchive(archive, name, timeout = 30_000) {
   await switchToPowerWorkspace();
   await waitForArchiveIdle();
   await browser.execute(() => {
@@ -316,20 +316,24 @@ export async function openBrowseArchive(archive, member, timeout = 30_000) {
   });
   await applyIncomingPaths([archive], "");
   await browser.waitUntil(
-    async () => {
-      const listed = await $("#browse-tbody").getText();
-      return listed.replaceAll("\\", "/").includes(member);
-    },
-    { timeout, timeoutMsg: `browse did not list ${member}` },
+    () =>
+      browser.execute(
+        (wanted) =>
+          [...document.querySelectorAll("#browse-tbody .browse-name")].some(
+            ({ textContent }) => textContent === wanted,
+          ),
+        name,
+      ),
+    { timeout, timeoutMsg: `browse did not list ${name}` },
   );
   await waitForArchiveIdle();
 }
 
 /** Open the selective extract picker after the archive is browsed. */
-export async function openSelectiveExtractPicker() {
-  await browser.execute(() => {
-    document.getElementById("browse-selective")?.click();
-  });
+export async function openSelectiveExtractPicker(button = "browse-selective") {
+  await browser.execute((id) => {
+    document.getElementById(id)?.click();
+  }, button);
   await browser.waitUntil(
     async () =>
       browser.execute(

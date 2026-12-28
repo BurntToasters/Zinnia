@@ -146,7 +146,7 @@ describe("audit picker", function () {
 
   it("keeps focus on the same search result after toggling it", async () => {
     const target = "lib/g04/item-1234.txt";
-    await openBrowseArchive(bigArchive, "item-0000.txt");
+    await openBrowseArchive(bigArchive, "lib");
     await openSelectiveExtractPicker();
     await setInputValue("#selective-search", "item-1234");
     await browser.waitUntil(() => flatRowExists(target), {
@@ -229,7 +229,7 @@ describe("audit picker", function () {
   it("extracts exactly the files under a folder toggled while collapsed", async () => {
     const dest = path.join(ROOT, "bulk-out");
     mkdirFresh(dest);
-    await openBrowseArchive(bulkArchive, "f-0000.txt");
+    await openBrowseArchive(bulkArchive, "bulk");
     await openSelectiveExtractPicker();
     await toggleSelectiveMember("bulk");
     await confirmSelectiveExtract(dest);
@@ -267,7 +267,7 @@ describe("audit picker", function () {
   });
 
   it("sorts numbered names naturally so file2.txt comes before file10.txt", async () => {
-    await openBrowseArchive(bigArchive, "item-0000.txt");
+    await openBrowseArchive(bigArchive, "lib");
     await openSelectiveExtractPicker();
     await expandSelectiveFolder("sort");
     await browser.waitUntil(() => hasSelectiveMember("sort/file1.txt"), {

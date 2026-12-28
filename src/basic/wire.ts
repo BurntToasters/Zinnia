@@ -4,6 +4,7 @@ import { MAX_ARCHIVE_PATHS } from "../archive-rules";
 import { state } from "../state";
 import {
   setMode,
+  getWorkspaceMode,
   log,
   renderInputs,
   registerBasicHooks,
@@ -24,6 +25,7 @@ import {
 } from "../extract-path";
 import {
   setBasicView,
+  showBasicView,
   noteBasicChoice,
   updateBasicPasswordField,
   updateBasicSplitCustomVisibility,
@@ -34,6 +36,7 @@ import {
   syncBasicPasswordToPower,
   revealBasicBrowsePasswordIfNeeded,
   chooseBasicOutputPath,
+  chooseBasicExtractDestination,
   renderBasicDestinations,
   syncBasicOutputForFormat,
   setAutoOutputPath,
@@ -327,6 +330,15 @@ export function initBasicWorkspace(): void {
     onSetStatus: (text, errorDetail) => {
       updateBasicStatus(text, errorDetail);
       revealBasicBrowsePasswordIfNeeded();
+    },
+    onExtractSelected: (destination) => {
+      if (getWorkspaceMode() !== "basic") return;
+      setMode("extract");
+      showBasicView("extract");
+      if ($<HTMLInputElement>("basic-extract-path").value !== destination) {
+        chooseBasicExtractDestination(destination);
+      }
+      updateBasicRunningState(true);
     },
   });
   void refreshRecentArchives();

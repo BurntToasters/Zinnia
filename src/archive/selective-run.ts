@@ -52,6 +52,7 @@ import {
 } from "./browse-selective-helpers";
 import { closeSelectiveExtractModal } from "./browse-ui";
 import { confirmWithE2eQueue } from "../e2e-dialog";
+import { getBasicHooks } from "../ui/hooks";
 
 export async function runSelectiveExtractFromModal(): Promise<void> {
   if (state.running) return;
@@ -177,6 +178,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
     debugLogCommand(args);
 
     closeSelectiveExtractModal();
+    getBasicHooks()?.onExtractSelected(destination);
 
     setStatus(
       selectedPaths.length > 0

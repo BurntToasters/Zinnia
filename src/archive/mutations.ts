@@ -49,6 +49,7 @@ import {
   type ArchiveOutputSelection,
 } from "./output-selection";
 import { browseArchive } from "./inspection";
+import { showTopOfArchive } from "./browse-view";
 import { getCachedArchiveInfo } from "./browse-selective-helpers";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import {
@@ -370,7 +371,10 @@ export async function addFilesToArchive(): Promise<void> {
     hideProgress();
     if (sevenZipStarted) clearPasswordFields();
   }
-  if (refreshAfterRun) await browseArchive();
+  if (refreshAfterRun) {
+    showTopOfArchive();
+    await browseArchive();
+  }
 }
 
 // ── Convert dialog ────────────────────────────────────────────────────────
