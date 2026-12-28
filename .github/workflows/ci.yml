@@ -1,7 +1,9 @@
 name: CI
 
 # Pull requests prove candidate changes. Pushes prove the exact post-merge tips
-# of main and beta without duplicating every PR branch update.
+# of main and beta without duplicating every PR branch update. A manual run
+# proves a work branch before its pull request, such as new dependency versions.
+# With a list of E2E suites it runs only those and never passes ci-gate.
 # Jobs run tests and smoke builds, not signed release artifacts.
 
 on:
@@ -9,11 +11,21 @@ on:
     branches: [main, beta]
   pull_request:
     branches: [main, beta]
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Only these E2E suites, separated by commas. Empty: the full CI."
+        type: string
+        default: ""
+      runners:
+        description: "Runners for these suites, as a JSON list."
+        type: string
+        default: '["windows-latest"]'
 
 # A new push cancels the older run of its pull request. Every commit on main or
 # beta keeps its own run, because a release needs the result of its exact commit.
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' || github.sha }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' || github.sha }}-${{ inputs.suites }}
   cancel-in-progress: true
 
 permissions:
@@ -53,6 +65,7 @@ jobs:
           ${{ github.event.pull_request.head.sha }}
 
   quality-gate:
+    if: ${{ !inputs.suites }}
     runs-on: ubuntu-latest
     # test:all includes the E2E runner, whose wrapper limit is about 151 minutes
     # on Linux (scripts/test-e2e.js e2eWrapperTimeoutMs), plus setup and checks.
@@ -133,6 +146,7 @@ jobs:
           retention-days: 90
 
   e2e-runner-windows:
+    if: ${{ !inputs.suites }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -159,6 +173,7 @@ jobs:
           git diff --exit-code -- src-tauri/gen/schemas/acl-manifests.json src-tauri/gen/schemas/capabilities.json src-tauri/gen/schemas/desktop-schema.json src-tauri/gen/schemas/windows-schema.json src-tauri/gen/schemas/linux-schema.json src-tauri/gen/schemas/macOS-schema.json
 
   archive-io-benchmark:
+    if: ${{ !inputs.suites }}
     strategy:
       matrix:
         include:
@@ -420,6 +435,7 @@ jobs:
           retention-days: 90
 
   rust-check:
+    if: ${{ !inputs.suites }}
     strategy:
       fail-fast: false
       matrix:
@@ -517,7 +533,72 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+  # Repeats single E2E suites for a work branch, for example on Windows. It proves
+  # nothing else: every other job is skipped, so ci-gate fails for such a run.
+  selected-e2e:
+    if: ${{ inputs.suites }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.runners || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install latest npm 12
+        run: npm install --global npm@${{ env.NPM_VERSION }} --ignore-scripts --min-release-age=3
+      - name: Resolve pinned Rust toolchain
+        id: rust-pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node scripts/rust-toolchain.mjs)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: ${{ steps.rust-pin.outputs.version }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            appstream \
+            desktop-file-utils \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb
+      - run: npm ci --ignore-scripts
+      - run: npm run prepare:7z
+      - name: Compile Finder Sync extension smoke
+        if: runner.os == 'macOS'
+        run: npm run prepare:macos:finder-sync
+      - run: npm run prepare:win-shell-stubs
+      - name: Selected E2E suites
+        shell: bash
+        env:
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
+          SUITES: ${{ inputs.suites }}
+        run: node scripts/test-e2e.js --only "$SUITES"
+      - name: Upload E2E evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-selected-${{ matrix.os }}
+          path: coverage/e2e
+          if-no-files-found: warn
+          retention-days: 14
+
   updater-manifest:
+    if: ${{ !inputs.suites }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -539,6 +620,7 @@ jobs:
   # Release builds run the release scripts on Node 24 LTS, while the rest of CI
   # uses NODE_VERSION. Test the release-script path on Node 24 as well.
   release-scripts-node24:
+    if: ${{ !inputs.suites }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -555,6 +637,7 @@ jobs:
 
   # Unsigned compile smoke only: not a release. Signed NSIS/DMG/AppImage stay on build VMs.
   smoke-build:
+    if: ${{ !inputs.suites }}
     strategy:
       matrix:
         include:
@@ -642,6 +725,7 @@ jobs:
   # Assembles the release-shaped universal .app without signing secrets, then
   # runs the architecture, minos, app-group, and zip checks from zip-macos.js.
   macos-universal-smoke:
+    if: ${{ !inputs.suites }}
     runs-on: macos-26
     timeout-minutes: 120
     steps:
@@ -680,6 +764,7 @@ jobs:
         run: node scripts/zip-macos.js --unsigned
 
   security-audit:
+    if: ${{ !inputs.suites }}
     runs-on: ubuntu-latest
     # Includes `cargo install cargo-audit` from source on a cold cache.
     timeout-minutes: 30

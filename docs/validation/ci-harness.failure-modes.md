@@ -149,3 +149,22 @@ guards the touched scripts and workflow.
 1. The new privacy strings and the comment in the spec contain no em dash.
    Review only.
 2. The touched files pass `npx prettier --check`. Checked by the run command.
+
+## H13: a manual run of single E2E suites counts as a full check
+
+Context: a work branch can start `ci.yml` by hand with a list of E2E suites. Only
+those suites run, for example on Windows. Everything else is skipped.
+
+1. The run turns `ci-gate` green, and a release accepts the commit. Every job that
+   `ci-gate` requires is skipped, and it accepts only `success`. The release
+   scripts also accept only runs of a push. Covered by "a manual run of single
+   E2E suites never passes the gate" in `scripts/archive-io-workflow.test.mjs`,
+   and checked by the first manual run.
+2. The run cancels the full run of the same commit. The list of suites is part of
+   the concurrency group. Covered by the same test.
+3. A push or a pull request skips jobs, because it has no list of suites. An empty
+   list must run every job. Covered by the same test, and checked by any full run.
+4. The list is run as shell code. It reaches the runner as an environment variable.
+   Covered by the same test.
+5. A misspelled suite name passes without a test. `test-e2e.js --only` refuses
+   unknown names.
