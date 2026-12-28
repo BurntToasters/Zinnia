@@ -501,7 +501,7 @@ pub(crate) fn route_open_request(app: &tauri::AppHandle, paths: Vec<String>, mod
     bump_extract_warm_idle_generation();
 
     if paths.is_empty() {
-        // Second-instance activation with no paths while warm: reopen the UI.
+        // A system request without a usable path only reopens a warm app.
         if EXTRACT_WARM_IDLE_ACTIVE.load(Ordering::SeqCst)
             || (EXTRACT_ONLY_LAUNCH.load(Ordering::SeqCst) && !has_extract_windows(app))
         {
@@ -676,12 +676,30 @@ pub(crate) fn resolve_open_args_against_cwd(argv: Vec<String>, cwd: &str) -> Vec
     resolved
 }
 
-pub fn emit_open_paths(app: &tauri::AppHandle, argv: Vec<String>) -> bool {
+fn read_forwarded_args(app: &tauri::AppHandle, argv: Vec<String>) -> (Vec<String>, String) {
     // Primary (or sole) instance: consume Windows shell handoffs now.
     let open_action = crate::settings_store::open_archive_action(app);
-    let (paths, mode) = parse_open_request_args(argv.into_iter().skip(1), open_action);
+    let request = parse_open_request_args(argv.into_iter().skip(1), open_action);
     emit_pending_shell_handoff_error(app);
+    request
+}
+
+/// Routes a request from Finder Sync or macOS Services.
+#[cfg(target_os = "macos")]
+pub fn emit_open_paths(app: &tauri::AppHandle, argv: Vec<String>) -> bool {
+    let (paths, mode) = read_forwarded_args(app, argv);
     route_open_request(app, paths, mode)
+}
+
+/// Routes the arguments of a second start. Without files, the user asks for the
+/// main window.
+pub fn handle_second_start(app: &tauri::AppHandle, argv: Vec<String>) {
+    let (paths, mode) = read_forwarded_args(app, argv);
+    if paths.is_empty() {
+        open_main_from_extract_warm(app);
+    } else {
+        route_open_request(app, paths, mode);
+    }
 }
 
 fn cli_argv_lossy() -> Vec<String> {

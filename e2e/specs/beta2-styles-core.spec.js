@@ -440,12 +440,13 @@ describe("beta 2 styles core: toasts, disabled controls, overflow, overlays, con
       "visible",
       "the status bar scrolls horizontally",
     );
+    // A fractional layout may end a label just past the last whole pixel.
     assert.ok(
-      metrics.platformRight <= metrics.innerWidth,
+      metrics.platformRight <= metrics.innerWidth + 1,
       `the platform label is off-screen at ${metrics.platformRight}px`,
     );
     assert.ok(
-      metrics.versionRight <= metrics.innerWidth,
+      metrics.versionRight <= metrics.innerWidth + 1,
       `the version label is off-screen at ${metrics.versionRight}px`,
     );
 

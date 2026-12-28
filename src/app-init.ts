@@ -56,6 +56,7 @@ import {
   getDefaultThreads,
   listenForStopRequests,
   setDetectedCpuCount,
+  type StopQuestion,
 } from "./window-events";
 import { wireEvents, runSetupWizardFlow } from "./power-events";
 import { MAX_ARCHIVE_PATHS } from "./archive-rules";
@@ -199,6 +200,19 @@ async function hasPersistedThreadsSetting(): Promise<boolean> {
   }
 }
 
+function askToStopOperation(question: StopQuestion): Promise<boolean> {
+  return confirmWithE2eQueue(
+    () =>
+      ask(question.message, {
+        title: question.title,
+        kind: "warning",
+        okLabel: question.confirmLabel,
+        cancelLabel: question.cancelLabel,
+      }),
+    question.title,
+  );
+}
+
 function armBatchCancelForStop(): void {
   state.batchCancelled = true;
   state.cancelRequested = true;
@@ -317,7 +331,16 @@ export async function init() {
 
   try {
     // Quit (Cmd+Q) and close while a run is active ask first. See main.rs.
-    await listenForStopRequests(armBatchCancelForStop);
+    await listenForStopRequests({
+      confirm: askToStopOperation,
+      beforeStop: armBatchCancelForStop,
+      onStopFailed: () =>
+        showToast(
+          "Could not stop the operation. It is still running.",
+          "error",
+          5000,
+        ),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Failed to subscribe to stop requests: ${msg}`, "error");

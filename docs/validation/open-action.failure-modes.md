@@ -11,7 +11,7 @@ system notification when a quick extraction succeeds.
 Files: `src-tauri/src/settings_store.rs` (parser, pure read helper),
 `src-tauri/src/launch/open_routing.rs` (`should_use_extract_window`,
 `resolve_open_mode`, `route_open_request`, `emit_open_paths`,
-`emit_open_urls`), `src-tauri/src/launch/tests.rs`, `src/settings-model.ts`,
+`handle_second_start`, `emit_open_urls`), `src-tauri/src/launch/tests.rs`, `src/settings-model.ts`,
 `src/settings.ts`, `src/index.html`, `src/notifications.ts` (new shared helper,
 moved from `src/updater.ts`), `src/updater.ts` (import only),
 `src/extract-window/run-core.ts`, `src-tauri/capabilities/extract.json`,
@@ -72,7 +72,7 @@ moved from `src/updater.ts`), `src/updater.ts` (import only),
    There is no portable or E2E override. Code reading.
 10. macOS `RunEvent::Opened` (Finder double-click) goes through `emit_open_urls`
     and must read the setting too. Code reading; no macOS E2E.
-11. Windows double-click arrives as argv through `emit_open_paths` (running)
+11. Windows double-click arrives as argv through `handle_second_start` (running)
     or setup (cold). Running app: code reading. Cold start: see B9.
 
 ## C: running, warm and hidden states (queue to the main window)

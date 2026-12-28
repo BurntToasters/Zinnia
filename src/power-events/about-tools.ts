@@ -1,6 +1,7 @@
 import { $, isImeComposing } from "../utils";
 import { setMode } from "../ui";
 import { checkUpdates } from "../updater";
+import type { UpdateChannel } from "../settings-model";
 import { openLicensesModal, closeLicensesModal } from "../licenses";
 import {
   wireQuickActionEvents,
@@ -13,7 +14,10 @@ import { exportLocalLogs, openLogsFolder, clearLocalLogs } from "../power-logs";
 import { promptAndToggleDebugMode } from "./debug-toggle";
 
 export function wireAboutAndToolsEvents(): void {
-  $("check-updates").addEventListener("click", checkUpdates);
+  $("check-updates").addEventListener("click", () => {
+    const picked = $<HTMLSelectElement>("s-update-channel").value;
+    void checkUpdates(picked as UpdateChannel);
+  });
   $("export-logs").addEventListener("click", exportLocalLogs);
   $("open-logs-folder").addEventListener("click", openLogsFolder);
   $("clear-logs").addEventListener("click", clearLocalLogs);

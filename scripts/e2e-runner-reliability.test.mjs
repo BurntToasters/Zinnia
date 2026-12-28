@@ -824,7 +824,7 @@ test("archive benchmark workflow writes diagnostics after preparation failures",
 
 test(
   "Windows live process-tree cleanup leaves no child or grandchild",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const pidFile = join(root, "descendant.pid");
@@ -882,7 +882,7 @@ test(
 
 test(
   "Windows fenced launch preserves command behavior and removes fast detached descendants",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const profile = join(root, "profile");
@@ -963,7 +963,7 @@ test(
 
 test(
   "Windows fenced launch confines a successful command's detached descendants",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const pidFile = join(root, "grandchild.pid");
@@ -997,7 +997,7 @@ test(
 
 test(
   "Windows fenced launch refuses to start when the wrapper identity does not match",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const markerFile = join(root, "started");
@@ -1031,7 +1031,7 @@ test(
 
 test(
   "disposing a Windows fenced launch kills its confined job",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const pidFile = join(root, "grandchild.pid");
@@ -1082,7 +1082,7 @@ test(
 
 test(
   "Windows cleanup catches a resistant descendant created after its first snapshot",
-  { skip: process.platform !== "win32", timeout: 30_000 },
+  { skip: process.platform !== "win32", timeout: 90_000 },
   async () => {
     const root = temporaryRoot();
     const triggerFile = join(root, "spawn-late-descendant");

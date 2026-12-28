@@ -64,7 +64,6 @@ pub(crate) use archive_snapshot::{
     copy_windows_zone_identifier, copy_windows_zone_identifier_with_identity,
 };
 pub(crate) use commit::archive_family;
-pub(crate) use journal::unregister_pending_stage;
 pub(crate) use quota::available_space_for_path;
 pub(crate) use staging::create_private_stage_dir;
 
@@ -100,8 +99,8 @@ pub(crate) use commit::{refuse_members_below_removed_links, scrub_skipped_links}
 #[cfg(test)]
 pub(crate) use journal::{
     cleanup_orphan_stages_at, is_safe_stage_dir_name, move_identity_log_path, move_plan_path,
-    read_pending_stages, register_pending_stage, unregister_plan_stages, ArchiveJournalPhase,
-    CleanupJournal, ExtractJournalPhase, ExtractStagePlacement, MoveRecord,
+    read_pending_stages, register_pending_stage, unregister_pending_stage, unregister_plan_stages,
+    ArchiveJournalPhase, CleanupJournal, ExtractJournalPhase, ExtractStagePlacement, MoveRecord,
 };
 #[cfg(test)]
 pub(crate) use quota::staged_tree_usage;

@@ -5,6 +5,7 @@ import { getMode, getWorkspaceMode } from "../ui";
 import { validateExtraArgs } from "../archive-rules";
 import {
   normalizeCompressionSecurityOptions,
+  supportsStoredTimestamps,
   validateCompressionSecurityOptions,
 } from "../compression-security";
 import { buildSelectiveExtractArgs } from "../selective-extract";
@@ -181,6 +182,7 @@ const OUTPUT_SUFFIXES: Record<string, string[]> = {
 // name gets the Zstandard message, not the compound one.
 const ZSTD_OUTPUT_SUFFIXES = [".tar.zst", ".tzst", ".zst"];
 
+/** Keep in sync with COMPOUND_TAR_SUFFIXES in archive_detect.rs. */
 const COMPOUND_TAR_SUFFIXES = [
   ".tar.gz",
   ".tar.bz2",
@@ -192,6 +194,12 @@ const COMPOUND_TAR_SUFFIXES = [
   ".tzst",
 ];
 
+/** True for a compressed TAR name. Mirrors is_compound_tar_name in the backend. */
+export function isCompoundTarName(path: string): boolean {
+  const lower = path.toLocaleLowerCase("en-US");
+  return COMPOUND_TAR_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
 export function validateArchiveOutputExtension(
   outputPath: string,
   format: string,
@@ -202,7 +210,7 @@ export function validateArchiveOutputExtension(
   if (ZSTD_OUTPUT_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
     return "Creating Zstandard output (.zst, .tzst or .tar.zst) is not supported. Zinnia extracts these archives only.";
   }
-  if (COMPOUND_TAR_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
+  if (isCompoundTarName(outputPath)) {
     return "Creating compound TAR output (.tar.gz/.tgz, .tar.bz2/.tbz2, or .tar.xz/.txz) is not supported yet. Create a .tar archive first, then compress that one file.";
   }
   if (suffixes.some((suffix) => lower.endsWith(suffix))) return null;
@@ -285,7 +293,9 @@ export function buildArgs() {
   // ZIP defaults to weak ZipCrypto; upgrade to AES-256 when a password is set.
   if (password && format === "zip") switches.push("-mem=AES256");
   if (encryptHeaders) switches.push("-mhe=on");
-  if (storeTimestamps) switches.push("-mtc=on", "-mta=on");
+  if (storeTimestamps && supportsStoredTimestamps(format)) {
+    switches.push("-mtc=on", "-mta=on");
+  }
   // Modification time is stored by default (-mtm=on). -mtc/-mta add creation
   // and access; 7-Zip has no separate portable "birth" switch beyond -mtc.
 

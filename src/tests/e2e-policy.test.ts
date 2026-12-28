@@ -142,6 +142,7 @@ describe("unpackaged E2E must not ship in release builds", () => {
         "wdio-webdriver:default",
         "wdio:default",
         "process:allow-exit",
+        "core:window:allow-is-minimized",
       ],
     });
     const wdioConfig = read("e2e/wdio.conf.js");

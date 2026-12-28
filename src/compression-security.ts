@@ -67,3 +67,26 @@ export function validateCompressionSecurityOptions(
   if (password.length > 0) return null;
   return "Enter a password to enable file-name encryption.";
 }
+
+/**
+ * Only 7z and ZIP can hold creation and access times. 7-Zip ignores the request
+ * for TAR and fails for the single-file formats.
+ */
+export function supportsStoredTimestamps(format: string): boolean {
+  return format === "7z" || format === "zip";
+}
+
+/** Turns the option off for a format without support and says why. */
+export function syncTimestampsOption(
+  checkbox: HTMLInputElement,
+  format: string,
+): void {
+  const supported = supportsStoredTimestamps(format);
+  if (!supported) checkbox.checked = false;
+  checkbox.disabled = !supported;
+  const label = checkbox.closest("label");
+  if (!label) return;
+  label.title = supported
+    ? "Also store creation and access timestamps (modification time is always stored)"
+    : `${format.toUpperCase()} archives cannot store created and accessed times.`;
+}

@@ -367,6 +367,20 @@ pub fn ensure_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow
         .map_err(|e| e.to_string())
 }
 
+/// Brings a window to the user, also when it is minimized or behind another one.
+pub(crate) fn reveal_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    // `show` leaves a minimized window minimized. Restoring only then keeps a
+    // maximized window maximized.
+    if window.is_minimized().unwrap_or(false) {
+        window.unminimize().map_err(|e| e.to_string())?;
+    }
+    window.show().map_err(|e| e.to_string())?;
+    if !super::window_may_take_focus() {
+        return Ok(());
+    }
+    window.set_focus().map_err(|e| e.to_string())
+}
+
 pub fn show_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     restore_foreground_activation(app);
     let window = ensure_main_window(app)?;
@@ -385,11 +399,7 @@ pub fn show_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     window.set_title("").map_err(|e| e.to_string())?;
 
-    window.show().map_err(|e| e.to_string())?;
-    if !super::window_may_take_focus() {
-        return Ok(());
-    }
-    window.set_focus().map_err(|e| e.to_string())
+    reveal_window(&window)
 }
 
 #[tauri::command]
@@ -518,7 +528,10 @@ static E2E_EXTRACT_TRIGGER_STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "e2e")]
 #[derive(serde::Deserialize)]
 struct E2eOpenExtractRequest {
+    #[serde(default)]
     paths: Vec<String>,
+    /// Arguments of a second start, as the single instance plugin forwards them.
+    argv: Option<Vec<String>>,
 }
 
 #[cfg(feature = "e2e")]
@@ -562,6 +575,10 @@ fn start_e2e_extract_trigger(app: &tauri::AppHandle) {
         };
         let target = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            if let Some(argv) = request.argv {
+                super::handle_second_start(&target, argv);
+                return;
+            }
             if let Err(error) = spawn_extract_window(&target, request.paths) {
                 eprintln!("E2E quick-extract trigger failed: {error}");
             }

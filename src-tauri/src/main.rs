@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 
 use launch::{
-    collect_cli_context, emit_open_paths, enter_extract_warm_idle, has_extract_windows,
+    collect_cli_context, enter_extract_warm_idle, handle_second_start, has_extract_windows,
     should_keep_extract_warm, show_main_window, spawn_extract_window, ExtractBoundDestination,
     ExtractOpenAllowlist, ExtractQueue, InitialMode, InitialPaths, OpenPathAllowlist, PendingPaths,
     EXTRACT_ONLY_LAUNCH, FILE_OPEN_SIGNAL, MAC_FALLBACK_MAIN_PENDING,
@@ -103,8 +103,12 @@ fn read_slot_facts(app: &tauri::AppHandle) -> SlotFacts {
 /// Asks the owning window to confirm. Returns false when that window is gone,
 /// so the caller falls back to cancelling without a prompt.
 fn ask_owner_to_confirm(app: &tauri::AppHandle, owner: &str, request: &str) -> bool {
-    if app.get_webview_window(owner).is_none() {
+    let Some(window) = app.get_webview_window(owner) else {
         return false;
+    };
+    // A question nobody sees looks like an ignored close or quit.
+    if let Err(error) = launch::reveal_window(&window) {
+        eprintln!("Could not bring {owner} to the front for its question: {error}");
     }
     app.emit_to(
         tauri::EventTarget::WebviewWindow {
@@ -313,7 +317,7 @@ fn main() {
                 std::thread::spawn(move || {
                     let callback_handle = dispatch_handle.clone();
                     let _ = dispatch_handle.run_on_main_thread(move || {
-                        emit_open_paths(&callback_handle, argv);
+                        handle_second_start(&callback_handle, argv);
                     });
                 });
             }));
@@ -344,7 +348,7 @@ fn main() {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             // Primary instance only reaches setup. Resolve shell handoffs here
-            // (and in emit_open_paths); collect_cli_context must not consume them
+            // (and in handle_second_start); collect_cli_context must not consume them
             // or warm-start Explorer selections are deleted by the secondary.
             let (initial_paths, initial_mode) = {
                 let resolved = launch::resolve_cli_context_with_handoffs(

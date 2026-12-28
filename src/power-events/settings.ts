@@ -14,6 +14,7 @@ import {
   useSessionCompressionValues,
   syncSettingsMethodForSelectedFormat,
   requestCloseSettingsModal,
+  setSettingsClosedListener,
 } from "../settings";
 import {
   log,
@@ -31,7 +32,7 @@ import {
   updateCompressionOptionsForFormat,
   onCompressionOptionChange,
 } from "../presets";
-import { discardPendingUpdate } from "../updater";
+import { discardPendingUpdate, discardUpdateOfOtherChannel } from "../updater";
 import { syncBasicWorkspaceFromPower } from "../basic";
 import { resumeBasicView, syncBasicSecretsToPower } from "../basic/sync";
 import { resetRuntimeStateForFirstRun } from "../power-helpers";
@@ -62,6 +63,7 @@ function compressionDefaultsChanged(
 }
 
 export function wireSettingsEvents(): void {
+  setSettingsClosedListener(discardUpdateOfOtherChannel);
   $("open-settings").addEventListener("click", toggleSettingsModal);
   document
     .getElementById("settings-use-session-values")
@@ -80,9 +82,6 @@ export function wireSettingsEvents(): void {
     saveButton.disabled = true;
     const previous = { ...state.lastPersistedSettings };
     state.currentSettings = readSettingsModal();
-    if (state.currentSettings.updateChannel !== previous.updateChannel) {
-      discardPendingUpdate();
-    }
     applyTheme(state.currentSettings.theme);
     if (
       getWorkspaceMode() === "basic" &&

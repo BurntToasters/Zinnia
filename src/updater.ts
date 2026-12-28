@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { check, type Update } from "@tauri-apps/plugin-updater";
+import type { Update } from "@tauri-apps/plugin-updater";
+import { confirmWithE2eQueue } from "./e2e-dialog";
+import { checkForUpdate } from "./e2e-update-check";
 import { relaunchApp } from "./relaunch";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
@@ -10,6 +12,7 @@ import {
 import { notify } from "./notifications";
 import { log, devLog, setStatus } from "./ui";
 import { state } from "./state";
+import type { UpdateChannel } from "./settings-model";
 import { debugLog, isDebugEnabled } from "./debug-mode";
 import { showToast } from "./toast";
 import { compareVersions } from "./version-compare";
@@ -18,8 +21,14 @@ import { onWorkspaceModeChange } from "./ui/workspace";
 let pendingUpdate: Update | null = null;
 let pendingVersion: string | null = null;
 let pendingTarget: string | undefined;
-let updateCheckInFlight: Promise<void> | null = null;
-let inFlightCheckIsInteractive = false;
+let pendingChannel: UpdateChannel | null = null;
+let checkInFlight: {
+  channel: UpdateChannel;
+  interactive: boolean;
+  done: Promise<void>;
+} | null = null;
+/** The channel to check after the running check, or null. */
+let nextChannel: UpdateChannel | null = null;
 let updateGeneration = 0;
 /** True while native `update.install()` is live. Timeout must not unlock. */
 let installInFlight = false;
@@ -119,6 +128,7 @@ function clearPendingUpdate(closeResource: boolean): void {
   pendingUpdate = null;
   pendingVersion = null;
   pendingTarget = undefined;
+  pendingChannel = null;
   pendingDownloaded = false;
   renderUpdateReadyIndicator(null, false);
   if (closeResource && update) {
@@ -137,6 +147,20 @@ export function discardPendingUpdate(): void {
   updateGeneration += 1;
   // A running download closes its own update once it settles.
   clearPendingUpdate(!pendingDownloadInFlight);
+}
+
+/**
+ * Keeps an update or a running check only for the saved channel. Settings can
+ * check another channel before it is saved, so this runs when Settings closes.
+ */
+export function discardUpdateOfOtherChannel(): void {
+  const saved = state.currentSettings.updateChannel;
+  if (nextChannel !== saved) nextChannel = null;
+  const keepsUpdate = !pendingChannel || pendingChannel === saved;
+  const keepsCheck = !checkInFlight || checkInFlight.channel === saved;
+  if (installInFlight || (keepsUpdate && keepsCheck)) return;
+  discardPendingUpdate();
+  if (!state.running) setStatus("Idle");
 }
 
 async function archiveOperationIsRunning(
@@ -172,8 +196,9 @@ async function releaseUpdateReservation(): Promise<void> {
   }
 }
 
-async function getUpdateCheckTarget(): Promise<string | undefined> {
-  const channel = state.currentSettings.updateChannel;
+async function getUpdateCheckTarget(
+  channel: UpdateChannel,
+): Promise<string | undefined> {
   if (channel === "stable") {
     return undefined;
   }
@@ -195,15 +220,15 @@ async function checkUpdateFeed(
     timeout: UPDATE_CHECK_TIMEOUT_MS,
   };
   try {
-    const update = await check(options);
+    const update = await checkForUpdate(options);
     // Beta manifests are swapped onto the stable release through two adjacent
     // GitHub asset renames. A second lookup masks that irreducible short window
     // and also avoids treating the current-version fallback as a definitive miss.
-    if (!update && target) return await check(options);
+    if (!update && target) return await checkForUpdate(options);
     return update;
   } catch (error) {
     if (!target) throw error;
-    return await check(options);
+    return await checkForUpdate(options);
   }
 }
 
@@ -298,14 +323,18 @@ async function runInstallPrompt(
     return;
   }
   if (generation !== updateGeneration) return;
-  const restart = await ask(
-    `Version ${version} has been downloaded and is ready to install.\n\nRestart now to apply the update?`,
-    {
-      title: "Update ready",
-      kind: "info",
-      okLabel: "Restart now",
-      cancelLabel: "Later",
-    },
+  const restart = await confirmWithE2eQueue(
+    () =>
+      ask(
+        `Version ${version} has been downloaded and is ready to install.\n\nRestart now to apply the update?`,
+        {
+          title: "Update ready",
+          kind: "info",
+          okLabel: "Restart now",
+          cancelLabel: "Later",
+        },
+      ),
+    "Update ready",
   );
   if (generation !== updateGeneration) return;
   if (restart) {
@@ -406,6 +435,7 @@ function holdAvailableUpdate(
   version: string,
   update: Update,
   target: string | undefined,
+  channel: UpdateChannel,
   generation: number,
 ): boolean {
   if (generation !== updateGeneration) {
@@ -415,6 +445,7 @@ function holdAvailableUpdate(
   pendingUpdate = update;
   pendingVersion = version;
   pendingTarget = target;
+  pendingChannel = channel;
   pendingDownloaded = false;
   renderUpdateReadyIndicator(version, false);
   setStatus("Update available");
@@ -489,7 +520,10 @@ for (const id of [STATUS_UPDATE_INDICATOR_ID, BASIC_UPDATE_INDICATOR_ID]) {
   });
 }
 
-async function runUpdateCheck(interactive: boolean): Promise<void> {
+async function runUpdateCheck(
+  interactive: boolean,
+  channel: UpdateChannel,
+): Promise<void> {
   let checkedUpdate: Update | null = null;
   let generation = updateGeneration;
   try {
@@ -504,7 +538,7 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       }
       return;
     }
-    const target = await getUpdateCheckTarget();
+    const target = await getUpdateCheckTarget(channel);
     if (generation !== updateGeneration) return;
     if (pendingUpdate && pendingTarget !== target) {
       discardPendingUpdate();
@@ -566,7 +600,13 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
     }
     if (!interactive) {
       if (
-        !holdAvailableUpdate(candidate.version, candidate, target, generation)
+        !holdAvailableUpdate(
+          candidate.version,
+          candidate,
+          target,
+          channel,
+          generation,
+        )
       ) {
         return;
       }
@@ -595,6 +635,7 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
       return;
     }
     pendingTarget = target;
+    pendingChannel = channel;
     log(`Update ${candidate.version} downloaded and ready to install.`);
     await promptInstallAndRestart(candidate.version, candidate, generation);
     checkedUpdate = null;
@@ -615,7 +656,10 @@ async function runUpdateCheck(interactive: boolean): Promise<void> {
   }
 }
 
-function startUpdateCheck(interactive: boolean): Promise<void> {
+function startUpdateCheck(
+  interactive: boolean,
+  channel: UpdateChannel = state.currentSettings.updateChannel,
+): Promise<void> {
   if (installInFlight) {
     if (interactive) {
       setStatus("Still installing update");
@@ -628,22 +672,27 @@ function startUpdateCheck(interactive: boolean): Promise<void> {
     }
     return Promise.resolve();
   }
-  if (updateCheckInFlight) {
-    if (interactive && !inFlightCheckIsInteractive) {
-      return updateCheckInFlight.then(() => startUpdateCheck(true));
+  if (checkInFlight) {
+    if (interactive) {
+      const answersThis =
+        checkInFlight.interactive && checkInFlight.channel === channel;
+      nextChannel = answersThis ? null : channel;
     }
-    return updateCheckInFlight;
+    return checkInFlight.done;
   }
-  inFlightCheckIsInteractive = interactive;
-  updateCheckInFlight = runUpdateCheck(interactive).finally(() => {
-    updateCheckInFlight = null;
-    inFlightCheckIsInteractive = false;
+  const done = runUpdateCheck(interactive, channel).finally(() => {
+    const next = nextChannel;
+    checkInFlight = null;
+    nextChannel = null;
+    return next ? startUpdateCheck(true, next) : undefined;
   });
-  return updateCheckInFlight;
+  checkInFlight = { channel, interactive, done };
+  return done;
 }
 
-export function checkUpdates(): Promise<void> {
-  return startUpdateCheck(true);
+/** Checks the saved channel, or the one that is picked but not saved yet. */
+export function checkUpdates(channel?: UpdateChannel): Promise<void> {
+  return startUpdateCheck(true, channel);
 }
 
 export function autoCheckUpdates(): Promise<void> {

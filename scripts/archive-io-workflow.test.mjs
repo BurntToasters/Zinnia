@@ -78,6 +78,9 @@ async function assertProcessStopped(pid) {
 // - extraction uses the wrong shell or writes a malformed GITHUB_OUTPUT value.
 // Additional release-path failures to prevent:
 // - promotion compares main instead of the accepted beta tag for this version;
+// - a patch release without its own beta has no baseline, so its PR can never pass;
+// - the patch fallback hides a missing beta of a new minor version;
+// - the patch fallback picks a beta, a later patch, another minor version or a text-sorted tag;
 // - baseline worktree builds with its floating Rust stable channel;
 // - command timeout ignores the parent process environment;
 // - runner timeout rejects the wrapper while leaving the app process tree alive;
@@ -1473,6 +1476,41 @@ test("accepted beta baseline is resolved and verified from candidate version", (
       ),
     /No beta tag exists for 0\.6\.3/,
   );
+  // A patch release without its own beta is compared with the stable release
+  // before it. A beta of the same version still wins.
+  const patchTags = [
+    "v0.6.12",
+    "v0.7.0-beta.6",
+    "v0.7.0",
+    "v0.7.9",
+    "v0.7.10",
+    "v0.7.10-test",
+    "v0.7.11",
+    "v0.7.12",
+    "v0.8.0-beta.1",
+    "v10.7.10",
+  ];
+  const baselineTag = (version, tags) =>
+    resolveBetaBaseline(
+      version,
+      () => "c".repeat(40),
+      () => tags,
+    ).tag;
+  assert.equal(baselineTag("0.7.1", patchTags), "v0.7.0");
+  assert.equal(baselineTag("0.7.11", patchTags), "v0.7.10");
+  assert.equal(
+    baselineTag("0.7.11", [...patchTags, "v0.7.11-beta.1"]),
+    "v0.7.11-beta.1",
+  );
+  for (const [version, available] of [
+    ["0.8.0", ["v0.7.0", "v0.7.12"]],
+    ["0.7.1", ["v0.6.12", "v0.7.0-beta.6", "v0.7.1", "v0.7.2"]],
+  ]) {
+    assert.throws(
+      () => baselineTag(version, available),
+      new RegExp(`No beta tag exists for ${version.replaceAll(".", "\\.")}`),
+    );
+  }
   for (const version of ["0.6.3-rc.1", "0.6", "v0.6.3"]) {
     assert.throws(
       () =>

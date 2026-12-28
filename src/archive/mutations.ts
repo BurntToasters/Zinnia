@@ -32,6 +32,8 @@ import { ensureArchivePaths } from "../archive-rules";
 import {
   getCompressionSecuritySupport,
   normalizeCompressionSecurityOptions,
+  supportsStoredTimestamps,
+  syncTimestampsOption,
   validateCompressionSecurityOptions,
 } from "../compression-security";
 import { showToast } from "../toast";
@@ -562,6 +564,7 @@ function askConvertOptions(
       passwordField.hidden = !support.password;
       encryptField.hidden = !support.encryptHeaders;
       if (!support.encryptHeaders) encryptCheckbox.checked = false;
+      syncTimestampsOption(timestampsCheckbox, format);
       splitCustomField.hidden = splitSelect.value !== "custom";
       const encrypted = support.password && passwordInput.value.length > 0;
       const name = convertDefaultName(archive, format);
@@ -660,7 +663,8 @@ function askConvertOptions(
           password: normalized.password,
           encryptHeaders: normalized.encryptHeaders,
           splitSize,
-          storeTimestamps: timestampsCheckbox.checked,
+          storeTimestamps:
+            timestampsCheckbox.checked && supportsStoredTimestamps(format),
           dest,
           outputSelection,
         });

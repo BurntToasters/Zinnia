@@ -10,8 +10,10 @@ on:
   pull_request:
     branches: [main, beta]
 
+# A new push cancels the older run of its pull request. Every commit on main or
+# beta keeps its own run, because a release needs the result of its exact commit.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' || github.sha }}
   cancel-in-progress: true
 
 permissions:
@@ -52,9 +54,9 @@ jobs:
 
   quality-gate:
     runs-on: ubuntu-latest
-    # test:all includes the E2E runner, whose wrapper limit is about 121 minutes
+    # test:all includes the E2E runner, whose wrapper limit is about 151 minutes
     # on Linux (scripts/test-e2e.js e2eWrapperTimeoutMs), plus setup and checks.
-    timeout-minutes: 180
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

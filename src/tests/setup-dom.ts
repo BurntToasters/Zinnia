@@ -3,7 +3,21 @@
  * Creates all DOM elements that source modules expect at import time
  * and mocks Tauri APIs so modules can be imported without the Tauri runtime.
  */
-import { vi } from "vitest";
+import { afterAll, vi } from "vitest";
+
+// ── Timers ──
+// A toast timer that outlives its test file fires after jsdom is gone and fails
+// the whole run with "window is not defined".
+const startedTimers = new Set<number>();
+const startTimer = window.setTimeout;
+window.setTimeout = ((...args: Parameters<typeof startTimer>) => {
+  const timer = startTimer(...args);
+  startedTimers.add(timer);
+  return timer;
+}) as typeof startTimer;
+afterAll(() => {
+  for (const timer of startedTimers) window.clearTimeout(timer);
+});
 
 // ── Tauri API mocks ──
 vi.mock("@tauri-apps/api/core", () => ({

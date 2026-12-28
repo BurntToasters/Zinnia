@@ -48,7 +48,8 @@ export function assertReleaseBenchmarkInventory(inventory) {
   }
 }
 
-const DEFAULT_ABORT_SETTLE_TIMEOUT_MS = 30_000;
+// Longer than the process tree cleanup that an abort waits for.
+const DEFAULT_ABORT_SETTLE_TIMEOUT_MS = 60_000;
 
 function measurementRows(report) {
   return [...(report?.cases ?? []), ...(report?.operations ?? [])].filter(

@@ -284,7 +284,7 @@ re-classified.
 Rust real-journal checks in `process/tests.rs` and `process/recovery.rs`:
 `acknowledgment_gate_honors_matching_and_changed_sibling_identity`,
 `missing_stage_sibling_matching_destination_is_acknowledgeable`,
-`missing_stage_sibling_changed_destination_is_blocked`,
+`missing_stage_sibling_changed_destination_is_acknowledgeable`,
 `in_progress_log_without_plan_blocks_ack_even_with_matching_sibling`,
 `invalid_rollback_phase_is_not_acknowledgeable`,
 `newer_and_older_formats_remain_acknowledgeable`,

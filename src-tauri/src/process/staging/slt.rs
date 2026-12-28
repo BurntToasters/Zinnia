@@ -9,6 +9,7 @@ use crate::process::commands::{
     collect_command_output, extract_warning_is_metadata_only, terminate_registered_child_async,
     CollectedOutput,
 };
+use crate::process::quota::readable_size;
 use crate::process::{lock_process, ArchiveManifestSummary, RunningProcess};
 use tauri_plugin_shell::process::CommandEvent;
 
@@ -290,20 +291,21 @@ pub(crate) struct DeclaredSizeLimit {
 }
 
 fn declared_size_error(limit: DeclaredSizeLimit, declared_bytes: u64) -> String {
-    let needed_gib = declared_bytes as f64 / 1_073_741_824.0;
+    let needed = readable_size(declared_bytes);
     match limit.cause {
         DeclaredSizeCause::FreeSpace {
             free_bytes: Some(free_bytes),
         } => format!(
-            "Not enough free space: this archive needs about {needed_gib:.1} GiB but only {:.1} GiB is available on the destination volume.",
-            free_bytes as f64 / 1_073_741_824.0
+            "Not enough free space: this archive needs about {needed} but only {} is available on the destination volume.",
+            readable_size(free_bytes)
         ),
         DeclaredSizeCause::FreeSpace { free_bytes: None } => format!(
-            "Not enough free space: this archive needs about {needed_gib:.1} GiB, and the free space on the destination volume could not be read."
+            "Not enough free space: this archive needs about {needed}, and the free space on the destination volume could not be read."
         ),
         DeclaredSizeCause::Ratio { archive_bytes } => format!(
-            "Archive declares {needed_gib:.1} GiB of extracted data from a {:.1} MiB file, which exceeds the safety ratio for compressed archives.",
-            archive_bytes as f64 / 1_048_576.0
+            "Archive declares {needed} of extracted data from a {} file, which exceeds its {} safety limit.",
+            readable_size(archive_bytes),
+            readable_size(limit.max_bytes)
         ),
     }
 }

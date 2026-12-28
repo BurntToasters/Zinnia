@@ -16,7 +16,8 @@
           "permissions": [
             "wdio-webdriver:default",
             "wdio:default",
-            "process:allow-exit"
+            "process:allow-exit",
+            "core:window:allow-is-minimized"
           ]
         }
       ]

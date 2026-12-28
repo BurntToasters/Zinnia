@@ -90,7 +90,7 @@ export async function flushPendingSettingsWrites() {
   );
 }
 
-/** Dismiss visible toast notifications so later cases see only fresh messages. */
+/** Dismiss visible toasts and wait until they are gone, so only fresh ones count. */
 export async function dismissToasts() {
   await browser.execute(() => {
     for (const toast of document.querySelectorAll(".toast")) {
@@ -99,6 +99,15 @@ export async function dismissToasts() {
         ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     }
   });
+  await browser.waitUntil(
+    async () =>
+      browser.execute(() => document.querySelector(".toast--leaving") === null),
+    {
+      timeout: 5_000,
+      interval: 50,
+      timeoutMsg: "dismissed notifications stayed on screen",
+    },
+  );
 }
 
 export async function confirmInputModal(value, timeout = 120_000) {
@@ -290,7 +299,7 @@ export async function switchToBasicWorkspace() {
   );
 }
 
-/** Open an archive in browse mode and wait until `member` appears in the listing. */
+/** Open an archive in browse mode and wait until `member` (written with `/`) is listed. */
 export async function openBrowseArchive(archive, member, timeout = 30_000) {
   await switchToPowerWorkspace();
   await waitForArchiveIdle();
@@ -299,7 +308,10 @@ export async function openBrowseArchive(archive, member, timeout = 30_000) {
   });
   await applyIncomingPaths([archive], "");
   await browser.waitUntil(
-    async () => (await $("#browse-tbody").getText()).includes(member),
+    async () => {
+      const listed = await $("#browse-tbody").getText();
+      return listed.replaceAll("\\", "/").includes(member);
+    },
     { timeout, timeoutMsg: `browse did not list ${member}` },
   );
   await waitForArchiveIdle();
@@ -541,6 +553,103 @@ export async function startPowerCompress(input, output, options = {}) {
       document.getElementById("run-action")?.click();
     });
   }
+}
+
+/** Waits until a job has written `file`. A timeout reports what the app shows. */
+export async function waitForFile(file, timeout = 60_000) {
+  try {
+    await browser.waitUntil(() => fs.existsSync(file), {
+      timeout,
+      interval: 100,
+    });
+  } catch {
+    throw new Error(`${file} was not written; ${await uiDiagnostics()}`);
+  }
+}
+
+/** Runs one backend command from the current window and returns its result. */
+export async function invokeBackend(command, args = {}) {
+  const result = await browser.executeAsync(
+    (name, payload, done) => {
+      window.__TAURI__.core
+        .invoke(name, payload)
+        .then((value) => done({ value: value ?? null }))
+        .catch((error) => done({ error: String(error) }));
+    },
+    command,
+    args,
+  );
+  if (result.error !== undefined) {
+    throw new Error(`${command} failed: ${result.error}`);
+  }
+  return result.value;
+}
+
+/**
+ * Hands a request to the running app. `paths` opens a quick extract window, as a
+ * file open from the system does. `argv` stands for a second start of Zinnia.
+ */
+export function sendOpenRequest(request) {
+  const file = path.join(process.env.ZINNIA_E2E_WORK, "e2e-open-extract.json");
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(request));
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+/** Opens a quick extract window for one archive and switches to it. */
+export async function openQuickExtract(archive) {
+  const before = new Set(await browser.tauri.listWindows());
+  sendOpenRequest({ paths: [archive] });
+  let label;
+  await browser.waitUntil(
+    async () => {
+      label = (await browser.tauri.listWindows()).find(
+        (name) => name.startsWith("extract-") && !before.has(name),
+      );
+      return label !== undefined;
+    },
+    {
+      timeout: 30_000,
+      interval: 100,
+      timeoutMsg: `no quick extract window opened for ${archive}`,
+    },
+  );
+  await browser.tauri.switchWindow(label);
+  await $("#extract-app").waitForExist({ timeout: 30_000 });
+  return label;
+}
+
+/** For a button that closes its window. The command must be answered first. */
+export function clickAndLoseWindow(id) {
+  return browser.execute((target) => {
+    window.setTimeout(() => document.getElementById(target).click(), 50);
+  }, id);
+}
+
+/**
+ * Whether this run has a window manager. Bare Xvfb has none, so a window cannot
+ * be minimized or maximized there.
+ */
+export function hasWindowManager() {
+  return process.env.ZINNIA_E2E_XVFB !== "1";
+}
+
+/** Minimizes a window and waits until the system reports it. */
+export async function minimizeWindow(label) {
+  await invokeBackend("plugin:window|minimize", { label });
+  await waitForMinimized(label, true);
+}
+
+export async function waitForMinimized(label, expected) {
+  await browser.waitUntil(
+    async () =>
+      (await invokeBackend("plugin:window|is_minimized", { label })) ===
+      expected,
+    {
+      timeout: 10_000,
+      interval: 100,
+      timeoutMsg: `window ${label} ${expected ? "was not minimized" : "stayed minimized"}`,
+    },
+  );
 }
 
 /** Resolve when the native startup recovery pass has finished. */
@@ -1050,7 +1159,8 @@ export async function clickPowerExtractPasswordToggle() {
 
 /**
  * Wait until the app's pause point writes its marker and return the time it
- * was seen. Fails if the point never fires or the marker names another point.
+ * was written, which is when the hold starts. Fails if the point never fires or
+ * the marker names another point.
  */
 export async function waitForPauseMarker(marker, point, timeout = 60_000) {
   try {
@@ -1063,14 +1173,14 @@ export async function waitForPauseMarker(marker, point, timeout = 60_000) {
       `pause point ${point} never fired (no marker at ${marker}); ${await uiDiagnostics()}`,
     );
   }
-  const markerSeenAt = Date.now();
+  const heldAt = fs.statSync(marker).mtimeMs;
   const held = fs.readFileSync(marker, "utf8").trim();
   if (held !== point) {
     throw new Error(
       `pause marker holds ${JSON.stringify(held)}, expected ${point}`,
     );
   }
-  return markerSeenAt;
+  return heldAt;
 }
 
 /** Click Cancel on the running Power extract and return the click time. */

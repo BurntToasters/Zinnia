@@ -5,11 +5,8 @@ import {
 } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { exit } from "@tauri-apps/plugin-process";
-import { confirmWithE2eQueue } from "./e2e-dialog";
 import { SETTING_DEFAULTS } from "./settings-model";
-import { showToast } from "./toast";
 
 /**
  * Emitted by the backend before it cancels a run that this window owns. The
@@ -17,9 +14,24 @@ import { showToast } from "./toast";
  */
 export const OPERATION_STOP_REQUEST_EVENT = "operation-stop-request";
 
-export const OPERATION_CONFIRM_TITLE = "Operation in progress";
-
 export type OperationStopRequest = "close" | "quit";
+
+export interface StopQuestion {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel: string;
+}
+
+/** The main window has native dialogs and toasts; a quick extract has neither. */
+export interface StopRequestHandlers {
+  /** Resolves to false when the user declines or the question cannot be shown. */
+  confirm: (question: StopQuestion) => Promise<boolean>;
+  /** Runs only after the user accepts. */
+  beforeStop: () => void;
+  /** The operation is still running although the user accepted. */
+  onStopFailed: () => void;
+}
 
 const STOP_POLL_MS = 100;
 const STOP_POLL_ATTEMPTS = 150;
@@ -75,33 +87,25 @@ async function stopOwnedOperation(): Promise<boolean> {
 /**
  * Asks before a running operation is cancelled. Cancelling keeps the existing
  * safe teardown in the backend; declining leaves the run untouched.
- * `beforeStop` runs only after the user accepts.
  */
-export async function confirmStopOperation(
+async function confirmStopOperation(
   request: OperationStopRequest,
-  beforeStop?: () => void,
+  handlers: StopRequestHandlers,
 ): Promise<void> {
   if (stopPromptOpen) return;
   stopPromptOpen = true;
   try {
     const quitting = request === "quit";
-    const proceed = await confirmWithE2eQueue(
-      () =>
-        ask(
-          quitting
-            ? "An operation is running. Cancel it and quit?"
-            : "An operation is running. Cancel it and close?",
-          {
-            title: OPERATION_CONFIRM_TITLE,
-            kind: "warning",
-            okLabel: quitting ? "Cancel and quit" : "Cancel and close",
-            cancelLabel: "Keep running",
-          },
-        ),
-      OPERATION_CONFIRM_TITLE,
-    );
+    const proceed = await handlers.confirm({
+      title: "Operation in progress",
+      message: quitting
+        ? "An operation is running. Cancel it and quit?"
+        : "An operation is running. Cancel it and close?",
+      confirmLabel: quitting ? "Cancel and quit" : "Cancel and close",
+      cancelLabel: "Keep running",
+    });
     if (!proceed) return;
-    beforeStop?.();
+    handlers.beforeStop();
     let stopped = false;
     try {
       stopped = await stopOwnedOperation();
@@ -110,11 +114,7 @@ export async function confirmStopOperation(
       console.warn(`Could not stop the running operation: ${msg}`);
     }
     if (!stopped) {
-      showToast(
-        "Could not stop the operation. It is still running.",
-        "error",
-        5000,
-      );
+      handlers.onStopFailed();
       return;
     }
     if (quitting) {
@@ -129,11 +129,14 @@ export async function confirmStopOperation(
 
 /** Listens for backend stop requests addressed to this window. */
 export function listenForStopRequests(
-  beforeStop?: () => void,
+  handlers: StopRequestHandlers,
 ): Promise<UnlistenFn> {
   return listenToOwnWindow<string>(OPERATION_STOP_REQUEST_EVENT, (event) => {
     const request: OperationStopRequest =
       event.payload === "quit" ? "quit" : "close";
-    void confirmStopOperation(request, beforeStop);
+    confirmStopOperation(request, handlers).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`Could not handle the ${request} request: ${msg}`);
+    });
   });
 }
