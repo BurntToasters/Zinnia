@@ -2,21 +2,34 @@
 ; scripts/verify-windows-authenticode.ps1. Generated CI stubs are empty.
 !define ZINNIA_MIN_REAL_SHELL_ARTIFACT_BYTES 1024
 
-!macro ZINNIA_REGISTER_PROGID_OPEN EXT
-  ; Tauri registers each archive type under its bare extension class (zip, 7z,
-  ; ...), so enhance that class's open verb. Do not write a parallel
+; Runs MACRO for every type that Zinnia opens. The class of a type is its extension
+; without the dot, because no association in the Tauri configs has a name.
+!macro ZINNIA_EACH_TYPE MACRO
+  !insertmacro ${MACRO} ".7z" 7z
+  !insertmacro ${MACRO} ".zip" zip
+  !insertmacro ${MACRO} ".tar" tar
+  !insertmacro ${MACRO} ".gz" gz
+  !insertmacro ${MACRO} ".bz2" bz2
+  !insertmacro ${MACRO} ".xz" xz
+  !insertmacro ${MACRO} ".rar" rar
+  !insertmacro ${MACRO} ".tgz" tgz
+  !insertmacro ${MACRO} ".tbz2" tbz2
+  !insertmacro ${MACRO} ".txz" txz
+  !insertmacro ${MACRO} ".zst" zst
+  !insertmacro ${MACRO} ".tzst" tzst
+!macroend
+
+!macro ZINNIA_REGISTER_PROGID_OPEN EXT ID
+  ; Enhances the open verb that Tauri registers. Do not write a parallel
   ; SystemFileAssociations\ZinniaOpen: that doubles "Open with Zinnia" under
   ; Show more options when the ProgId is already the default association.
-  ; $R0 holds the class (extension without its dot) for this expansion only.
-  Push $R0
-  StrCpy $R0 "${EXT}" "" 1
-  ; Orphan ProgId from earlier betas. Nothing reads it.
+  ; Version 0.5 did, and earlier betas left a ProgId that nothing reads.
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell\ZinniaOpen"
   DeleteRegKey HKCU "Software\Classes\run.rosie.zinnia${EXT}"
-  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "MUIVerb" "Open with Zinnia"
-  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "Icon" "$INSTDIR\zinnia.exe"
-  WriteRegStr HKCU "Software\Classes\$R0\shell\open" "MultiSelectModel" "Player"
-  WriteRegStr HKCU "Software\Zinnia\Capabilities\FileAssociations" "${EXT}" "$R0"
-  Pop $R0
+  WriteRegStr HKCU "Software\Classes\${ID}\shell\open" "MUIVerb" "Open with Zinnia"
+  WriteRegStr HKCU "Software\Classes\${ID}\shell\open" "Icon" "$INSTDIR\zinnia.exe"
+  WriteRegStr HKCU "Software\Classes\${ID}\shell\open" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Zinnia\Capabilities\FileAssociations" "${EXT}" "${ID}"
 !macroend
 
 !macro ZINNIA_REGISTER_DEFAULT_APPS
@@ -50,6 +63,8 @@
 
 !macro ZINNIA_UNREGISTER_ARCHIVE_VERBS EXT
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell\ZinniaExtract"
+  DeleteRegKey /ifempty HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell"
+  DeleteRegKey /ifempty HKCU "Software\Classes\SystemFileAssociations\${EXT}"
   ; Orphan ProgId from earlier betas. The bare extension class belongs to
   ; Tauri's APP_UNASSOCIATE, so it is never deleted here.
   DeleteRegKey HKCU "Software\Classes\run.rosie.zinnia${EXT}"
@@ -72,8 +87,14 @@
 
 !macro ZINNIA_UNREGISTER_COMPRESS_VERBS
   DeleteRegKey HKCU "Software\Classes\*\shell\ZinniaCompress"
-  DeleteRegKey HKCU "Software\Classes\Directory\shell\ZinniaCompress"
+  DeleteRegKey /ifempty HKCU "Software\Classes\*\shell"
+  DeleteRegKey /ifempty HKCU "Software\Classes\*"
   DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\ZinniaCompress"
+  DeleteRegKey /ifempty HKCU "Software\Classes\Directory\Background\shell"
+  DeleteRegKey /ifempty HKCU "Software\Classes\Directory\Background"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\ZinniaCompress"
+  DeleteRegKey /ifempty HKCU "Software\Classes\Directory\shell"
+  DeleteRegKey /ifempty HKCU "Software\Classes\Directory"
 !macroend
 
 !macro ZINNIA_REGISTER_WIN11_CONTEXT_MENU
@@ -143,64 +164,45 @@
 !macroend
 
 !macro ZINNIA_UNREGISTER_WIN11_CONTEXT_MENU
-  ; Retry once, then fail the PowerShell step if either sparse package remains.
-  ; PREUNINSTALL uses this before Tauri deletes files. Abort uninstall when
-  ; packages remain so Explorer never keeps a registration against a missing
-  ; ExternalLocation.
-  ; $R5 = 1 when unregister failed so PREUNINSTALL can Abort.
-  StrCpy $R5 "0"
-  DetailPrint "Unregistering Win11 sparse context-menu packages…"
-  StrCpy $R8 "$INSTDIR\shell-${VERSION}\register-windows-context-menu.ps1"
-  IfFileExists "$R8" 0 zinnia_unreg_script_instdir
-  Goto zinnia_unreg_run
-  zinnia_unreg_script_instdir:
-  StrCpy $R8 "$INSTDIR\register-windows-context-menu.ps1"
-  IfFileExists "$R8" 0 zinnia_unreg_no_script
-  zinnia_unreg_run:
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$R8" -Unregister -LogPath "$INSTDIR\zinnia-context-menu-register.log"'
+  ; $R5 = 1 when a package is still registered.
+  ; It is a command and not a script file, because a policy can forbid scripts.
+  ; PowerShell 7 hands down its own module path, which hides Get-AppxPackage.
+  StrCpy $R5 0
+  DetailPrint "Removing the Windows 11 menu packages..."
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$env:PSModulePath = $$PSHOME + '\Modules'; try { foreach ($$wait in 0, 1, 1, 2, 3) { Start-Sleep $$wait; $$left = @(Get-AppxPackage run.rosie.zinnia.* -ErrorAction Stop); if ($$left.Count -eq 0) { exit 0 }; $$left | Remove-AppxPackage } } catch { Write-Output $$_ }; exit 1"`
   Pop $0
-  StrCmp $0 "error" zinnia_win11_unregister_fail 0
-  IntCmp $0 0 zinnia_win11_unregister_ok 0 0
-  zinnia_win11_unregister_fail:
-  ; The script can fail without any package being registered, for example when
-  ; an AllSigned machine policy refuses it (the policy beats -ExecutionPolicy
-  ; Bypass on the command line). Log it, then let the inline probe below decide
-  ; whether the uninstall must stop.
-  DetailPrint "WARNING: Could not fully unregister Win11 sparse context-menu packages (exit $0)."
-  FileOpen $R8 "$INSTDIR\zinnia-context-menu-register.log" a
-  FileSeek $R8 0 END
-  FileWrite $R8 "WARNING: Win11 sparse package unregister incomplete during uninstall (exit $0)$\r$\n"
-  FileClose $R8
-  DetailPrint "Checking whether the Win11 sparse context-menu packages are still registered."
-  Goto zinnia_unreg_probe
-  zinnia_unreg_no_script:
-  DetailPrint "WARNING: register-windows-context-menu.ps1 missing; probing AppX packages."
-  zinnia_unreg_probe:
-  ; The probe is an inline command, not a script file, so a script policy does
-  ; not block it. Exit 0 = no package, 1 = a package is registered. A cmdlet
-  ; error exits 2 (never read as "no package"). Any exit code other than 0, and
-  ; a probe that cannot start, keep the abort: the unregister script already
-  ; failed, so a package may still be registered, and deleting the shell
-  ; directory would leave it behind silently.
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { if (Get-AppxPackage -Name run.rosie.zinnia.contextmenu -ErrorAction Stop) { exit 1 }; if (Get-AppxPackage -Name run.rosie.zinnia.extractmenu -ErrorAction Stop) { exit 1 }; exit 0 } catch { exit 2 }"'
-  Pop $0
-  StrCmp $0 "error" zinnia_unreg_probe_failed 0
-  IntCmp $0 0 zinnia_win11_unregister_ok 0 0
-  IntCmp $0 1 zinnia_unreg_packages_remain zinnia_unreg_probe_failed zinnia_unreg_probe_failed
-  zinnia_unreg_packages_remain:
-  StrCpy $R5 "1"
-  DetailPrint "WARNING: Win11 sparse packages still present; cannot unregister them."
-  Goto zinnia_win11_unregister_ok
-  zinnia_unreg_probe_failed:
-  StrCpy $R5 "1"
-  DetailPrint "WARNING: Could not check for Win11 sparse packages (exit $0); assuming they are still registered."
-  zinnia_win11_unregister_ok:
+  ${If} $0 != 0
+    ; PowerShell is blocked, or it cannot ask Windows. The registry has a key for
+    ; every package of the user, so an uninstall without a menu can still go on.
+    DetailPrint "WARNING: Could not remove the menu packages with PowerShell ($0)."
+    StrCpy $R6 0
+    ${Do}
+      EnumRegKey $R7 HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages" $R6
+      StrCpy $R8 $R7 17
+      ${If} $R8 == "run.rosie.zinnia."
+        DetailPrint "WARNING: $R7 is still registered."
+        StrCpy $R5 1
+      ${EndIf}
+      IntOp $R6 $R6 + 1
+    ${LoopUntil} $R7 == ""
+  ${EndIf}
+!macroend
+
+!macro ZINNIA_DELETE_SHELL_DLL FILE
+  ; Explorer keeps a menu DLL open for a long time, and Windows does not delete such
+  ; a file. It can be moved, so it goes to the folder for temporary files.
+  ClearErrors
+  Delete "${FILE}"
+  ${If} ${Errors}
+    GetTempFileName $R7
+    Delete $R7
+    Rename "${FILE}" $R7
+  ${EndIf}
 !macroend
 
 !macro ZINNIA_CLEAN_SHELL_PAYLOADS KEEPDIR LABELPREFIX
   ; Remove only installer-owned files from each payload except KEEPDIR. Avoid
   ; recursive deletion so an unexpected junction or user file is never followed.
-  ; Locked DLLs and the directory are scheduled for deletion after reboot.
   FindFirst $R8 $R9 "$INSTDIR\shell-*"
   ${LABELPREFIX}_loop:
   StrCmp $R9 "" ${LABELPREFIX}_done
@@ -210,12 +212,12 @@
   IntOp $R7 $R7 & 0x400
   IntCmp $R7 0 ${LABELPREFIX}_clean ${LABELPREFIX}_next ${LABELPREFIX}_next
   ${LABELPREFIX}_clean:
-  Delete /REBOOTOK "$INSTDIR\$R9\zinnia_shell.dll"
-  Delete /REBOOTOK "$INSTDIR\$R9\zinnia_extract_shell.dll"
-  Delete /REBOOTOK "$INSTDIR\$R9\ZinniaContextMenu.msix"
-  Delete /REBOOTOK "$INSTDIR\$R9\ZinniaExtractContextMenu.msix"
-  Delete /REBOOTOK "$INSTDIR\$R9\register-windows-context-menu.ps1"
-  RMDir /REBOOTOK "$INSTDIR\$R9"
+  !insertmacro ZINNIA_DELETE_SHELL_DLL "$INSTDIR\$R9\zinnia_shell.dll"
+  !insertmacro ZINNIA_DELETE_SHELL_DLL "$INSTDIR\$R9\zinnia_extract_shell.dll"
+  Delete "$INSTDIR\$R9\ZinniaContextMenu.msix"
+  Delete "$INSTDIR\$R9\ZinniaExtractContextMenu.msix"
+  Delete "$INSTDIR\$R9\register-windows-context-menu.ps1"
+  RMDir "$INSTDIR\$R9"
   ${LABELPREFIX}_next:
   FindNext $R8 $R9
   Goto ${LABELPREFIX}_loop
@@ -253,205 +255,88 @@
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".zst"
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".tzst"
   !insertmacro ZINNIA_UNREGISTER_ARCHIVE_VERBS ".001"
+  DeleteRegKey /ifempty HKCU "Software\Classes\SystemFileAssociations"
 !macroend
 
-!macro ZINNIA_SAVE_PRIOR_DEFAULT EXT ID
-  ; Runs in PREINSTALL, which Tauri's Section Install calls before
-  ; CheckIfAppIsRunning (the step that can Abort on cancel) and before
-  ; APP_ASSOCIATE. Nothing here changes the default or "<class>_backup", so an
-  ; install cancelled at the app-running prompt leaves both exactly as they were.
-  ; The template's APP_ASSOCIATE then saves the default in "<class>_backup" and
-  ; writes Zinnia's class. Reinstalling over Zinnia would otherwise save Zinnia's
-  ; own class as the earlier owner, so this macro records the real earlier owner
-  ; in "<class>_zinnia_prior". ZINNIA_RESTORE_PRIOR_DEFAULT puts it back in
-  ; POSTINSTALL, after the template has finished. An in-app update does not run
-  ; the old uninstaller, so this case is the normal one.
-  ; The class is the bare extension without its dot, which ${ID} also equals in
-  ; every expansion (no association in the Tauri configs sets a name). ${ID} is
-  ; used to build value names, so the value name does not depend on how NSIS
-  ; splits a variable reference from the text written after it.
-  ; Only a default that is exactly Zinnia's class is handled. The comparison is
-  ; case-sensitive, so "ZIP" or "zipx" are never mistaken for Zinnia's class.
-  ; This runs in the template's registry view: the install is per user
-  ; (installMode currentUser), so HKCU is correct and the view is not changed.
-  ; $R0 = class, $R1 = current default, $R2 = backup value.
-  Push $R0
-  Push $R1
-  Push $R2
-  StrCpy $R0 "${EXT}" "" 1
-  ; A prior value left by an earlier attempt that never reached POSTINSTALL is
-  ; stale and must not be applied to this install.
+; Tauri makes Zinnia the default of every type on every run. An update must not
+; do that, so ZinniaReadOwners notes who opens each type before anything changes,
+; and ZINNIA_KEEP_OWNER puts it back at the end. Only a type that no program
+; opens becomes Zinnia's then.
+Var ZinniaOwnersRead
+
+!macro ZINNIA_READ_OWNER EXT ID
+  ; "zinnia", "other", or empty when no program opens this type.
+  Var /GLOBAL ZinniaOwner_${ID}
+  ; What to write back: the default before Zinnia, or the default of the user.
+  Var /GLOBAL ZinniaDefault_${ID}
+  ; HKCR has the default of the user or, without one, the default for all users.
+  ReadRegStr $R0 HKCR "${EXT}" ""
+  ; A class without keys belongs to a program that is gone.
+  EnumRegKey $R1 HKCR "$R0" 0
+  ${If} $R0 S== "${ID}"
+    StrCpy $ZinniaOwner_${ID} "zinnia"
+    ReadRegStr $ZinniaDefault_${ID} HKCU "Software\Classes\${EXT}" "${ID}_backup"
+  ${ElseIf} $R0 != ""
+  ${AndIf} $R1 != ""
+    StrCpy $ZinniaOwner_${ID} "other"
+    ReadRegStr $ZinniaDefault_${ID} HKCU "Software\Classes\${EXT}" ""
+  ${EndIf}
+!macroend
+
+; Runs before the page that may start the uninstaller of the old version. A silent
+; run has no pages, so NSIS_HOOK_PREINSTALL calls it then.
+!define MUI_CUSTOMFUNCTION_GUIINIT ZinniaReadOwners
+Function ZinniaReadOwners
+  StrCpy $ZinniaOwnersRead 1
+  ; A first installation takes every type.
+  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinnia" "UninstallString"
+  ${If} $R0 != ""
+    !insertmacro ZINNIA_EACH_TYPE ZINNIA_READ_OWNER
+  ${EndIf}
+FunctionEnd
+
+!macro ZINNIA_KEEP_OWNER EXT ID
+  ; Tauri has written Zinnia's class over the default and saved the old default as
+  ; "<class>_backup". An uninstall makes that value the default again.
+  ${If} $ZinniaOwner_${ID} != ""
+    DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_backup"
+  ${EndIf}
+  ${If} $ZinniaOwner_${ID} == "other"
+    ; Without a default of the user, the one for all users applies.
+    DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+    ${If} $ZinniaDefault_${ID} != ""
+      WriteRegStr HKCU "Software\Classes\${EXT}" "" $ZinniaDefault_${ID}
+    ${EndIf}
+  ${ElseIf} $ZinniaDefault_${ID} != ""
+  ${AndIf} $ZinniaDefault_${ID} S!= "${ID}"
+    WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_backup" $ZinniaDefault_${ID}
+  ${EndIf}
+  ; Version 0.7 left this value behind when an installation was cancelled.
   DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior"
-  ReadRegStr $R1 HKCU "Software\Classes\${EXT}" ""
-  StrCmpS $R1 $R0 0 zinnia_prior_${ID}_done
-  ReadRegStr $R2 HKCU "Software\Classes\${EXT}" "${ID}_backup"
-  ; A missing, empty or Zinnia's own backup is no real earlier owner, so the
-  ; restore step will delete the backup instead of writing one back.
-  StrCmp $R2 "" zinnia_prior_${ID}_empty 0
-  StrCmpS $R2 $R0 zinnia_prior_${ID}_empty 0
-  WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior" "$R2"
-  Goto zinnia_prior_${ID}_done
-  zinnia_prior_${ID}_empty:
-  WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior" ""
-  zinnia_prior_${ID}_done:
-  Pop $R2
-  Pop $R1
-  Pop $R0
-!macroend
-
-!macro ZINNIA_RESTORE_PRIOR_DEFAULT EXT ID
-  ; Runs in POSTINSTALL, after APP_ASSOCIATE and before the other association
-  ; work. A "<class>_zinnia_prior" value exists only when PREINSTALL found
-  ; Zinnia as the default, so it holds the real earlier owner (or an empty
-  ; string for none). That value replaces the backup APP_ASSOCIATE wrote, which
-  ; named Zinnia's own class. With no prior value, APP_ASSOCIATE saved a real
-  ; earlier owner and nothing changes. The prior value is removed last so a
-  ; failed step leaves it for the next attempt.
-  ; $R0 = prior value.
-  Push $R0
-  ClearErrors
-  ReadRegStr $R0 HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior"
-  IfErrors zinnia_restore_${ID}_done zinnia_restore_${ID}_found
-  zinnia_restore_${ID}_found:
-  StrCmp $R0 "" zinnia_restore_${ID}_empty 0
-  WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_backup" "$R0"
-  Goto zinnia_restore_${ID}_drop
-  zinnia_restore_${ID}_empty:
-  DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_backup"
-  zinnia_restore_${ID}_drop:
-  DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior"
-  zinnia_restore_${ID}_done:
-  Pop $R0
-!macroend
-
-!macro ZINNIA_PREINSTALL_ASSOCIATIONS
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".7z" 7z
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".zip" zip
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".tar" tar
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".gz" gz
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".bz2" bz2
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".xz" xz
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".rar" rar
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".tgz" tgz
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".tbz2" tbz2
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".txz" txz
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".zst" zst
-  !insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".tzst" tzst
-!macroend
-
-!macro ZINNIA_POSTINSTALL_RESTORE_DEFAULTS
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".7z" 7z
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".zip" zip
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".tar" tar
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".gz" gz
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".bz2" bz2
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".xz" xz
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".rar" rar
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".tgz" tgz
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".tbz2" tbz2
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".txz" txz
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".zst" zst
-  !insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT ".tzst" tzst
 !macroend
 
 !macro ZINNIA_SAVE_FOREIGN_DEFAULT EXT ID
-  ; Runs in PREUNINSTALL on a real uninstall only, after the abort guard and
-  ; after the /UPDATE jump. Tauri's APP_UNASSOCIATE writes "<class>_backup" (or
-  ; an empty string) over the default. If another program has become the default
-  ; since install, that program's class must be the backup, so the template
-  ; restores it instead of the stale earlier owner. A default that is empty or
-  ; exactly Zinnia's class is left for the template as before.
-  ; $R0 = class, $R1 = current default.
-  Push $R0
-  Push $R1
-  StrCpy $R0 "${EXT}" "" 1
-  ReadRegStr $R1 HKCU "Software\Classes\${EXT}" ""
-  StrCmp $R1 "" zinnia_foreign_${ID}_done 0
-  StrCmpS $R1 $R0 zinnia_foreign_${ID}_done 0
-  WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_backup" "$R1"
-  zinnia_foreign_${ID}_done:
-  Pop $R1
-  Pop $R0
-!macroend
-
-!macro ZINNIA_PREUNINSTALL_FOREIGN_DEFAULTS
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".7z" 7z
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".zip" zip
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".tar" tar
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".gz" gz
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".bz2" bz2
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".xz" xz
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".rar" rar
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".tgz" tgz
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".tbz2" tbz2
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".txz" txz
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".zst" zst
-  !insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT ".tzst" tzst
+  ; Tauri writes "<class>_backup" over the default next. When another program has
+  ; become the default since the installation, that value has to be its class.
+  ReadRegStr $R0 HKCU "Software\Classes\${EXT}" ""
+  ${If} $R0 != ""
+  ${AndIf} $R0 S!= "${ID}"
+    WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_backup" $R0
+  ${EndIf}
 !macroend
 
 !macro ZINNIA_CLEAN_OWN_DEFAULT EXT ID
-  ; Runs in POSTUNINSTALL, after Tauri's APP_UNASSOCIATE has written the saved
-  ; backup back as the default. A default that is empty or still Zinnia's own
-  ; class is stale and is deleted. A default that names another application's
-  ; class is never changed. The backup and prior values are Zinnia's own, so
-  ; both always go. The ifempty switch of DeleteRegKey only checks for subkeys and
-  ; would delete values too, so the key is removed only when it holds no value.
-  ; $R0 = class, $R1 = current default, $R2 = name of any remaining value.
-  Push $R0
-  Push $R1
-  Push $R2
-  StrCpy $R0 "${EXT}" "" 1
-  ReadRegStr $R1 HKCU "Software\Classes\${EXT}" ""
-  StrCmp $R1 "" zinnia_clean_${ID}_clear 0
-  StrCmpS $R1 $R0 zinnia_clean_${ID}_clear zinnia_clean_${ID}_backup
-  zinnia_clean_${ID}_clear:
-  DeleteRegValue HKCU "Software\Classes\${EXT}" ""
-  zinnia_clean_${ID}_backup:
+  ; Tauri has made the backup the default again. Without a backup an empty default
+  ; is left. The class of another program is never deleted.
+  ReadRegStr $R0 HKCU "Software\Classes\${EXT}" ""
+  ${If} $R0 == ""
+  ${OrIf} $R0 S== "${ID}"
+    DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+  ${EndIf}
   DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_backup"
-  ; A leftover prior value from an install that was cancelled after PREINSTALL
-  ; is Zinnia's own state, so it goes before the emptiness check below.
   DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_zinnia_prior"
-  ; EnumRegValue sets the error flag when the key has no value at index 0 (or
-  ; does not exist), including an unnamed default value.
-  ClearErrors
-  EnumRegValue $R2 HKCU "Software\Classes\${EXT}" 0
-  IfErrors zinnia_clean_${ID}_remove zinnia_clean_${ID}_done
-  zinnia_clean_${ID}_remove:
+  ; Other programs may keep something in it, too.
   DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}"
-  zinnia_clean_${ID}_done:
-  Pop $R2
-  Pop $R1
-  Pop $R0
-!macroend
-
-!macro ZINNIA_POSTUNINSTALL_ASSOCIATIONS
-  ; Skipped for an update run (the /UPDATE switch, scanned the way
-  ; NSIS_HOOK_PREUNINSTALL does), which must keep the associations.
-  Push $R1
-  Push $R2
-  StrCpy $R1 0
-  zinnia_assoc_scan_update:
-  StrCpy $R2 $CMDLINE 7 $R1
-  StrCmp $R2 "" zinnia_assoc_run
-  StrCmp $R2 "/UPDATE" zinnia_assoc_skip
-  IntOp $R1 $R1 + 1
-  Goto zinnia_assoc_scan_update
-  zinnia_assoc_run:
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".7z" 7z
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".zip" zip
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".tar" tar
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".gz" gz
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".bz2" bz2
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".xz" xz
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".rar" rar
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".tgz" tgz
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".tbz2" tbz2
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".txz" txz
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".zst" zst
-  !insertmacro ZINNIA_CLEAN_OWN_DEFAULT ".tzst" tzst
-  zinnia_assoc_skip:
-  Pop $R2
-  Pop $R1
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -462,7 +347,7 @@
   zinnia_preinstall_check_reparse:
   IntOp $R8 $R7 & 0x400
   IntCmp $R8 0 zinnia_preinstall_destination_safe 0 0
-  MessageBox MB_ICONSTOP|MB_OK "Zinnia cannot install into a shell directory that is a junction or symbolic link:$\r$\n$INSTDIR\shell-${VERSION}"
+  MessageBox MB_ICONSTOP|MB_OK "Zinnia cannot install into a shell directory that is a junction or symbolic link:$\r$\n$INSTDIR\shell-${VERSION}" /SD IDOK
   Abort
   zinnia_preinstall_destination_safe:
   ; Re-running the exact same installer must not try to rewrite its own loaded
@@ -472,26 +357,15 @@
   IfFileExists "$INSTDIR\shell-${VERSION}\zinnia_shell.dll" 0 zinnia_preinstall_done
   SetOverwrite ifdiff
   zinnia_preinstall_done:
-  !insertmacro ZINNIA_PREINSTALL_ASSOCIATIONS
+  ${If} $ZinniaOwnersRead == ""
+    Call ZinniaReadOwners
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   SetOverwrite on
-  ; First, before any other association work: put back the real earlier owner
-  ; that PREINSTALL recorded (see ZINNIA_SAVE_PRIOR_DEFAULT).
-  !insertmacro ZINNIA_POSTINSTALL_RESTORE_DEFAULTS
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".7z"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".zip"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tar"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".gz"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".bz2"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".xz"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".rar"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tgz"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tbz2"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".txz"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".zst"
-  !insertmacro ZINNIA_REGISTER_PROGID_OPEN ".tzst"
+  !insertmacro ZINNIA_EACH_TYPE ZINNIA_KEEP_OWNER
+  !insertmacro ZINNIA_EACH_TYPE ZINNIA_REGISTER_PROGID_OPEN
   !insertmacro ZINNIA_REGISTER_DEFAULT_APPS
   !insertmacro ZINNIA_REGISTER_COMPRESS_VERBS
   !insertmacro ZINNIA_REGISTER_WIN11_CONTEXT_MENU
@@ -517,46 +391,33 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ; Unregister sparse packages before Tauri deletes files. Explorer still
-  ; resolves ExternalLocation against $INSTDIR at this point. Abort if either
-  ; package remains so we never delete a live COM server. In-place updates pass
-  ; /UPDATE; never Abort there or a leftover AppX identity blocks the upgrade.
-  StrCpy $R4 $CMDLINE
-  StrCpy $R3 0
-  StrCpy $R1 "0"
-  zinnia_preuninstall_scan_update:
-  StrCpy $R2 $R4 7 $R3
-  StrCmp $R2 "" zinnia_preuninstall_unregister
-  StrCmp $R2 "/UPDATE" zinnia_preuninstall_update
-  IntOp $R3 $R3 + 1
-  Goto zinnia_preuninstall_scan_update
-  zinnia_preuninstall_update:
-  StrCpy $R1 "1"
-  zinnia_preuninstall_unregister:
+  ; Tauri asks about a running app only after this hook. Asked here, a Cancel comes
+  ; before the menu is gone.
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro ZINNIA_UNREGISTER_WIN11_CONTEXT_MENU
-  StrCmp $R1 "1" zinnia_preuninstall_done
-  IntCmp $R5 1 zinnia_preuninstall_abort 0 0
-  Goto zinnia_preuninstall_save
-  zinnia_preuninstall_abort:
-  MessageBox MB_ICONSTOP|MB_OK "Zinnia could not unregister the Win11 context-menu packages. Uninstall was cancelled so Explorer can still find the shell files. Remove run.rosie.zinnia.contextmenu and run.rosie.zinnia.extractmenu from Apps, then uninstall again."
-  Abort
-  ; Reached only by a real uninstall that was not aborted. The /UPDATE jump
-  ; above lands on zinnia_preuninstall_done and skips this save.
-  zinnia_preuninstall_save:
-  !insertmacro ZINNIA_PREUNINSTALL_FOREIGN_DEFAULTS
-  zinnia_preuninstall_done:
+  ; An update goes on in any case. Its new version registers the menu again.
+  ${If} $UpdateMode <> 1
+    ${If} $R5 = 1
+      ; Without its files, a registered menu would show entries that do nothing.
+      MessageBox MB_ICONSTOP|MB_OK "Zinnia could not be removed from the Windows 11 menu, so it was not uninstalled.$\r$\n$\r$\nRestart Windows and uninstall Zinnia again." /SD IDOK
+      Abort
+    ${EndIf}
+    !insertmacro ZINNIA_EACH_TYPE ZINNIA_SAVE_FOREIGN_DEFAULT
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ; PREUNINSTALL already unregistered packages (or aborted). Clean payloads and
   ; classic verbs now that no AppX identity still points at $INSTDIR.
   !insertmacro ZINNIA_CLEAN_SHELL_PAYLOADS "" zinnia_uninstall_shell_cleanup
-  Delete /REBOOTOK "$INSTDIR\zinnia-context-menu-register.log"
+  Delete "$INSTDIR\zinnia-context-menu-register.log"
   !insertmacro ZINNIA_UNREGISTER_COMPRESS_VERBS
   !insertmacro ZINNIA_UNREGISTER_CLASSIC_EXTRACT_VERBS
-  !insertmacro ZINNIA_POSTUNINSTALL_ASSOCIATIONS
+  ${If} $UpdateMode <> 1
+    !insertmacro ZINNIA_EACH_TYPE ZINNIA_CLEAN_OWN_DEFAULT
+  ${EndIf}
   ; If an update ever runs this uninstaller, the new POSTINSTALL writes the
   ; Default Apps registration again straight after.
   !insertmacro ZINNIA_UNREGISTER_DEFAULT_APPS
-  RMDir /REBOOTOK "$INSTDIR"
+  RMDir "$INSTDIR"
 !macroend

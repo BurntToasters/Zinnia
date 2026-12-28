@@ -71,12 +71,3 @@ not set an order or a release.
   points outside the destination.
 - **Tray icon in the Flatpak:** the package has no indicator library, so keeping
   quick extract ready does nothing there. Bundling the library would enable it.
-- **Silent uninstall on Windows:** two messages in the installer script have no
-  silent answer, so a silent uninstall can wait for a click.
-- **Cancelled uninstall on Windows:** the Windows 11 menu is unregistered before
-  the uninstall is certain. A cancelled uninstall leaves it off until the next
-  install or repair.
-- **Unregister errors on Windows:** a failed package query while the menu is
-  removed counts as success, so a leftover package is not reported.
-- **Old menu entry from 0.5.x on Windows:** the duplicate `ZinniaOpen` entry of
-  those versions is no longer cleaned up.

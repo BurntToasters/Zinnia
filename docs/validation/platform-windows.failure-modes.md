@@ -48,7 +48,7 @@ those keys, and a delete here would break other apps that rely on them.
 Covered by policy test "never deletes the bare extension classes".
 
 W5. The format checker stops matching. `scripts/check-archive-formats.mjs`
-parses every `!insertmacro ZINNIA_REGISTER_PROGID_OPEN ".ext"` line, so those
+parses every `!insertmacro ${MACRO} ".ext"` line in `ZINNIA_EACH_TYPE`, so those
 lines must stay byte-for-byte. Covered by `npm run check:archive-formats` and
 policy test "keeps the ProgId call lines the format checker parses".
 

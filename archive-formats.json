@@ -33,7 +33,7 @@
       "description": "NSIS classic Extract verbs (register and uninstall unregister)."
     },
     "windowsProgIdOpenVerb": {
-      "description": "NSIS ZINNIA_REGISTER_PROGID_OPEN: 'Open with Zinnia' label on the ProgId open verb."
+      "description": "NSIS ZINNIA_EACH_TYPE: 'Open with Zinnia' label on the ProgId open verb, and the rules for the default app."
     },
     "win11ExtractMenuItemTypes": {
       "description": "Windows 11 sparse package ExtractAppxManifest.xml.template desktop5:ItemType entries."

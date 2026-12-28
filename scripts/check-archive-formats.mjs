@@ -194,13 +194,14 @@ function markerExtract({ anchor, label, pattern }) {
   };
 }
 
-function nsisCallsExtract(macro) {
+/** The types in the calls of a macro, or in `call` lines inside of it. */
+function nsisCallsExtract(macro, call = macro) {
   return (text, rel) => {
     if (!new RegExp(`^!macro ${macro}\\b`, "m").test(text)) {
       throw new ParseError(`could not find macro ${macro} in ${rel}`);
     }
     const re = new RegExp(
-      `^[ \\t]*!insertmacro[ \\t]+${macro}[ \\t]+"(\\.[^"\\n]*)"[ \\t]*(?:;.*)?\\r?$`,
+      `^[ \\t]*!insertmacro[ \\t]+${call}[ \\t]+"(\\.[^"\\n]*)"[ \\t]*\\w*[ \\t]*(?:;.*)?\\r?$`,
       "gm",
     );
     const items = [...text.matchAll(re)].map((m) => m[1]);
@@ -602,7 +603,7 @@ const LOCATIONS = [
     platforms: WIN,
     comments: "none",
     kind: "ext",
-    extract: nsisCallsExtract("ZINNIA_REGISTER_PROGID_OPEN"),
+    extract: nsisCallsExtract("ZINNIA_EACH_TYPE", "\\$\\{MACRO\\}"),
   },
   {
     id: "win11-appx-extract",

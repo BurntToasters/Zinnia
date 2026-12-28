@@ -721,6 +721,29 @@ jobs:
         run: |
           test -e "src-tauri/binaries/${{ matrix.sidecar }}"
           test -e "src-tauri/target/release/${{ matrix.binary }}"
+      # A certificate made on the runner signs the Windows 11 menu, so these
+      # installers are for the test only and are not uploaded.
+      - name: Build the installers for the E2E test
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: e2e\installer\prepare-installers.ps1 -Arch ${{ matrix.cmake_arch }} -Out "$env:RUNNER_TEMP\installers"
+      - name: Install, update and uninstall
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ZINNIA_INSTALLERS: ${{ runner.temp }}/installers
+          ZINNIA_INSTALLER_EVIDENCE: coverage/e2e-installer
+        run: node --test --test-reporter=spec e2e/installer/windows-installer.test.js
+      - name: Upload installer E2E evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-installer-${{ matrix.os }}
+          path: coverage/e2e-installer
+          if-no-files-found: warn
+          retention-days: 90
 
   # Assembles the release-shaped universal .app without signing secrets, then
   # runs the architecture, minos, app-group, and zip checks from zip-macos.js.

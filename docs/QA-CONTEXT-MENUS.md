@@ -37,10 +37,11 @@ A green package check does not replace launch and Finder integration runs on
 clean macOS 15, 26, and 27 systems.
 
 **CI scope:** GitHub Actions runs quality gates, unit/coverage tests, and
-unsigned `--no-bundle` smoke builds only. It does **not** produce signed NSIS,
-DMG, AppImage, or sparse context-menu packages. Signed Windows modern-menu and
-macOS Services behavior must be verified on release VMs using the checklists
-below before publishing.
+unsigned `--no-bundle` smoke builds. On Windows it also builds an installer with
+menu packages signed by a test certificate, then installs, updates and uninstalls
+it (`e2e/installer/windows-installer.test.js`). It does **not** produce a release
+installer, DMG or AppImage. What Explorer and Finder show must be verified on
+release VMs using the checklists below before publishing.
 
 ## macOS Finder context menu (Finder Sync)
 
@@ -149,43 +150,37 @@ Requires a **signed** NSIS install with full `AZURE_ARTIFACT_SIGNING_PUBLISHER_D
    current build. Installation must complete without an **Error opening file for
    writing** prompt, and both modern menu entries must work after Explorer
    reloads them.
-10. After a reboot, confirm older `shell-*` directories have been removed.
+10. In the installation folder, only the `shell-*` folder of the new version is
+    left, without a restart of Windows.
 11. Run the current installer again after invoking its modern menu; reinstall
     must complete without a file-write prompt and both menu entries must work.
-12. Uninstall → Appx packages are gone; classic `ZinniaCompress` keys are gone
-    when they were present; confirm no versioned shell directories remain after
-    any requested reboot.
+12. Start Zinnia, uninstall it from Apps and choose **Cancel** when it asks about
+    the running app. Zinnia keeps running, and its entries are still in the menu.
+    Uninstall again and confirm → Appx packages are gone; classic `ZinniaCompress`
+    keys are gone when they were present; the installation folder is gone.
 13. OS Integration → archive defaults: formats already set to Zinnia in Windows
     Settings show green **Zinnia** / Default (not perpetual yellow “Choose in
     Windows Settings”).
 
-14. Association ownership across an update. On a machine where ZIP files open
-    with the Windows default handler, run
-    `reg export HKCU\Software\Classes\.zip before.reg` (the key may not exist
-    yet; note that). Install 0.6.6, then update to the current build with the
-    in-app updater, not by running the installer by hand. Uninstall from Apps.
-    Run `reg export HKCU\Software\Classes\.zip after.reg` and compare the two
-    files. Expect them to match, or the key to be gone when it did not exist
-    before. The default value must not be `zip`, and no `zip_backup` value may
-    remain. Then double-click a ZIP file: it must open with the Windows default
-    handler, with no "Open with" prompt and no error. Repeat the comparison for
-    `.7z` and `.tzst`. A default that another application owned before the
-    install must be unchanged after the uninstall.
-15. Uninstall under an AllSigned machine policy. Set the Group Policy "Turn on
-    Script Execution" to "Allow only signed scripts" (a machine policy, so
-    `-ExecutionPolicy Bypass` cannot override it), then confirm with
-    `Get-ExecutionPolicy -List` that `MachinePolicy` is `AllSigned`. Use an
-    install where `Get-AppxPackage -Name run.rosie.zinnia.contextmenu` and
-    `run.rosie.zinnia.extractmenu` find nothing (a classic-fallback install, or
-    after `Remove-AppxPackage`). Uninstall from Apps. Expect the uninstall to
-    finish with no "could not unregister the Win11 context-menu packages"
-    prompt, and the installer details list shows a warning about the failed
-    script. Then install again with the packages
-    registered, keep the same policy and uninstall: expect the uninstall to stop
-    with that prompt, because a package remains.
+14. Default apps across an update. Install the previous release, then let another
+    program open ZIP files (7-Zip: **Options** → **System**), because the first
+    installation of Zinnia takes every type. Update with the in-app updater, not
+    by running the installer by hand. Expect ZIP files to open with the other
+    program and 7z files with Zinnia, as before the update. Uninstall Zinnia from
+    Apps, then double-click a ZIP file: it opens with the other program, with no
+    "Open with" prompt and no error.
+15. Uninstall under a policy for signed scripts. Set the Group Policy "Turn on
+    Script Execution" to "Allow only signed scripts", confirm with
+    `Get-ExecutionPolicy -List` that `MachinePolicy` is `AllSigned`, and uninstall
+    from Apps. Expect no error message, and `Get-AppxPackage run.rosie.zinnia.*`
+    finds nothing.
 
+> The CI test covers a first installation, updates from the last stable release
+> and from 0.5.3, cancelled and silent runs, and the uninstall, on x64 and ARM64.
+> The steps here check the signed release and what Explorer shows.
+>
 > **Release gate:** Steps 5-15 are required before publishing a signed Windows
-> build. CI unsigned shell compile smoke does **not** satisfy this gate.
+> build. CI does **not** satisfy this gate.
 >
 > Optional (not a release): run
 > `REQUIRE_UPDATER_LIVE=1 npm run validate:updater:live` on a networked machine

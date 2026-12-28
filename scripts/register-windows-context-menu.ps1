@@ -1,18 +1,18 @@
 #requires -Version 5.1
-# Registers or unregisters both sparse Win11 context-menu packages.
-# Called from NSIS post-install (register) and PREUNINSTALL (unregister).
-[CmdletBinding(DefaultParameterSetName = 'Register')]
+# Registers both sparse Win11 context-menu packages. Called from NSIS post-install.
+[CmdletBinding()]
 param(
-  [Parameter(ParameterSetName = 'Unregister')]
-  [switch]$Unregister,
-  [Parameter(ParameterSetName = 'Register', Mandatory = $true)][string]$MsixPath,
-  [Parameter(ParameterSetName = 'Register', Mandatory = $true)][string]$ExtractMsixPath,
-  [Parameter(ParameterSetName = 'Register', Mandatory = $true)][string]$ExternalLocation,
-  [Parameter(ParameterSetName = 'Register', Mandatory = $true)][string]$ShellPayloadLocation,
+  [Parameter(Mandatory = $true)][string]$MsixPath,
+  [Parameter(Mandatory = $true)][string]$ExtractMsixPath,
+  [Parameter(Mandatory = $true)][string]$ExternalLocation,
+  [Parameter(Mandatory = $true)][string]$ShellPayloadLocation,
   [Parameter(Mandatory = $true)][string]$LogPath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# PowerShell 7 hands its module path down to an installer that was started from it.
+# The modules in that path do not load here.
+$env:PSModulePath = "$PSHOME\Modules"
 
 function Write-Log([string]$Message) {
   $line = "$(Get-Date -Format o) $Message"
@@ -181,79 +181,6 @@ function Restore-PreviousShellPackages(
   return $true
 }
 
-function Unregister-ZinniaShellPackages {
-  $names = @('run.rosie.zinnia.contextmenu', 'run.rosie.zinnia.extractmenu')
-  for ($attempt = 0; $attempt -lt 5; $attempt++) {
-    foreach ($name in $names) {
-      Get-AppxPackage -Name $name -ErrorAction SilentlyContinue |
-        Remove-AppxPackage -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Milliseconds 1000
-    $left = @()
-    foreach ($name in $names) {
-      $left += @(Get-AppxPackage -Name $name -ErrorAction SilentlyContinue)
-    }
-    if ($left.Count -eq 0) {
-      Write-Log 'OK: Win11 sparse context-menu packages unregistered.'
-      return
-    }
-    Write-Log "NOTICE: unregister attempt $($attempt + 1) still saw $(($left | ForEach-Object Name) -join ', ')"
-  }
-  $joined = (($left | ForEach-Object Name) -join ', ')
-  throw "Zinnia AppX packages still registered after uninstall: $joined"
-}
-
-function Remove-StaleShellPayloads([string]$CurrentLocation) {
-  $current = [System.IO.Path]::GetFullPath($CurrentLocation).TrimEnd('\')
-  $installRoot = Split-Path -Parent $current
-  $payloadFiles = @(
-    'zinnia_shell.dll',
-    'zinnia_extract_shell.dll',
-    'ZinniaContextMenu.msix',
-    'ZinniaExtractContextMenu.msix',
-    'register-windows-context-menu.ps1'
-  )
-  Get-ChildItem -LiteralPath $installRoot -Directory -Filter 'shell-*' -ErrorAction SilentlyContinue |
-    ForEach-Object {
-      if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        Write-Log "NOTICE: refusing to clean reparse-point shell directory: $($_.FullName)"
-        return
-      }
-      $candidate = [System.IO.Path]::GetFullPath($_.FullName).TrimEnd('\')
-      if ([StringComparer]::OrdinalIgnoreCase.Equals($candidate, $current)) {
-        return
-      }
-      $incomplete = $false
-      foreach ($filename in $payloadFiles) {
-        $file = Join-Path $candidate $filename
-        if (-not (Test-Path -LiteralPath $file)) {
-          continue
-        }
-        try {
-          Remove-Item -LiteralPath $file -Force -ErrorAction Stop
-        }
-        catch {
-          $incomplete = $true
-        }
-      }
-      try {
-        Remove-Item -LiteralPath $candidate -Force -ErrorAction Stop
-      }
-      catch {
-        $incomplete = $true
-      }
-      if ($incomplete) {
-        # Explorer/dllhost may still have a DLL mapped, or the directory may
-        # contain an unknown file. NSIS only schedules known payload files and
-        # the empty directory, so unrelated content is never removed.
-        Write-Log "NOTICE: stale shell payload was not fully removed; scheduling installer cleanup: $candidate"
-      }
-      else {
-        Write-Log "Removed stale shell payload: $candidate"
-      }
-    }
-}
-
 try {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) -ErrorAction Stop | Out-Null
   if (Test-Path -LiteralPath $LogPath) {
@@ -265,11 +192,6 @@ catch {
 }
 
 try {
-  if ($Unregister) {
-    Unregister-ZinniaShellPackages
-    exit 0
-  }
-
   $previousPayload = $null
   if (-not (Test-Path -LiteralPath $MsixPath)) {
     throw "MSIX not found: $MsixPath"
@@ -332,31 +254,19 @@ try {
     exit 2
   }
   Write-Log 'OK: Win11 context menu packages registered.'
-  try {
-    Remove-StaleShellPayloads -CurrentLocation $ShellPayloadLocation
-  }
-  catch {
-    # Registration is already complete. NSIS performs the same allowlisted
-    # cleanup with /REBOOTOK, so cleanup failure must not remove valid packages.
-    Write-Log "NOTICE: Cleanup of stale shell payloads was deferred: $($_.Exception.Message)"
-  }
   exit 0
 }
 catch {
   Write-Log "ERROR: $($_.Exception.Message)"
   Write-Log ($_ | Out-String)
   $restored = $false
-  if (-not $Unregister -and $previousPayload) {
+  if ($previousPayload) {
     try {
       $restored = Restore-PreviousShellPackages -PreviousPayload $previousPayload -ExternalLocation $ExternalLocation
     }
     catch {
       Write-Log "ERROR: Could not restore previous Win11 context menu packages: $($_.Exception.Message)"
     }
-  }
-  if ($Unregister) {
-    Write-Host "ERROR: Could not unregister Win11 context-menu packages. See log: $LogPath"
-    exit 1
   }
   Write-Host 'WARNING: Win11 context menu registration failed. Classic menu verbs still work.'
   Write-Host "See log: $LogPath"

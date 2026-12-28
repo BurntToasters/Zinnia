@@ -407,28 +407,15 @@ condition.
     archives in one folder and choose Extract with Zinnia on all of them. Pass:
     each archive extracts into its own folder beside the archives without a
     click, and no batch starts twice.
-26. **Per-user association defaults across clean install, update and
-    uninstall (Windows).** On a clean profile, note whether
-    `HKCU\Software\Classes\.zip`, `.7z` and `.tzst` exist, their default value,
-    and any `<ext>_backup` value. Install Zinnia, choose it for the three types,
-    update through the in-app updater, then uninstall. Repeat the same reads
-    after the update and after the uninstall. Pass: when another app owned a
-    type before the install, its default is back after the uninstall and no
-    `<ext>_backup` value remains; when no app owned it, the default is absent
-    after the uninstall and no `<ext>_backup` value remains. After the
-    uninstall, no default names Zinnia's removed class. This check reads only
-    `HKCU\Software\Classes`; do not use UserChoice or the Default Apps picker
-    as evidence.
-27. **Uninstall when a script policy blocks PowerShell (Windows).** On a fresh
-    VM snapshot, set the Group Policy "Turn on Script Execution" to "Allow only
-    signed scripts" and confirm `MachinePolicy` is `AllSigned`. On an install
-    with no Win11 sparse packages, uninstall. Pass: the details show a warning
-    that the unregister script failed, the inline probe finds no package, and
-    the uninstall finishes. Restore the VM snapshot, set the same policy, then
-    install with the packages registered and uninstall. Pass: the uninstall
-    stops with the "could not unregister" prompt and leaves the packages
-    registered. If PowerShell cannot run the probe at all, the uninstall must
-    also stop instead of deleting the shell directory.
+26. **Default apps across an update and an uninstall (Windows).** CI checks the
+    registry in `e2e/installer/windows-installer.test.js`; this step checks the
+    signed release. Follow step 14 of `docs/QA-CONTEXT-MENUS.md`. Pass: a type
+    that another program has taken stays with it after the update, the other
+    types still open with Zinnia, and after the uninstall no type names Zinnia.
+27. **Uninstall under a policy for signed scripts (Windows).** On a fresh VM
+    snapshot, follow step 15 of `docs/QA-CONTEXT-MENUS.md` with the menu packages
+    registered. Pass: the uninstall finishes without a message and
+    `Get-AppxPackage run.rosie.zinnia.*` finds nothing.
 28. **Extraction to a drive root (Windows).** Extract a link-free `.7z` and a
     link-free `.tar.gz` into `E:\`. Pass: both succeed, the payload appears
     directly under `E:\`, and no `.zinnia-` stage or journal remains. Extract a

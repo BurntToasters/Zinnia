@@ -145,10 +145,13 @@ $extractAppxText = (Get-Content -LiteralPath $extractAppxTemplate -Raw).
 Assert-NoTemplateTokens $extractAppxText $extractAppxTemplate
 Write-Utf8NoBom $extractAppxPath $extractAppxText
 
-$makeAppx = @(
-  Get-ChildItem -Path ${env:ProgramFiles(x86)}, $env:ProgramFiles -Filter 'makeappx.exe' -Recurse -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match '\\x64\\makeappx\.exe$' }
-) | Select-Object -First 1
+$makeAppx = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+  Sort-Object FullName -Descending | Select-Object -First 1
+if (-not $makeAppx) {
+  # This search can take minutes, so it is only for an SDK in another folder.
+  $makeAppx = Get-ChildItem -Path ${env:ProgramFiles(x86)}, $env:ProgramFiles -Filter 'makeappx.exe' -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match '\\x64\\makeappx\.exe$' } | Select-Object -First 1
+}
 if (-not $makeAppx) { throw 'makeappx.exe not found. Install the Windows SDK.' }
 
 $msixPath = Join-Path $outDir 'ZinniaContextMenu.msix'

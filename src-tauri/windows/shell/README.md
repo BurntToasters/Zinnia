@@ -102,9 +102,10 @@ skips equal-timestamp payload files instead of reopening its loaded DLL. The
 DLLs look for `zinnia.exe` in the same folder first, then the parent. NSIS
 registers both sparse packages with `$INSTDIR` as their
 external root so the manifest's `zinnia.exe` resolves correctly; each manifest's
-COM path points into the new versioned directory. Legacy unversioned DLLs are
-deleted immediately or after reboot if still mapped. Older versioned payloads
-receive the same cleanup, and uninstall covers every remaining `shell-*`
+COM path points into the new versioned directory. Older payloads and legacy
+unversioned DLLs are deleted right away. A DLL that is still mapped cannot be
+deleted, but it can be renamed, so it moves to the temp folder of the user and
+no restart is needed. Uninstall does the same for every remaining `shell-*`
 directory.
 
 Windows/MSIX versions follow Zinnia's beta-to-stable release policy. A beta

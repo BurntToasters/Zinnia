@@ -157,8 +157,6 @@ describe("Windows 11 context-menu manifest", () => {
     expect(hooks).toContain("SetOverwrite ifdiff");
     expect(hooks).toContain("SetOverwrite on");
     expect(hooks).toContain("!macro NSIS_HOOK_PREUNINSTALL");
-    expect(hooks).toContain("zinnia_preuninstall_abort");
-    expect(hooks).toContain("/UPDATE");
     expect(hooks).toContain("Get-AppxPackage");
     expect(hooks).toContain(
       '!insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".rar"',
@@ -166,18 +164,11 @@ describe("Windows 11 context-menu manifest", () => {
     expect(hooks).toContain(
       '!insertmacro ZINNIA_REGISTER_CLASSIC_EXTRACT ".001"',
     );
-    expect(hooks).toContain(
-      "Uninstall was cancelled so Explorer can still find the shell files",
-    );
     expect(hooks).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
     expect(hooks).toContain("!macro ZINNIA_CLEAN_SHELL_PAYLOADS");
     expect(hooks).toContain('FindFirst $R8 $R9 "$INSTDIR\\shell-*"');
     expect(hooks).toContain("GetFileAttributesW");
     expect(hooks).toContain("& 0x400");
-    expect(hooks).toContain(
-      'Delete /REBOOTOK "$INSTDIR\\$R9\\zinnia_shell.dll"',
-    );
-    expect(hooks).toContain('RMDir /REBOOTOK "$INSTDIR\\$R9"');
     expect(hooks).not.toContain("RMDir /r");
     expect(hooks).toContain(
       '!insertmacro ZINNIA_CLEAN_SHELL_PAYLOADS "shell-${VERSION}"',
@@ -200,16 +191,7 @@ describe("Windows 11 context-menu manifest", () => {
     expect(
       preUninstall.match(/!insertmacro ZINNIA_UNREGISTER_WIN11_CONTEXT_MENU/g),
     ).toHaveLength(1);
-    expect(preUninstall).toContain('StrCpy $R1 "0"');
-    expect(preUninstall).toContain('StrCpy $R1 "1"');
-    expect(preUninstall).toContain('StrCmp $R1 "1" zinnia_preuninstall_done');
     expect(preUninstall).toMatch(/^\s*Abort\s*$/m);
-    expect(preUninstall).toContain("IntCmp $R5 1 zinnia_preuninstall_abort");
-    expect(hooks).toContain(
-      'Delete /REBOOTOK "$INSTDIR\\zinnia-context-menu-register.log"',
-    );
-    expect(hooks).toContain('RMDir /REBOOTOK "$INSTDIR"');
-    expect(hooks).not.toContain("zinnia_skip_instdir_rmdir");
     expect(hooks).not.toContain("taskkill");
     expect(hooks).toContain(
       '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
@@ -217,12 +199,7 @@ describe("Windows 11 context-menu manifest", () => {
     expect(hooks).not.toContain("'powershell.exe -NoProfile");
 
     const registration = read("scripts/register-windows-context-menu.ps1");
-    expect(registration).toContain("Remove-StaleShellPayloads");
     expect(registration).toContain("[StringComparer]::OrdinalIgnoreCase");
-    expect(registration).toContain("scheduling installer cleanup");
-    expect(registration).toContain(
-      "refusing to clean reparse-point shell directory",
-    );
     expect(registration).toContain(
       "ShellPayloadLocation must not be a reparse point",
     );
@@ -256,18 +233,12 @@ describe("Windows 11 context-menu manifest", () => {
       "-PackageName 'run.rosie.zinnia.extractmenu'",
     );
     expect(registration).toContain("-ForceUpdateFromAnyVersion");
-    expect(registration).toContain("Unregister-ZinniaShellPackages");
-    expect(registration).toContain("[switch]$Unregister");
     expect(registration).not.toContain(
       "if ($previousPayload -and $hadPreviousPackages)",
     );
     expect(registration).toContain("Could not write registration log");
     expect(registration).toContain("Could not reset registration log");
-    expect(registration).toContain("$attempt -lt 5");
     expect(hooks).toContain('StrCmp $0 "error"');
-    expect(registration).toContain(
-      "Cleanup of stale shell payloads was deferred",
-    );
 
     const cmake = read("src-tauri/windows/shell/CMakeLists.txt");
     expect(cmake).toContain("MSVC_RUNTIME_LIBRARY");
@@ -289,36 +260,12 @@ describe("Windows 11 context-menu manifest", () => {
     expect(registration).toContain(
       "Application executable not found in ExternalLocation",
     );
-    expect(registration).toContain(
-      "Remove-StaleShellPayloads -CurrentLocation $ShellPayloadLocation",
-    );
   });
 
   it("keeps archive filtering fast on Explorer's menu-construction path", () => {
     expect(shellSource).toContain('stem_os + L".002"');
     expect(shellSource).toContain('if (suffix != L"001") return false;');
     expect(shellSource).not.toContain("volume <= 999");
-  });
-
-  it("retries Win11 sparse package removal and warns if packages remain", () => {
-    const hooks = fs.readFileSync(
-      path.resolve(process.cwd(), "src-tauri/windows/nsis-hooks.nsh"),
-      "utf8",
-    );
-    const unregister = hooks.slice(
-      hooks.indexOf("!macro ZINNIA_UNREGISTER_WIN11_CONTEXT_MENU"),
-      hooks.indexOf("!macro ZINNIA_CLEAN_SHELL_PAYLOADS"),
-    );
-    expect(unregister).toContain("-Unregister");
-    expect(unregister).toContain('-File "$R8"');
-    expect(unregister).toContain('StrCmp $0 "error"');
-    expect(unregister).toContain("zinnia_win11_unregister_ok");
-    expect(unregister).toContain(
-      "Could not fully unregister Win11 sparse context-menu packages",
-    );
-    expect(unregister).toContain("Pop $0");
-    expect(unregister).toContain("IntCmp $0 0 zinnia_win11_unregister_ok");
-    expect(unregister).toContain('StrCpy $R5 "1"');
   });
 
   it("avoids stacking classic HKCU verbs on top of Win11 package verbs", () => {
@@ -425,8 +372,8 @@ describe("Windows file associations and Default Apps registration", () => {
   };
   const postInstall = () => macroBody("NSIS_HOOK_POSTINSTALL");
   const postUninstall = () => macroBody("NSIS_HOOK_POSTUNINSTALL");
-  // The twelve extensions in ZINNIA_REGISTER_PROGID_OPEN. Tauri registers each
-  // one with its bare extension as the ProgId (zip, 7z, ..., zst, tzst).
+  // The twelve extensions in ZINNIA_EACH_TYPE. Tauri registers each one with its
+  // bare extension as the ProgId (zip, 7z, ..., zst, tzst).
   const progIdExtensions = [
     ".7z",
     ".zip",
@@ -444,30 +391,17 @@ describe("Windows file associations and Default Apps registration", () => {
 
   it("writes the open verb to the bare extension class", () => {
     const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
-    expect(body).toContain('StrCpy $R0 "${EXT}" "" 1');
     expect(body).toContain(
-      '"Software\\Classes\\$R0\\shell\\open" "MUIVerb" "Open with Zinnia"',
+      '"Software\\Classes\\${ID}\\shell\\open" "MUIVerb" "Open with Zinnia"',
     );
     expect(body).toContain(
-      '"Software\\Classes\\$R0\\shell\\open" "Icon" "$INSTDIR\\zinnia.exe"',
+      '"Software\\Classes\\${ID}\\shell\\open" "Icon" "$INSTDIR\\zinnia.exe"',
     );
     expect(body).toContain(
-      '"Software\\Classes\\$R0\\shell\\open" "MultiSelectModel" "Player"',
+      '"Software\\Classes\\${ID}\\shell\\open" "MultiSelectModel" "Player"',
     );
     expect(body).not.toContain(
       'WriteRegStr HKCU "Software\\Classes\\run.rosie',
-    );
-  });
-
-  it("derives the class without clobbering hook registers", () => {
-    const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
-    const push = body.indexOf("Push $R0");
-    const derive = body.indexOf('StrCpy $R0 "${EXT}" "" 1');
-    const pop = body.indexOf("Pop $R0");
-    expect(push).toBeGreaterThanOrEqual(0);
-    expect(derive).toBeGreaterThan(push);
-    expect(pop).toBeGreaterThan(
-      body.indexOf('"Software\\Zinnia\\Capabilities\\FileAssociations"'),
     );
   });
 
@@ -501,7 +435,7 @@ describe("Windows file associations and Default Apps registration", () => {
     expect(hooks).not.toMatch(
       /DeleteRegKey (?!\/ifempty)[^\n]*Software\\Classes\\\$\{EXT\}/,
     );
-    expect(hooks).not.toMatch(/DeleteRegKey[^\n]*Software\\Classes\\\$R0"/);
+    expect(hooks).not.toMatch(/DeleteRegKey[^\n]*Software\\Classes\\\$\{ID\}"/);
     for (const ext of progIdExtensions) {
       const bare = ext.slice(1);
       expect(hooks).not.toContain(
@@ -511,10 +445,10 @@ describe("Windows file associations and Default Apps registration", () => {
   });
 
   it("keeps the ProgId call lines the format checker parses", () => {
-    const install = postInstall();
+    const list = macroBody("ZINNIA_EACH_TYPE");
     for (const ext of progIdExtensions) {
-      expect(install).toContain(
-        `!insertmacro ZINNIA_REGISTER_PROGID_OPEN "${ext}"`,
+      expect(list).toContain(
+        `!insertmacro \${MACRO} "${ext}" ${ext.slice(1)}\n`,
       );
     }
   });
@@ -547,16 +481,8 @@ describe("Windows file associations and Default Apps registration", () => {
     expect(shellSource).toContain('L".tzst"');
   });
 
-  it("never writes UserChoice or a new extension default", () => {
-    // Zinnia never claims a default itself, and the install hooks never write
-    // or delete an extension default. Only APP_ASSOCIATE and the template's
-    // uninstall path change it; ZINNIA_CLEAN_OWN_DEFAULT clears a stale one.
+  it("never writes UserChoice", () => {
     expect(hooks).not.toContain("UserChoice");
-    expect(hooks).not.toMatch(/Software\\Classes\\\./);
-    const defaultWrites = hooks.match(
-      /^.*WriteRegStr\s+\S+\s+"Software\\Classes\\\$\{EXT\}"\s+"".*$/gm,
-    );
-    expect(defaultWrites ?? []).toHaveLength(0);
   });
 
   it("does not register compound .tar.zst names on Windows", () => {
@@ -587,7 +513,7 @@ describe("Windows file associations and Default Apps registration", () => {
   it("maps every archive extension in FileAssociations", () => {
     const body = macroBody("ZINNIA_REGISTER_PROGID_OPEN");
     expect(body).toContain(
-      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities\\FileAssociations" "${EXT}" "$R0"',
+      'WriteRegStr HKCU "Software\\Zinnia\\Capabilities\\FileAssociations" "${EXT}" "${ID}"',
     );
   });
 
@@ -628,413 +554,5 @@ describe("Windows file associations and Default Apps registration", () => {
     expect(postInstall()).toContain(
       "!insertmacro ZINNIA_REGISTER_DEFAULT_APPS",
     );
-  });
-
-  // The Tauri NSIS template registers each type with APP_ASSOCIATE, whose class
-  // is the association name or, without one, the bare extension (no association
-  // in the Tauri configs sets a name). It saves the earlier default of the
-  // extension key in "<class>_backup" and writes its own class over it.
-  const releaseIds = progIdExtensions.map((ext) => ext.slice(1));
-  const bodyOf = (name: string) => macroBody(name);
-  const count = (text: string, pattern: RegExp) =>
-    text.match(pattern)?.length ?? 0;
-
-  it("saves a prior default only when it is Zinnia's own class, in PREINSTALL", () => {
-    // PREINSTALL runs before the template's CheckIfAppIsRunning, so the save
-    // must stay there: it is the only point that sees the state before a
-    // possible Abort.
-    const body = bodyOf("ZINNIA_SAVE_PRIOR_DEFAULT");
-    const preInstall = macroBody("NSIS_HOOK_PREINSTALL");
-    expect(preInstall).toContain("!insertmacro ZINNIA_PREINSTALL_ASSOCIATIONS");
-    expect(bodyOf("ZINNIA_PREINSTALL_ASSOCIATIONS")).toContain(
-      '!insertmacro ZINNIA_SAVE_PRIOR_DEFAULT ".zip" zip',
-    );
-    expect(body).toContain('StrCpy $R0 "${EXT}" "" 1');
-    expect(body).toContain(
-      'ReadRegStr $R1 HKCU "Software\\Classes\\${EXT}" ""',
-    );
-    expect(body).toMatch(/StrCmpS \$R1 \$R0 0 \S+_done/);
-    // The per-user class root only: no machine root and no registry view change.
-    expect(body).not.toMatch(/HKLM|HKEY_|HKCR|SHCTX|SetRegView/);
-    expect(hooks).not.toContain("SetRegView");
-  });
-
-  it("clears a stale prior value before deciding anything", () => {
-    const body = bodyOf("ZINNIA_SAVE_PRIOR_DEFAULT");
-    const stale =
-      'DeleteRegValue HKCU "Software\\Classes\\${EXT}" "${ID}_zinnia_prior"';
-    expect(body).toContain(stale);
-    expect(body.indexOf(stale)).toBeLessThan(body.indexOf("ReadRegStr $R1"));
-    expect(body.indexOf(stale)).toBeLessThan(body.indexOf("WriteRegStr"));
-  });
-
-  it("saves the prior owner from the backup value named by the class", () => {
-    const body = bodyOf("ZINNIA_SAVE_PRIOR_DEFAULT");
-    // The value name is built from ${ID}, which is the bare class for every
-    // expansion, so it does not depend on how NSIS splits a variable reference.
-    expect(body).toContain(
-      'ReadRegStr $R2 HKCU "Software\\Classes\\${EXT}" "${ID}_backup"',
-    );
-    expect(body).not.toContain('"$R0_backup"');
-    expect(body).toContain(
-      'WriteRegStr HKCU "Software\\Classes\\${EXT}" "${ID}_zinnia_prior" "$R2"',
-    );
-    // Empty, missing or Zinnia's own class is stored as an empty prior value.
-    expect(body).toMatch(/StrCmp \$R2 "" \S+ 0/);
-    expect(body).toMatch(/StrCmpS \$R2 \$R0 \S+ 0/);
-    expect(body).toContain(
-      'WriteRegStr HKCU "Software\\Classes\\${EXT}" "${ID}_zinnia_prior" ""',
-    );
-  });
-
-  it("never writes or deletes an extension default in the install hooks", () => {
-    const install = [
-      "NSIS_HOOK_PREINSTALL",
-      "NSIS_HOOK_POSTINSTALL",
-      "ZINNIA_PREINSTALL_ASSOCIATIONS",
-      "ZINNIA_POSTINSTALL_RESTORE_DEFAULTS",
-      "ZINNIA_SAVE_PRIOR_DEFAULT",
-      "ZINNIA_RESTORE_PRIOR_DEFAULT",
-    ]
-      .map((name) => macroBody(name))
-      .join("\n");
-    const writes = install
-      .split("\n")
-      .filter((line) =>
-        /^\s*(WriteRegStr|DeleteRegValue|DeleteRegKey)\b/.test(line),
-      );
-    expect(writes.length).toBeGreaterThan(0);
-    // Every write in the install path names a ${ID}_zinnia_prior or
-    // ${ID}_backup value, never the default (an empty value name).
-    for (const line of writes) {
-      expect(line).not.toMatch(/\$\{EXT\}"\s+""/);
-      expect(line).toMatch(/\$\{ID\}_(zinnia_prior|backup)"/);
-    }
-  });
-
-  it("restores the prior default in POSTINSTALL before the other association work", () => {
-    const post = postInstall();
-    const restore = bodyOf("ZINNIA_RESTORE_PRIOR_DEFAULT");
-    expect(post).toContain("!insertmacro ZINNIA_POSTINSTALL_RESTORE_DEFAULTS");
-    expect(post.indexOf("ZINNIA_POSTINSTALL_RESTORE_DEFAULTS")).toBeLessThan(
-      post.indexOf("!insertmacro ZINNIA_REGISTER_PROGID_OPEN"),
-    );
-    expect(post.indexOf("SetOverwrite on")).toBeLessThan(
-      post.indexOf("ZINNIA_POSTINSTALL_RESTORE_DEFAULTS"),
-    );
-    // Read the prior value; with no value (APP_ASSOCIATE saved a real owner)
-    // nothing changes.
-    expect(restore).toContain("ClearErrors");
-    expect(restore).toContain(
-      'ReadRegStr $R0 HKCU "Software\\Classes\\${EXT}" "${ID}_zinnia_prior"',
-    );
-    expect(restore.indexOf("ClearErrors")).toBeLessThan(
-      restore.indexOf("ReadRegStr"),
-    );
-    expect(restore).toMatch(/IfErrors \S+ \S+/);
-    // A non-empty prior value becomes the backup; an empty one deletes it.
-    expect(restore).toMatch(/StrCmp \$R0 "" \S+ 0/);
-    expect(restore).toContain(
-      'WriteRegStr HKCU "Software\\Classes\\${EXT}" "${ID}_backup" "$R0"',
-    );
-    expect(restore).toContain(
-      'DeleteRegValue HKCU "Software\\Classes\\${EXT}" "${ID}_backup"',
-    );
-    // The prior value is removed last, so it stays for a retry.
-    expect(restore.indexOf("WriteRegStr")).toBeLessThan(
-      restore.lastIndexOf(
-        'DeleteRegValue HKCU "Software\\Classes\\${EXT}" "${ID}_zinnia_prior"',
-      ),
-    );
-    expect(restore).not.toMatch(
-      /WriteRegStr HKCU "Software\\Classes\\\$\{EXT\}" ""/,
-    );
-  });
-
-  it("compares the default exactly and only with Zinnia's class", () => {
-    const body = bodyOf("ZINNIA_SAVE_PRIOR_DEFAULT");
-    // A case-insensitive StrCmp is used only to test for an empty string.
-    for (const line of body.split("\n")) {
-      if (/^\s*StrCmp\s/.test(line)) expect(line).toMatch(/ ""( |$)/);
-    }
-    expect(body).toMatch(/StrCmpS \$R1 \$R0 0 \S+_done/);
-    // The default is not written before the exact compare has passed.
-    expect(body.indexOf("StrCmpS $R1 $R0")).toBeLessThan(
-      body.indexOf("WriteRegStr"),
-    );
-  });
-
-  it("never changes a default that names another application's class", () => {
-    const save = bodyOf("ZINNIA_SAVE_PRIOR_DEFAULT");
-    const clean = bodyOf("ZINNIA_CLEAN_OWN_DEFAULT");
-    const foreign = bodyOf("ZINNIA_SAVE_FOREIGN_DEFAULT");
-    // Install: the default is never deleted, and any default except exactly
-    // Zinnia's class leaves the save step before anything is written.
-    const guard = save.indexOf("StrCmpS $R1 $R0");
-    expect(guard).toBeGreaterThan(0);
-    expect(guard).toBeLessThan(save.indexOf("WriteRegStr"));
-    expect(save).not.toMatch(
-      /DeleteRegValue HKCU "Software\\Classes\\\$\{EXT\}" ""/,
-    );
-    expect(save).toMatch(/StrCmpS \$R1 \$R0 0 \S+_done/);
-    // Uninstall: a foreign default is saved only when it is not empty and not
-    // exactly Zinnia's class.
-    expect(foreign).toMatch(/StrCmp \$R1 "" \S+ 0/);
-    expect(foreign).toMatch(/StrCmpS \$R1 \$R0 \S+ 0/);
-    expect(foreign.indexOf("StrCmpS $R1 $R0")).toBeLessThan(
-      foreign.indexOf("WriteRegStr"),
-    );
-    // Names are compared exactly: the case-insensitive StrCmp is only used to
-    // test for an empty string.
-    for (const body of [save, clean, foreign]) {
-      for (const line of body.split("\n")) {
-        if (/^\s*StrCmp\s/.test(line)) expect(line).toMatch(/ ""( |$)/);
-      }
-    }
-    // Uninstall: the default is deleted only when it is empty or exactly the
-    // class, and the key is removed only when it holds nothing at all.
-    expect(clean).toMatch(/StrCmp \$R1 "" \S+_clear 0/);
-    expect(clean).toMatch(/StrCmpS \$R1 \$R0 \S+_clear \S+_backup/);
-    const clear = clean.indexOf("_clear:");
-    expect(clear).toBeGreaterThan(clean.indexOf("StrCmpS $R1 $R0"));
-    expect(
-      clean.indexOf('DeleteRegValue HKCU "Software\\Classes\\${EXT}" ""'),
-    ).toBeGreaterThan(clear);
-  });
-
-  it("cleans a stale default and backup on real uninstall", () => {
-    const body = bodyOf("ZINNIA_CLEAN_OWN_DEFAULT");
-    const key = 'HKCU "Software\\Classes\\${EXT}"';
-    expect(body).toContain(`ReadRegStr $R1 ${key} ""`);
-    expect(body).toContain(`DeleteRegValue ${key} ""`);
-    expect(body).toContain(`DeleteRegValue ${key} "\${ID}_backup"`);
-    expect(body).not.toContain('"$R0_backup"');
-    expect(body).toContain(`DeleteRegKey /ifempty ${key}`);
-    // /ifempty looks at subkeys only, so a remaining value (another
-    // application's default, Content Type) must block the removal.
-    expect(body).toContain(`EnumRegValue $R2 ${key} 0`);
-    expect(body).toContain("IfErrors");
-    expect(body.indexOf("EnumRegValue")).toBeLessThan(
-      body.indexOf("DeleteRegKey /ifempty"),
-    );
-    expect(body.indexOf('"${ID}_backup"')).toBeLessThan(
-      body.indexOf("EnumRegValue"),
-    );
-    // The prior value is Zinnia's own state, so it goes before the emptiness
-    // check. Otherwise /ifempty-style cleanup would keep the key forever.
-    const prior = `DeleteRegValue ${key} "\${ID}_zinnia_prior"`;
-    expect(body).toContain(prior);
-    expect(body.indexOf(prior)).toBeLessThan(body.indexOf("EnumRegValue"));
-    const uninstall = postUninstall();
-    expect(uninstall).toContain(
-      "!insertmacro ZINNIA_POSTUNINSTALL_ASSOCIATIONS",
-    );
-    expect(uninstall.indexOf("ZINNIA_POSTUNINSTALL_ASSOCIATIONS")).toBeLessThan(
-      uninstall.indexOf("ZINNIA_UNREGISTER_DEFAULT_APPS"),
-    );
-  });
-
-  it("saves a foreign default only on real uninstall, after the abort and update guards", () => {
-    const pre = macroBody("NSIS_HOOK_PREUNINSTALL");
-    const insert = pre.indexOf(
-      "!insertmacro ZINNIA_PREUNINSTALL_FOREIGN_DEFAULTS",
-    );
-    expect(insert).toBeGreaterThan(0);
-    // The /UPDATE jump and the abort check both come before the save.
-    const updateJump = pre.indexOf('StrCmp $R1 "1" zinnia_preuninstall_done');
-    const abortCheck = pre.indexOf("IntCmp $R5 1 zinnia_preuninstall_abort");
-    const abortLine = pre.search(/^\s*Abort\s*$/m);
-    expect(updateJump).toBeGreaterThanOrEqual(0);
-    expect(updateJump).toBeLessThan(abortCheck);
-    expect(abortCheck).toBeLessThan(abortLine);
-    // The save label follows the Abort, so an aborted run never reaches it.
-    // Only the non-abort path jumps there.
-    expect(pre).toMatch(
-      /IntCmp \$R5 1 zinnia_preuninstall_abort 0 0\n\s*Goto zinnia_preuninstall_save\n/,
-    );
-    const saveLabel = pre.indexOf("zinnia_preuninstall_save:");
-    expect(saveLabel).toBeGreaterThan(abortLine);
-    expect(saveLabel).toBeLessThan(insert);
-    // The update jump lands on the done label, which is after the save.
-    expect(pre.indexOf("zinnia_preuninstall_done:")).toBeGreaterThan(insert);
-  });
-
-  it("writes only the backup value when it saves a foreign default", () => {
-    const body = bodyOf("ZINNIA_SAVE_FOREIGN_DEFAULT");
-    expect(body).toContain(
-      'ReadRegStr $R1 HKCU "Software\\Classes\\${EXT}" ""',
-    );
-    expect(body).toContain(
-      'WriteRegStr HKCU "Software\\Classes\\${EXT}" "${ID}_backup" "$R1"',
-    );
-    expect(
-      count(body, /^\s*(WriteRegStr|DeleteRegValue|DeleteRegKey)\b/gm),
-    ).toBe(1);
-    expect(body.indexOf("StrCmpS $R1 $R0")).toBeLessThan(
-      body.indexOf("WriteRegStr"),
-    );
-    expect(body).not.toMatch(/HKLM|HKEY_|HKCR|SHCTX|SetRegView/);
-  });
-
-  it("skips the association cleanup under /UPDATE", () => {
-    const wrapper = bodyOf("ZINNIA_POSTUNINSTALL_ASSOCIATIONS");
-    expect(wrapper).toContain("$CMDLINE");
-    expect(wrapper).toContain('"/UPDATE"');
-    expect(wrapper.indexOf('"/UPDATE"')).toBeLessThan(
-      wrapper.indexOf("!insertmacro ZINNIA_CLEAN_OWN_DEFAULT"),
-    );
-    expect(wrapper).toMatch(/StrCmp \$R\d "\/UPDATE" \S+_skip/);
-    expect(wrapper.indexOf("_skip:")).toBeGreaterThan(
-      wrapper.lastIndexOf("!insertmacro ZINNIA_CLEAN_OWN_DEFAULT"),
-    );
-    // The hook itself carries no /UPDATE branch.
-    expect(postUninstall()).not.toContain("/UPDATE");
-  });
-
-  it("expands the ownership macros once per registered extension", () => {
-    const preInstall = bodyOf("ZINNIA_PREINSTALL_ASSOCIATIONS");
-    const restore = bodyOf("ZINNIA_POSTINSTALL_RESTORE_DEFAULTS");
-    const preUninstall = bodyOf("ZINNIA_PREUNINSTALL_FOREIGN_DEFAULTS");
-    const cleanup = bodyOf("ZINNIA_POSTUNINSTALL_ASSOCIATIONS");
-    progIdExtensions.forEach((ext, index) => {
-      const id = releaseIds[index];
-      expect(preInstall).toContain(
-        `!insertmacro ZINNIA_SAVE_PRIOR_DEFAULT "${ext}" ${id}\n`,
-      );
-      expect(restore).toContain(
-        `!insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT "${ext}" ${id}\n`,
-      );
-      expect(preUninstall).toContain(
-        `!insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT "${ext}" ${id}\n`,
-      );
-      expect(cleanup).toContain(
-        `!insertmacro ZINNIA_CLEAN_OWN_DEFAULT "${ext}" ${id}\n`,
-      );
-    });
-    expect(count(preInstall, /!insertmacro ZINNIA_SAVE_PRIOR_DEFAULT/g)).toBe(
-      progIdExtensions.length,
-    );
-    expect(count(restore, /!insertmacro ZINNIA_RESTORE_PRIOR_DEFAULT/g)).toBe(
-      progIdExtensions.length,
-    );
-    expect(
-      count(preUninstall, /!insertmacro ZINNIA_SAVE_FOREIGN_DEFAULT/g),
-    ).toBe(progIdExtensions.length);
-    expect(count(cleanup, /!insertmacro ZINNIA_CLEAN_OWN_DEFAULT/g)).toBe(
-      progIdExtensions.length,
-    );
-    expect(new Set(releaseIds).size).toBe(releaseIds.length);
-    for (const name of [
-      "ZINNIA_SAVE_PRIOR_DEFAULT",
-      "ZINNIA_RESTORE_PRIOR_DEFAULT",
-      "ZINNIA_SAVE_FOREIGN_DEFAULT",
-      "ZINNIA_CLEAN_OWN_DEFAULT",
-    ]) {
-      const body = bodyOf(name);
-      expect(hooks).toContain(`!macro ${name} EXT ID`);
-      expect(count(body, /^\s*Push \$R\d/gm)).toBe(
-        count(body, /^\s*Pop \$R\d/gm),
-      );
-      expect(count(body, /^\s*Push /gm)).toBeGreaterThan(0);
-      // Every label is built from the per-extension ID, so no label is defined
-      // twice across the twelve expansions.
-      const labels = body.match(/^\s*([A-Za-z_$][^\s:]*):\s*$/gm) ?? [];
-      expect(labels.length).toBeGreaterThan(0);
-      for (const label of labels) expect(label).toContain("${ID}");
-      // Pops run in reverse order of the pushes.
-      const pushed = [...body.matchAll(/^\s*Push (\$R\d)/gm)].map((m) => m[1]);
-      const popped = [...body.matchAll(/^\s*Pop (\$R\d)/gm)].map((m) => m[1]);
-      expect(popped).toEqual([...pushed].reverse());
-    }
-    expect(macroBody("NSIS_HOOK_PREINSTALL")).toContain(
-      "!insertmacro ZINNIA_PREINSTALL_ASSOCIATIONS",
-    );
-  });
-
-  describe("unregister when PowerShell cannot run the script", () => {
-    const unregister = () => macroBody("ZINNIA_UNREGISTER_WIN11_CONTEXT_MENU");
-    const region = (from: string, to: string) => {
-      const body = unregister();
-      const start = body.indexOf(from);
-      expect(start, `missing ${from}`).toBeGreaterThanOrEqual(0);
-      const end = body.indexOf(to, start);
-      expect(end, `missing ${to}`).toBeGreaterThan(start);
-      return body.slice(start, end);
-    };
-
-    it("probes for packages when the unregister script fails", () => {
-      const body = unregister();
-      const failed = region(
-        "zinnia_win11_unregister_fail:",
-        "zinnia_unreg_no_script:",
-      );
-      // A failed script is logged and then falls through to the probe. It does
-      // not abort by itself.
-      expect(failed).toContain("Could not fully unregister");
-      expect(failed).toContain("Goto zinnia_unreg_probe");
-      expect(failed).not.toContain('StrCpy $R5 "1"');
-      expect(failed).not.toContain("Abort");
-      // The missing-script path reaches the same probe.
-      const noScript = region("zinnia_unreg_no_script:", "zinnia_unreg_probe:");
-      expect(noScript).not.toContain("Get-AppxPackage");
-      expect(
-        count(body, /Get-AppxPackage -Name run\.rosie\.zinnia\.contextmenu/g),
-      ).toBe(1);
-      expect(
-        count(body, /Get-AppxPackage -Name run\.rosie\.zinnia\.extractmenu/g),
-      ).toBe(1);
-      expect(body.indexOf("zinnia_unreg_probe:")).toBeLessThan(
-        body.indexOf("Get-AppxPackage"),
-      );
-      // The first write of $R5 = 1 comes only after the probe ran.
-      expect(body.indexOf('StrCpy $R5 "1"')).toBeGreaterThan(
-        body.indexOf("Get-AppxPackage"),
-      );
-      expect(body).toContain('StrCpy $R5 "0"');
-      // Success of the script still skips the probe.
-      expect(body).toContain("IntCmp $0 0 zinnia_win11_unregister_ok 0 0");
-    });
-
-    it("aborts when the probe finds a package", () => {
-      const body = unregister();
-      expect(body).toContain("IntCmp $0 1 zinnia_unreg_packages_remain");
-      const remain = region(
-        "zinnia_unreg_packages_remain:",
-        "zinnia_unreg_probe_failed:",
-      );
-      expect(remain).toContain('StrCpy $R5 "1"');
-      expect(body).toContain("IntCmp $0 0 zinnia_win11_unregister_ok");
-    });
-
-    it("aborts when the probe cannot run", () => {
-      const body = unregister();
-      expect(body).toContain('StrCmp $0 "error" zinnia_unreg_probe_failed');
-      const failed = body.slice(body.indexOf("zinnia_unreg_probe_failed:"));
-      expect(failed).toContain('StrCpy $R5 "1"');
-      // A probe that throws exits 2 instead of looking like "no package".
-      expect(body).toContain("try {");
-      expect(body).toContain("catch { exit 2 }");
-      expect(body).toContain(
-        "Get-AppxPackage -Name run.rosie.zinnia.contextmenu -ErrorAction Stop",
-      );
-      expect(body).toContain(
-        "Get-AppxPackage -Name run.rosie.zinnia.extractmenu -ErrorAction Stop",
-      );
-      // Only an exit code of 0 continues the uninstall.
-      const probe = body.slice(body.indexOf("Get-AppxPackage"));
-      expect(probe).toContain(
-        "IntCmp $0 1 zinnia_unreg_packages_remain zinnia_unreg_probe_failed zinnia_unreg_probe_failed",
-      );
-      expect(count(probe, /IntCmp \$0 0 zinnia_win11_unregister_ok/g)).toBe(1);
-    });
-
-    it("keeps the update path from ever aborting", () => {
-      const preUninstall = macroBody("NSIS_HOOK_PREUNINSTALL");
-      expect(
-        preUninstall.indexOf('StrCmp $R1 "1" zinnia_preuninstall_done'),
-      ).toBeLessThan(
-        preUninstall.indexOf("IntCmp $R5 1 zinnia_preuninstall_abort"),
-      );
-    });
   });
 });
