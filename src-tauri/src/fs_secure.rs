@@ -4,11 +4,18 @@
 use std::io;
 use std::path::Path;
 
+use crate::process::FileIdentity;
+
+pub(crate) mod in_use;
+mod passed_on;
 #[cfg(unix)]
 mod unix;
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(windows)]
+mod windows_flush;
 
+pub(crate) use passed_on::{passed_on_to_new_entries, PassedOn};
 #[cfg(unix)]
 pub use unix::apply_parent_directory_mode;
 #[cfg(target_os = "macos")]
@@ -24,8 +31,6 @@ pub(crate) use unix::raise_nofile_soft_limit;
     target_os = "android"
 ))]
 pub(crate) use unix::rename_no_replace_with_fallback;
-#[cfg(unix)]
-pub(crate) use unix::rename_relative_no_replace_with_fallback;
 #[cfg(windows)]
 pub(crate) use windows::folder_refuses_new_entries;
 #[cfg(windows)]
@@ -192,7 +197,7 @@ pub fn apply_parent_directory_mode(_path: &Path) -> io::Result<()> {
 pub fn remove_dir_all_for_cleanup(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     windows::clear_windows_readonly_tree(path)?;
-    std::fs::remove_dir_all(path)
+    in_use::retry(|| std::fs::remove_dir_all(path))
 }
 
 /// Remove an app-owned regular file, clearing the Windows read-only attribute
@@ -207,7 +212,7 @@ pub fn remove_file_for_cleanup(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     windows::clear_windows_readonly(path, &metadata)?;
-    std::fs::remove_file(path)
+    in_use::retry(|| std::fs::remove_file(path))
 }
 
 fn quarantine_component() -> io::Result<String> {
@@ -225,12 +230,36 @@ fn quarantine_component() -> io::Result<String> {
 /// Atomically move a regular file to a random same-directory quarantine name,
 /// bind the moved entry to the already-open source object, run an optional
 /// identity/content verifier on the quarantined handle, and only then unlink it.
+/// The verifier also gets the identity that the file had at its own name, because
+/// some drives give a renamed file a new one.
 /// On Unix every namespace operation is relative to one held, no-follow parent.
+/// A full drive can have no room for the quarantine name. The same checks then run
+/// on the original name.
 /// Windows uses the strongest available no-follow/path quarantine sequence but
 /// cannot claim descriptor-relative ancestor protection.
-pub(crate) fn quarantine_regular_file_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
+pub(crate) fn quarantine_regular_file_if<F>(path: &Path, verify: F) -> io::Result<bool>
 where
-    F: FnMut(&mut std::fs::File) -> io::Result<bool>,
+    F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
+{
+    let removed = quarantine_regular_file_without_sync(path, verify)?;
+    #[cfg(unix)]
+    if removed {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_directory_nofollow(parent, Flush::Save).map_err(io::Error::other)?;
+    }
+    Ok(removed)
+}
+
+/// The same for callers that remove many files and flush each folder once at the end.
+pub(crate) fn quarantine_regular_file_without_sync<F>(
+    path: &Path,
+    mut verify: F,
+) -> io::Result<bool>
+where
+    F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
 {
     #[cfg(unix)]
     {
@@ -254,16 +283,17 @@ where
             Err(error) => return Err(error),
         };
         let source_stat = unix::stat_open_file(&source)?;
+        let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
 
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
-        rename_relative_no_replace_with_fallback(&directory, &original, &quarantine)?;
-        let mut quarantined = match unix::open_regular_relative(&directory, &quarantine) {
+        let current = unix::quarantined_name(&directory, &original, &quarantine)?;
+        let mut quarantined = match unix::open_regular_relative(&directory, current) {
             Ok(file) => file,
             Err(error) => {
                 return unix::restore_quarantine(
                     &directory,
-                    &quarantine,
+                    current,
                     &original,
                     path,
                     &format!("Could not verify quarantined cleanup entry: {error}"),
@@ -274,39 +304,38 @@ where
         if !unix::same_unix_object(&source_stat, &quarantine_stat) {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Cleanup entry changed before quarantine and was preserved.",
             );
         }
         drop(source);
-        if !verify(&mut quarantined)? {
+        if !verify(&mut quarantined, &source_identity)? {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined cleanup entry did not match its recorded identity and was preserved.",
             );
         }
-        let named_stat = unix::stat_named_entry(&directory, &quarantine)?;
+        let named_stat = unix::stat_named_entry(&directory, current)?;
         if !unix::same_unix_object(&quarantine_stat, &named_stat) {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined cleanup entry changed during verification and was preserved.",
             );
         }
-        rustix::fs::unlinkat(&directory, &quarantine, AtFlags::empty())?;
+        rustix::fs::unlinkat(&directory, current, AtFlags::empty())?;
         // AppleDouble sidecars are the filesystem's xattr storage for the entry
         // just removed. Cleanup is best effort and never fails quarantine. Beside
         // the original name, only a sidecar that the system made is removed.
         unix::remove_apple_double_sibling(&directory, &quarantine);
         unix::remove_system_sidecar(&directory, &original);
-        sync_file_best_effort(&directory).map_err(io::Error::other)?;
         Ok(true)
     }
 
@@ -344,6 +373,13 @@ where
                 ))),
             }
         };
+        // The held handle still belongs to the file, whatever ID it has now.
+        let renamed_identity = match crate::process::file_identity(&source) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return restore(format!("Could not verify renamed cleanup entry: {error}"));
+            }
+        };
         let mut quarantined = match crate::path_safety::open_regular_file_nofollow(&quarantine) {
             Ok(file) => file,
             Err(error) => {
@@ -354,13 +390,13 @@ where
         };
         let quarantine_identity =
             crate::process::file_identity(&quarantined).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&quarantine_identity, &source_identity) {
+        if !crate::process::file_identities_match(&quarantine_identity, &renamed_identity) {
             return restore(
                 "Cleanup entry changed before quarantine and was preserved.".to_string(),
             );
         }
         drop(source);
-        if !verify(&mut quarantined)? {
+        if !verify(&mut quarantined, &source_identity)? {
             return restore(
                 "Quarantined cleanup entry did not match its recorded identity and was preserved."
                     .to_string(),
@@ -396,9 +432,11 @@ where
     }
 }
 
+/// The same for a directory. The verifier gets the identity that the directory had
+/// at its own name.
 pub(crate) fn quarantine_directory_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
 where
-    F: FnMut(&std::fs::File) -> io::Result<bool>,
+    F: FnMut(&FileIdentity) -> io::Result<bool>,
 {
     #[cfg(unix)]
     {
@@ -422,15 +460,16 @@ where
             Err(error) => return Err(error),
         };
         let source_stat = unix::stat_open_file(&source)?;
+        let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
-        rename_relative_no_replace_with_fallback(&directory, &original, &quarantine)?;
-        let quarantined = match unix::open_directory_relative(&directory, &quarantine) {
+        let current = unix::quarantined_name(&directory, &original, &quarantine)?;
+        let quarantined = match unix::open_directory_relative(&directory, current) {
             Ok(file) => file,
             Err(error) => {
                 return unix::restore_quarantine(
                     &directory,
-                    &quarantine,
+                    current,
                     &original,
                     path,
                     &format!("Could not verify quarantined directory: {error}"),
@@ -438,10 +477,10 @@ where
             }
         };
         let quarantine_stat = unix::stat_open_file(&quarantined)?;
-        if !unix::same_unix_object(&source_stat, &quarantine_stat) || !verify(&quarantined)? {
+        if !unix::same_unix_object(&source_stat, &quarantine_stat) || !verify(&source_identity)? {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined directory did not match its recorded identity and was preserved.",
@@ -449,7 +488,7 @@ where
         }
         drop(source);
         unix::remove_directory_contents_relative(&quarantined)?;
-        let named_stat = unix::stat_named_entry(&directory, &quarantine)?;
+        let named_stat = unix::stat_named_entry(&directory, current)?;
         let opened_stat = unix::stat_open_file(&quarantined)?;
         if !unix::same_unix_object(&named_stat, &opened_stat) {
             return Err(io::Error::other(
@@ -457,7 +496,7 @@ where
             ));
         }
         drop(quarantined);
-        rustix::fs::unlinkat(&directory, &quarantine, AtFlags::REMOVEDIR)?;
+        rustix::fs::unlinkat(&directory, current, AtFlags::REMOVEDIR)?;
         // The removed directory's own xattrs may have left `._` sidecars beside
         // either name; they are cleanup-only metadata, never a fatal entry. Beside
         // the original name, only a sidecar that the system made is removed.
@@ -473,7 +512,7 @@ where
         // substitution remains a documented Windows residual. Deletion is bound
         // to the creation/quarantine handle: contents and the directory itself
         // are removed through that object, never through a later pathname walk.
-        let source = match windows::open_directory_for_quarantine(path) {
+        let source = match in_use::retry(|| windows::open_directory_for_quarantine(path)) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
@@ -491,6 +530,13 @@ where
                 ))),
             }
         };
+        // The held handle still belongs to the directory, whatever ID it has now.
+        let renamed_identity = match crate::process::file_identity(&source) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return restore(format!("Could not verify renamed directory: {error}"));
+            }
+        };
         let named = match windows::open_directory_for_quarantine(&quarantine) {
             Ok(file) => file,
             Err(error) => {
@@ -498,8 +544,8 @@ where
             }
         };
         let named_identity = crate::process::file_identity(&named).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&named_identity, &source_identity)
-            || !verify(&named)?
+        if !crate::process::file_identities_match(&named_identity, &renamed_identity)
+            || !verify(&source_identity)?
         {
             drop(named);
             return restore(
@@ -509,7 +555,7 @@ where
         }
         drop(named);
         windows::remove_directory_contents_relative(&source)?;
-        windows::mark_handle_deleted(&source)?;
+        in_use::retry(|| windows::mark_handle_deleted(&source))?;
         Ok(true)
     }
 
@@ -529,7 +575,7 @@ where
 /// unlinks the verified quarantine name; Windows path-unlinks that name after
 /// dropping handles.
 pub fn remove_regular_file_nofollow_if_exists(path: &Path) -> io::Result<bool> {
-    quarantine_regular_file_if(path, |_| Ok(true))
+    quarantine_regular_file_if(path, |_, _| Ok(true))
 }
 
 /// Flush directory metadata so rename/create durability survives a crash where possible.
@@ -552,23 +598,12 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
-        // Plain `File::open` never sets FILE_FLAG_BACKUP_SEMANTICS, so opening a
-        // directory with it always fails with ERROR_ACCESS_DENIED (5) before a
-        // handle is even obtained. That used to make every Windows call in this
-        // function silently succeed without ever touching FlushFileBuffers, which
-        // defeated the durability semantics this helper promises to callers. Open
-        // with backup semantics explicitly so a real handle can be flushed.
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-        let open_result = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path);
         // Separate open failures from flush failures: an unopenable path is a
         // real I/O error (only the volume-root NotFound is benign), whereas the
-        // tolerated codes below are per-filesystem FlushFileBuffers results.
-        let directory = match open_result {
-            Ok(directory) => directory,
+        // flush itself is not supported by every file system.
+        let directory = match windows_flush::open_folder(path, 0) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Ok(()),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && path.parent().is_none() =>
             {
@@ -581,12 +616,7 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
                 ));
             }
         };
-        match directory.sync_all() {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(1 | 6 | 50 | 87)) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        windows_flush::run(&directory, Flush::Save).map_err(|error| error.to_string())
     }
 
     #[cfg(unix)]
@@ -602,10 +632,80 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Flush several folders. On macOS and Windows, one flush of the drive at the end covers
+/// all of them and every finished file, and that step is what takes the time.
+pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut last_on_drive = std::collections::HashMap::new();
+        for folder in folders {
+            let directory = std::fs::File::open(folder).map_err(|error| error.to_string())?;
+            let drive = directory.metadata().map_err(|error| error.to_string())?;
+            match rustix::fs::fsync(&directory).map_err(io::Error::from) {
+                Err(error) if !unix::is_unsupported_file_flush(&error) => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+            last_on_drive.insert(drive.dev(), directory);
+        }
+        last_on_drive.values().try_for_each(sync_file_best_effort)
+    }
+
+    #[cfg(windows)]
+    {
+        windows_flush::flush_folders(folders)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    folders.iter().try_for_each(|folder| sync_directory(folder))
+}
+
+/// True for an error that means that the drive or the user's quota is full.
+pub(crate) fn is_out_of_space(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// How far a flush goes. Only Windows tells the two apart.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Flush {
+    /// Gives it to the drive, which can still have it only in its own memory.
+    HandOver,
+    /// Also makes the drive save everything that it was given so far.
+    Save,
+}
+
+/// Flush a finished file that `file` has open for reading.
+pub(crate) fn sync_finished_file(
+    path: &Path,
+    file: &std::fs::File,
+    flush: Flush,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        windows_flush::flush_file(path, flush).map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (path, flush);
+        sync_file_best_effort(file)
+    }
+}
+
 /// Flush a directory through a handle that refuses a link/reparse final component.
 /// Security-sensitive staged-tree callers use this variant; the general helper
 /// above still permits redirected application-data directories.
-pub fn sync_directory_nofollow(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = flush;
+
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
@@ -621,25 +721,21 @@ pub fn sync_directory_nofollow(path: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        let directory = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let directory = windows_flush::open_folder(path, FILE_FLAG_OPEN_REPARSE_POINT)
             .map_err(|error| error.to_string())?;
-        let metadata = directory.metadata().map_err(|error| error.to_string())?;
+        let metadata = match &directory {
+            Some(directory) => directory.metadata(),
+            None => std::fs::symlink_metadata(path),
+        }
+        .map_err(|error| error.to_string())?;
         if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
             return Err(format!("Expected a real directory: {}", path.display()));
         }
-        match directory.sync_all() {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(1 | 6 | 50 | 87)) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        directory
+            .map_or(Ok(()), |directory| windows_flush::run(&directory, flush))
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -757,7 +853,7 @@ mod tests {
         let path = root.join("recovery.json");
         std::fs::write(&path, b"recorded").expect("recorded cleanup file");
 
-        let error = quarantine_regular_file_if(&path, |_| {
+        let error = quarantine_regular_file_if(&path, |_, _| {
             std::fs::write(&path, b"collision")?;
             Ok(false)
         })

@@ -325,7 +325,7 @@ fn create_stage_dir_under(
                     Err(error) => {
                         drop(directory);
                         return Err(PreparationPlanError::recovery(format!(
-                            "Could not identify newly created staging directory {}: {error}. Ownership of the created directory could not be recorded; the path is preserved for inspection. Restart Zinnia before the next archive operation.",
+                            "Could not identify newly created staging directory {}: {error}. Ownership of the created directory could not be recorded; the path is preserved for inspection.",
                             candidate.display()
                         )));
                     }
@@ -341,18 +341,17 @@ fn create_stage_dir_under(
                             ))),
                             Err(cleanup_error) => {
                                 // The identity is known, so a second registration
-                                // can still put the orphan under startup
-                                // ownership. Never remove the record after the
-                                // checked removal failed.
+                                // can still have it deleted later. Never remove
+                                // the record after the checked removal failed.
                                 let registration = match register_pending_stage(
                                     cache_dir, &candidate, &identity,
                                 ) {
                                     Ok(()) => format!(
-                                        "the staging directory is registered for startup cleanup at {}; restart Zinnia before the next archive operation",
+                                        "the staging directory is registered for a later cleanup at {}",
                                         candidate.display()
                                     ),
                                     Err(registration_error) => format!(
-                                        "the staging directory at {} is preserved for inspection because it could not be registered for startup cleanup either ({registration_error}); restart Zinnia before the next archive operation",
+                                        "the staging directory at {} is preserved for inspection because it could not be registered for a later cleanup either ({registration_error})",
                                         candidate.display()
                                     ),
                                 };

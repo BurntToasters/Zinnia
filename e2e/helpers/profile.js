@@ -106,6 +106,13 @@ export function e2eStampPath(repoRoot = REPO_ROOT) {
   );
 }
 
+/** The settings file of the app that the current suite drives. */
+export function settingsFile() {
+  const profile = path.dirname(process.env.HOME ?? process.env.USERPROFILE);
+  const folder = settingsDirForProfile(profile, process.platform);
+  return path.join(folder, "settings.json");
+}
+
 export function seedE2eSettings(settingsDir) {
   fs.mkdirSync(settingsDir, { recursive: true });
   const settings = {

@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
+import { writeFiles } from "./files.js";
 import { APP_ID, REPO_ROOT, windowsProfilePaths } from "./profile.js";
 
 export const RECOVERY_PLAN_PATH = path.join(
@@ -151,21 +152,29 @@ export function readJsonIfPresent(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function writeEntriesArchive(root, archive, count, payloadText) {
+/**
+ * Name and content of the members of an archive with many entries. With
+ * `nestedFolders`, all but the first are spread over that many folders.
+ */
+function manyEntries(testCase, manifest) {
+  const { entries: count, nestedFolders = 0 } = testCase;
   if (!Number.isInteger(count) || count < 2) {
     throw new Error(`entries must be an integer of at least 2, got ${count}`);
   }
+  const files = { [manifest.payloadFile]: manifest.payloadText };
+  for (let index = 1; index < count; index += 1) {
+    const folder = nestedFolders ? `folder-${index % nestedFolders}/` : "";
+    const name = `entry-${String(index).padStart(4, "0")}.txt`;
+    files[`${folder}${name}`] = `entry ${index}\n`;
+  }
+  return files;
+}
+
+function writeEntriesArchive(root, archive, files) {
   const staging = path.join(root, "entries");
   fs.rmSync(staging, { recursive: true, force: true });
-  fs.mkdirSync(staging, { recursive: true });
   try {
-    fs.writeFileSync(path.join(staging, "hello.txt"), payloadText);
-    for (let index = 1; index < count; index += 1) {
-      fs.writeFileSync(
-        path.join(staging, `entry-${String(index).padStart(4, "0")}.txt`),
-        `entry ${index}\n`,
-      );
-    }
+    writeFiles(staging, files);
     const names = fs.readdirSync(staging).sort();
     run7z(
       requireHostSidecar(),
@@ -174,6 +183,21 @@ function writeEntriesArchive(root, archive, count, payloadText) {
     );
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Gives a folder something that it passes on to new files. Zinnia then copies
+ * files into it, because a moved file would not get it.
+ */
+function makeFolderSpecial(folder) {
+  if (process.platform !== "win32") {
+    fs.chmodSync(folder, 0o2755);
+    return;
+  }
+  const result = spawnSync("attrib", ["+I", folder], { encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(`attrib +I failed: ${result.error ?? result.stderr}`);
   }
 }
 
@@ -187,6 +211,13 @@ export function prepareCrashCase(profile, testCase) {
     throw new Error(
       `crash case ${testCase.id}: entries applies only to extract`,
     );
+  }
+  if (
+    (testCase.nestedFolders !== undefined ||
+      testCase.specialFolders !== undefined) &&
+    testCase.entries === undefined
+  ) {
+    throw new Error(`crash case ${testCase.id}: folders apply only to entries`);
   }
   if (testCase.policy !== undefined && testCase.operation !== "extract") {
     throw new Error(
@@ -251,38 +282,36 @@ export function prepareCrashCase(profile, testCase) {
   if (testCase.operation === "extract") {
     const srcDir = path.join(root, "src");
     fs.mkdirSync(srcDir, { recursive: true });
+    let entries = { [profile.manifest.payloadFile]: "" };
     if (testCase.entries === undefined) {
       info.archive = path.join(srcDir, "hello.7z");
       fs.copyFileSync(profile.copies["hello.7z"], info.archive);
     } else {
       info.archive = path.join(srcDir, "entries.7z");
-      writeEntriesArchive(
-        root,
-        info.archive,
-        testCase.entries,
-        profile.manifest.payloadText,
-      );
+      entries = manyEntries(testCase, profile.manifest);
+      writeEntriesArchive(root, info.archive, entries);
+      // A rolled-back case compares with the state before, so it needs no list.
+      if (testCase.expect === "committed") info.entries = entries;
     }
     info.destination = path.join(root, "out");
     info.destinationMode = testCase.destination;
     // Every member name already exists with old bytes, so Replace replaces each one.
     if (testCase.destination === "replace-all") {
-      fs.mkdirSync(info.destination, { recursive: true });
+      const old = Object.keys(entries).map((name) => [
+        name,
+        "previous contents\n",
+      ]);
+      writeFiles(info.destination, Object.fromEntries(old));
       fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
-      const names = [profile.manifest.payloadFile];
-      for (let index = 1; index < (testCase.entries ?? 0); index += 1) {
-        names.push(`entry-${String(index).padStart(4, "0")}.txt`);
-      }
-      for (const name of names) {
-        fs.writeFileSync(
-          path.join(info.destination, name),
-          "previous contents\n",
-        );
-      }
     }
     if (testCase.destination === "preexisting") {
       fs.mkdirSync(info.destination, { recursive: true });
       fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
+    }
+    for (let index = 0; index < (testCase.nestedFolders ?? 0); index += 1) {
+      const folder = path.join(info.destination, `folder-${index}`);
+      writeFiles(folder, { "keep.txt": "keep-me\n" });
+      if (testCase.specialFolders === true) makeFolderSpecial(folder);
     }
     // A destination that already holds the archive's own member, so Skip has
     // something to skip.
@@ -1899,6 +1928,42 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  "full-drive": {
+    point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  "cleanup-retry": {
+    point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  // The program that holds the file needs some seconds to start on Windows.
+  "held-files": {
+    point: "run-spawned,compound-tar-spawned",
+    pauseMs: 8_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  // Two batches of archives arrive while the app starts: one as arguments, and one
+  // from a second start.
+  "open-queue": {
+    point: "run-spawned",
+    pauseMs: 8_000,
+    source: (profile) => profile.copies["hello.7z"],
+    launch(profile, archive) {
+      const batch = (name) => {
+        const copies = [1, 2].map((number) =>
+          path.join(path.dirname(archive), `${name}-${number}.7z`),
+        );
+        for (const copy of copies) fs.copyFileSync(archive, copy);
+        return ["--extract", ...copies];
+      };
+      const request = { argv: ["zinnia", ...batch("second")] };
+      fs.writeFileSync(
+        path.join(profile.work, "e2e-open-extract.json"),
+        JSON.stringify(request),
+      );
+      return batch("first");
+    },
+  },
 };
 
 /** Whether a scenario spec needs a pause point in its launch environment. */
@@ -1937,6 +2002,7 @@ export function preparePauseCase(profile, caseId) {
     rerunDestination: path.join(root, "rerun-out"),
     payloadFile: profile.manifest.payloadFile,
     password: profile.manifest.password,
+    appArgs: testCase.launch?.(profile, archive) ?? [],
   };
 }
 

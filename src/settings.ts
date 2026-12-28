@@ -35,6 +35,7 @@ let settingsSnapshotOnOpen: string | null = null;
 let discardPromptOpen = false;
 let settingsFileUnreadable = false;
 let settingsReplacementPermitted = false;
+let onUnreadableFileReplaced: (() => void) | null = null;
 
 export class SettingsFileReplacementDeclinedError extends Error {
   constructor() {
@@ -47,6 +48,11 @@ export class SettingsFileReplacementDeclinedError extends Error {
 
 export function isSettingsFileUnreadable(): boolean {
   return settingsFileUnreadable;
+}
+
+/** Runs `listener` once a new settings file has replaced the unreadable one. */
+export function setUnreadableFileReplacedListener(listener: () => void): void {
+  onUnreadableFileReplaced = listener;
 }
 
 export function takeSettingsReplacementPermit(): boolean {
@@ -106,14 +112,17 @@ export async function saveSettings(
   extras: Record<string, unknown> = {},
   options: SaveSettingsOptions = {},
 ): Promise<void> {
-  if (settingsFileUnreadable && options.replacementAllowed !== true) {
+  const replaceUnread = settingsFileUnreadable;
+  if (replaceUnread && options.replacementAllowed !== true) {
     const confirmed = await confirmReplacingUnreadableSettings();
     if (!confirmed) throw new SettingsFileReplacementDeclinedError();
   }
   await invoke("save_settings", {
     json: JSON.stringify(mergeSettingsPayload(settings, extras)),
+    replaceUnread,
   });
   settingsFileUnreadable = false;
+  if (replaceUnread) onUnreadableFileReplaced?.();
 }
 
 function confirmReplacingUnreadableSettings(): Promise<boolean> {
@@ -122,7 +131,7 @@ function confirmReplacingUnreadableSettings(): Promise<boolean> {
       confirmChoice({
         title: REPLACE_SETTINGS_TITLE,
         message:
-          "Zinnia could not read your settings file, so it is using defaults. Saving will replace the unreadable file with your current settings. Continue?",
+          "Zinnia could not read your settings file, so it is using defaults. Saving will replace it with your current settings. The old file stays in the same folder under another name. Continue?",
         confirmLabel: "Replace and save",
         cancelLabel: "Keep editing",
       }),

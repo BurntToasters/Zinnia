@@ -11,6 +11,7 @@ use super::{
     MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES, MAX_RECOVERY_JOURNAL_BYTES,
     MOVE_IDENTITY_BATCH_RECORDS,
 };
+use crate::fs_secure::in_use;
 use crate::process::commit::{archive_backup_path, archive_destination_for, archive_family};
 use crate::process::CleanupPlan;
 
@@ -439,6 +440,7 @@ pub(crate) fn cleanup_transaction_artifacts(
     move_identity_log_identity: Option<&FileIdentity>,
     archive_backup_identities: &[Option<FileIdentity>],
 ) -> Result<(), String> {
+    let _step = in_use::begin_inner_step(in_use::TO_CLEAN_UP);
     let move_identity_log_identity =
         effective_move_identity_log_identity(stage, move_identity_log_identity)?;
     let move_identity_log_identity = move_identity_log_identity.as_ref();

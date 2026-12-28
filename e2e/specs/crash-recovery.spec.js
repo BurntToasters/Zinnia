@@ -529,6 +529,13 @@ function assertDestinationState(preManifest, currentManifest) {
         sha256Text(CASE.payloadText),
         "committed extraction has wrong hello.txt contents",
       );
+      for (const [name, content] of Object.entries(CASE.entries ?? {})) {
+        assert.equal(
+          fileEntry(currentManifest, `out/${name}`)?.sha256,
+          sha256Text(content),
+          `committed extraction has wrong ${name} contents`,
+        );
+      }
       return;
     }
     if (CASE.destinationMode === "absent") {

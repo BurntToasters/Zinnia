@@ -484,6 +484,8 @@ fn main() {
                 }
                 tempdir::sweep_stale_launch_temp_files();
             });
+            #[cfg(feature = "e2e")]
+            launch::start_e2e_open_trigger(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

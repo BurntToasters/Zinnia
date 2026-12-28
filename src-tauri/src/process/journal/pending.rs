@@ -2,6 +2,7 @@
 
 use tauri::Manager;
 
+use crate::process::staging::path_entry_exists;
 use crate::process::CleanupPlan;
 
 use super::cleanup_journal::{
@@ -365,17 +366,37 @@ pub(crate) fn unregister_plan_stages(plan: &CleanupPlan) {
     }
 }
 
-fn transaction_artifacts_present(stage: &std::path::Path) -> Result<bool, String> {
-    for path in [
-        stage.to_path_buf(),
-        move_plan_path(stage),
-        move_identity_log_path(stage),
-    ] {
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
+/// Hands the folders of a settled job, which published nothing or everything, to the
+/// pending list. They cannot be deleted now, but nothing of the user is in them, so no
+/// later job has to wait. False when something is left that only the recovery may judge.
+pub(crate) fn leave_stages_for_later(plan: &CleanupPlan) -> bool {
+    let Some(cache_dir) = &plan.cache_dir else {
+        return false;
+    };
+    plan_stage_dirs(plan).iter().all(|stage| {
+        if !matches!(files_beside_stage(stage), Ok(false)) {
+            return false;
         }
+        match path_entry_exists(stage) {
+            Ok(false) => unregister_pending_stage(cache_dir, stage).is_ok(),
+            Ok(true) => plan
+                .stage_identity(stage)
+                .is_some_and(|identity| register_pending_stage(cache_dir, stage, identity).is_ok()),
+            Err(_) => false,
+        }
+    })
+}
+
+fn transaction_artifacts_present(stage: &std::path::Path) -> Result<bool, String> {
+    Ok(path_entry_exists(stage)? || files_beside_stage(stage)?)
+}
+
+/// The move plan, its log, and the old archives of an update.
+fn files_beside_stage(stage: &std::path::Path) -> Result<bool, String> {
+    if path_entry_exists(&move_plan_path(stage))?
+        || path_entry_exists(&move_identity_log_path(stage))?
+    {
+        return Ok(true);
     }
     let parent = stage
         .parent()
@@ -395,14 +416,15 @@ fn transaction_artifacts_present(stage: &std::path::Path) -> Result<bool, String
 }
 
 /// Remove stage directories left behind when a crash happened after create but
-/// before (or without) a durable transaction journal. Safe names only.
-pub fn cleanup_orphan_stages(app: &tauri::AppHandle) -> Result<(), String> {
+/// before (or without) a durable transaction journal, or by `leave_stages_for_later`.
+/// Safe names only. True when none is left.
+pub fn cleanup_orphan_stages(app: &tauri::AppHandle) -> Result<bool, String> {
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     cleanup_orphan_stages_in(&cache_dir)
 }
 
 #[cfg(test)]
-pub(crate) fn cleanup_orphan_stages_at(cache_dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn cleanup_orphan_stages_at(cache_dir: &std::path::Path) -> Result<bool, String> {
     cleanup_orphan_stages_in(cache_dir)
 }
 
@@ -427,11 +449,11 @@ fn pending_record_has_evidence(record: &PendingStageRecord) -> bool {
         || !record.archive_backup_identities.is_empty()
 }
 
-fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
+fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<bool, String> {
     let active_journal = read_cleanup_journal_at(&cache_dir.join("active-transaction.json"))?;
     let stages = read_pending_stage_records(cache_dir)?;
     if stages.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let mut remaining = Vec::new();
     for stage in stages {
@@ -473,7 +495,8 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<(), String> {
             remaining.push(stage);
         }
     }
-    write_pending_stage_records(cache_dir, &remaining)
+    write_pending_stage_records(cache_dir, &remaining)?;
+    Ok(remaining.is_empty())
 }
 pub(crate) fn is_safe_stage_dir_name(name: &str) -> bool {
     for prefix in [".zinnia-extract-", ".zinnia-archive-", ".zinnia-input-"] {

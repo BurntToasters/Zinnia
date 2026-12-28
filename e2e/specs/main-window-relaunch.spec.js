@@ -41,14 +41,29 @@ async function waitForMaximized(expected) {
   );
 }
 
+// On Windows the driver gets no answer from the app in a window that was closed
+// and opened again, because it registers only once for each name. Its own list
+// of windows and plain scripts do not need that answer.
 async function waitForWindow(label, open) {
   await browser.waitUntil(
-    async () => (await browser.tauri.listWindows()).includes(label) === open,
+    async () => (await browser.getWindowHandles()).includes(label) === open,
     {
       timeout: 15_000,
       interval: 100,
       timeoutMsg: `window ${label} ${open ? "did not open" : "did not close"}`,
     },
+  );
+}
+
+async function waitForAddedFile(file) {
+  await browser.waitUntil(
+    async () =>
+      browser.execute(
+        (name) =>
+          document.getElementById("input-list").textContent.includes(name),
+        path.basename(file),
+      ),
+    { timeout: 15_000, timeoutMsg: `${file} was not added` },
   );
 }
 
@@ -74,15 +89,7 @@ describe("starting Zinnia again", function () {
     await minimizeWindow("main");
     startAgain("--compress", file);
     await waitForMinimized("main", false);
-    await browser.waitUntil(
-      async () =>
-        browser.execute(
-          (name) =>
-            document.getElementById("input-list").textContent.includes(name),
-          path.basename(file),
-        ),
-      { timeout: 15_000, timeoutMsg: "the file was not added" },
-    );
+    await waitForAddedFile(file);
     writeEvidence(EVIDENCE_DIR, "main-window-relaunch-files", {
       scenario: "main-window-relaunch-files",
       restored: true,
@@ -118,20 +125,24 @@ describe("starting Zinnia again", function () {
     startAgain();
     await waitForWindow("main", true);
     assert.ok(
-      (await browser.tauri.listWindows()).includes(label),
+      (await browser.getWindowHandles()).includes(label),
       "the second start closed the quick extract window",
     );
 
     await clickAndLoseWindow("close-btn");
     await browser.switchToWindow("main");
-    await browser.tauri.switchWindow("main");
     await waitForWindow(label, false);
     await waitForMainWindow();
     await waitForE2eHook();
+    const file = path.join(ROOT, "sent-to-reopened-window.txt");
+    fs.writeFileSync(file, "added to the window that was opened again\n");
+    startAgain("--compress", file);
+    await waitForAddedFile(file);
     writeEvidence(EVIDENCE_DIR, "main-window-relaunch-quick-extract", {
       scenario: "main-window-relaunch-quick-extract",
       mainWindowReopened: true,
-      windowsAfterwards: await browser.tauri.listWindows(),
+      fileAdded: path.basename(file),
+      windowsAfterwards: await browser.getWindowHandles(),
     });
   });
 });

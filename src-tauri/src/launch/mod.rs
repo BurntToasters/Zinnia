@@ -145,6 +145,8 @@ pub use extract_window::leave_extract_warm;
 #[cfg(target_os = "macos")]
 pub(crate) use extract_window::open_main_from_extract_warm;
 pub(crate) use extract_window::reveal_window;
+#[cfg(feature = "e2e")]
+pub use extract_window::start_e2e_open_trigger;
 pub use extract_window::{
     cancel_owner_and_wait, choose_extract_destination, clear_extract_window_bindings,
     close_extract_window, enter_extract_warm_idle, get_extract_paths, has_extract_windows,

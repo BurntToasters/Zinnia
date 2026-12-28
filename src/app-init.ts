@@ -11,6 +11,7 @@ import {
   applyTheme,
   loadSettingsWithMetadata,
   applySettingsToForm,
+  setUnreadableFileReplacedListener,
 } from "./settings";
 import {
   log,
@@ -182,6 +183,13 @@ function showPersistentAlertBanner(
       banner.hidden = true;
     }
   });
+}
+
+function removePersistentAlert(message: string): void {
+  persistentBannerMessages = persistentBannerMessages.filter(
+    (existing) => existing !== message.trim(),
+  );
+  showPersistentAlertBanner("");
 }
 
 /** True only when settings.json holds a threads value. Unknown counts as absent. */
@@ -401,7 +409,7 @@ export async function init() {
   state.currentSettings = loadedSettings.settings;
   state.lastPersistedSettings = { ...loadedSettings.settings };
   state.settingsExtras = { ...loadedSettings.extras };
-  if (!(await hasPersistedThreadsSetting())) {
+  if (loadedSettings.malformed || !(await hasPersistedThreadsSetting())) {
     // First run: start from the detected CPU count, not the static default.
     state.currentSettings.threads = getDefaultThreads();
     state.lastPersistedSettings.threads = getDefaultThreads();
@@ -438,11 +446,13 @@ export async function init() {
     devLog(`Unable to detect Flatpak context: ${msg}`);
   }
 
-  if (loadedSettings.malformed && loadedSettings.warning) {
-    showPersistentAlertBanner(loadedSettings.warning);
-    log(loadedSettings.warning, "error");
+  const { warning } = loadedSettings;
+  if (loadedSettings.malformed && warning) {
+    showPersistentAlertBanner(warning);
+    setUnreadableFileReplacedListener(() => removePersistentAlert(warning));
+    log(warning, "error");
     if (state.currentSettings.debug) {
-      debugLog(`Settings load warning: ${loadedSettings.warning}`);
+      debugLog(`Settings load warning: ${warning}`);
     }
   }
 

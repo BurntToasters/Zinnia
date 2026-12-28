@@ -18,6 +18,7 @@ import {
 } from "../output-logging";
 import {
   describe7zError,
+  FILES_LEFT_NOTE,
   hasClosedStdinBreakSignal,
   isClosedStdinPasswordRejection,
   looksLikePasswordRequiredError,
@@ -34,7 +35,7 @@ import {
   type RunResult,
 } from "./backend-ipc";
 import { showToast } from "../toast";
-import { assertRunResult } from "../utils";
+import { assertRunResult, filesLeftCause } from "../utils";
 
 export const formatBatchEta = formatEta;
 
@@ -298,10 +299,24 @@ export async function invokeGuardedRun7z(
       );
       if (summary) debugLog(summary);
     }
+    const cause = filesLeftCause(typedResult);
+    if (cause !== null) reportFilesLeft(cause);
     return typedResult;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    // Callers show every other error, but nothing for a cancelled job.
+    if (state.cancelRequested && detail.endsWith(FILES_LEFT_NOTE)) {
+      reportFilesLeft(detail);
+    }
+    throw error;
   } finally {
     sevenZipRunInFlight = false;
   }
+}
+
+function reportFilesLeft(cause: string): void {
+  log(`Could not clean up after the job: ${cause}`, "error");
+  showToast(FILES_LEFT_NOTE, "info", 0);
 }
 
 export async function withLiveProgress<T>(fn: () => Promise<T>): Promise<T> {

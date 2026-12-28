@@ -1,0 +1,244 @@
+# 0.8.0 engine failure inventory
+
+Failure cases recorded before the tests and code of the 0.8.0 engine work. Each
+group names the E2E suite that covers it. A case without a test is marked as a
+gap.
+
+## Finished files that are only in memory
+
+Suite: `written-to-disk` (virtual disks on Windows and macOS). The suite copies the
+raw disk right after the result is shown and connects that copy, which is what a power
+cut leaves.
+
+On Windows, a file can only be flushed through a handle that may write to it.
+Zinnia opens finished files for reading, so every flush is refused, and the
+refusal is ignored. A power cut in the next seconds can leave a file of the right
+size with no content.
+
+W1. An archive is updated or replaced. The new archive is still in memory when
+the old one is deleted. After a power cut both are gone.
+W2. Replace: the old file is deleted while the new one is still in memory.
+W3. A new folder is reported as finished while its files are still in memory. The
+user deletes the archive.
+W4. The renames are still in memory when the recovery journal, which can be on
+another drive, says that the job is committed. Recovery then deletes the old file
+although the new one never reached its name. Gap: the disk is not cut off between
+the two writes.
+W5. A file from the archive is read-only, so it cannot be opened for writing. It
+must be flushed, and it must stay read-only.
+W6. Another program holds a file open and does not allow writing. The job must not
+fail because of the flush.
+W7. The file system has no cheap flush (FAT32, exFAT, network shares). Each file
+needs a full flush there.
+W8. A real write error during a flush is ignored. It must fail the job, and the old
+files must stay. Gap: no virtual disk here returns such an error on request.
+W9. Every file waits for the drive on its own, so an archive with 10,000 small
+files takes minutes longer.
+W10. The flush changes the modification time of a file.
+
+## Files that appear in a folder that was just published
+
+Suite: `published-folder-touched`.
+
+After a new folder has its final name, Zinnia reads every byte in it again and
+compares it with the first check. For a large archive this takes seconds, and the
+folder is already visible.
+
+T1. Finder writes `.DS_Store` into the folder during that second check. The
+extraction is complete, but it ends with an error, and the recovery journal
+blocks the next job.
+T2. The user or a sync program adds, opens or edits a file in the folder at that
+moment. Same result.
+T3. The same for a new subfolder that is published into an existing folder. There
+the finished subfolder is moved back.
+T4. The second check is dropped, and a folder that was swapped for another one
+between the check and the rename is accepted. The object at the final name must
+still be the one that was checked.
+T8. A staged file changes between its check and its rename, and is published anyway.
+Its size and its modification time are compared right before the rename. Covered by
+the Rust test `batch_source_change_after_journal_is_refused`.
+T5. A file system gives the object a new ID when it is renamed (FAT32 on Windows).
+There the content must be compared, or every job on such a drive fails. Covered
+by `fat-drives`.
+T6. Recovery loses the content record it needs to tell a finished file from a file
+that the user edited. The journal must keep it. Covered by the crash cases in
+`e2e/recovery-plan.json`.
+T7. Replace reads every old file four times: to record it, after it was moved
+aside, before it is deleted, and once more while it is deleted. The second and the
+third check go. An old file that another program changed after it was recorded must
+still not be deleted. Covered by the Rust tests of the batch merge.
+
+## FAT and exFAT drives on Windows
+
+Suite: `fat-drives` (virtual disks; seen failing on the 0.7.1 commit in CI).
+
+Windows has no file IDs on FAT32 and exFAT. It makes one from the place of the
+directory entry, so every rename changes it. Zinnia compares IDs after a rename to
+prove that a file is still the same one. macOS uses the first cluster of the file
+instead, which stays the same.
+
+D1. Extraction into a new folder ends with an error after the last rename, although
+every file is there. The recovery journal then blocks every later job. This is the
+case that CI found.
+D2. Zinnia renames a file of its own before it deletes it, and then refuses it. Old
+files of a Replace, the private copy of an archive and the recovery files stay on
+the drive.
+D3. Replace no longer recognizes the old file under its temporary name and puts it
+back.
+D4. An empty file has no cluster. Its ID still changes with every rename, and once
+more when the first byte is written. macOS has the same rule already.
+D5. A cluster of a deleted file is used again, and a foreign file is taken for the
+old one. The content must match too before Zinnia deletes anything.
+D6. The first cluster cannot be read: the drive is shared over the network, or it is
+a virtual drive that only calls itself FAT32, such as a cloud drive. The content is
+compared after the rename. Gap: Replace refuses its job there and changes nothing.
+D7. A small NTFS file has no cluster of its own and gets one when it grows. The rule
+must apply only to drives that are named FAT, FAT32 or exFAT.
+D8. 0.7.x left a journal on such a drive with the old kind of ID. Recovery must not
+delete anything, and the user can accept the state.
+D9. The suite leaves its virtual disk attached, and the next group cannot start. On
+CI this hid the results for exFAT.
+D10. FAT has no place for the download mark (`Zone.Identifier`). Asking for it is an
+error there, and Zinnia takes that for a read error. Every job that copies a file
+from such a drive fails: extraction into an existing folder, Replace and adding
+files to an archive. Found by the second CI run, behind D1.
+D11. FAT has no permissions, so the private folder for the copy of an archive is
+refused, and Zinnia uses its cache instead. The empty `.zinnia-input-` folder stays
+beside the archive, one for every job. Found by the same run.
+
+## Extracting into folders that already exist
+
+Suite: `nested-merge`.
+
+A file that goes into an existing subfolder is copied there and then renamed.
+Every copy is logged on its own.
+
+M1. Extracting a tree of 10,000 files over an older version of itself takes
+minutes after 7-Zip is done, while the window stands at 100%.
+M2. A large file is written twice. The disk needs room for it twice, and the job
+fails at the very end, although the files would fit.
+M3. The copy runs out of space in the middle. Everything is rolled back, but the
+user only learns this after the long wait. Room for the copies must be checked
+before the first file is moved.
+M4. A rename keeps the permissions of the folder where the file was unpacked. The
+subfolder may pass on other ones: an inheritable access list, a shared group with
+the setgid bit, or an encrypted or compressed folder on Windows. The result must be
+the same as if the file had been created there.
+M5. The subfolder is a mount point or a link to another drive. A rename cannot
+cross drives.
+M6. A rename into a subfolder is not flushed, because today only the main folder
+and the folders of replaced files are.
+M7. The app stops between two of these renames. Recovery must put back every file,
+in every subfolder, also for Replace. Covered by the crash cases `extract-nested-*`.
+M8. 0.7.x reads a journal that 0.8.0 left behind. It may refuse to finish it, but it
+must not delete anything. 0.7.1 on Windows refuses each record of a moved file before
+it changes anything. macOS and Linux can finish it.
+M9. A subfolder has permissions that do not allow Zinnia to create files. The job
+must fail before the first file is moved. Covered by `stable-readonly-dirs`.
+M10. A file of the user appears at a target name after the check. It must not be
+overwritten. Covered by the Rust tests of the batch merge.
+M11. Permissions cannot be read (network shares, unknown file systems). The file is
+copied as today.
+M12. A new folder is moved with everything in it. 7-Zip sets the mode of each folder
+after it made it, and that removes the setgid bit and narrows a default access list on
+Linux. The rule from M4 must hold for every folder in the moved tree. On Linux, a tree
+that has a default access list is always copied.
+M13. A folder keeps the mode that the archive gives it, as everywhere else in Zinnia.
+The copy gave every folder the usual mode, so a private folder from the archive became
+readable for others. Only a moved folder is better here. A copied one stays as it was.
+M14. Windows does not show the audit rules of a folder without special rights. A moved
+file does not get audit rules that only the subfolder has. Known gap.
+M15. After a Replace, the folder is flushed again for each old file that is deleted.
+That takes longer than everything else in the job. One flush for each folder at the end
+is enough, because a file that comes back after a power cut is deleted by recovery.
+
+M16. Windows refuses a question about a folder when the buffer for the answer has the
+wrong alignment. Whether it has depends on the build. Zinnia then copies every file and
+says nothing. Found by `nested-merge` on one of two builds.
+
+## A drive that is completely full
+
+Suite: `full-drive`.
+
+Zinnia renames each of its files before it deletes it, and only deletes it when it is
+still the right one. APFS needs free space for a rename, but not for deleting.
+
+V1. A new archive does not fit, or a file that is added to one. 7-Zip writes until
+nothing is left and then fails, which is right. Nothing hidden may stay, and the old
+archive must stay as it was. This worked before, because 7-Zip deletes its own partial
+archive.
+V2. Another program fills the drive while Zinnia unpacks. The job fails, and the hidden
+`.zinnia-extract-` folder stays. A job that has already unpacked everything may still
+work, because moving the files needs no room. Then the result must be complete.
+V3. The records of Zinnia are on the same drive, as on most Macs. None of them can be
+written, and the job must still clean up.
+V4. A copy into an existing folder does not fit. The partial `.zinnia-publish-` file
+stays in the user's folder. Found by `nested-merge` on the unfixed app.
+V5. After any of these, every later job stops with "Another archive operation is already
+running", and a new start does not help while the drive is full.
+V6. Deleting without the rename removes a file that somebody put there in the meantime.
+The name must be compared with the open file right before.
+V7. The message does not name the reason. It must say that there is no space.
+V8. The drive gets full while files are moved into an existing folder. They cannot be
+moved back without a rename. The files and the record must stay until there is space, and
+the next start finishes it. No suite, because the moment is too short to hit.
+
+## Another program has a file open
+
+Suite: `held-files`. Only Windows refuses to rename or delete an open file. The other
+systems run the suite as a control.
+
+A virus scanner, the search index or a preview opens new files for a moment. Windows
+refuses to rename such a file, and also every folder above it.
+
+H1. Extraction into a new folder is one rename of the whole folder. One open file in it
+fails the job at the very end.
+H2. The same with a file that goes into an existing folder, with the old file of a
+Replace, and with a new archive.
+H3. The file stays open for a long time. Zinnia must not wait forever, and the message
+must say that another program uses the file. It must name a file of the user.
+H4. A rename that can never work, such as one without permission, now takes seconds for
+each file. All waits of one job together need a limit.
+H5. Zinnia waits although the reason has nothing to do with another program, for example
+because the target name is taken.
+H6. The open file is the recovery journal, which Zinnia replaces several times in every
+job. The job fails although nothing is wrong with its files.
+H7. The open file is the TAR that Zinnia has unpacked from a compressed TAR. It is large,
+so a scanner needs long for it.
+H8. A job has used up its waiting time. The next one cannot wait at all. Opening or
+testing a compressed TAR is such a job too, although it changes no files of the user.
+H9. Zinnia deletes its copy of the archive right before it moves the new files. The short
+waiting time of that cleanup then also counts for the files of the user.
+
+## A cleanup that does not work at once
+
+Suite: `cleanup-retry`.
+
+The files of a failed or cancelled job cannot always be deleted right away: another
+program has one open, or the folder is read-only for a moment. The recovery at the
+start of the next job could finish it, but the job slot stays taken.
+
+R1. Every later job stops with "Another archive operation is already running", also
+opening an archive, until the user restarts Zinnia.
+R2. The next job, for example the next archive of a batch, starts while the old files
+still cannot be deleted. Its result must not depend on them, because the folder that is
+left holds nothing of the user. The first job after that deletes it, and no hidden folder
+stays.
+R3. A failed job that had started to move files is treated as finished. Only the
+recovery may decide that. The record must stay until it has worked, and until then the
+next job must stop and say why.
+R4. Windows: Zinnia itself still holds the copy of the archive open, so the recovery can
+never delete it.
+R5. The user sees only the cleanup problem and not why the job failed, or reads
+"restart Zinnia" although that is not needed.
+R6. An update of Zinnia starts while files wait for the cleanup. The new version must
+finish it at its start, as after a crash.
+R7. The job has worked, and only its own folder cannot be deleted at the end. Zinnia
+reports the job as failed although every file is there.
+R8. Only the copy of the archive that Zinnia reads cannot be deleted, for example while a
+virus scanner looks at it. An extraction that was finished is undone, and opening an
+archive shows an error instead of its files.
+R9. Each file fails for the same reason, and the message repeats it for each file. The log
+says that something is left but not where.
+R10. Something blocks the files for good. The user waits for each result and before each
+later job, although nothing depends on the cleanup.

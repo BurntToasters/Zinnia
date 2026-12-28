@@ -64,20 +64,24 @@ const WINDOWS_LINK_PRIVILEGE_HINT =
 // last. Only these reasons name a member that the user can act on.
 const MEMBER_ERROR_LINE =
   /^ERROR:\s+(?:CRC Failed|Data Error|Cannot open output file|Can not open output file|Access is denied|Permission denied|Operation not permitted|Sharing violation|The process cannot access the file)\b/i;
+/** The backend's own text for a file that stayed open. */
+const OPEN_FILE_TEXT = /"([^"]+)" is being used by another process/;
 const AFFECTED_FILE_MAX_CHARS = 80;
 const WINDOWS_LINK_PRIVILEGE_SIGNAL =
   "a required privilege is not held by the client";
 const SPLIT_PART_NAME_PATTERN = /\.\d{3}(?![\w.])/;
 
 /**
- * Base name of the one member that every member error names, or "" when the
- * output names none or names more than one. Archive-level lines are skipped
- * because their path comes first.
+ * Base name of the one file that every error names, or "" when the output names
+ * none or names more than one. Archive-level lines are skipped because their path
+ * comes first, and so are the hidden files of Zinnia.
  */
 function firstAffectedFileName(diagnostic: string): string {
   const members = new Set<string>();
   for (const line of diagnostic.split(/\r?\n/)) {
     const trimmed = line.trim();
+    const openFile = OPEN_FILE_TEXT.exec(trimmed)?.[1] ?? "";
+    if (openFile && !openFile.startsWith(".zinnia-")) members.add(openFile);
     if (!MEMBER_ERROR_LINE.test(trimmed)) continue;
     const parts = trimmed.split(" : ");
     if (parts.length < 2) continue;
@@ -212,10 +216,18 @@ function looksLikeRaw7zOutput(detail: string): boolean {
 const RECOVERY_REFUSAL =
   "A previous archive transaction still requires recovery:";
 
+/** Ends the backend's error text when files of the job are still there. */
+export const FILES_LEFT_NOTE =
+  "Some files of this job could not be cleaned up yet. Zinnia tries again before the next job.";
+
 /** User-visible text for a rejected backend `invoke`; never raw 7-Zip output. */
 export function userFacingBackendError(detail: string): string {
   // It names the state and the way out, which a general hint would hide.
   if (detail.startsWith(RECOVERY_REFUSAL)) return detail;
+  if (detail.endsWith(FILES_LEFT_NOTE)) {
+    const reason = detail.slice(0, -FILES_LEFT_NOTE.length).trimEnd();
+    return `${userFacingBackendError(reason)} ${FILES_LEFT_NOTE}`;
+  }
   const hint = describe7zError("", detail);
   if (hint) return hint;
   if (looksLikeRaw7zOutput(detail)) {

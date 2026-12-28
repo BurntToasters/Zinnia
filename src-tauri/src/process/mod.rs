@@ -135,8 +135,8 @@ pub struct RunResult {
     pub archive_identity_after: Option<String>,
     #[serde(rename = "ioDiagnostics", skip_serializing_if = "Option::is_none")]
     pub io_diagnostics: Option<ArchiveIoDiagnostics>,
-    /// Notes on a successful run, such as links that were skipped. Empty for
-    /// most runs and omitted from the JSON then.
+    /// Notes on a run, such as links that were skipped. Empty for most runs and
+    /// omitted from the JSON then.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<RunNotice>,
 }
@@ -155,10 +155,13 @@ pub(crate) const NOTICE_REPLACED_BACKUP_KEPT: &str = "replaced-backup-kept";
 /// Stable kind for members left out because their name matches the Finder
 /// metadata exclusion. The names are filtered, but ordinary data can use them.
 pub(crate) const NOTICE_FINDER_METADATA_SKIPPED: &str = "finder-metadata-skipped";
+/// Stable kind for files that the job could not clean up. The next job does it.
+pub(crate) const NOTICE_FILES_LEFT: &str = "files-left";
 const NOTICE_EXAMPLE_LIMIT: usize = 5;
 
-/// A user-facing note on a run that still succeeded. The frontend maps `kind`
-/// to text and ignores kinds it does not know, so new kinds need no wire change.
+/// A user-facing note on a run that still succeeded. Only `files-left` also comes
+/// with a failed one. The frontend maps `kind` to text and ignores kinds it does
+/// not know, so new kinds need no wire change.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunNotice {
@@ -211,6 +214,16 @@ impl RunNotice {
                 .take(NOTICE_EXAMPLE_LIMIT)
                 .map(|example| crate::output::strip_control_chars(example))
                 .collect(),
+            published: None,
+        }
+    }
+
+    /// `cause` says what could not be deleted, for the log.
+    pub(crate) fn files_left(cause: &str) -> Self {
+        Self {
+            kind: NOTICE_FILES_LEFT.to_string(),
+            count: 1,
+            examples: vec![crate::output::strip_control_chars(cause)],
             published: None,
         }
     }
@@ -295,10 +308,11 @@ impl RunResult {
         mut self,
         was_cancelled: bool,
         accepted_skip: bool,
-        notices: Vec<RunNotice>,
+        mut notices: Vec<RunNotice>,
     ) -> Self {
         if was_cancelled {
-            self.notices = Vec::new();
+            notices.retain(|notice| notice.kind == NOTICE_FILES_LEFT);
+            self.notices = notices;
             return self;
         }
         self.notices = notices;

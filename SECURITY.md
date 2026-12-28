@@ -215,7 +215,10 @@ operations:
   7-Zip replaces every `*` in an `-o` argument with the archive name, so such a
   path could send writes outside Zinnia's staging folder.
 - Cancel/close keeps the global operation slot locked until the child has exited
-  and staging cleanup has completed.
+  and staging cleanup was tried. Zinnia's own files that cannot be deleted at that
+  moment are reported, and every later job that changes files tries again first.
+  When a failed job had already started to move files, those jobs are refused
+  until recovery has worked.
 - Extraction growth is limited by both expansion ratio and current free disk
   space. An archive may expand to 1 GiB, or to 1000 times its own size when that
   is more, and never to more than 1 TiB. Zinnia keeps back a reserve of one tenth

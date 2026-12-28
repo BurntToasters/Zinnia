@@ -473,14 +473,14 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
         if name == "." || name == ".." || name.is_empty() {
             continue;
         }
-        let child = open_relative_for_cleanup(directory, &name)?;
+        let child = super::in_use::retry(|| open_relative_for_cleanup(directory, &name))?;
         let attributes = child.metadata()?.file_attributes();
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
         {
             remove_directory_contents_relative(&child)?;
         }
-        mark_handle_deleted(&child)?;
+        super::in_use::retry(|| mark_handle_deleted(&child))?;
     }
     Ok(())
 }
@@ -1102,16 +1102,27 @@ pub(crate) fn open_directory_for_acl_verification(path: &Path) -> io::Result<std
 pub(crate) fn read_directory_security_descriptor(
     directory: &std::fs::File,
 ) -> io::Result<Vec<usize>> {
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    read_security_descriptor(
+        directory,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )
+}
+
+/// The `requested` parts of a security descriptor, in a buffer that is aligned for it.
+#[cfg(windows)]
+pub(super) fn read_security_descriptor(
+    directory: &std::fs::File,
+    requested: windows_sys::Win32::Security::OBJECT_SECURITY_INFORMATION,
+) -> io::Result<Vec<usize>> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    };
+    use windows_sys::Win32::Security::GetKernelObjectSecurity;
 
     let handle = directory.as_raw_handle() as HANDLE;
-    let requested = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0u32;
     let first =
         // SAFETY: `handle` is the live handle of `directory`, borrowed for this call. The null
@@ -1398,11 +1409,21 @@ pub(crate) fn create_private_dir_windows(path: &Path) -> io::Result<std::fs::Fil
             expected_descriptor.cast(),
         )
         .map_err(|error| map_windows_directory_create_error(path, error))?;
-        let actual_storage = read_directory_security_descriptor(&directory)?;
-        let actual_descriptor = actual_storage.as_ptr().cast_mut().cast();
-        verify_private_directory_security(actual_descriptor, expected_descriptor).map_err(
-            |error| io::Error::other(format!("Could not verify staging directory ACL: {error}")),
-        )?;
+        let verified = read_directory_security_descriptor(&directory).and_then(|storage| {
+            let actual_descriptor = storage.as_ptr().cast_mut().cast();
+            verify_private_directory_security(actual_descriptor, expected_descriptor).map_err(
+                |error| {
+                    io::Error::other(format!("Could not verify staging directory ACL: {error}"))
+                },
+            )
+        });
+        if let Err(error) = verified {
+            // FAT and exFAT have no permissions, so this fails there every time. The
+            // new folder is still empty, and only an empty folder can be removed.
+            drop(directory);
+            let _ = std::fs::remove_dir(path);
+            return Err(error);
+        }
         Ok(directory)
     })();
 

@@ -83,11 +83,4 @@ not set an order or a release.
   removed counts as success, so a leftover package is not reported.
 - **Old menu entry from 0.5.x on Windows:** the duplicate `ZinniaOpen` entry of
   those versions is no longer cleaned up.
-- **Settings file that cannot be read:** Replace and save refuses when the
-  settings file is a link, too large or not UTF-8. The user must delete the file
-  by hand.
-- **Start with a first job:** the main window can wait for the first job before
-  start finishes.
-- **Stale cancel message:** quick extract keeps "Could not cancel safely" on
-  screen after the job ends.
 - **Password after Test:** "Test, then extract" asks for the same password twice.

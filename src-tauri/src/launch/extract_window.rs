@@ -408,8 +408,6 @@ pub fn mark_main_window_ready(app: tauri::AppHandle) {
     super::MAIN_WINDOW_READY.store(true, Ordering::SeqCst);
     super::open_routing::emit_pending_shell_handoff_error(&app);
     crate::app_menu::flush_pending_menu_actions(&app);
-    #[cfg(feature = "e2e")]
-    start_e2e_extract_trigger(&app);
 }
 
 const CHOOSE_BUSY_MESSAGE: &str =
@@ -523,15 +521,14 @@ pub async fn choose_extract_destination(
 }
 
 #[cfg(feature = "e2e")]
-static E2E_EXTRACT_TRIGGER_STARTED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(feature = "e2e")]
 #[derive(serde::Deserialize)]
-struct E2eOpenExtractRequest {
+struct E2eOpenRequest {
     #[serde(default)]
     paths: Vec<String>,
     /// Arguments of a second start, as the single instance plugin forwards them.
     argv: Option<Vec<String>>,
+    /// Files that the user drops on the main window.
+    dropped: Option<Vec<String>>,
 }
 
 #[cfg(feature = "e2e")]
@@ -554,36 +551,47 @@ fn take_e2e_picked_folder() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(feature = "e2e")]
-fn start_e2e_extract_trigger(app: &tauri::AppHandle) {
+pub fn start_e2e_open_trigger(app: &tauri::AppHandle) {
     if !super::e2e_session_active() {
         return;
     }
     let Some(request_file) = e2e_work_file("e2e-open-extract.json") else {
         return;
     };
-    if E2E_EXTRACT_TRIGGER_STARTED.swap(true, Ordering::SeqCst) {
-        return;
+    let next_request = move || {
+        let text = take_e2e_file(&request_file)?;
+        serde_json::from_str::<E2eOpenRequest>(&text).ok()
+    };
+    // A request that is there already arrives before the window has loaded.
+    if let Some(request) = next_request() {
+        handle_e2e_open_request(app, request);
     }
     let handle = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let Some(text) = take_e2e_file(&request_file) else {
-            continue;
-        };
-        let Ok(request) = serde_json::from_str::<E2eOpenExtractRequest>(&text) else {
-            continue;
-        };
-        let target = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            if let Some(argv) = request.argv {
-                super::handle_second_start(&target, argv);
-                return;
-            }
-            if let Err(error) = spawn_extract_window(&target, request.paths) {
-                eprintln!("E2E quick-extract trigger failed: {error}");
-            }
-        });
+        if let Some(request) = next_request() {
+            let target = handle.clone();
+            let _ = handle.run_on_main_thread(move || handle_e2e_open_request(&target, request));
+        }
     });
+}
+
+#[cfg(feature = "e2e")]
+fn handle_e2e_open_request(app: &tauri::AppHandle, request: E2eOpenRequest) {
+    if let Some(argv) = request.argv {
+        super::handle_second_start(app, argv);
+        return;
+    }
+    if let Some(paths) = request.dropped {
+        use tauri::Emitter;
+        let position = serde_json::json!({ "x": 0, "y": 0 });
+        let payload = serde_json::json!({ "paths": paths, "position": position });
+        let _ = app.emit_to("main", "tauri://drag-drop", payload);
+        return;
+    }
+    if let Err(error) = spawn_extract_window(app, request.paths) {
+        eprintln!("E2E quick-extract trigger failed: {error}");
+    }
 }
 
 #[tauri::command]

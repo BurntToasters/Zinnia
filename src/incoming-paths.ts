@@ -62,9 +62,10 @@ const DIALOG_BLOCKED_START_TOAST =
 let markBackendWaitBegun: () => void = () => {};
 
 /**
- * Settles the first time an OS batch has to wait for another window's job. The
- * window startup waits on this instead of the whole queue, so startup is not
- * held for the job; the queue keeps waiting and starts its batch later.
+ * Settles the first time an OS batch has to wait for a job, of this window or of
+ * another one. The window startup waits on this instead of the whole queue, so
+ * startup is not held for the job; the queue keeps waiting and starts its batch
+ * later.
  */
 export const backendWaitStarted = new Promise<void>((resolve) => {
   markBackendWaitBegun = resolve;
@@ -176,6 +177,11 @@ function refreshIncomingPathMutationControls(): void {
   }
 }
 
+async function pauseBeforeNextCheck(): Promise<void> {
+  if (isIncomingPathMutationBlocked()) markBackendWaitBegun();
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+}
+
 /**
  * Wait for jobs/prep and any other mutator to finish, then take the applying
  * lock. No await between the free check and the set; JS is single-threaded, so
@@ -184,7 +190,7 @@ function refreshIncomingPathMutationControls(): void {
 export async function acquireIncomingPathLock(): Promise<void> {
   for (;;) {
     while (isIncomingPathBusy()) {
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+      await pauseBeforeNextCheck();
     }
     state.incomingPathsApplying = true;
     if (!isIncomingPathMutationBlocked()) {
@@ -216,7 +222,7 @@ export async function waitUntilIncomingPathsApplyingClear(): Promise<void> {
 
 async function waitUntilJobOrPrepAllowsMutation(): Promise<void> {
   while (isIncomingPathMutationBlocked()) {
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+    await pauseBeforeNextCheck();
   }
 }
 

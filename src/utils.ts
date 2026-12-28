@@ -358,6 +358,7 @@ const INPUTS_SKIPPED = "inputs-skipped";
 const EXISTING_SKIPPED = "existing-skipped";
 const EXISTING_REPLACED = "existing-replaced";
 const REPLACED_BACKUP_KEPT = "replaced-backup-kept";
+const FILES_LEFT = "files-left";
 const FINDER_METADATA_SKIPPED = "finder-metadata-skipped";
 const NOTICE_NAMES_SHOWN = 3;
 export const NOTHING_EXTRACTED_MESSAGE =
@@ -726,6 +727,17 @@ export function retainedBackupCount(result: object): number {
       0;
   }
   return total;
+}
+
+/** Why files of the job could not be cleaned up. Null when nothing is left. */
+export function filesLeftCause(result: object): string | null {
+  const notices = (result as { notices?: unknown }).notices;
+  if (!Array.isArray(notices)) return null;
+  for (const notice of notices) {
+    const parsed = parseCountedNotice(notice, FILES_LEFT, (item) => item);
+    if (parsed) return parsed.names[0] ?? "";
+  }
+  return null;
 }
 
 /** The batch sentence for files that were skipped because they already exist. */

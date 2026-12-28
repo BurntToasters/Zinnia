@@ -7,17 +7,19 @@ use tauri::{Emitter, Manager};
 use super::super::archive_snapshot::assert_archive_identity_unchanged;
 use super::super::commit::validate_staged_tree;
 use super::super::commit::{
-    commit_cleanup, commit_failure_should_scrub_staging, rollback_cleanup, PublishStrategy,
+    commit_cleanup, commit_failure_should_scrub_staging, rename_file_no_replace, rollback_cleanup,
+    PublishStrategy,
 };
 use super::super::journal::{
-    cleanup_journal_path, clear_cleanup_journal_at, file_identities_match,
+    cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, leave_stages_for_later,
     mark_extract_journal_rolled_back_at, read_cleanup_journal_at, stage_folder_unreachable,
     write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
     ExtractJournalPhase,
 };
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
-    recover_interrupted_transaction, rollback_archive_journal, wait_for_startup_recovery,
+    recover_before_job, recover_interrupted_transaction, remember_files_left,
+    rollback_archive_journal, wait_for_startup_recovery, with_files_left_note,
 };
 use super::super::staging::{
     assert_extract_archive_members_safe_with_summary, assert_update_encryption_policy,
@@ -39,6 +41,7 @@ use super::spawn::{
 use super::{
     assert_probed_version_matches_bundle, parse_7z_version, parse_run_7z_request, Run7zRequest,
 };
+use crate::fs_secure::in_use;
 use crate::output::{
     output_limit_for_command, sanitize_output, visible_stdout_line, StdoutLineFilter, WarningScan,
     MAX_OUTPUT_BYTES,
@@ -437,9 +440,9 @@ fn settle_archive_scrub_failure_at(
                 )),
             }
         }
-        CommitFailureCleanupAction::RetainForRecovery => Err(format!(
-            "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
-        )),
+        CommitFailureCleanupAction::RetainForRecovery => {
+            Err(format!("{error} Staging was kept for recovery."))
+        }
     }
 }
 
@@ -596,11 +599,11 @@ where
             }
             Err(cleanup_error) => {
                 // The old plan is restored but the new inside stage could not
-                // be removed. Its pending record stays; the caller must retain
-                // the operation slot rather than report a clean rollback.
+                // be removed. Its pending record stays, so this is no clean
+                // rollback, and the next job tries again.
                 Err(RelocationFailure::preparation(
                     PreparationPlanError::recovery(format!(
-                        "{}; the new inside staging directory {} could not be removed: {cleanup_error}. The path is preserved for inspection; restart Zinnia before the next archive operation.",
+                        "{}; the new inside staging directory {} could not be removed: {cleanup_error}.",
                         failure.into_message(),
                         new_stage.display()
                     )),
@@ -617,7 +620,7 @@ where
         // for startup scrub. Do not report a clean relocation.
         return Err(RelocationFailure::preparation(
             PreparationPlanError::recovery(format!(
-                "The recovery journal now names the relocated staging directory {}, but the previous empty sibling stage {} could not be removed: {cleanup_error}. Both staging paths are preserved for inspection; restart Zinnia before running another archive operation.",
+                "The recovery journal now names the relocated staging directory {}, but the previous empty sibling stage {} could not be removed: {cleanup_error}.",
                 new_stage.display(),
                 old_stage.display()
             )),
@@ -800,8 +803,9 @@ pub(super) fn checkpoint_cleanup_plan(state: &RunningProcess, cleanup_plan: &Cle
     }
 }
 
-/// Settle a pre-spawn failure using the same nested ownership rule as post-child
-/// finalization: release only after rollback and journal cleanup both succeed.
+/// Settle a pre-spawn failure. The slot stays taken only while 7-Zip still runs.
+/// Nothing was published, so a stage that cannot be deleted now goes to the pending
+/// list. When that fails too, the journal stays for the next job.
 pub(crate) fn settle_preparation_failure<R, J>(
     state: &RunningProcess,
     cleanup_plan: &CleanupPlan,
@@ -821,13 +825,34 @@ where
         );
     }
     if let Err(rollback_error) = rollback() {
-        return format!("{error}; staging cleanup also failed: {rollback_error}");
+        let cleared = if leave_stages_for_later(cleanup_plan) {
+            clear_journal()
+        } else {
+            Ok(())
+        };
+        if let Err(journal_error) = cleared {
+            eprintln!("Could not clear the recovery journal: {journal_error}");
+        }
+        return release_with_files_left(
+            state,
+            &format!("{error}; staging cleanup also failed: {rollback_error}"),
+        );
     }
     if let Err(journal_error) = clear_journal() {
-        return format!("{error}; recovery journal cleanup also failed: {journal_error}");
+        return release_with_files_left(
+            state,
+            &format!("{error}; recovery journal cleanup also failed: {journal_error}"),
+        );
     }
     release_preparation_failure_best_effort(state);
     error
+}
+
+/// Ends a job whose files are still there. Returns the message for the user.
+fn release_with_files_left(state: &RunningProcess, message: &str) -> String {
+    remember_files_left();
+    release_preparation_failure_best_effort(state);
+    with_files_left_note(message)
 }
 
 /// Roll back every pre-spawn resource before releasing the single-operation
@@ -860,10 +885,10 @@ pub(crate) fn finalize_preparation_error(
 }
 
 /// Settle post-child finalization without conflating the archive operation's
-/// result with recovery ownership. An outer error means cleanup is incomplete
-/// and deliberately retains the slot. An inner error is returned only after
-/// the caller's journal-clear callback has run and the slot released; that
-/// callback may deliberately retain the journal for recovery.
+/// result with recovery ownership. An outer error means cleanup is incomplete:
+/// the journal stays, and the next job finishes it. An inner error is returned
+/// only after the caller's journal-clear callback has run; that callback may
+/// deliberately retain the journal for recovery. The slot is always released.
 pub(crate) fn settle_archive_finalization<F>(
     state: &RunningProcess,
     finalize_result: Result<Result<(), String>, String>,
@@ -872,7 +897,10 @@ pub(crate) fn settle_archive_finalization<F>(
 where
     F: FnOnce() -> Result<(), String>,
 {
-    let operation_result = finalize_result?;
+    let operation_result = match finalize_result {
+        Ok(result) => result,
+        Err(error) => return Err(release_with_files_left(state, &error)),
+    };
     // Finalization completed; a transient unlink error must not wedge the slot.
     // Startup recovery treats a committed journal as cleanup-safe.
     let journal_result = clear_journal();
@@ -1153,10 +1181,11 @@ pub(super) async fn prepare_compound_tar_snapshot(
         };
 
         let max_bytes = cleanup_plan.max_extract_bytes.unwrap_or(u64::MAX);
+        in_use::begin_step(in_use::TO_PUBLISH);
         validate_staged_tree(&outer_stage, max_bytes)?;
         let inner = find_single_compound_tar(&outer_stage)?;
         let promoted = snapshot_parent.join(format!(".zinnia-compound-{token}.tar"));
-        std::fs::rename(&inner, &promoted)
+        rename_file_no_replace(&inner, &promoted)
             .map_err(|error| format!("Could not stage the inner TAR archive: {error}"))?;
         crate::fs_secure::remove_dir_all_for_cleanup(&outer_stage)
             .map_err(|error| format!("Could not finish compound TAR staging cleanup: {error}"))?;
@@ -1173,6 +1202,7 @@ pub(super) async fn prepare_compound_tar_snapshot(
             .map(|process| process.child.is_some())
             .unwrap_or(true);
         if !keep_stage {
+            in_use::begin_step(in_use::TO_CLEAN_UP);
             let _ = crate::fs_secure::remove_dir_all_for_cleanup(&outer_stage);
         }
     }
@@ -1432,17 +1462,14 @@ pub(super) async fn run_7z_inner(
     }
     if requires_recovery {
         let recovery_app = app.clone();
-        let recovery_result = match tokio::task::spawn_blocking(move || {
-            recover_interrupted_transaction(&recovery_app)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                release_prepare_slot_best_effort(&state);
-                return Err(format!("Archive recovery worker failed: {error}"));
-            }
-        };
+        let recovery_result =
+            match tokio::task::spawn_blocking(move || recover_before_job(&recovery_app)).await {
+                Ok(result) => result,
+                Err(error) => {
+                    release_prepare_slot_best_effort(&state);
+                    return Err(format!("Archive recovery worker failed: {error}"));
+                }
+            };
         if let Err(error) = recovery_result {
             release_prepare_slot_best_effort(&state);
             return Err(format!(
@@ -1510,9 +1537,7 @@ pub(super) async fn run_7z_inner(
         Ok(Err(error)) => {
             let (message, recovery_required) = error.into_parts();
             if recovery_required {
-                return Err(format!(
-                "{message}; preparation ownership was retained and the operation slot was not released."
-            ));
+                return Err(release_with_files_left(&state, &message));
             }
             release_prepare_slot_best_effort(&state);
             return Err(message);
@@ -1595,14 +1620,14 @@ pub(super) async fn run_7z_inner(
         Err(failure) if failure.is_visible_but_unconfirmed() => {
             // The journal rename is visible but its directory entry is not
             // proven durable. Rolling the stage back or clearing the journal
-            // could contradict the state the next launch reads from disk.
-            // Release the slot so the next operation's recovery gate can
-            // reconcile it; keep the stage and its pending record.
-            release_preparation_failure_best_effort(&state);
-            return Err(format!(
-                "The recovery journal was written but its folder entry could not be flushed: {failure} \
-                 The staging directory and its pending recovery record were retained; Zinnia will \
-                 finish recovery before the next archive operation."
+            // could contradict the state the next job reads from disk, so its
+            // recovery does that.
+            release_snapshot_handles_for_plan(&cleanup_plan);
+            return Err(release_with_files_left(
+                &state,
+                &format!(
+                    "The recovery journal was written but its folder entry could not be flushed: {failure}"
+                ),
             ));
         }
         Err(failure) => {
@@ -1724,23 +1749,21 @@ pub(super) async fn run_7z_inner(
             existing_policy.replaces_files(),
         ) {
             if failure.requires_recovery() {
-                // Preparation ownership was retained, so keep the plan, journal,
-                // and slot. Relocation can stop after the journal has already
-                // switched to the new inside stage (old-stage cleanup failure),
-                // not only before it, so startup recovery must verify whichever
+                // Keep the journal. Relocation can stop after the journal has
+                // already switched to the new inside stage (old-stage cleanup
+                // failure), not only before it, so recovery must verify whichever
                 // stage ownership record the journal names.
-                return Err(format!(
-                    "{}; preparation ownership was retained and the operation slot was not released.",
-                    failure.into_message()
-                ));
+                release_snapshot_handles_for_plan(&cleanup_plan);
+                return Err(release_with_files_left(&state, &failure.into_message()));
             }
             if failure.is_visible_but_unconfirmed() {
-                release_preparation_failure_best_effort(&state);
-                return Err(format!(
-                    "The recovery journal was updated but its folder entry could not be flushed: {} \
-                     The relocated staging directory and its pending recovery record were retained; \
-                     Zinnia will finish recovery before the next archive operation.",
-                    failure.message()
+                release_snapshot_handles_for_plan(&cleanup_plan);
+                return Err(release_with_files_left(
+                    &state,
+                    &format!(
+                        "The recovery journal was updated but its folder entry could not be flushed: {}",
+                        failure.message()
+                    ),
                 ));
             }
             return Err(finalize_preparation_error(
@@ -1906,13 +1929,13 @@ pub(super) async fn run_7z_inner(
                     // reads from disk. The child is stopped, but the owned stage,
                     // its pending record, and the journal are retained.
                     terminate_registered_child_async(&app, &child).await?;
-                    release_preparation_failure_best_effort(&state);
-                    return Err(format!(
-                        "The recovery journal was updated with the running 7-Zip child but its \
-                         folder entry could not be flushed: {failure} The 7-Zip child was stopped; \
-                         the staging directory, its pending recovery record, and the journal were \
-                         retained. Restart Zinnia to finish recovery before running another archive \
-                         operation."
+                    release_snapshot_handles_for_plan(&cleanup_plan);
+                    return Err(release_with_files_left(
+                        &state,
+                        &format!(
+                            "The recovery journal was updated with the running 7-Zip child but its \
+                             folder entry could not be flushed: {failure}"
+                        ),
                     ));
                 }
                 Err(failure) => {
@@ -2190,6 +2213,8 @@ pub(super) async fn run_7z_inner(
     let existing_replaced_slot = existing_replaced.clone();
     let replaced_backup_kept = Arc::new(Mutex::new(None::<RunNotice>));
     let replaced_backup_kept_slot = replaced_backup_kept.clone();
+    let files_left = Arc::new(Mutex::new(None::<RunNotice>));
+    let files_left_slot = files_left.clone();
     let journal_retained = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let journal_retained_slot = journal_retained.clone();
 
@@ -2258,6 +2283,7 @@ pub(super) async fn run_7z_inner(
     let finalization_started = std::time::Instant::now();
     let cancelled_by_user = was_cancelled && abort_reason.is_none();
     let finalize_join = tokio::task::spawn_blocking(move || {
+    in_use::begin_step(in_use::TO_PUBLISH);
     // Exit 1 is usually partial data. Publish only the narrow metadata-only
     // warning class identified above; every other warning rolls back.
     // The outer Result tracks whether cleanup is complete. The inner Result
@@ -2270,14 +2296,33 @@ pub(super) async fn run_7z_inner(
     // the job first, because it cannot read the folder either.
     let output_lost = !cancelled_by_user && output_folder_lost(&finalize_plan);
     if !commit_ok || output_lost {
-        if let Err(error) = rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
-            Err(format!("7z operation ended, but rollback failed: {error}"))
-        } else if output_lost {
-            Ok(Err(OUTPUT_FOLDER_LOST_MESSAGE.to_string()))
+        let reason = if output_lost {
+            Some(OUTPUT_FOLDER_LOST_MESSAGE)
         } else if create_nothing_readable && !was_cancelled {
-            Ok(Err(NOTHING_READABLE_MESSAGE.to_string()))
+            Some(NOTHING_READABLE_MESSAGE)
         } else {
-            Ok(Ok(()))
+            None
+        };
+        let rolled_back =
+            rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal);
+        let left = rolled_back.err();
+        if let Some(error) = &left {
+            // The result of 7-Zip says more to the user than a failed cleanup.
+            remember_files_left();
+            if let Ok(mut slot) = files_left_slot.lock() {
+                *slot = Some(RunNotice::files_left(error));
+            }
+            journal_retained_slot.store(
+                !leave_stages_for_later(&finalize_plan),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        match (reason, left) {
+            (None, _) => Ok(Ok(())),
+            (Some(reason), None) => Ok(Err(reason.to_string())),
+            (Some(reason), Some(error)) => {
+                Ok(Err(with_files_left_note(&format!("{reason} {error}"))))
+            }
         }
     } else {
         if let Some(message) = create_replace_refusal {
@@ -2503,6 +2548,12 @@ pub(super) async fn run_7z_inner(
                         *slot = Some(notice);
                     }
                 }
+                if let Some(cause) = outcome.files_left {
+                    remember_files_left();
+                    if let Ok(mut slot) = files_left_slot.lock() {
+                        *slot = Some(RunNotice::files_left(&cause));
+                    }
+                }
                 journal_retained_slot.store(
                     outcome.journal_retained,
                     std::sync::atomic::Ordering::Release,
@@ -2523,13 +2574,9 @@ pub(super) async fn run_7z_inner(
                 if error.is_visible_but_unconfirmed() {
                     // A commit marker may already be visible. Live rollback,
                     // scrub, backup disposal or journal clearing would
-                    // contradict it. Retain the transaction and keep the slot
-                    // until a restart runs recovery against the visible phase.
-                    return Err(format!(
-                        "{} The transaction was retained for recovery; restart Zinnia before running \
-                         another archive operation.",
-                        error.message()
-                    ));
+                    // contradict it. The next job runs recovery against the
+                    // visible phase, after it has flushed the journal's folder.
+                    return Err(error.into_message());
                 }
                 let error = error.into_message();
                 match commit_failure_cleanup_action(
@@ -2539,9 +2586,8 @@ pub(super) async fn run_7z_inner(
                 ) {
                     CommitFailureCleanupAction::RetryOwnStagingOnly => {
                         // Input-only/nontransactional plans own no recovery
-                        // journal. Retry their own staging cleanup and release
-                        // the slot only after it succeeds; never touch a
-                        // previous journal.
+                        // journal. Retry their own staging cleanup, and never
+                        // touch a previous journal.
                         settle_archive_scrub_failure_at(
                             &finalize_plan,
                             finalize_owns_journal,
@@ -2592,9 +2638,7 @@ pub(super) async fn run_7z_inner(
                             return Ok(Err(error));
                         }
                         // Keep stage for journal recovery (update backups / extract merge).
-                        Err(format!(
-                            "{error} Staging was kept for recovery; restart Zinnia if output looks wrong."
-                        ))
+                        Err(format!("{error} Staging was kept for recovery."))
                     }
                 }
             }
@@ -2610,11 +2654,8 @@ pub(super) async fn run_7z_inner(
     if let Some(diagnostics) = io_diagnostics.as_mut() {
         diagnostics.phase_times.finalization = elapsed_ms(finalization_started);
     }
-    // Keep the operation slot fail-closed until finalization and durable
-    // journal removal both succeed. A cleanup-complete operation error is
-    // returned only after the slot is released.
-    // A retained journal is the record of backups that still need deleting, so
-    // it stays for the next start, which finishes the job. Commit finalization
+    // A retained journal is the record of files that still need deleting, so it
+    // stays for the next job or start, which finishes the work. Commit finalization
     // and the successful recovery pass above both record their own retention
     // decision in this atomic; do not clear over either of them.
     let keep_journal = journal_retained.load(std::sync::atomic::Ordering::Acquire);
@@ -2632,8 +2673,13 @@ pub(super) async fn run_7z_inner(
             }
         }
     }
+    let files_left = files_left.lock().ok().and_then(|mut slot| slot.take());
     if let Some(reason) = abort_reason {
-        return Err(reason);
+        return Err(if files_left.is_some() {
+            with_files_left_note(&reason)
+        } else {
+            reason
+        });
     }
 
     // Snapshot handles only protect preflight/extraction. Release them before
@@ -2674,6 +2720,7 @@ pub(super) async fn run_7z_inner(
         .map(|removed| removed.clone())
         .unwrap_or_default();
     let mut notices = Vec::new();
+    notices.extend(files_left);
     if let Some(paths) = create_skipped.as_ref() {
         notices.push(RunNotice::inputs_skipped(paths.len() as u64, paths));
     }
@@ -3454,15 +3501,6 @@ Warnings: 1
             CommitFailureCleanupAction::RetainForRecovery,
             "a backup must keep the transaction recovery-owned"
         );
-        std::fs::remove_file(&backup).expect("remove backup");
-        assert_eq!(
-            commit_failure_cleanup_action(
-                &archive,
-                true,
-                "Some error; transaction was committed, but recovery artifact cleanup failed"
-            ),
-            CommitFailureCleanupAction::RetainForRecovery
-        );
     }
 
     #[test]
@@ -3514,7 +3552,7 @@ Warnings: 1
     }
 
     #[test]
-    fn failed_input_stage_retry_keeps_the_slot_and_previous_journal() {
+    fn failed_input_stage_retry_keeps_the_previous_journal() {
         let root = TestRoot::new("input-retry-fails");
         let plan = input_only_plan(&root);
         let input_stage = plan

@@ -8,6 +8,24 @@ pub(crate) fn copy_windows_zone_identifier(
     copy_windows_zone_identifier_with_identity(source, destination, None)
 }
 
+/// True when the drive has no named streams, so no file there can have the mark.
+/// FAT and exFAT report an invalid name.
+fn has_no_named_streams(error: &std::io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const ERROR_INVALID_NAME: i32 = 123;
+    matches!(
+        error.raw_os_error(),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+                | ERROR_INVALID_NAME
+        )
+    )
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn copy_windows_zone_identifier_with_identity(
     source: &std::path::Path,
@@ -67,7 +85,11 @@ pub(crate) fn copy_windows_zone_identifier_with_identity(
 
     let mut source_stream = match std::fs::File::open(stream_path(source)) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound || has_no_named_streams(&error) =>
+        {
+            return Ok(());
+        }
         Err(error) => {
             return Err(format!("Could not read archive Mark-of-the-Web: {error}"));
         }
@@ -105,10 +127,6 @@ pub(crate) fn copy_windows_zone_identifier_with_identity(
     let Some(payload) = decode_zone_identifier(&contents) else {
         return Err("Archive Mark-of-the-Web has an invalid format.".to_string());
     };
-    const ERROR_INVALID_FUNCTION: i32 = 1;
-    const ERROR_NOT_SUPPORTED: i32 = 50;
-    const ERROR_INVALID_PARAMETER: i32 = 87;
-    const ERROR_INVALID_NAME: i32 = 123;
     let mut destination_stream = match std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -116,17 +134,7 @@ pub(crate) fn copy_windows_zone_identifier_with_identity(
         .open(stream_path(destination))
     {
         Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(
-                    ERROR_INVALID_FUNCTION
-                        | ERROR_NOT_SUPPORTED
-                        | ERROR_INVALID_PARAMETER
-                        | ERROR_INVALID_NAME
-                )
-            ) =>
-        {
+        Err(error) if has_no_named_streams(&error) => {
             eprintln!(
                 "Skipping Mark-of-the-Web for {}: the destination volume does not support alternate data streams ({error}).",
                 destination.display()

@@ -20,6 +20,7 @@ use super::{
     archive_backup_path, archive_destination_for, archive_destination_snapshot_from_open_file,
     archive_family, CommitError,
 };
+use crate::fs_secure::in_use;
 
 fn restore_archive_backups(
     backups: Vec<(
@@ -28,6 +29,7 @@ fn restore_archive_backups(
         super::super::journal::FileIdentity,
     )>,
 ) -> Vec<String> {
+    in_use::begin_step(in_use::TO_PUT_BACK);
     let mut restore_errors = Vec::new();
     for (backup, target, identity) in backups.into_iter().rev() {
         let restore = ensure_recovery_path_unchanged(&backup, &identity)
@@ -47,6 +49,7 @@ fn ownership_error(failure: super::super::journal::JournalWriteFailure) -> Commi
         .with_context("Archive recovery ownership update failed")
 }
 
+/// Returns the strategy, and why its own files could not be deleted after the commit.
 pub(crate) fn promote_archive_family_with_commit<F, B, R>(
     staged: &std::path::Path,
     destination: &std::path::Path,
@@ -55,7 +58,7 @@ pub(crate) fn promote_archive_family_with_commit<F, B, R>(
     mut record_backup: B,
     mut record_published: R,
     mark_committed: F,
-) -> Result<PublishStrategy, CommitError>
+) -> Result<(PublishStrategy, Option<String>), CommitError>
 where
     F: FnOnce() -> Result<(), super::super::journal::JournalWriteFailure>,
     B: FnMut(
@@ -360,27 +363,24 @@ where
         };
     }
 
-    // The archive family is durably committed. Cleanup is still part of the
-    // owned operation: validate the complete backup set before deleting backup
-    // zero, remove all sibling artifacts before the stage, and report failure
-    // while preserving the committed publication and recovery ownership.
+    // The archive family is durably committed. The cleanup validates the complete
+    // backup set before it deletes backup zero, and removes all sibling artifacts
+    // before the stage.
     let backup_identities = backups
         .iter()
         .map(|(_, _, identity)| Some(identity.clone()))
         .collect::<Vec<_>>();
-    super::super::journal::cleanup_transaction_artifacts(
+    let files_left = super::super::journal::cleanup_transaction_artifacts(
         stage_dir,
         Some(expected_stage_identity),
         None,
         None,
         &backup_identities,
     )
-    .map_err(|error| {
-        format!(
-            "Archive was committed, but recovery artifact cleanup failed; published archives were preserved: {error}"
-        )
-    })?;
-    Ok(publish_strategy.unwrap_or(PublishStrategy::DirectRename))
+    .err()
+    .map(|error| super::could_not_delete(stage_dir, &error));
+    let strategy = publish_strategy.unwrap_or(PublishStrategy::DirectRename);
+    Ok((strategy, files_left))
 }
 
 #[cfg(test)]
@@ -436,13 +436,7 @@ pub(crate) fn archive_stage_has_recovery_backups(stage_dir: &std::path::Path) ->
 
 /// After a failed commit, only scrub staging when it cannot be needed for recovery.
 pub(crate) fn commit_failure_should_scrub_staging(plan: &CleanupPlan, error: &str) -> bool {
-    // Once publication crossed its durable marker, any cleanup failure remains
-    // recovery-owned even when all visible artifacts appear absent. The caller
-    // must retain the journal, pending record, and operation slot for startup to
-    // replay the identity-checked cleanup boundary.
-    if error.contains("was committed, but recovery artifact cleanup failed")
-        || error.contains("recovery ownership update failed")
-    {
+    if error.contains("recovery ownership update failed") {
         return false;
     }
     // Extract merge/journal recovery needs the stage; never wipe it here.

@@ -271,7 +271,7 @@ fn preparation_failure_release_clears_every_soft_lock_field() {
 }
 
 #[test]
-fn preparation_cleanup_releases_only_after_every_recovery_boundary_succeeds() {
+fn preparation_failure_always_releases_the_slot_and_keeps_an_unfinished_journal() {
     fn preparing_state() -> RunningProcess {
         RunningProcess(std::sync::Mutex::new(ProcessState {
             preparing: true,
@@ -318,17 +318,13 @@ fn preparation_cleanup_releases_only_after_every_recovery_boundary_succeeds() {
     );
     assert!(message.contains("operation failed"));
     assert!(message.contains("rollback failed"));
+    assert!(message.contains("could not be cleaned up yet"));
     assert!(
         !clear_called.get(),
         "journal must remain after rollback failure"
     );
     let rollback_state = lock_process(&rollback_owned).expect("rollback-owned state");
-    assert!(ensure_idle(&rollback_state).is_err());
-    assert!(rollback_state.preparing);
-    assert!(rollback_state.cancelling);
-    assert_eq!(rollback_state.owner_label.as_deref(), Some("main"));
-    assert_eq!(rollback_state.abort_reason.as_deref(), Some("cancelled"));
-    assert!(rollback_state.cleanup_plan.is_some());
+    assert!(ensure_idle(&rollback_state).is_ok());
     drop(rollback_state);
 
     let journal_owned = preparing_state();
@@ -341,13 +337,9 @@ fn preparation_cleanup_releases_only_after_every_recovery_boundary_succeeds() {
     );
     assert!(message.contains("operation failed"));
     assert!(message.contains("journal clear failed"));
+    assert!(message.contains("could not be cleaned up yet"));
     let journal_state = lock_process(&journal_owned).expect("journal-owned state");
-    assert!(ensure_idle(&journal_state).is_err());
-    assert!(journal_state.preparing);
-    assert!(journal_state.cancelling);
-    assert_eq!(journal_state.owner_label.as_deref(), Some("main"));
-    assert_eq!(journal_state.abort_reason.as_deref(), Some("cancelled"));
-    assert!(journal_state.cleanup_plan.is_some());
+    assert!(ensure_idle(&journal_state).is_ok());
 }
 
 #[test]
@@ -528,7 +520,7 @@ fn volume_root_extract_staging_falls_back_inside_when_sibling_parent_denies() {
 }
 
 #[test]
-fn finalization_releases_only_after_cleanup_completes() {
+fn finalization_always_releases_the_slot_and_keeps_an_unfinished_journal() {
     fn finalizing_state() -> RunningProcess {
         RunningProcess(std::sync::Mutex::new(ProcessState {
             cancelling: true,
@@ -559,9 +551,10 @@ fn finalization_releases_only_after_cleanup_completes() {
         },
     )
     .expect_err("incomplete cleanup must fail");
-    assert_eq!(error, "recovery required");
+    assert!(error.starts_with("recovery required. "), "{error}");
+    assert!(error.contains("could not be cleaned up yet"));
     assert!(!clear_called.get());
-    assert!(ensure_idle(&lock_process(&recovery_owned).expect("owned state")).is_err());
+    assert!(ensure_idle(&lock_process(&recovery_owned).expect("owned state")).is_ok());
 
     let journal_owned = finalizing_state();
     let error = settle_archive_finalization(&journal_owned, Ok(Ok(())), || {
@@ -3778,37 +3771,6 @@ fn directory_partial_publish_rollback_preserves_replacement_tree() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_rejects_publish_identity_without_publish_path() {
-    use super::commit::rollback_move_records;
-
-    let root = temp_root("zinnia-windows-identity-without-temp");
-    let staged = root.join("staged");
-    let destination = root.join("destination");
-    std::fs::create_dir_all(&staged).expect("staged tree");
-    std::fs::create_dir_all(&destination).expect("destination tree");
-    let source = staged.join("new.txt");
-    let target = destination.join("new.txt");
-    std::fs::write(&source, b"staged copy").expect("staged source");
-    std::fs::write(&target, b"published").expect("published target");
-    let identity = super::journal::path_identity(&target).expect("target identity");
-    let plan = vec![MoveRecord {
-        source,
-        target,
-        publish_temp: None,
-        publish_identity: Some(identity),
-        replaced: None,
-    }];
-    let err = rollback_move_records(&staged, &destination, &plan)
-        .expect_err("Windows requires publish_temp with identity");
-    assert!(
-        err.contains("without a publish path"),
-        "unexpected rejection: {err}"
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
 #[test]
 fn hardlink_partial_publish_rollback_fails_closed_without_identity() {
     use super::commit::rollback_move_records;
@@ -6925,10 +6887,6 @@ fn commit_failure_scrub_skips_stages_with_recovery_backups() {
     assert!(commit_failure_should_scrub_staging(
         &plan_with_backup,
         "Could not publish archive"
-    ));
-    assert!(!commit_failure_should_scrub_staging(
-        &plan_with_backup,
-        "Archive was committed, but recovery artifact cleanup failed; published archives were preserved: sync failed"
     ));
     assert!(!commit_failure_should_scrub_staging(
         &plan_with_backup,

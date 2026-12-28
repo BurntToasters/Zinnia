@@ -1,7 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
@@ -23,11 +21,12 @@ import {
   readJsonIfPresent,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
+import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
+import { connectVirtualDrive } from "../helpers/virtual-drive.js";
 
 // Jobs on FAT32 and exFAT drives. Such a drive can give a file a new ID when it
 // is renamed, and Zinnia compares IDs to find out whether a file was changed.
-// The drives are virtual disks: diskpart on Windows, hdiutil on macOS.
-// Failure inventory: docs/validation/stable-0.7.1.failure-modes.md (V1 to V9).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D11).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
@@ -39,119 +38,26 @@ const FILES = {
   "empty.txt": "",
   "sub/b.txt": "new b\n",
 };
-const WINDOWS = process.platform === "win32";
-// Microsoft asks for this pause between two diskpart scripts.
-const DISKPART_PAUSE_MS = 15_000;
-let diskpartEndedAt = 0;
 
-function run(command, ...args) {
-  const result = spawnSync(command, args, {
-    encoding: "utf8",
-    timeout: 180_000,
-    windowsHide: true,
-  });
-  if (result.status !== 0) {
-    const detail = [result.error?.message, result.stdout, result.stderr];
-    throw new Error(`${command} failed: ${detail.filter(Boolean).join(" ")}`, {
-      cause: result.error,
-    });
-  }
-  return result.stdout;
+/** The ID that the system gives a file or folder. Evidence only. */
+function entryId(entry) {
+  return String(fs.statSync(entry, { bigint: true }).ino);
 }
 
-async function diskpart(...commands) {
-  await delay(Math.max(diskpartEndedAt + DISKPART_PAUSE_MS - Date.now(), 0));
-  const script = path.join(ROOT, "diskpart.txt");
-  fs.writeFileSync(script, `${commands.join("\r\n")}\r\n`);
-  try {
-    return run("diskpart", "/s", script);
-  } finally {
-    diskpartEndedAt = Date.now();
-  }
-}
-
-/** Connects an empty virtual disk. Returns its root and how to remove it. */
-async function connectDrive(fileSystem) {
-  const label = `ZIN${fileSystem.toUpperCase()}`;
-  if (WINDOWS) {
-    const image = path.join(ROOT, `${fileSystem}.vhdx`);
-    const letter = [..."RSTUVWXYZ"].find(
-      (name) => !fs.existsSync(`${name}:\\`),
-    );
-    const remove = () =>
-      diskpart(`select vdisk file="${image}"`, "detach vdisk");
-    try {
-      await diskpart(
-        `create vdisk file="${image}" maximum=512 type=expandable`,
-        `select vdisk file="${image}"`,
-        "attach vdisk",
-        "create partition primary",
-        `format fs=${fileSystem} quick label=${label}`,
-        `assign letter=${letter}`,
-      );
-    } catch (error) {
-      // The disk may be attached already. The first error is the one to report.
-      if (fs.existsSync(image)) await remove().catch(() => undefined);
-      throw error;
-    }
-    return { root: `${letter}:\\`, remove };
-  }
-  const image = path.join(ROOT, `${fileSystem}.sparseimage`);
-  const root = path.join(ROOT, label);
-  const type = fileSystem === "FAT32" ? "MS-DOS FAT32" : fileSystem;
-  fs.mkdirSync(root);
-  run(
-    "hdiutil",
-    ...["create", "-size", "512m", "-fs", type, "-type", "SPARSE"],
-    ...["-volname", label, image],
-  );
-  const attached = run(
-    "hdiutil",
-    ...["attach", "-nobrowse", "-noautoopen", "-mountpoint", root, image],
-  );
-  const [device] = /^\/dev\/disk\d+/.exec(attached);
-  return { root, remove: () => run("hdiutil", "detach", "-force", device) };
-}
-
-/** Windows keeps a file locked for a moment after its last use. */
-function removeFolder(folder) {
-  const options = { recursive: true, force: true };
-  fs.rmSync(folder, { ...options, maxRetries: 10, retryDelay: 200 });
-}
-
-function writeFiles(folder, files) {
-  for (const [name, content] of Object.entries(files)) {
-    const file = path.join(folder, name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, content);
-  }
-}
-
-/** Names of the files that are missing or have other content. */
-function wrongFiles(folder, files) {
-  return Object.keys(files).filter((name) => {
-    const file = path.join(folder, name);
-    return (
-      !fs.existsSync(file) || fs.readFileSync(file, "utf8") !== files[name]
-    );
-  });
-}
-
-/** Whether a file on this drive keeps its ID. Evidence only. */
-function keepsId(folder, content) {
-  const id = (file) => fs.statSync(file, { bigint: true }).ino;
-  const first = path.join(folder, "id-first");
-  const second = path.join(folder, "id-second");
-  const moved = path.join(folder, "id-folder", "id-first");
+/** The same entry under its first name, another name and in another folder. */
+function idsAfterRenames(folder, create) {
+  const first = path.join(folder, "first");
+  const second = path.join(folder, "a-longer-second-name");
+  const moved = path.join(folder, "other", "first");
   fs.mkdirSync(path.dirname(moved));
-  fs.writeFileSync(first, content);
-  const original = id(first);
+  create(first);
+  const ids = { created: entryId(first) };
   fs.renameSync(first, second);
-  const afterRename = id(second) === original;
+  ids.renamed = entryId(second);
   fs.renameSync(second, moved);
-  const afterMove = id(moved) === original;
+  ids.moved = entryId(moved);
   fs.rmSync(path.dirname(moved), { recursive: true });
-  return { afterRename, afterMove };
+  return ids;
 }
 
 function errorToasts() {
@@ -164,6 +70,10 @@ function errorToasts() {
 
 // Once for both drives: the first group leaves the app in Power.
 before(async () => {
+  removeFolder(SOURCE);
+  writeFiles(SOURCE, FILES);
+  fs.rmSync(ARCHIVE, { force: true });
+  run7z(requireHostSidecar(), ["a", "-t7z", ARCHIVE, "."], { cwd: SOURCE });
   await waitForMainWindow();
   await waitForE2eHook();
 });
@@ -176,27 +86,21 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
     let work = "";
 
     before(async function () {
-      if (!WINDOWS && process.platform !== "darwin") {
-        console.warn("fat-drives: skipped; there is no case for this system");
-        this.skip();
-      }
-      removeFolder(ROOT);
-      writeFiles(SOURCE, FILES);
-      run7z(requireHostSidecar(), ["a", "-t7z", ARCHIVE, "."], { cwd: SOURCE });
-      try {
-        drive = await connectDrive(fileSystem);
-      } catch (error) {
-        // diskpart needs an administrator, which every CI runner is.
-        if (process.env.CI || error.cause?.code !== "EACCES") throw error;
-        console.warn("fat-drives: skipped; diskpart needs an administrator");
-        this.skip();
-      }
+      const root = path.join(ROOT, fileSystem);
+      removeFolder(root);
+      drive = await connectVirtualDrive({
+        folder: root,
+        fileSystem,
+        megabytes: 512,
+      });
+      if (!drive) this.skip();
       work = path.join(drive.root, "work");
       fs.mkdirSync(work);
-      const ids = { content: keepsId(work, "text"), empty: keepsId(work, "") };
       writeEvidence(EVIDENCE_DIR, `fat-drives-${fileSystem}-ids`, {
         scenario: `fat-drives-${fileSystem}-ids`,
-        keepsId: ids,
+        file: idsAfterRenames(work, (file) => fs.writeFileSync(file, "text")),
+        emptyFile: idsAfterRenames(work, (file) => fs.writeFileSync(file, "")),
+        folder: idsAfterRenames(work, (entry) => fs.mkdirSync(entry)),
       });
     });
 

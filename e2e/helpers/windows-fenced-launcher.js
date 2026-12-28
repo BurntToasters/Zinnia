@@ -5,7 +5,8 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 
-const STARTUP_TIMEOUT_MS = 20_000;
+// The first PowerShell on a cold machine takes many times longer than the next ones.
+export const STARTUP_TIMEOUT_MS = 60_000;
 
 const LAUNCHER_SOURCE = String.raw`
 const fs = require("node:fs");

@@ -415,6 +415,20 @@ fn file_identity_for_entry(
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
     } != 0;
+    let cluster = if is_fat_volume(handle, info.dwVolumeSerialNumber) {
+        first_cluster(handle)
+    } else {
+        None
+    };
+    if let Some(cluster) = cluster {
+        return Ok(FileIdentity::Windows {
+            volume_serial_number: info.dwVolumeSerialNumber,
+            file_index: FIRST_CLUSTER_ID | cluster,
+            volume_serial_number_64: None,
+            file_id_128: None,
+            fingerprint: None,
+        });
+    }
     Ok(FileIdentity::Windows {
         volume_serial_number: info.dwVolumeSerialNumber,
         file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
@@ -422,6 +436,96 @@ fn file_identity_for_entry(
         file_id_128: has_extended_id.then_some(extended.FileId.Identifier),
         fingerprint: None,
     })
+}
+
+/// Marks an index that was made from a first cluster, so it never matches an index
+/// that an older version recorded for the same drive.
+#[cfg(windows)]
+const FIRST_CLUSTER_ID: u64 = 1 << 63;
+
+/// FAT and exFAT have no file IDs. Windows makes one from the place of the
+/// directory entry there, so every rename changes it. Remembers the last volume,
+/// because this is asked for every file.
+#[cfg(windows)]
+fn is_fat_volume(handle: windows_sys::Win32::Foundation::HANDLE, serial_number: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    static LAST_VOLUME: std::sync::Mutex<Option<(u32, bool)>> = std::sync::Mutex::new(None);
+    let mut last_volume = LAST_VOLUME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Virtual drives can all report 0.
+    if let Some((known, is_fat)) = *last_volume {
+        if known == serial_number && serial_number != 0 {
+            return is_fat;
+        }
+    }
+    let mut name = [0u16; 32];
+    // SAFETY: `handle` is open for the call and only borrowed. The pointers that are null are
+    // optional. `name` is a writable buffer, and its length is passed in UTF-16 units.
+    let known = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } != 0;
+    if !known {
+        return false;
+    }
+    let length = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..length]);
+    let is_fat = ["FAT", "FAT32", "exFAT"].contains(&name.as_str());
+    *last_volume = Some((serial_number, is_fat));
+    is_fat
+}
+
+/// Number of the first cluster of a file or folder. A rename keeps it. `None` for
+/// an empty file, and where the drive does not tell.
+#[cfg(windows)]
+fn first_cluster(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
+    use windows_sys::Win32::System::Ioctl::{
+        FSCTL_GET_RETRIEVAL_POINTERS, RETRIEVAL_POINTERS_BUFFER, STARTING_VCN_INPUT_BUFFER,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let start = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+    // SAFETY: RETRIEVAL_POINTERS_BUFFER is a plain C struct of integers, so the all-zero bit
+    // pattern is valid.
+    let mut extents: RETRIEVAL_POINTERS_BUFFER = unsafe { std::mem::zeroed() };
+    let mut returned = 0u32;
+    // SAFETY: `handle` is open for the call and only borrowed. Both buffers are live locals of the
+    // types that this control code reads and writes, and their exact sizes are passed.
+    let complete = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            (&start as *const STARTING_VCN_INPUT_BUFFER).cast(),
+            std::mem::size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+            (&mut extents as *mut RETRIEVAL_POINTERS_BUFFER).cast(),
+            std::mem::size_of::<RETRIEVAL_POINTERS_BUFFER>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    // The buffer holds one extent. A file with more of them reports ERROR_MORE_DATA.
+    // SAFETY: GetLastError only reads the error value of this thread.
+    if !complete && unsafe { GetLastError() } != ERROR_MORE_DATA {
+        return None;
+    }
+    if extents.ExtentCount == 0 {
+        return None;
+    }
+    u64::try_from(extents.Extents[0].Lcn).ok()
 }
 
 fn os_value_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
@@ -701,15 +805,16 @@ pub(crate) fn ensure_path_entry_identity(
 
 fn quarantined_regular_file_matches(
     file: &mut std::fs::File,
+    identity: &FileIdentity,
     expected: &FileIdentity,
 ) -> Result<bool, String> {
     use sha2::Digest as _;
     use std::io::{Read as _, Seek as _};
 
-    let before_identity = file_identity(file)?;
-    if !file_identities_match(&before_identity, expected) {
+    if !file_identities_match(identity, expected) {
         return Ok(false);
     }
+    let before_identity = file_identity(file)?;
     let Some(expected_fingerprint) = expected.fingerprint() else {
         return Ok(true);
     };
@@ -747,8 +852,35 @@ pub(crate) fn remove_regular_file_if_matches(
     path: &std::path::Path,
     expected: &FileIdentity,
 ) -> Result<(), String> {
-    let removed = crate::fs_secure::quarantine_regular_file_if(path, |file| {
-        quarantined_regular_file_matches(file, expected).map_err(std::io::Error::other)
+    let removed = crate::fs_secure::quarantine_regular_file_if(path, |file, identity| {
+        quarantined_regular_file_matches(file, identity, expected).map_err(std::io::Error::other)
+    })
+    .map_err(|error| error.to_string())?;
+    if removed {
+        Ok(())
+    } else {
+        Err(format!("Cleanup file disappeared: {}", path.display()))
+    }
+}
+
+/// Size and modification time of an object when its content was read. While both
+/// stay the same, the content does not have to be read again.
+pub(crate) type CheckedState = (u64, Option<std::time::SystemTime>);
+
+pub(crate) fn checked_state(metadata: &std::fs::Metadata) -> CheckedState {
+    (metadata.len(), metadata.modified().ok())
+}
+
+/// Removes a file whose content was just compared. `checked` is its state from
+/// before that comparison. The caller flushes the folder.
+pub(crate) fn remove_checked_regular_file(
+    path: &std::path::Path,
+    expected: &FileIdentity,
+    checked: Option<CheckedState>,
+) -> Result<(), String> {
+    let removed = crate::fs_secure::quarantine_regular_file_without_sync(path, |file, identity| {
+        Ok(file_identities_match(identity, expected)
+            && Some(checked_state(&file.metadata()?)) == checked)
     })
     .map_err(|error| error.to_string())?;
     if removed {
@@ -769,10 +901,8 @@ pub(crate) fn remove_directory_if_matches(
     path: &std::path::Path,
     expected: &FileIdentity,
 ) -> Result<(), String> {
-    let removed = crate::fs_secure::quarantine_directory_if(path, |directory| {
-        file_identity(directory)
-            .map(|actual| file_identities_match(&actual, expected))
-            .map_err(std::io::Error::other)
+    let removed = crate::fs_secure::quarantine_directory_if(path, |identity| {
+        Ok(file_identities_match(identity, expected))
     })
     .map_err(|error| error.to_string())?;
     if removed {
