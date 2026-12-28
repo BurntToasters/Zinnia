@@ -80,18 +80,18 @@ test("an unreviewed advisory fails if npm can reach a production node", () => {
 test("a reviewed advisory fails if npm can reach a production node", () => {
   const report = {
     vulnerabilities: {
-      "extract-zip": {
-        nodes: ["node_modules/extract-zip"],
+      domutils: {
+        nodes: ["node_modules/domutils"],
         via: [
           {
-            name: "extract-zip",
-            url: advisoryUrl(reviewedId("extract-zip")),
+            name: "domutils",
+            url: advisoryUrl(reviewedId("domutils")),
           },
         ],
       },
     },
   };
-  const lock = { packages: { "node_modules/extract-zip": { dev: false } } };
+  const lock = { packages: { "node_modules/domutils": { dev: false } } };
   const result = evaluateAudit(report, lock, BEFORE_EXPIRY);
   assert.match(result.errors.join("\n"), /not proven dev-only/);
 });
@@ -120,15 +120,15 @@ test("new proven-dev-only advisories do not block updates", () => {
 });
 
 test("reviewed exceptions expire without blocking proven-dev-only findings", () => {
-  const serializeId = reviewedId("serialize-javascript");
+  const minimatchId = reviewedId("minimatch");
   const report = {
     vulnerabilities: {
-      "serialize-javascript": {
-        nodes: ["node_modules/serialize-javascript"],
+      minimatch: {
+        nodes: ["node_modules/minimatch"],
         via: [
           {
-            name: "serialize-javascript",
-            url: advisoryUrl(serializeId),
+            name: "minimatch",
+            url: advisoryUrl(minimatchId),
           },
         ],
       },
@@ -136,12 +136,12 @@ test("reviewed exceptions expire without blocking proven-dev-only findings", () 
   };
   const result = evaluateAudit(
     report,
-    lockFor("node_modules/serialize-javascript"),
+    lockFor("node_modules/minimatch"),
     new Date(REVIEW_INSTANT),
   );
   assert.deepEqual(result.errors, []);
   assert.equal(result.reviewExpired, true);
-  assert.deepEqual(result.reviewed, [[serializeId, "serialize-javascript"]]);
+  assert.deepEqual(result.reviewed, [[minimatchId, "minimatch"]]);
 });
 
 test("an explicit audit root selects the candidate workspace", () => {

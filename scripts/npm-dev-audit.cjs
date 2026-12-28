@@ -8,29 +8,15 @@ const { spawnSync } = require("node:child_process");
 
 const REVIEW_EXPIRES = "2027-03-01";
 const REVIEWED_ADVISORIES = new Map([
-  ["GHSA-JMR9-QJV8-65GV", "extract-zip"],
-  ["GHSA-7PQW-9J4J-H8Q3", "extract-zip"],
-  ["GHSA-5C6J-R48X-RMVQ", "serialize-javascript"],
-  ["GHSA-QJ8W-GFJ5-8C6V", "serialize-javascript"],
-  ["GHSA-C475-QRG2-PJ4R", "basic-ftp"],
-  // Reviewed 2026-11-03. No non-breaking fix: minimatch is fixed only by
-  // downgrading @wdio/cli to 8, glob has no patched 9-14 release, and mocha
-  // pins serialize-javascript 6. All copies are dev-only (eslint, mocha,
-  // wdio, license-checker) and only see repository globs and test data.
+  // Reviewed 2026-11-03. No non-breaking fix: mocha 12 and the npm libraries of
+  // license-checker-rseidelsohn need minimatch 10. All copies are dev-only and
+  // only see repository globs and test data.
   ["GHSA-G3HV-75WG-M249", "minimatch"],
-  ["GHSA-3G3M-2FJR-6PW4", "glob"],
-  ["GHSA-M5MM-P8H7-M29V", "serialize-javascript"],
-  // Reviewed 2026-11-17. basic-ftp is fixed only via @wdio/local-runner 10
-  // (semver major); it is reached through @puppeteer/browsers proxy-agent and
-  // never talks to an FTP server here.
-  ["GHSA-5PM8-86M8-9M6R", "basic-ftp"],
-  ["GHSA-R4JH-29PC-GFQR", "basic-ftp"],
   // Reviewed 2026-12-07. These remain reported after the in-range npm update;
   // every affected node is dev-only (lint, test tooling and build helpers) and
   // only sees repository paths and test fixtures.
   ["GHSA-C859-JR93-M5J4", "minimatch"],
   ["GHSA-QXR8-Q827-836C", "glob"],
-  ["GHSA-C6WH-W8C3-CV3G", "glob"],
   ["GHSA-25MM-R35J-6HGM", "tar"],
   ["GHSA-MHQM-9WJ8-W7R4", "tar"],
   ["GHSA-JMJ2-9C5Q-VW73", "tar"],
