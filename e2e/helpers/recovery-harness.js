@@ -1928,6 +1928,10 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  "full-drive": {
+    point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
 };
 
 /** Whether a scenario spec needs a pause point in its launch environment. */

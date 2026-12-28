@@ -213,7 +213,7 @@ pub(crate) fn rename_between_no_replace_with_fallback(
 
 /// Same-directory form of [`rename_between_no_replace_with_fallback`].
 #[cfg(unix)]
-pub(crate) fn rename_relative_no_replace_with_fallback(
+fn rename_relative_no_replace_with_fallback(
     directory: &std::fs::File,
     source: &std::ffi::CStr,
     target: &std::ffi::CStr,
@@ -358,6 +358,22 @@ pub(crate) fn open_directory_relative(
     Ok(std::fs::File::from(fd))
 }
 
+/// Moves an entry to its quarantine name and returns the name that it has now. A full
+/// APFS drive has no room for a new name, but it can still delete, so the entry then
+/// keeps its own.
+#[cfg(unix)]
+pub(crate) fn quarantined_name<'a>(
+    directory: &std::fs::File,
+    original: &'a std::ffi::CStr,
+    quarantine: &'a std::ffi::CStr,
+) -> io::Result<&'a std::ffi::CStr> {
+    match rename_relative_no_replace_with_fallback(directory, original, quarantine) {
+        Ok(()) => Ok(quarantine),
+        Err(error) if super::is_out_of_space(&error) => Ok(original),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn restore_quarantine<T>(
     directory: &std::fs::File,
@@ -366,6 +382,9 @@ pub(crate) fn restore_quarantine<T>(
     display_path: &Path,
     reason: &str,
 ) -> io::Result<T> {
+    if quarantine == original {
+        return Err(io::Error::other(reason.to_string()));
+    }
     match rename_relative_no_replace_with_fallback(directory, quarantine, original) {
         Ok(()) => Err(io::Error::other(reason.to_string())),
         Err(restore_error) => Err(io::Error::other(format!(

@@ -28,8 +28,6 @@ pub(crate) use unix::raise_nofile_soft_limit;
     target_os = "android"
 ))]
 pub(crate) use unix::rename_no_replace_with_fallback;
-#[cfg(unix)]
-pub(crate) use unix::rename_relative_no_replace_with_fallback;
 #[cfg(windows)]
 pub(crate) use windows::folder_refuses_new_entries;
 #[cfg(windows)]
@@ -232,6 +230,8 @@ fn quarantine_component() -> io::Result<String> {
 /// The verifier also gets the identity that the file had at its own name, because
 /// some drives give a renamed file a new one.
 /// On Unix every namespace operation is relative to one held, no-follow parent.
+/// A full drive can have no room for the quarantine name. The same checks then run
+/// on the original name.
 /// Windows uses the strongest available no-follow/path quarantine sequence but
 /// cannot claim descriptor-relative ancestor protection.
 pub(crate) fn quarantine_regular_file_if<F>(path: &Path, verify: F) -> io::Result<bool>
@@ -284,13 +284,13 @@ where
 
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
-        rename_relative_no_replace_with_fallback(&directory, &original, &quarantine)?;
-        let mut quarantined = match unix::open_regular_relative(&directory, &quarantine) {
+        let current = unix::quarantined_name(&directory, &original, &quarantine)?;
+        let mut quarantined = match unix::open_regular_relative(&directory, current) {
             Ok(file) => file,
             Err(error) => {
                 return unix::restore_quarantine(
                     &directory,
-                    &quarantine,
+                    current,
                     &original,
                     path,
                     &format!("Could not verify quarantined cleanup entry: {error}"),
@@ -301,7 +301,7 @@ where
         if !unix::same_unix_object(&source_stat, &quarantine_stat) {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Cleanup entry changed before quarantine and was preserved.",
@@ -311,23 +311,23 @@ where
         if !verify(&mut quarantined, &source_identity)? {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined cleanup entry did not match its recorded identity and was preserved.",
             );
         }
-        let named_stat = unix::stat_named_entry(&directory, &quarantine)?;
+        let named_stat = unix::stat_named_entry(&directory, current)?;
         if !unix::same_unix_object(&quarantine_stat, &named_stat) {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined cleanup entry changed during verification and was preserved.",
             );
         }
-        rustix::fs::unlinkat(&directory, &quarantine, AtFlags::empty())?;
+        rustix::fs::unlinkat(&directory, current, AtFlags::empty())?;
         // AppleDouble sidecars are the filesystem's xattr storage for the entry
         // just removed. Cleanup is best effort and never fails quarantine. Beside
         // the original name, only a sidecar that the system made is removed.
@@ -460,13 +460,13 @@ where
         let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
-        rename_relative_no_replace_with_fallback(&directory, &original, &quarantine)?;
-        let quarantined = match unix::open_directory_relative(&directory, &quarantine) {
+        let current = unix::quarantined_name(&directory, &original, &quarantine)?;
+        let quarantined = match unix::open_directory_relative(&directory, current) {
             Ok(file) => file,
             Err(error) => {
                 return unix::restore_quarantine(
                     &directory,
-                    &quarantine,
+                    current,
                     &original,
                     path,
                     &format!("Could not verify quarantined directory: {error}"),
@@ -477,7 +477,7 @@ where
         if !unix::same_unix_object(&source_stat, &quarantine_stat) || !verify(&source_identity)? {
             return unix::restore_quarantine(
                 &directory,
-                &quarantine,
+                current,
                 &original,
                 path,
                 "Quarantined directory did not match its recorded identity and was preserved.",
@@ -485,7 +485,7 @@ where
         }
         drop(source);
         unix::remove_directory_contents_relative(&quarantined)?;
-        let named_stat = unix::stat_named_entry(&directory, &quarantine)?;
+        let named_stat = unix::stat_named_entry(&directory, current)?;
         let opened_stat = unix::stat_open_file(&quarantined)?;
         if !unix::same_unix_object(&named_stat, &opened_stat) {
             return Err(io::Error::other(
@@ -493,7 +493,7 @@ where
             ));
         }
         drop(quarantined);
-        rustix::fs::unlinkat(&directory, &quarantine, AtFlags::REMOVEDIR)?;
+        rustix::fs::unlinkat(&directory, current, AtFlags::REMOVEDIR)?;
         // The removed directory's own xattrs may have left `._` sidecars beside
         // either name; they are cleanup-only metadata, never a fatal entry. Beside
         // the original name, only a sidecar that the system made is removed.
@@ -669,6 +669,14 @@ pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), Str
 
     #[cfg(not(target_os = "macos"))]
     folders.iter().try_for_each(|folder| sync_directory(folder))
+}
+
+/// True for an error that means that the drive or the user's quota is full.
+pub(crate) fn is_out_of_space(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// Flush a directory through a handle that refuses a link/reparse final component.

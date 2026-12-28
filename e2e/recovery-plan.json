@@ -365,7 +365,8 @@
     "./specs/update-channel-check.spec.js",
     "./specs/fat-drives.spec.js",
     "./specs/published-folder-touched.spec.js",
-    "./specs/nested-merge.spec.js"
+    "./specs/nested-merge.spec.js",
+    "./specs/full-drive.spec.js"
   ],
-  "suiteCount": 146
+  "suiteCount": 147
 }

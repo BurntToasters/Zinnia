@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 use super::motw::copy_windows_zone_identifier;
+use crate::fs_secure::is_out_of_space;
 
 /// Attempt a copy-on-write clone of `source` into the already-created,
 /// still-empty `destination` file. Returns `Ok(true)` on a successful clone,
@@ -329,14 +330,6 @@ fn cancelled_error() -> std::io::Error {
     std::io::Error::other(super::SNAPSHOT_CANCELLED)
 }
 
-/// Out-of-space write errors take the no-room path. Other write errors are final.
-fn is_out_of_space(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-    )
-}
-
 /// Chunked byte copy that keeps Cancel responsive. `on_bytes` receives the
 /// cumulative bytes copied so far from this file.
 fn copy_snapshot_bytes_with_progress(
@@ -374,6 +367,7 @@ fn copy_failure(
     required: u64,
     destination: &std::path::Path,
 ) -> SnapshotCopyError {
+    // Out-of-space write errors take the no-room path. Other write errors are final.
     if !is_out_of_space(&error) {
         return SnapshotCopyError::Other(error.to_string());
     }

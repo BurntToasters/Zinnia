@@ -150,3 +150,46 @@ file does not get audit rules that only the subfolder has. Known gap.
 M15. After a Replace, the folder is flushed again for each old file that is deleted.
 That takes longer than everything else in the job. One flush for each folder at the end
 is enough, because a file that comes back after a power cut is deleted by recovery.
+
+## A drive that is completely full
+
+Suite: `full-drive`.
+
+Zinnia renames each of its files before it deletes it, and only deletes it when it is
+still the right one. APFS needs free space for a rename, but not for deleting.
+
+V1. A new archive does not fit, or a file that is added to one. 7-Zip writes until
+nothing is left and then fails, which is right. Nothing hidden may stay, and the old
+archive must stay as it was. This worked before, because 7-Zip deletes its own partial
+archive.
+V2. Another program fills the drive while Zinnia unpacks. The job fails, and the hidden
+`.zinnia-extract-` folder stays.
+V3. The records of Zinnia are on the same drive, as on most Macs. None of them can be
+written, and the job must still clean up.
+V4. A copy into an existing folder does not fit. The partial `.zinnia-publish-` file
+stays in the user's folder. Found by `nested-merge` on the unfixed app.
+V5. After any of these, every later job stops with "Another archive operation is already
+running", and a new start does not help while the drive is full.
+V6. Deleting without the rename removes a file that somebody put there in the meantime.
+The name must be compared with the open file right before.
+V7. The message does not name the reason. It must say that there is no space.
+V8. The drive gets full while files are moved into an existing folder. They cannot be
+moved back without a rename. The files and the record must stay until there is space, and
+the next start finishes it. No suite, because the moment is too short to hit.
+
+## Another program has a file open
+
+Suite: `held-files` (Windows only).
+
+A virus scanner, the search index or a preview opens new files for a moment. Windows
+refuses to rename such a file, and also every folder above it.
+
+H1. Extraction into a new folder is one rename of the whole folder. One open file in it
+fails the job at the very end, and the recovery blocks the next job.
+H2. The same with a file that goes into an existing folder, with the old file of a
+Replace, and with a new archive.
+H3. The file stays open for a long time. Zinnia must not wait forever, and the message
+must say what is wrong.
+H4. Cancel does not work while Zinnia waits.
+H5. A rename that can never work, such as one without permission, now takes seconds for
+each file.
