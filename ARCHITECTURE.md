@@ -60,7 +60,9 @@ and recovery accepts an unjournaled tail of up to one batch.
 New files and folders are written to the drive before the commit marker, because
 recovery then deletes the old ones. Windows does that only through a handle that may
 write (`fs_secure/windows_flush.rs`). There and on macOS each file is handed over to
-the drive, and one flush of the whole drive at the end makes it save them.
+the drive, and one flush of the whole drive at the end makes it save them. On Linux a
+flush of a FAT32 folder leaves renamed files empty on the disk, so there the whole file
+system is flushed (`write_renamed_files` in `fs_secure/unix.rs`).
 
 Windows refuses to rename or delete a file that another program has open, and to
 rename every folder above it. `fs_secure/in_use.rs` waits for such files. Each step of

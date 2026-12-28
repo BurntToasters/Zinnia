@@ -133,7 +133,8 @@ fn output_family_member_conflict(
         )
     })?;
     Ok(output.iter().any(|expected| {
-        crate::process::journal::file_identities_match(&expected.identity, &identity)
+        crate::process::journal::KnownEntry::new(&expected.path, expected.identity.clone())
+            .is(member, &identity)
     }))
 }
 

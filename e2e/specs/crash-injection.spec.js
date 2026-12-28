@@ -6,6 +6,7 @@ import {
   setSelectValue,
   startPowerCompress,
   startPowerExtract,
+  uiDiagnostics,
   waitForE2eHook,
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
@@ -18,6 +19,8 @@ import {
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
+/** Points at which the job has not written its journal yet. */
+const BEFORE_JOURNAL = /^before-(extract|input)-record$/;
 
 async function waitForFile(file, timeoutMs, description) {
   const deadline = Date.now() + timeoutMs;
@@ -25,7 +28,8 @@ async function waitForFile(file, timeoutMs, description) {
     if (fs.existsSync(file)) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  throw new Error(`${description} never appeared at ${file}`);
+  const shown = await uiDiagnostics().catch(String);
+  throw new Error(`${description} never appeared at ${file}: ${shown}`);
 }
 
 async function webdriverAlive() {
@@ -104,14 +108,18 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
     assert.equal(markerPoint, CASE.point, "crash marker names another point");
 
     const journalAtCrash = journalSummary(CASE.journal);
-    assert.ok(
-      journalAtCrash,
-      `no recovery journal survived the ${CASE.point} crash`,
-    );
-    assert.equal(journalAtCrash.archive, CASE.operation === "create");
-    if (CASE.policy === "replace") {
-      // Replace journals are format 2, so a format 1 build keeps them.
-      assert.equal(journalAtCrash.formatVersion, 2, "replace journal format");
+    if (BEFORE_JOURNAL.test(CASE.point)) {
+      assert.equal(journalAtCrash, null, "the job had written its journal");
+    } else {
+      assert.ok(
+        journalAtCrash,
+        `no recovery journal survived the ${CASE.point} crash`,
+      );
+      assert.equal(journalAtCrash.archive, CASE.operation === "create");
+      if (CASE.policy === "replace") {
+        // Replace journals are format 2, so a format 1 build keeps them.
+        assert.equal(journalAtCrash.formatVersion, 2, "replace journal format");
+      }
     }
 
     await waitForAppExit(30_000);

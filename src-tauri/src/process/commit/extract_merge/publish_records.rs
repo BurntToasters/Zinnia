@@ -39,6 +39,10 @@ pub(super) trait ExtractArtifactRecorder {
         &mut self,
         identity: &FileIdentity,
     ) -> Result<(), JournalWriteFailure>;
+    /// Called right before the complete stage becomes the new folder.
+    fn record_stage_complete(&mut self) -> Result<(), JournalWriteFailure> {
+        Ok(())
+    }
     fn observe_batch(&mut self, _event: MergeBatchEvent) -> Result<(), String> {
         Ok(())
     }
@@ -311,6 +315,10 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
         crate::process::e2e_crash::crash_point("after-backup-rename");
     }
     rename_file_no_replace(&source, &target)?;
+    #[cfg(feature = "e2e")]
+    if checked.0 == 0 && target.is_file() {
+        crate::process::e2e_crash::crash_point("after-empty-file-moved");
+    }
     // The object may be used from here on, so its content is read again only
     // when the file system gave it a new ID. FAT does that for moved files.
     if !file_identities_match(&path_entry_identity(&target)?, &expected) {

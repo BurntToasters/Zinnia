@@ -9,7 +9,7 @@ use super::cleanup_journal::{
     cleanup_transaction_artifacts, move_identity_log_path, move_plan_path,
     read_bounded_nofollow_text, read_cleanup_journal_at, CleanupJournal,
 };
-use super::identity::{ensure_path_identity, file_identities_match, FileIdentity};
+use super::identity::{ensure_path_identity, file_identities_match, recognize_drive, FileIdentity};
 use super::MAX_PENDING_STAGES_BYTES;
 
 /// Serializes the pending-registry read-modify-write in register/unregister.
@@ -26,6 +26,83 @@ fn lock_pending_stages() -> Result<std::sync::MutexGuard<'static, ()>, String> {
 
 pub(crate) fn pending_stages_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
     cache_dir.join("pending-stages.json")
+}
+
+fn planned_stage_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
+    cache_dir.join("planned-stage.json")
+}
+
+/// A note with the name of the hidden folder that a job creates next. The folder can be
+/// registered only after that, and a crash in between would leave it for good.
+pub(crate) struct PlannedStage(Option<std::path::PathBuf>);
+
+impl PlannedStage {
+    /// A job does not fail, and is not slowed down by a flush, because of this note.
+    pub(crate) fn note(cache_dir: Option<&std::path::Path>, stage: &std::path::Path) -> Self {
+        use std::io::Write as _;
+
+        let Some(cache_dir) = cache_dir else {
+            return Self(None);
+        };
+        let note = planned_stage_path(cache_dir);
+        // The first job of an installation comes before everything else in this folder.
+        let _ = std::fs::create_dir_all(cache_dir);
+        // Together with `create_new` this never writes through a link.
+        let _ = std::fs::remove_file(&note);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let written = serde_json::to_vec(stage)
+            .map_err(std::io::Error::other)
+            .and_then(|text| options.open(&note)?.write_all(&text));
+        Self(written.is_ok().then_some(note))
+    }
+}
+
+impl Drop for PlannedStage {
+    fn drop(&mut self) {
+        if let Some(note) = &self.0 {
+            let _ = std::fs::remove_file(note);
+        }
+    }
+}
+
+/// Deletes the folder that a stopped job had just created. The job had not registered it, so it
+/// must still be empty.
+fn remove_planned_stage(
+    cache_dir: &std::path::Path,
+    registered: &[PendingStageRecord],
+    journal: Option<&CleanupJournal>,
+) {
+    let note = planned_stage_path(cache_dir);
+    let text = read_bounded_nofollow_text(&note, MAX_PENDING_STAGES_BYTES);
+    if matches!(text, Ok(None)) {
+        return;
+    }
+    let planned = text
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<std::path::PathBuf>(&text).ok())
+        .filter(|stage| {
+            let name = stage.file_name().and_then(|name| name.to_str());
+            name.is_some_and(is_safe_stage_dir_name)
+                && !registered
+                    .iter()
+                    .any(|record| std::path::Path::new(record.path()) == stage)
+                && !stage_named_by_active_journal(journal, stage)
+                && crate::path_safety::assert_real_directory(stage).is_ok()
+        });
+    if let Some(stage) = planned {
+        // Fails when the folder is not empty.
+        if let Err(error) = std::fs::remove_dir(&stage) {
+            eprintln!("Could not delete {}: {error}", stage.display());
+        }
+    }
+    let _ = std::fs::remove_file(note);
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -296,12 +373,12 @@ pub(crate) fn plan_stage_dirs(plan: &CleanupPlan) -> Vec<std::path::PathBuf> {
 }
 
 /// True when the folder that holds `stage` cannot be reached, as after its drive
-/// was unplugged. Nothing there can be removed now. The pending record then stays,
-/// so a later start removes the stage once the folder is back.
+/// was unplugged, or is no folder any more. Nothing there can be removed now. The
+/// pending record then stays, so a later start removes the stage once the folder is back.
 pub(crate) fn stage_folder_unreachable(stage: &std::path::Path) -> bool {
-    stage
-        .parent()
-        .is_none_or(|parent| std::fs::symlink_metadata(parent).is_err())
+    let is_folder =
+        |path: &std::path::Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    !stage.parent().is_some_and(is_folder)
 }
 
 pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), String> {
@@ -453,6 +530,7 @@ fn pending_record_has_evidence(record: &PendingStageRecord) -> bool {
 fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<bool, String> {
     let active_journal = read_cleanup_journal_at(&cache_dir.join("active-transaction.json"))?;
     let stages = read_pending_stage_records(cache_dir)?;
+    remove_planned_stage(cache_dir, &stages, active_journal.as_ref());
     if stages.is_empty() {
         return Ok(true);
     }
@@ -481,6 +559,7 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<bool, String>
                 }
             }
         }
+        let _drive = recognize_drive([(path.clone(), &stage.identity)]);
         let cleanup = cleanup_transaction_artifacts(
             &path,
             Some(&stage.identity),

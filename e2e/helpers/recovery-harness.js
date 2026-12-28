@@ -160,6 +160,7 @@ export function readJsonIfPresent(file) {
  * Name and content of the members of an archive with many entries. With
  * `nestedFolders`, all but the first are spread over that many folders, and with
  * `newFolders` they are in a folder in there that the destination does not have.
+ * `emptyFile` adds a file without content.
  */
 function manyEntries(testCase, manifest) {
   const { entries: count, nestedFolders = 0, newFolders = false } = testCase;
@@ -167,6 +168,7 @@ function manyEntries(testCase, manifest) {
     throw new Error(`entries must be an integer of at least 2, got ${count}`);
   }
   const files = { [manifest.payloadFile]: manifest.payloadText };
+  if (testCase.emptyFile) files["empty.txt"] = "";
   for (let index = 1; index < count; index += 1) {
     const inner = newFolders ? "new/" : "";
     const folder = nestedFolders
@@ -280,6 +282,17 @@ export function prepareCrashCase(profile, testCase, drive = null) {
       `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash or rollBackAndMoveDestinationAwayAfterCrash`,
     );
   }
+  if (
+    (testCase.outputFolderEmptiedAfterCrash !== undefined ||
+      testCase.oldVolumeDeletedAfterCrash !== undefined ||
+      testCase.oldArchiveDeletedAfterCrash !== undefined) &&
+    testCase.output !== "existing"
+  ) {
+    throw new Error(`crash case ${testCase.id}: it needs an old archive`);
+  }
+  if (testCase.reconnectDriveAfterCrash && !testCase.fileSystem) {
+    throw new Error(`crash case ${testCase.id}: it needs its own drive`);
+  }
   const root = path.join(
     drive?.root ?? path.join(profile.work, "cases"),
     testCase.id,
@@ -290,6 +303,9 @@ export function prepareCrashCase(profile, testCase, drive = null) {
     fileSystem: drive ? testCase.fileSystem : null,
     folderAfterCrash: testCase.folderAfterCrash ?? null,
     userArchiveAfterCrash: testCase.userArchiveAfterCrash ?? null,
+    recordsDeletedAfterCrash: testCase.recordsDeletedAfterCrash ?? null,
+    publishedFilesEditedAfterCrash:
+      testCase.publishedFilesEditedAfterCrash ?? null,
     split: testCase.split === true,
     operation: testCase.operation,
     point: testCase.point,
@@ -317,11 +333,11 @@ export function prepareCrashCase(profile, testCase, drive = null) {
     info.destination = path.join(root, "out");
     info.destinationMode = testCase.destination;
     // Every member name already exists with old bytes, so Replace replaces each one.
+    // `replaceOnlyInFolders` leaves out those that are not in a folder.
     if (testCase.destination === "replace-all") {
-      const old = Object.keys(entries).map((name) => [
-        name,
-        "previous contents\n",
-      ]);
+      const old = Object.keys(entries)
+        .filter((name) => !testCase.replaceOnlyInFolders || name.includes("/"))
+        .map((name) => [name, "previous contents\n"]);
       writeFiles(info.destination, Object.fromEntries(old));
       fs.writeFileSync(path.join(info.destination, "keep.txt"), "keep-me\n");
     }
@@ -547,9 +563,11 @@ export function changeFolderAfterCrash(_profile, info) {
   }
   const { stage } = readJsonIfPresent(info.journal);
   const published = readJsonIfPresent(`${stage}.move-plan.json`).filter(
-    ({ source, target, publish_temp: copy }) =>
+    ({ source, target, publish_temp: copy, replaced }) =>
       samePath(realPath(path.dirname(target)), folder) &&
-      (copy != null || !fs.existsSync(source)),
+      (copy != null ||
+        !fs.existsSync(source) ||
+        (replaced && fs.existsSync(replaced.backup))),
   );
   if (published.length === 0) {
     throw new Error(
@@ -634,6 +652,101 @@ export function replaceArchiveAfterCrash(_profile, info) {
   };
 }
 
+/**
+ * Inter-launch fixture change: the drive with the archive is not connected, and an
+ * empty folder is in its place. `mentions` is the hidden name of the old archive.
+ */
+export function emptyOutputFolderAfterCrash(_profile, info) {
+  const root = realPath(info.root);
+  const folder = path.join(root, "out");
+  const { stage } = readJsonIfPresent(info.journal);
+  const old = `${pathBasename(stage)}.backup-0`;
+  if (!fs.existsSync(path.join(folder, old))) {
+    throw new Error(`crash case ${info.id}: there is no ${old}`);
+  }
+  fs.renameSync(folder, path.join(root, MOVED_FOLDER));
+  fs.mkdirSync(folder);
+  const unchanged = ["out", MOVED_FOLDER];
+  expectFoldersAsTheyAre(info, unchanged);
+  return { kind: "output-folder-emptied", mentions: [old], unchanged };
+}
+
+/** Inter-launch fixture change: the user deletes a hidden volume of the old archive. */
+export function deleteOldVolumeAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const mentions = [0, 1].map((index) => `${stage}.backup-${index}`);
+  fs.unlinkSync(mentions[1]);
+  expectFoldersAsTheyAre(info, ["out"]);
+  return {
+    kind: "old-volume-deleted",
+    mentions: mentions.map(pathBasename),
+    unchanged: ["out"],
+  };
+}
+
+/** Inter-launch fixture change: the user deletes the old archive, which is still in place. */
+export function deleteOldArchiveAfterCrash(_profile, info) {
+  fs.unlinkSync(info.output);
+  info.outputMode = "absent";
+  const isStillThere = ({ path: name }) => name !== "out/archive.7z";
+  const before = readJsonIfPresent(info.preManifestFile);
+  writeJson(info.preManifestFile, before.filter(isStillThere));
+  return { kind: "old-archive-deleted" };
+}
+
+/**
+ * Inter-launch fixture change: the user edits files that the stopped job has already moved
+ * to their place. An empty file gets its first content, and with it a new ID on FAT.
+ */
+export function editPublishedFilesAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const plan = readJsonIfPresent(`${stage}.move-plan.json`);
+  const files = info.publishedFilesEditedAfterCrash;
+  for (const relative of files) {
+    const file = path.join(realPath(info.root), relative);
+    const record = plan.find(({ target }) => samePath(target, file));
+    if (!record || fs.existsSync(record.source) || !fs.existsSync(file)) {
+      throw new Error(`crash case ${info.id}: ${relative} is not published`);
+    }
+    fs.writeFileSync(
+      file,
+      `written by the user after the crash: ${relative}\n`,
+    );
+  }
+  expectFoldersAsTheyAre(info, files);
+  return {
+    kind: "published-files-edited",
+    mentions: files.map(pathBasename),
+    unchanged: files,
+  };
+}
+
+const MOVE_RECORDS = {
+  stage: "",
+  plan: ".move-plan.json",
+  log: ".move-identities.jsonl",
+};
+
+/**
+ * Inter-launch fixture change: the user deletes some of the hidden things that tell
+ * what a stopped merge has moved. The next start must say that it does not know.
+ */
+export function deleteMoveRecordsAfterCrash(_profile, info) {
+  const { stage, format_version: format } = readJsonIfPresent(info.journal);
+  const lost = info.recordsDeletedAfterCrash.map(
+    (record) => `${stage}${MOVE_RECORDS[record]}`,
+  );
+  for (const record of lost) fs.rmSync(record, { recursive: true });
+  expectFoldersAsTheyAre(info, ["out"]);
+  const replaces = format === 2;
+  return {
+    kind: "records-deleted",
+    mentions: [pathBasename(lost.at(-1)), ...(replaces ? [REPLACED_NAME] : [])],
+    unchanged: ["out"],
+  };
+}
+
+const REPLACED_NAME = ".zinnia-replaced-";
 const EXTRACT_STAGE_NAME = /^\.zinnia-extract-[0-9a-f]{32}$/;
 const ARCHIVE_STAGE_NAME = /^\.zinnia-archive-[0-9a-f]{32}$/;
 const CORRUPT_JOURNAL_TEXT = '{"format_version":1,"stage":';
@@ -2088,7 +2201,7 @@ const PAUSE_CASES = {
   },
   // The program that holds the file needs some seconds to start on Windows.
   "held-files": {
-    point: "run-spawned,compound-tar-spawned",
+    point: "run-spawned,compound-tar-spawned,after-old-archive-moved",
     pauseMs: 8_000,
     source: (profile) => profile.copies["hello.7z"],
   },

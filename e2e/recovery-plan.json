@@ -447,6 +447,177 @@
       "split": true,
       "userArchiveAfterCrash": "out/archive.7z.002",
       "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-before-stage-record",
+      "operation": "extract",
+      "point": "before-extract-record",
+      "destination": "absent",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-before-input-record",
+      "operation": "extract",
+      "point": "before-input-record",
+      "destination": "absent",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-new-folder-in-place",
+      "operation": "extract",
+      "point": "after-folder-rename",
+      "destination": "absent",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-before-plan-record",
+      "operation": "extract",
+      "point": "before-plan-record",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-before-log-record",
+      "operation": "extract",
+      "point": "before-log-record",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-during-old-file-delete",
+      "operation": "extract",
+      "point": "during-old-file-delete",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-between-plan-and-log",
+      "operation": "extract",
+      "point": "between-plan-and-log",
+      "destination": "conflict",
+      "policy": "replace",
+      "expect": "committed"
+    },
+    {
+      "id": "extract-fat-empty-file-moved",
+      "operation": "extract",
+      "point": "after-empty-file-moved",
+      "destination": "preexisting",
+      "fileSystem": "FAT32",
+      "entries": 3,
+      "emptyFile": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-fat-published-files-edited",
+      "operation": "extract",
+      "point": "before-commit",
+      "destination": "preexisting",
+      "fileSystem": "FAT32",
+      "entries": 3,
+      "emptyFile": true,
+      "publishedFilesEditedAfterCrash": ["out/empty.txt", "out/entry-0001.txt"],
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-fat-replace-reconnected",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "fileSystem": "FAT32",
+      "reconnectDriveAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-stage-and-log-deleted",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "recordsDeletedAfterCrash": ["stage", "log"],
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-replace-plan-deleted",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "recordsDeletedAfterCrash": ["plan"],
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-replace-destination-linked",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "conflict",
+      "policy": "replace",
+      "folderAfterCrash": {
+        "path": "out",
+        "change": "link"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-nested-replace-folder-moved-early",
+      "operation": "extract",
+      "point": "after-backup-rename",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 5,
+      "nestedFolders": 1,
+      "replaceOnlyInFolders": true,
+      "folderAfterCrash": {
+        "path": "out/folder-0",
+        "change": "move"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-stopped-twice",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "crashAgainAt": "during-new-file-delete",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-output-folder-emptied",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "outputFolderEmptiedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-split-old-volume-missing",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "oldVolumeDeletedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-old-archive-deleted",
+      "operation": "create",
+      "point": "before-old-archive-record",
+      "output": "existing",
+      "oldArchiveDeletedAfterCrash": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-fat-reconnected",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "fileSystem": "FAT32",
+      "reconnectDriveAfterCrash": true,
+      "expect": "rolled-back"
     }
   ],
   "scenarioSpecs": [
@@ -539,5 +710,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 192
+  "suiteCount": 230
 }

@@ -23,6 +23,8 @@ pub(crate) use unix::copy_macos_quarantine_xattr;
 #[cfg(unix)]
 pub(crate) use unix::folder_refuses_new_entries;
 #[cfg(unix)]
+pub(crate) use unix::is_fat;
+#[cfg(unix)]
 pub(crate) use unix::raise_nofile_soft_limit;
 #[cfg(any(
     target_os = "macos",
@@ -215,11 +217,13 @@ pub fn remove_file_for_cleanup(path: &Path) -> io::Result<()> {
     in_use::retry(|| std::fs::remove_file(path))
 }
 
+const SECOND_NAME: &str = ".zinnia-quarantine-";
+
 fn quarantine_component() -> io::Result<String> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     Ok(format!(
-        ".zinnia-quarantine-{}",
+        "{SECOND_NAME}{}",
         random
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -227,37 +231,69 @@ fn quarantine_component() -> io::Result<String> {
     ))
 }
 
-/// Atomically move a regular file to a random same-directory quarantine name,
-/// bind the moved entry to the already-open source object, run an optional
-/// identity/content verifier on the quarantined handle, and only then unlink it.
-/// The verifier also gets the identity that the file had at its own name, because
-/// some drives give a renamed file a new one.
-/// On Unix every namespace operation is relative to one held, no-follow parent.
-/// A full drive can have no room for the quarantine name. The same checks then run
-/// on the original name.
-/// Windows uses the strongest available no-follow/path quarantine sequence but
-/// cannot claim descriptor-relative ancestor protection.
-pub(crate) fn quarantine_regular_file_if<F>(path: &Path, verify: F) -> io::Result<bool>
+/// Whether a file or folder has the name that it gets right before its deletion.
+pub(crate) fn has_second_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(SECOND_NAME))
+        .is_some_and(|random| {
+            random.len() == 32
+                && random
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Whether only Zinnia uses the name of a file. The names of its files in the folders of the
+/// user begin like this.
+fn has_own_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b".zinnia-"))
+}
+
+/// Deletes a regular file when `verify` approves it. No other file may be hit, whatever another
+/// program does with the name meanwhile. So a file gets a random second name first, it is checked
+/// there, and it goes back when it is not the right one.
+///
+/// A file with a name of Zinnia's own keeps it, because the next start looks for it there when
+/// Zinnia stops in between. A full drive can have no room for a second name, so the file keeps its
+/// own then too. The next start also finds a second name, see `finish_started_deletions`.
+///
+/// `verify` also gets the identity that the file had at its own name, because some drives give a
+/// renamed file another one. On Unix, every step is relative to one opened folder, and a link is
+/// never followed. Windows deletes through the checked handle, but it renames by path, so it does
+/// not notice when a folder above is replaced meanwhile.
+pub(crate) fn remove_regular_file_if<F>(path: &Path, verify: F) -> io::Result<bool>
 where
     F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
 {
-    let removed = quarantine_regular_file_without_sync(path, verify)?;
+    let removed = remove_regular_file_if_without_sync(path, verify)?;
+    flush_deletion(path, removed)
+}
+
+fn flush_deletion(path: &Path, removed: bool) -> io::Result<bool> {
     #[cfg(unix)]
     if removed {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        sync_directory_nofollow(parent, Flush::Save).map_err(io::Error::other)?;
+        sync_directory_nofollow(parent, Flush::HandOver).map_err(io::Error::other)?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(removed)
 }
 
 /// The same for callers that remove many files and flush each folder once at the end.
-pub(crate) fn quarantine_regular_file_without_sync<F>(
-    path: &Path,
-    mut verify: F,
-) -> io::Result<bool>
+pub(crate) fn remove_regular_file_if_without_sync<F>(path: &Path, verify: F) -> io::Result<bool>
+where
+    F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
+{
+    remove_checked_file(path, has_own_name(path), verify)
+}
+
+fn remove_checked_file<F>(path: &Path, keeps_name: bool, mut verify: F) -> io::Result<bool>
 where
     F: FnMut(&mut std::fs::File, &FileIdentity) -> io::Result<bool>,
 {
@@ -276,153 +312,96 @@ where
 
         let quarantine_name = quarantine_component()?;
         let quarantine = unix::unix_component(std::ffi::OsStr::new(&quarantine_name))?;
-        let current = unix::quarantined_name(&directory, &original, &quarantine)?;
-        let mut quarantined = match unix::open_regular_relative(&directory, current) {
-            Ok(file) => file,
-            Err(error) => {
-                return unix::restore_quarantine(
-                    &directory,
-                    current,
-                    &original,
-                    path,
-                    &format!("Could not verify quarantined cleanup entry: {error}"),
-                );
-            }
+        let current = if keeps_name {
+            original.as_c_str()
+        } else {
+            unix::quarantined_name(&directory, &original, &quarantine)?
         };
-        let quarantine_stat = unix::stat_open_file(&quarantined)?;
-        if !unix::same_unix_object(&source_stat, &quarantine_stat) {
-            return unix::restore_quarantine(
-                &directory,
-                current,
-                &original,
-                path,
-                "Cleanup entry changed before quarantine and was preserved.",
-            );
+        let restore =
+            |reason: &str| unix::restore_quarantine(&directory, current, &original, path, reason);
+        let mut checked = match unix::open_regular_relative(&directory, current) {
+            Ok(file) => file,
+            Err(error) => return restore(&format!("Could not check a file again: {error}")),
+        };
+        let checked_stat = unix::stat_open_file(&checked)?;
+        if !unix::renamed_entry_matches(&source_stat, &checked_stat) {
+            return restore("The file was replaced before its cleanup and was preserved.");
         }
         drop(source);
-        if !verify(&mut quarantined, &source_identity)? {
-            return unix::restore_quarantine(
-                &directory,
-                current,
-                &original,
-                path,
-                "Quarantined cleanup entry did not match its recorded identity and was preserved.",
-            );
+        if !verify(&mut checked, &source_identity)? {
+            return restore("The file did not match its recorded identity and was preserved.");
         }
         let named_stat = unix::stat_named_entry(&directory, current)?;
-        if !unix::same_unix_object(&quarantine_stat, &named_stat) {
-            return unix::restore_quarantine(
-                &directory,
-                current,
-                &original,
-                path,
-                "Quarantined cleanup entry changed during verification and was preserved.",
-            );
+        if !unix::same_unix_object(&checked_stat, &named_stat) {
+            return restore("The file was replaced during its cleanup and was preserved.");
         }
         rustix::fs::unlinkat(&directory, current, AtFlags::empty())?;
         // AppleDouble sidecars are the filesystem's xattr storage for the entry
-        // just removed. Cleanup is best effort and never fails quarantine. Beside
+        // just removed. Cleanup is best effort and never fails the deletion. Beside
         // the original name, only a sidecar that the system made is removed.
-        unix::remove_apple_double_sibling(&directory, &quarantine);
+        if !keeps_name {
+            unix::remove_apple_double_sibling(&directory, &quarantine);
+        }
         unix::remove_system_sidecar(&directory, &original);
         Ok(true)
     }
 
     #[cfg(windows)]
     {
-        // Windows has no descriptor-relative rename/unlink equivalent in the
-        // current portability layer. Hold the no-follow source, move it to an
-        // unpredictable same-parent name with a path-based no-replace rename,
-        // bind that name back to the source file ID, verify there, and recheck
-        // immediately before removal. Ancestor substitution and the final
-        // path-based unlink remain documented Windows limitations; every
-        // detected mismatch is preserved and no restore may overwrite a name.
-        let source = match crate::path_safety::open_regular_file_nofollow(path) {
+        let open = |current: &Path| {
+            in_use::retry(|| windows::open_file_to_delete(current))
+                .map_err(|error| in_use::name_open_file(error, path))
+        };
+        let mut checked = match open(path) {
             Ok(file) => file,
-            Err(_)
-                if std::fs::symlink_metadata(path).is_err_and(|metadata_error| {
-                    metadata_error.kind() == io::ErrorKind::NotFound
-                }) =>
-            {
-                return Ok(false)
-            }
-            Err(error) => return Err(io::Error::other(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
-        let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
-        let quarantine = path.with_file_name(quarantine_component()?);
-        crate::process::rename_file_no_replace(path, &quarantine).map_err(io::Error::other)?;
-
-        let restore = |reason: String| -> io::Result<bool> {
-            match crate::process::rename_file_no_replace(&quarantine, path) {
-                Ok(()) => Err(io::Error::other(reason)),
-                Err(restore_error) => Err(io::Error::other(format!(
-                    "{reason} The entry was preserved beside {} under {} because its original name could not be restored: {restore_error}",
-                    path.display(),
-                    quarantine.display()
-                ))),
-            }
-        };
-        // The held handle still belongs to the file, whatever ID it has now.
-        let renamed_identity = match crate::process::file_identity(&source) {
-            Ok(identity) => identity,
-            Err(error) => {
-                return restore(format!("Could not verify renamed cleanup entry: {error}"));
-            }
-        };
-        let mut quarantined = match crate::path_safety::open_regular_file_nofollow(&quarantine) {
-            Ok(file) => file,
-            Err(error) => {
-                return restore(format!(
-                    "Could not verify quarantined cleanup entry: {error}"
-                ));
-            }
-        };
-        let quarantine_identity =
-            crate::process::file_identity(&quarantined).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&quarantine_identity, &renamed_identity) {
-            return restore(
-                "Cleanup entry changed before quarantine and was preserved.".to_string(),
+        let identity = crate::process::file_identity(&checked).map_err(io::Error::other)?;
+        let mut current = path.to_path_buf();
+        if !keeps_name {
+            current = path.with_file_name(quarantine_component()?);
+            crate::process::rename_file_no_replace(path, &current).map_err(io::Error::other)?;
+            // The first handle still belongs to the file, whatever ID it has now.
+            let moved = open(&current).and_then(|moved| {
+                let is_same = crate::process::file_identities_match(
+                    &crate::process::file_identity(&moved).map_err(io::Error::other)?,
+                    &crate::process::file_identity(&checked).map_err(io::Error::other)?,
+                );
+                is_same.then_some(moved).ok_or_else(|| {
+                    io::Error::other("The file was replaced before its cleanup and was preserved.")
+                })
+            });
+            checked = match moved {
+                Ok(moved) => moved,
+                Err(error) => return windows::restore_name(&current, path, error.to_string()),
+            };
+        }
+        if !verify(&mut checked, &identity)? {
+            drop(checked);
+            return windows::restore_name(
+                &current,
+                path,
+                "The file did not match its recorded identity and was preserved.".to_string(),
             );
         }
-        drop(source);
-        if !verify(&mut quarantined, &source_identity)? {
-            return restore(
-                "Quarantined cleanup entry did not match its recorded identity and was preserved."
-                    .to_string(),
-            );
-        }
-        let named = match crate::path_safety::open_regular_file_nofollow(&quarantine) {
-            Ok(file) => file,
-            Err(error) => {
-                return restore(format!(
-                    "Could not recheck quarantined cleanup entry: {error}"
-                ));
-            }
-        };
-        let named_identity = crate::process::file_identity(&named).map_err(io::Error::other)?;
-        if !crate::process::file_identities_match(&named_identity, &quarantine_identity) {
-            return restore(
-                "Quarantined cleanup entry changed during verification and was preserved."
-                    .to_string(),
-            );
-        }
-        drop((named, quarantined));
-        remove_file_for_cleanup(&quarantine)?;
+        windows::clear_windows_readonly(&current, &checked.metadata()?)?;
+        in_use::retry(|| windows::mark_handle_deleted(&checked))?;
         Ok(true)
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (path, verify);
+        let _ = (path, keeps_name, verify);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "verified quarantine deletion is unavailable on this platform",
+            "verified deletion is unavailable on this platform",
         ))
     }
 }
 
-/// The same for a directory. The verifier gets the identity that the directory had
-/// at its own name.
+/// The same for a folder that the user can see. It gets a second name in any case, so that it
+/// disappears at once and not file by file.
 pub(crate) fn quarantine_directory_if<F>(path: &Path, mut verify: F) -> io::Result<bool>
 where
     F: FnMut(&FileIdentity) -> io::Result<bool>,
@@ -448,7 +427,7 @@ where
                     current,
                     &original,
                     path,
-                    &format!("Could not verify quarantined directory: {error}"),
+                    &format!("Could not check a folder again: {error}"),
                 );
             }
         };
@@ -459,7 +438,7 @@ where
                 current,
                 &original,
                 path,
-                "Quarantined directory did not match its recorded identity and was preserved.",
+                "The folder did not match its recorded identity and was preserved.",
             );
         }
         drop(source);
@@ -487,27 +466,18 @@ where
         let source_identity = crate::process::file_identity(&source).map_err(io::Error::other)?;
         let quarantine = path.with_file_name(quarantine_component()?);
         crate::process::rename_file_no_replace(path, &quarantine).map_err(io::Error::other)?;
-        let restore = |reason: String| -> io::Result<bool> {
-            match crate::process::rename_file_no_replace(&quarantine, path) {
-                Ok(()) => Err(io::Error::other(reason)),
-                Err(restore_error) => Err(io::Error::other(format!(
-                    "{reason} The entry was preserved beside {} under {} because its original name could not be restored: {restore_error}",
-                    path.display(),
-                    quarantine.display()
-                ))),
-            }
-        };
+        let restore = |reason: String| windows::restore_name(&quarantine, path, reason);
         // The held handle still belongs to the directory, whatever ID it has now.
         let renamed_identity = match crate::process::file_identity(&source) {
             Ok(identity) => identity,
             Err(error) => {
-                return restore(format!("Could not verify renamed directory: {error}"));
+                return restore(format!("Could not check a folder again: {error}"));
             }
         };
         let named = match windows::open_directory_for_quarantine(&quarantine) {
             Ok(file) => file,
             Err(error) => {
-                return restore(format!("Could not verify quarantined directory: {error}"));
+                return restore(format!("Could not check a folder again: {error}"));
             }
         };
         let named_identity = crate::process::file_identity(&named).map_err(io::Error::other)?;
@@ -516,8 +486,7 @@ where
         {
             drop(named);
             return restore(
-                "Quarantined directory did not match its recorded identity and was preserved."
-                    .to_string(),
+                "The folder did not match its recorded identity and was preserved.".to_string(),
             );
         }
         drop(named);
@@ -556,7 +525,7 @@ where
     };
     if !verify(&crate::process::file_identity(&opened).map_err(io::Error::other)?) {
         return Err(io::Error::other(
-            "Cleanup directory did not match its recorded identity and was preserved.",
+            "The folder did not match its recorded identity and was preserved.",
         ));
     }
     #[cfg(feature = "e2e")]
@@ -576,13 +545,10 @@ where
     Ok(true)
 }
 
-/// Remove the exact regular object opened immediately before quarantine. A
-/// replacement inserted after that open is moved aside, detected, and restored
-/// (or left under its quarantine name if restoration collides). Unix then
-/// unlinks the verified quarantine name; Windows path-unlinks that name after
-/// dropping handles.
+/// Deletes a file in a folder that only Zinnia uses, such as its cache.
 pub fn remove_regular_file_nofollow_if_exists(path: &Path) -> io::Result<bool> {
-    quarantine_regular_file_if(path, |_, _| Ok(true))
+    let removed = remove_checked_file(path, true, |_, _| Ok(true))?;
+    flush_deletion(path, removed)
 }
 
 /// Flush directory metadata so rename/create durability survives a crash where possible.
@@ -630,7 +596,7 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         let directory = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        sync_file_best_effort(&directory)
+        sync_renamed_files(&directory)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -638,6 +604,13 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Flush a folder and the files that were renamed in it.
+#[cfg(unix)]
+fn sync_renamed_files(directory: &std::fs::File) -> Result<(), String> {
+    unix::write_renamed_files(directory).map_err(|error| error.to_string())?;
+    sync_file_best_effort(directory)
 }
 
 /// Flush several folders. On macOS and Windows, one flush of the drive at the end covers
@@ -668,7 +641,17 @@ pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), Str
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
-    folders.iter().try_for_each(|folder| sync_directory(folder))
+    {
+        let mut saved = std::collections::HashSet::new();
+        for folder in folders {
+            // Once is enough there, because it covers the whole drive.
+            let is_saved = unix::fat32_drive(folder).is_some_and(|drive| !saved.insert(drive));
+            if !is_saved {
+                sync_directory(folder)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// True for an error that means that the drive or the user's quota is full.
@@ -702,10 +685,11 @@ pub(crate) fn is_drive_lost(error: &io::Error) -> bool {
         .is_some_and(|code| LOST.contains(&code))
 }
 
-/// How far a flush goes. Only Windows tells the two apart.
+/// How far a flush goes. Only Windows, and Linux on FAT32, tell the two apart.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Flush {
-    /// Gives it to the drive, which can still have it only in its own memory.
+    /// Gives it to the drive, which can still have it only in its own memory. Not enough for a
+    /// folder in which files were renamed.
     HandOver,
     /// Also makes the drive save everything that it was given so far.
     Save,
@@ -734,9 +718,6 @@ pub(crate) fn sync_finished_file(
 /// Security-sensitive staged-tree callers use this variant; the general helper
 /// above still permits redirected application-data directories.
 pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), String> {
-    #[cfg(not(windows))]
-    let _ = flush;
-
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
@@ -747,7 +728,10 @@ pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), S
         if !metadata.is_dir() {
             return Err(format!("Expected a real directory: {}", path.display()));
         }
-        sync_file_best_effort(&directory)
+        match flush {
+            Flush::HandOver => sync_file_best_effort(&directory),
+            Flush::Save => sync_renamed_files(&directory),
+        }
     }
 
     #[cfg(windows)]
@@ -773,6 +757,7 @@ pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), S
 
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = flush;
         sync_directory(path)
     }
 }
@@ -886,7 +871,7 @@ mod tests {
         let path = root.join("recovery.json");
         std::fs::write(&path, b"recorded").expect("recorded cleanup file");
 
-        let error = quarantine_regular_file_if(&path, |_, _| {
+        let error = remove_regular_file_if(&path, |_, _| {
             std::fs::write(&path, b"collision")?;
             Ok(false)
         })

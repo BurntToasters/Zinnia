@@ -5,7 +5,11 @@
 pub(crate) enum FileIdentity {
     Unix {
         device: u64,
+        /// 0 where the number of the system does not last, see `lasting_number`.
         inode: u64,
+        /// The creation time in hundredths of a second, where nothing else lasts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created: Option<u64>,
         /// Strong snapshot of published contents. Missing identifies a legacy
         /// journal and is never sufficient for destructive crash recovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +89,57 @@ pub(crate) fn identity_with_file_content(
     identity
 }
 
+std::thread_local! {
+    /// The number that a drive had when its files were recorded, and its number now.
+    static RENUMBERED_DRIVE: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn is_same_drive(actual: u64, recorded: u64) -> bool {
+    actual == recorded
+        || RENUMBERED_DRIVE
+            .get()
+            .is_some_and(|numbers| numbers == (recorded, actual) || numbers == (actual, recorded))
+}
+
+/// While this exists, the recorded number of a drive also stands for the one it has now. Only
+/// for comparisons in the same thread.
+pub(crate) struct RecognizedDrive(());
+
+impl Drop for RecognizedDrive {
+    fn drop(&mut self) {
+        RENUMBERED_DRIVE.set(None);
+    }
+}
+
+/// Finds out whether a drive only has another number since its files were recorded: after a
+/// restart, or because it was connected again. `own` are files and folders with names that
+/// nobody but Zinnia uses, so one that still has its recorded file number proves it. Windows
+/// needs none of this, because the serial number of a drive stays.
+pub(crate) fn recognize_drive<'a>(
+    own: impl IntoIterator<Item = (std::path::PathBuf, &'a FileIdentity)>,
+) -> Option<RecognizedDrive> {
+    for (path, recorded) in own {
+        let (Ok(actual), FileIdentity::Unix { device, .. }) = (path_identity(&path), recorded)
+        else {
+            continue;
+        };
+        let FileIdentity::Unix {
+            device: device_now, ..
+        } = &actual
+        else {
+            continue;
+        };
+        let numbers = Some((*device, *device_now));
+        RENUMBERED_DRIVE.set(numbers);
+        if file_identities_match(&actual, recorded) {
+            return Some(RecognizedDrive(()));
+        }
+        RENUMBERED_DRIVE.set(None);
+    }
+    None
+}
+
 /// Compare identities using the strongest representation captured in the
 /// journal. New Windows records require the 128-bit ID when it was available;
 /// older records remain compatible through the legacy volume/index pair.
@@ -94,14 +149,20 @@ pub(crate) fn file_identities_match(actual: &FileIdentity, expected: &FileIdenti
             FileIdentity::Unix {
                 device: actual_device,
                 inode: actual_inode,
+                created: actual_created,
                 ..
             },
             FileIdentity::Unix {
                 device: expected_device,
                 inode: expected_inode,
+                created: expected_created,
                 ..
             },
-        ) => actual_device == expected_device && actual_inode == expected_inode,
+        ) => {
+            is_same_drive(*actual_device, *expected_device)
+                && actual_inode == expected_inode
+                && actual_created == expected_created
+        }
         (
             FileIdentity::Windows {
                 volume_serial_number: actual_volume,
@@ -142,7 +203,7 @@ pub(crate) fn identities_share_volume(actual: &FileIdentity, expected: &FileIden
                 device: expected_device,
                 ..
             },
-        ) => actual_device == expected_device,
+        ) => is_same_drive(*actual_device, *expected_device),
         (
             FileIdentity::Windows {
                 volume_serial_number: actual_volume,
@@ -165,8 +226,105 @@ pub(crate) fn identities_share_volume(actual: &FileIdentity, expected: &FileIden
     }
 }
 
+/// `drive` asks for the file system. That is needed only for a few entries.
+#[cfg(unix)]
+fn unix_identity(
+    metadata: &std::fs::Metadata,
+    drive: impl FnOnce() -> rustix::io::Result<rustix::fs::StatFs>,
+) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (inode, created) =
+        lasting_number(metadata, drive).unwrap_or_else(|| (metadata.ino(), None));
+    FileIdentity::Unix {
+        device: metadata.dev(),
+        inode,
+        created,
+        fingerprint: None,
+    }
+}
+
+/// What stands in for a file number that does not last, as `inode` and `created`. FAT32 and
+/// exFAT have no file numbers. macOS makes them from the place of the content, so an empty file
+/// gets another one with each new name.
+#[cfg(target_os = "macos")]
+fn lasting_number(
+    metadata: &std::fs::Metadata,
+    drive: impl FnOnce() -> rustix::io::Result<rustix::fs::StatFs>,
+) -> Option<(u64, Option<u64>)> {
+    let is_empty_file = metadata.is_file() && metadata.len() == 0;
+    (is_empty_file && drive().is_ok_and(|drive| crate::fs_secure::is_fat(&drive)))
+        .then_some((0, None))
+}
+
+/// The same for Linux. It makes up a number and forgets it as soon as nobody uses the file, but
+/// it knows when a file was created, since Linux 5.19 also on FAT32.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn lasting_number(
+    metadata: &std::fs::Metadata,
+    drive: impl FnOnce() -> rustix::io::Result<rustix::fs::StatFs>,
+) -> Option<(u64, Option<u64>)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // A network drive has no device behind it, and it can take long to answer.
+    let is_local = rustix::fs::major(metadata.dev()) != 0;
+    if !is_local
+        || !(metadata.is_file() || metadata.is_dir())
+        || !drive().is_ok_and(|drive| crate::fs_secure::is_fat(&drive))
+    {
+        return None;
+    }
+    let created = metadata.created().ok()?;
+    let age = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((0, Some(u64::try_from(age.as_millis() / 10).ok()?)))
+}
+
+/// A file or folder and its identity, to find out whether another name leads to it too.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KnownEntry {
+    path: std::path::PathBuf,
+    identity: FileIdentity,
+}
+
+impl KnownEntry {
+    pub(crate) fn new(path: &std::path::Path, identity: FileIdentity) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            identity,
+        }
+    }
+
+    /// Many entries can have one creation time, so where only that is known, the two are
+    /// compared once more. When that fails they count as the same.
+    pub(crate) fn is(&self, path: &std::path::Path, identity: &FileIdentity) -> bool {
+        file_identities_match(identity, &self.identity)
+            && (!matches!(
+                identity,
+                FileIdentity::Unix {
+                    created: Some(_),
+                    ..
+                }
+            ) || is_same_object_now(&self.path, path).unwrap_or(true))
+    }
+}
+
+/// Both stay open during the comparison: until then their numbers last on every drive.
+#[cfg(unix)]
+fn is_same_object_now(left: &std::path::Path, right: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (left, right) = (std::fs::File::open(left)?, std::fs::File::open(right)?);
+    let (left, right) = (left.metadata()?, right.metadata()?);
+    Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+}
+
+#[cfg(not(unix))]
+fn is_same_object_now(_left: &std::path::Path, _right: &std::path::Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
 pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
     if crate::path_safety::is_link_or_reparse(&metadata)
         || (!metadata.is_file() && !metadata.is_dir())
     {
@@ -177,12 +335,7 @@ pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, Stri
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        Ok(FileIdentity::Unix {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            fingerprint: None,
-        })
+        Ok(unix_identity(&metadata, || rustix::fs::statfs(path)))
     }
     #[cfg(windows)]
     {
@@ -199,7 +352,7 @@ pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, Stri
             // OPEN_REPARSE_POINT plus the handle-attribute check closes the final
             // component race between symlink_metadata and open.
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path).map_err(|error| error.to_string())?;
+        let file = options.open(path).map_err(could_not_read(path))?;
         file_identity(&file)
     }
 }
@@ -212,19 +365,14 @@ pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, Stri
 pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
         if !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink() {
             return Err(format!(
                 "Expected a regular file, directory, or symbolic link: {}",
                 path.display()
             ));
         }
-        Ok(FileIdentity::Unix {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            fingerprint: None,
-        })
+        Ok(unix_identity(&metadata, || rustix::fs::statfs(path)))
     }
     #[cfg(windows)]
     {
@@ -233,7 +381,7 @@ pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
             FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
         let is_symlink = metadata.file_type().is_symlink();
         if !metadata.is_file() && !metadata.is_dir() && !is_symlink {
             return Err(format!(
@@ -254,7 +402,7 @@ pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity
             // OPEN_REPARSE_POINT keeps the symlink entry itself addressable so
             // merge publish / rollback can fingerprint and rename it.
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path).map_err(|error| error.to_string())?;
+        let file = options.open(path).map_err(could_not_read(path))?;
         file_identity_for_entry(&file, is_symlink)
     }
     #[cfg(not(any(unix, windows)))]
@@ -266,13 +414,8 @@ pub(crate) fn path_entry_identity(path: &std::path::Path) -> Result<FileIdentity
 pub(crate) fn file_identity(file: &std::fs::File) -> Result<FileIdentity, String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
         let metadata = file.metadata().map_err(|error| error.to_string())?;
-        Ok(FileIdentity::Unix {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            fingerprint: None,
-        })
+        Ok(unix_identity(&metadata, || rustix::fs::fstatfs(file)))
     }
     #[cfg(windows)]
     {
@@ -336,7 +479,7 @@ pub(crate) fn read_bounded_nofollow_bytes_if_matches(
 
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(path)(error)),
         Ok(_) => {}
     }
     let expected_fingerprint = expected.fingerprint().ok_or_else(|| {
@@ -400,16 +543,6 @@ pub(crate) fn read_bounded_nofollow_bytes_if_matches(
     Ok(Some(bytes))
 }
 
-/// The extraction publisher appends and fsyncs one identity record, then
-/// journals the grown log's fingerprint. A crash between those two durable
-/// writes leaves exactly one record (or a torn part of one) after the
-/// journaled length. Its object has not been published yet, because
-/// publication waits for the journal update.
-///
-/// Return the identity that describes the log as it is on disk when, and only
-/// when, the journaled prefix is intact and the unjournaled suffix has that
-/// shape. Otherwise return `expected` unchanged so the caller's strict check
-/// fails closed. The suffix remains bounded by the move-plan checks applied
 #[cfg(windows)]
 fn file_information(
     file: &std::fs::File,
@@ -450,7 +583,8 @@ fn file_identity_for_entry(
 ) -> Result<FileIdentity, String> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
     };
     let handle = file.as_raw_handle();
     let info = file_information(file).map_err(|error| error.to_string())?;
@@ -473,7 +607,14 @@ fn file_identity_for_entry(
         )
     } != 0;
     let cluster = if is_fat_volume(handle, info.dwVolumeSerialNumber) {
-        first_cluster(handle)
+        // An empty file has no place yet, so it would get another ID with each new name.
+        let is_folder = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let is_empty = !is_folder && info.nFileSizeHigh == 0 && info.nFileSizeLow == 0;
+        if is_empty {
+            Some(0)
+        } else {
+            first_cluster(handle)
+        }
     } else {
         None
     };
@@ -609,7 +750,47 @@ pub(crate) fn fingerprint_path_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
     os_value_bytes(value)
 }
 
-fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, String> {
+/// Why the content of a file or folder is not known.
+pub(crate) enum ContentError {
+    /// This part of it changed while it was read.
+    Changed(std::path::PathBuf),
+    Failed(String),
+}
+
+impl From<String> for ContentError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ContentError> for String {
+    fn from(error: ContentError) -> Self {
+        match error {
+            ContentError::Changed(path) => {
+                format!(
+                    "Path changed while it was being fingerprinted: {}",
+                    path.display()
+                )
+            }
+            ContentError::Failed(error) => error,
+        }
+    }
+}
+
+/// For an error of the system, which does not name the file or folder.
+pub(crate) fn could_not_read(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> String + '_ {
+    move |error| format!("Could not read {}: {error}", path.display())
+}
+
+/// The same for a part of a folder. When it is gone, the folder has changed.
+fn could_not_read_part(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> ContentError + '_ {
+    move |error| match error.kind() {
+        std::io::ErrorKind::NotFound => ContentError::Changed(path.to_path_buf()),
+        _ => could_not_read(path)(error).into(),
+    }
+}
+
+fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, ContentError> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
@@ -621,9 +802,7 @@ fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, String
     let mut hasher = sha2::Sha256::new();
     let mut buffer = [0u8; 128 * 1024];
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not fingerprint {}: {error}", path.display()))?;
+        let read = file.read(&mut buffer).map_err(could_not_read(path))?;
         if read == 0 {
             break;
         }
@@ -635,10 +814,7 @@ fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, String
         || len != after_metadata.len()
         || modified != after_metadata.modified().ok()
     {
-        return Err(format!(
-            "Path changed while it was being fingerprinted: {}",
-            path.display()
-        ));
+        return Err(ContentError::Changed(path.to_path_buf()));
     }
     Ok(ObjectFingerprint::File {
         len,
@@ -647,38 +823,33 @@ fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, String
 }
 
 /// The entries of a folder, always in the same order.
-fn sorted_entries(directory: &std::path::Path) -> Result<Vec<std::fs::DirEntry>, String> {
+fn sorted_entries(directory: &std::path::Path) -> Result<Vec<std::fs::DirEntry>, ContentError> {
     let mut entries = std::fs::read_dir(directory)
         .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
-        .map_err(|error| format!("Could not fingerprint {}: {error}", directory.display()))?;
+        .map_err(could_not_read_part(directory))?;
     entries.sort_by_key(|entry| os_value_bytes(entry.file_name().as_os_str()));
     Ok(entries)
 }
 
-fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String> {
-    let root_metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, ContentError> {
+    let root_metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
     if root_metadata.is_file() && !crate::path_safety::is_link_or_reparse(&root_metadata) {
         return hash_regular_file(path);
     }
     if root_metadata.file_type().is_symlink() {
-        return fingerprint_symlink(path);
+        return Ok(fingerprint_symlink(path)?);
     }
     if !root_metadata.is_dir() || crate::path_safety::is_link_or_reparse(&root_metadata) {
-        return Err(format!(
+        return Err(ContentError::Failed(format!(
             "Expected a regular file, directory, or symbolic link: {}",
             path.display()
-        ));
+        )));
     }
 
     let mut pending = vec![path.to_path_buf()];
     let mut listed = Vec::<(std::path::PathBuf, Vec<std::ffi::OsString>)>::new();
     let mut records = Vec::<(Vec<u8>, ObjectFingerprint)>::new();
-    let mut observed = Vec::<(
-        std::path::PathBuf,
-        FileIdentity,
-        u64,
-        Option<std::time::SystemTime>,
-    )>::new();
+    let mut observed = Vec::<(std::path::PathBuf, FileIdentity, CheckedState)>::new();
     while let Some(directory) = pending.pop() {
         let entries = sorted_entries(&directory)?;
         let names = entries.iter().map(|entry| entry.file_name()).collect();
@@ -690,40 +861,37 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
                 .map_err(|error| error.to_string())?;
             let relative_bytes = os_value_bytes(relative.as_os_str());
             let metadata =
-                std::fs::symlink_metadata(&entry_path).map_err(|error| error.to_string())?;
+                std::fs::symlink_metadata(&entry_path).map_err(could_not_read_part(&entry_path))?;
+            let is_link = metadata.file_type().is_symlink();
+            if !is_link
+                && (crate::path_safety::is_link_or_reparse(&metadata)
+                    || !(metadata.is_file() || metadata.is_dir()))
+            {
+                // Zinnia never makes such an entry, so somebody else has added it.
+                return Err(ContentError::Changed(entry_path));
+            }
             let identity = path_entry_identity(&entry_path)?;
-            let len = metadata.len();
-            let modified = metadata.modified().ok();
-            let fingerprint = if metadata.file_type().is_symlink() {
+            let fingerprint = if is_link {
                 fingerprint_symlink(&entry_path)?
-            } else if metadata.is_file() && !crate::path_safety::is_link_or_reparse(&metadata) {
+            } else if metadata.is_file() {
                 hash_regular_file(&entry_path)?
-            } else if metadata.is_dir() && !crate::path_safety::is_link_or_reparse(&metadata) {
+            } else {
                 pending.push(entry_path.clone());
                 ObjectFingerprint::Directory { sha256: [0; 32] }
-            } else {
-                return Err(format!(
-                    "Unsupported entry while fingerprinting {}.",
-                    entry_path.display()
-                ));
             };
-            observed.push((entry_path, identity, len, modified));
+            observed.push((entry_path, identity, checked_state(&metadata)));
             records.push((relative_bytes, fingerprint));
         }
     }
 
     // Catch ordinary concurrent edits that happened after an entry was hashed.
-    for (entry_path, identity, len, modified) in observed {
-        let metadata = std::fs::symlink_metadata(&entry_path).map_err(|error| error.to_string())?;
-        let actual_identity = path_entry_identity(&entry_path)?;
-        if !file_identities_match(&actual_identity, &identity)
-            || metadata.len() != len
-            || metadata.modified().ok() != modified
+    for (entry_path, identity, checked) in observed {
+        let metadata =
+            std::fs::symlink_metadata(&entry_path).map_err(could_not_read_part(&entry_path))?;
+        if !file_identities_match(&path_entry_identity(&entry_path)?, &identity)
+            || checked_state(&metadata) != checked
         {
-            return Err(format!(
-                "Path changed while it was being fingerprinted: {}",
-                entry_path.display()
-            ));
+            return Err(ContentError::Changed(entry_path));
         }
     }
     // The same for added and removed entries. Not every file system changes the time of the
@@ -731,10 +899,7 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
     for (directory, names) in listed {
         let entries = sorted_entries(&directory)?;
         if !entries.iter().map(|entry| entry.file_name()).eq(names) {
-            return Err(format!(
-                "Path changed while it was being fingerprinted: {}",
-                directory.display()
-            ));
+            return Err(ContentError::Changed(directory));
         }
     }
 
@@ -744,7 +909,7 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
 pub(crate) fn fingerprint_symlink(path: &std::path::Path) -> Result<ObjectFingerprint, String> {
     use sha2::Digest as _;
 
-    let target = std::fs::read_link(path).map_err(|error| error.to_string())?;
+    let target = std::fs::read_link(path).map_err(could_not_read(path))?;
     Ok(ObjectFingerprint::Symlink {
         sha256: sha2::Sha256::digest(os_value_bytes(target.as_os_str())).into(),
     })
@@ -781,14 +946,16 @@ pub(crate) fn fingerprint_records(
 pub(crate) fn path_identity_with_fingerprint(
     path: &std::path::Path,
 ) -> Result<FileIdentity, String> {
+    identity_with_content(path).map_err(String::from)
+}
+
+/// The same for callers that treat a change during the comparison like one before it.
+pub(crate) fn identity_with_content(path: &std::path::Path) -> Result<FileIdentity, ContentError> {
     let mut identity = path_entry_identity(path)?;
     let fingerprint = path_fingerprint(path)?;
     let after_identity = path_entry_identity(path)?;
     if !file_identities_match(&after_identity, &identity) {
-        return Err(format!(
-            "Path changed while it was being fingerprinted: {}",
-            path.display()
-        ));
+        return Err(ContentError::Changed(path.to_path_buf()));
     }
     identity.set_fingerprint(fingerprint);
     Ok(identity)
@@ -797,7 +964,7 @@ pub(crate) fn path_identity_with_fingerprint(
 pub(crate) fn regular_file_identity_with_fingerprint(
     path: &std::path::Path,
 ) -> Result<FileIdentity, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
     if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_file() {
         return Err(format!("Expected a regular file: {}", path.display()));
     }
@@ -842,7 +1009,7 @@ pub(crate) fn ensure_retract_path_matches(
 }
 
 pub(crate) fn regular_file_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
     if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_file() {
         return Err(format!("Expected a regular file: {}", path.display()));
     }
@@ -887,6 +1054,10 @@ fn crash_at_old_archive(path: &std::path::Path) {
     }
 }
 
+fn could_not_delete(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> String + '_ {
+    move |error| format!("Could not delete {}: {error}", path.display())
+}
+
 /// Removes a file that is still the recorded one. Its content is compared under its own name:
 /// that can take long, and the next start must find the file when Zinnia stops meanwhile.
 pub(crate) fn remove_regular_file_if_matches(
@@ -895,17 +1066,17 @@ pub(crate) fn remove_regular_file_if_matches(
 ) -> Result<(), String> {
     let mut checked = None;
     if expected.fingerprint().is_some() {
-        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(path).map_err(could_not_read(path))?;
         checked = Some(checked_state(&metadata));
         #[cfg(feature = "e2e")]
         crash_at_old_archive(path);
         ensure_recovery_path_unchanged(path, expected)?;
     }
-    let removed = crate::fs_secure::quarantine_regular_file_if(path, |file, identity| {
+    let removed = crate::fs_secure::remove_regular_file_if(path, |file, identity| {
         Ok(file_identities_match(identity, expected)
             && (checked.is_none() || checked == Some(checked_state(&file.metadata()?))))
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(could_not_delete(path))?;
     if removed {
         Ok(())
     } else {
@@ -928,11 +1099,16 @@ pub(crate) fn remove_checked_regular_file(
     expected: &FileIdentity,
     checked: Option<CheckedState>,
 ) -> Result<(), String> {
-    let removed = crate::fs_secure::quarantine_regular_file_without_sync(path, |file, identity| {
-        Ok(file_identities_match(identity, expected)
-            && Some(checked_state(&file.metadata()?)) == checked)
+    let removed = crate::fs_secure::remove_regular_file_if_without_sync(path, |file, identity| {
+        let is_unchanged = file_identities_match(identity, expected)
+            && Some(checked_state(&file.metadata()?)) == checked;
+        #[cfg(feature = "e2e")]
+        if is_unchanged {
+            crate::process::e2e_crash::crash_before_deleting(path);
+        }
+        Ok(is_unchanged)
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(could_not_delete(path))?;
     if removed {
         Ok(())
     } else {
@@ -969,11 +1145,79 @@ pub(crate) fn remove_own_directory_if_matches(
     directory_was_removed(removed, path)
 }
 
+/// Finishes the deletions in a folder that had begun when Zinnia stopped: such a file or folder
+/// already has its second name. `recorded` are the objects of the job in that folder, each with
+/// its copy in the stage. The result is every one that is not as it was recorded. It stays, like
+/// everything that is not recorded.
+pub(crate) fn finish_started_deletions(
+    folder: &std::path::Path,
+    recorded: &[(&FileIdentity, Option<&std::path::Path>)],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut changed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Ok(changed);
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if !crate::fs_secure::has_second_name(&path) {
+            continue;
+        }
+        let Ok(found) = path_entry_identity(&path) else {
+            continue;
+        };
+        let mut candidates = recorded
+            .iter()
+            .filter(|(identity, _)| file_identities_match(&found, identity))
+            .peekable();
+        if candidates.peek().is_none() {
+            continue;
+        }
+        let content = match identity_with_content(&path) {
+            Ok(identity) => identity.fingerprint().cloned(),
+            Err(ContentError::Changed(_)) => None,
+            Err(ContentError::Failed(error)) => return Err(error),
+        };
+        let unchanged = candidates.find(|(identity, copy)| {
+            (content.is_some() && content.as_ref() == identity.fingerprint())
+                || copy.is_some_and(|copy| has_only_parts_of(&path, copy))
+        });
+        match unchanged {
+            Some((identity, _)) if path.is_dir() => {
+                remove_own_directory_if_matches(&path, identity)?;
+            }
+            Some((identity, _)) => remove_regular_file_if_matches(&path, identity)?,
+            None => changed.push(path),
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether everything in a folder is in `whole` too, with the same content. Then the rest was
+/// already deleted, and nothing was added.
+fn has_only_parts_of(folder: &std::path::Path, whole: &std::path::Path) -> bool {
+    let is_folder = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+    };
+    let Ok(entries) = sorted_entries(folder) else {
+        return false;
+    };
+    is_folder(whole)
+        && entries.iter().all(|entry| {
+            let (part, original) = (entry.path(), whole.join(entry.file_name()));
+            if is_folder(&part) {
+                return has_only_parts_of(&part, &original);
+            }
+            match (path_fingerprint(&part), path_fingerprint(&original)) {
+                (Ok(part), Ok(original)) => part == original,
+                _ => false,
+            }
+        })
+}
+
 fn directory_was_removed(
     removed: std::io::Result<bool>,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    if removed.map_err(|error| error.to_string())? {
+    if removed.map_err(could_not_delete(path))? {
         Ok(())
     } else {
         Err(format!(

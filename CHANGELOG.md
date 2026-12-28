@@ -46,8 +46,11 @@ These notes cover everything since `v0.7.1`.
 - **Windows:** A job waits for a file that a virus scanner or a preview has open for a moment. Before, it failed.
 - **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts, and it no longer gives an archive type to a program that is gone.
 - **Windows:** The Windows 11 menu is there too when the installer was started from PowerShell 7.
+- **Linux:** On a FAT32 USB stick, files are safe as soon as Zinnia says that a job is done. Before, new files could be empty when you pulled out the stick in the next 30 seconds, and the old ones that they replaced were gone.
+- **Linux:** Jobs on FAT32 and exFAT drives no longer fail when the computer runs short of memory.
 - **Recovery:** Files that cannot be cleaned up after a job no longer block the next one. Before, you had to start Zinnia again.
 - **Recovery:** After a crash, a folder that you moved or deleted, or an archive that you changed, no longer blocks every later job. Your files stay as they are, and Zinnia names what it could not undo.
+- **Recovery:** A start after a crash cleans up hidden files that stayed before, and it asks you only when there is something to decide. A drive that has another number after a restart is recognized.
 - **Extract:** A full or unplugged drive gives a clear message and leaves no hidden files that keep it full.
 - **macOS:** A finished extraction no longer fails because Finder adds a `.DS_Store` at the same moment.
 - **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.

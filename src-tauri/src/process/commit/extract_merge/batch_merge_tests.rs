@@ -707,7 +707,8 @@ fn hydrate_rejects_malformed_complete_batch_record() {
     let mut bytes = log_line(0, &identity);
     bytes.extend_from_slice(b"not a record\n");
     bytes.extend_from_slice(&log_line(1, &identity));
-    assert!(hydrate_move_plan_identities(Some(&bytes), &mut plan).is_err());
+    let recorded = bytes.len() as u64;
+    assert!(hydrate_move_plan_identities(Some(&bytes), recorded, &mut plan).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -723,8 +724,9 @@ fn hydrate_ignores_only_torn_final_record() {
     ];
     let mut bytes = log_line(0, &identity);
     bytes.extend_from_slice(&log_line(1, &identity));
+    let recorded = bytes.len() as u64;
     bytes.extend_from_slice(b"{\"index\":2,\"iden");
-    hydrate_move_plan_identities(Some(&bytes), &mut plan).expect("torn tail ignored");
+    hydrate_move_plan_identities(Some(&bytes), recorded, &mut plan).expect("torn tail ignored");
     assert!(plan[0].publish_identity.is_some());
     assert!(plan[1].publish_identity.is_some());
     assert!(plan[2].publish_identity.is_none());
@@ -2451,6 +2453,7 @@ fn replaced_paths_are_validated_before_any_move() {
             identity: FileIdentity::Unix {
                 device: 0,
                 inode: 0,
+                created: None,
                 fingerprint: None,
             },
         }),
@@ -2534,6 +2537,7 @@ fn replaced_path_through_a_link_is_refused() {
             identity: FileIdentity::Unix {
                 device: 0,
                 inode: 0,
+                created: None,
                 fingerprint: None,
             },
         }),
@@ -3246,6 +3250,7 @@ fn replaced_old_name_backslash_follows_the_platform_separator() {
             identity: FileIdentity::Unix {
                 device: 0,
                 inode: 0,
+                created: None,
                 fingerprint: None,
             },
             empty: false,
@@ -3586,10 +3591,11 @@ fn hydrate_identity_log_allows_three_records_per_planned_entry() {
             contents.extend(log_line(index, &identity));
         }
     }
-    hydrate_move_plan_identities_within(Some(&contents), &mut plan, limit)
+    let recorded = contents.len() as u64;
+    hydrate_move_plan_identities_within(Some(&contents), recorded, &mut plan, limit)
         .expect("three identity records per planned entry");
     contents.extend(log_line(0, &identity));
-    let error = hydrate_move_plan_identities_within(Some(&contents), &mut plan, limit)
+    let error = hydrate_move_plan_identities_within(Some(&contents), recorded, &mut plan, limit)
         .expect_err("a record beyond the limit is refused");
     assert!(error.contains("record safety limit"), "{error}");
     let _ = std::fs::remove_dir_all(&root);

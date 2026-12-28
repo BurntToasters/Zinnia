@@ -853,6 +853,7 @@ mod tests {
         FileIdentity::Unix {
             device: 1,
             inode,
+            created: None,
             fingerprint: None,
         }
     }

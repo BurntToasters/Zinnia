@@ -318,7 +318,7 @@ pub(crate) fn stat_named_entry(
 
 /// The moved entry is the source object. exFAT gives an empty file a new inode
 /// on rename, so an empty regular file on the same device also matches.
-fn renamed_entry_matches(source: &rustix::fs::Stat, target: &rustix::fs::Stat) -> bool {
+pub(crate) fn renamed_entry_matches(source: &rustix::fs::Stat, target: &rustix::fs::Stat) -> bool {
     if same_unix_object(source, target) {
         return true;
     }
@@ -463,12 +463,54 @@ pub(super) fn file_system_name(drive: &rustix::fs::StatFs) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Whether a drive has FAT32 or exFAT.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_fat(drive: &rustix::fs::StatFs) -> bool {
+    file_system_name(drive).is_some_and(|name| name == "msdos" || name == "exfat")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_fat32(drive: &rustix::fs::StatFs) -> bool {
+    drive.f_type as u64 & 0xffff_ffff == 0x4d44
+}
+
+/// Whether a drive has FAT32 or exFAT.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn is_fat(drive: &rustix::fs::StatFs) -> bool {
+    is_fat32(drive) || drive.f_type as u64 & 0xffff_ffff == 0x2011_bab0
+}
+
+/// The device number of the drive of a folder when it has FAT32.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn fat32_drive(folder: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let folder = std::fs::File::open(folder).ok()?;
+    let drive = rustix::fs::fstatfs(&folder).ok()?;
+    is_fat32(&drive).then_some(folder.metadata().ok()?.dev())
+}
+
+/// On FAT32, Linux writes the size and the place of a renamed file only together with the file
+/// itself, and until then the disk has an empty file. This writes everything on such a drive.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(super) fn write_renamed_files(folder: &std::fs::File) -> std::io::Result<()> {
+    if !rustix::fs::fstatfs(folder).is_ok_and(|drive| is_fat32(&drive)) {
+        return Ok(());
+    }
+    match rustix::fs::syncfs(folder).map_err(std::io::Error::from) {
+        Err(error) if is_unsupported_file_flush(&error) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn write_renamed_files(_folder: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn volume_makes_sidecars(directory: &std::fs::File) -> bool {
-    rustix::fs::fstatfs(directory)
-        .ok()
-        .and_then(|drive| file_system_name(&drive))
-        .is_some_and(|name| name == "msdos" || name == "exfat")
+    rustix::fs::fstatfs(directory).is_ok_and(|drive| is_fat(&drive))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -512,7 +554,7 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
             let opened = stat_open_file(&child)?;
             if !same_unix_object(&named_after, &opened) {
                 return Err(io::Error::other(
-                    "Directory entry changed during quarantined cleanup.",
+                    "A folder was replaced during the cleanup.",
                 ));
             }
             drop(child);
@@ -535,7 +577,7 @@ pub(crate) fn remove_opened_directory(
     remove_directory_contents_relative(&opened)?;
     if !same_unix_object(&stat_named_entry(parent, name)?, &stat_open_file(&opened)?) {
         return Err(io::Error::other(
-            "Quarantined directory name changed during cleanup; replacement was preserved.",
+            "The folder was replaced during its cleanup, and the other one was preserved.",
         ));
     }
     drop(opened);

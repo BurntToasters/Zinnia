@@ -1,14 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
 // Virtual disks for jobs on other file systems: diskpart on Windows, which needs
-// an administrator, and hdiutil on macOS.
+// an administrator, hdiutil on macOS, and a loop device on Linux, which needs root.
 
 const WINDOWS = process.platform === "win32";
+const LINUX = process.platform === "linux";
 const MEGABYTE = 1024 * 1024;
+// FAT32 needs that much.
+const SPARE_MEGABYTES = 64;
 // Microsoft asks for this pause between two diskpart scripts.
 const DISKPART_PAUSE_MS = 15_000;
 let diskpartEndedAt = 0;
@@ -97,14 +100,99 @@ function attachOnMac(image, root, ...options) {
   };
 }
 
+/**
+ * A drive that `reconnect` connects again at the same place. The system then has
+ * another number for it, as after a restart, because a second drive took the old one.
+ * `connect(image, root)` connects an image, and `spare` returns another one.
+ */
+function reconnectable(image, root, connect, spare) {
+  let drive = connect(image, root);
+  let other = null;
+  const deviceNumber = () => fs.statSync(root).dev;
+  return {
+    root,
+    save: drive.save,
+    get device() {
+      return drive.device;
+    },
+    remove() {
+      drive.remove();
+      other?.remove();
+      other = null;
+    },
+    reconnect() {
+      const before = deviceNumber();
+      drive.remove();
+      other = connect(spare(), `${root} spare`);
+      drive = connect(image, root);
+      const after = deviceNumber();
+      if (before === after) throw new Error("the drive kept its number");
+      return { before, after };
+    },
+  };
+}
+
 function connectMacDrive({ image, fileSystem, megabytes, label, root }) {
   const type = fileSystem === "FAT32" ? "MS-DOS FAT32" : fileSystem;
-  run(
-    "hdiutil",
-    ...["create", "-size", `${megabytes}m`, "-fs", type, "-type", "SPARSE"],
-    ...["-volname", label, image],
-  );
-  return attachOnMac(image, root);
+  const create = (file, size) => {
+    const kind = ["-size", `${size}m`, "-fs", type, "-type", "SPARSE"];
+    run("hdiutil", "create", ...kind, "-volname", label, file);
+    return file;
+  };
+  create(image, megabytes);
+  const spare = () => create(`${image}.spare.sparseimage`, SPARE_MEGABYTES);
+  return reconnectable(image, root, attachOnMac, spare);
+}
+
+const LINUX_FILE_SYSTEMS = {
+  FAT32: { type: "vfat", format: ["mkfs.vfat", "-F", "32", "-n"] },
+  exFAT: { type: "exfat", format: ["mkfs.exfat", "-L"] },
+};
+
+function asRoot(...args) {
+  return run("sudo", "-n", ...args);
+}
+
+/**
+ * Lets Linux forget the files that no program has open, again and again, as it does
+ * when memory runs short. FAT and exFAT then give each file another number. Returns the
+ * function that ends it. Other systems do not number files anew, so nothing happens.
+ */
+export function forgetUnusedFiles(folder) {
+  if (!LINUX) return () => {};
+  const marker = path.join(folder, "forget-unused-files");
+  fs.writeFileSync(marker, "");
+  const loop =
+    'while [ -e "$1" ]; do echo 2 > /proc/sys/vm/drop_caches; sleep 0.03; done';
+  spawn("sudo", ["-n", "sh", "-c", loop, "sh", marker], { stdio: "ignore" });
+  return () => fs.rmSync(marker, { force: true });
+}
+
+function attachOnLinux(image, root, type = "auto") {
+  fs.mkdirSync(root, { recursive: true });
+  const owner = `uid=${process.getuid()},gid=${process.getgid()}`;
+  asRoot("mount", "-t", type, "-o", `loop,${owner}`, image, root);
+  return {
+    root,
+    remove: () => asRoot("umount", root),
+    save: () => run("sync"),
+    // The system passes on to this file what it writes to the disk.
+    device: image,
+  };
+}
+
+function connectLinuxDrive({ image, fileSystem, megabytes, label, root }) {
+  const { type, format } = LINUX_FILE_SYSTEMS[fileSystem];
+  const create = (file, size) => {
+    fs.writeFileSync(file, "");
+    fs.truncateSync(file, size * MEGABYTE);
+    asRoot(...format, label, file);
+    return file;
+  };
+  create(image, megabytes);
+  const connect = (file, folder) => attachOnLinux(file, folder, type);
+  const spare = () => create(`${image}.spare`, SPARE_MEGABYTES);
+  return reconnectable(image, root, connect, spare);
 }
 
 /** The end of a VHD file whose rest is a plain copy of a disk. */
@@ -155,6 +243,7 @@ function copyDisk(device, megabytes, image) {
  * because both have the same identity.
  */
 export async function connectDiskCopy(image) {
+  if (LINUX) return attachOnLinux(image, `${image}-root`);
   if (!WINDOWS) {
     const raw = ["-imagekey", "diskimage-class=CRawDiskImage"];
     return attachOnMac(image, `${image}-root`, ...raw);
@@ -177,8 +266,9 @@ export async function connectDiskCopy(image) {
  * Connects an empty virtual disk that is stored in `folder`. Returns its root,
  * how to remove it, how to save what was written to it so far and how to copy it
  * (see `copyDisk`), or `null` where that is not possible. On CI it must be possible,
- * so nobody mistakes a skipped suite for a tested one. On macOS, the disk can appear
- * at a folder of your choice (`root`).
+ * so nobody mistakes a skipped suite for a tested one. On macOS and Linux, the disk
+ * can appear at a folder of your choice (`root`) and connect again (`reconnect`).
+ * Linux has only FAT32 and exFAT, and only on CI, because it needs `sudo`.
  */
 export async function connectVirtualDrive({
   folder,
@@ -186,8 +276,8 @@ export async function connectVirtualDrive({
   megabytes,
   root,
 }) {
-  if (!WINDOWS && process.platform !== "darwin") {
-    console.warn("virtual drive: there is none for this system");
+  if (LINUX && !(process.env.CI && LINUX_FILE_SYSTEMS[fileSystem])) {
+    console.warn(`virtual drive: no ${fileSystem} here, or not on CI`);
     return null;
   }
   fs.mkdirSync(folder, { recursive: true });
@@ -195,14 +285,16 @@ export async function connectVirtualDrive({
   const home = fs.realpathSync.native(folder);
   const label = `ZIN${fileSystem.toUpperCase()}`;
   const options = { fileSystem, megabytes, label };
-  const withCopy = ({ device, ...drive }) => ({
-    ...drive,
-    copy: () => copyDisk(device, megabytes, path.join(home, "copy")),
-  });
+  const withCopy = (drive) => {
+    const copyTo = path.join(home, "copy");
+    const copy = () => copyDisk(drive.device, megabytes, copyTo);
+    return Object.assign(drive, { copy });
+  };
   if (!WINDOWS) {
     const image = path.join(home, `${fileSystem}.sparseimage`);
+    const connect = LINUX ? connectLinuxDrive : connectMacDrive;
     const mountPoint = root ?? path.join(home, label);
-    return withCopy(connectMacDrive({ ...options, image, root: mountPoint }));
+    return withCopy(connect({ ...options, image, root: mountPoint }));
   }
   try {
     const image = path.join(home, `${fileSystem}.vhdx`);

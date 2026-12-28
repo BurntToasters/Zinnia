@@ -135,6 +135,8 @@ where
         // A visible-but-unconfirmed record stops here without restoring: the
         // journal may already own the renamed backup, and recovery reconciles
         // it from the visible phase.
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("before-old-archive-record");
         if let Err(failure) = record_backup(&path, &original_identity) {
             let error = ownership_error(failure);
             if error.is_visible_but_unconfirmed() {
@@ -204,7 +206,10 @@ where
     }
     sync_directory(stage_dir)?;
     #[cfg(feature = "e2e")]
-    crate::process::e2e_crash::crash_point("after-old-archive-moved");
+    if !backups.is_empty() {
+        crate::process::e2e_crash::crash_point("after-old-archive-moved");
+        crate::process::e2e_crash::pause_thread_point("after-old-archive-moved");
+    }
 
     let mut promoted = Vec::new();
     let mut publish_strategy: Option<PublishStrategy> = None;
@@ -390,8 +395,7 @@ where
         None,
         &backup_identities,
     )
-    .err()
-    .map(|error| super::could_not_delete(stage_dir, &error));
+    .err();
     let strategy = publish_strategy.unwrap_or(PublishStrategy::DirectRename);
     Ok((strategy, files_left))
 }

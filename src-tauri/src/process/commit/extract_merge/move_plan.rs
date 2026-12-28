@@ -6,10 +6,10 @@ use crate::fs_secure::{passed_on_to_new_entries, PassedOn};
 use crate::process::commit::staged_tree::is_publish_temp_name;
 use crate::process::commit::sync_file_best_effort;
 use crate::process::journal::{
-    ensure_path_identity, file_identity, held_regular_file_identity_with_fingerprint,
-    identity_with_file_content, move_identity_log_path, move_plan_path,
-    remove_regular_file_if_matches, sync_directory, FileIdentity, MoveRecord,
-    MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_PLAN_BYTES,
+    could_not_read, ensure_path_identity, file_identity,
+    held_regular_file_identity_with_fingerprint, identity_with_file_content,
+    move_identity_log_path, move_plan_path, recorded_log_length, remove_regular_file_if_matches,
+    sync_directory, FileIdentity, MoveRecord, MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_PLAN_BYTES,
 };
 use crate::process::quota::{free_space_for_path, readable_size, MAX_EXTRACT_ENTRIES};
 use crate::process::staging::path_entry_exists;
@@ -473,11 +473,12 @@ pub(super) fn load_persisted_move_plan(
             )?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(&plan_path)(error)),
     };
     let plan_bytes = sibling_plan;
 
     let log_path = move_identity_log_path(staged);
+    let recorded_len = recorded_log_length(move_identity_log_identity);
     let move_identity_log_identity = crate::process::journal::effective_move_identity_log_identity(
         staged,
         move_identity_log_identity,
@@ -497,7 +498,7 @@ pub(super) fn load_persisted_move_plan(
             )?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(&log_path)(error)),
     };
     let Some(plan_bytes) = plan_bytes else {
         if log_bytes.is_some() {
@@ -513,6 +514,6 @@ pub(super) fn load_persisted_move_plan(
     if plan.len() as u64 > MAX_EXTRACT_ENTRIES {
         return Err("Extraction move plan exceeds its record safety limit.".to_string());
     }
-    hydrate_move_plan_identities(log_bytes.as_deref(), &mut plan)?;
+    hydrate_move_plan_identities(log_bytes.as_deref(), recorded_len, &mut plan)?;
     Ok(Some(plan))
 }

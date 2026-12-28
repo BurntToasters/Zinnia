@@ -2535,8 +2535,6 @@ fn extract_stage_placement_serializes_and_missing_fields_decode_as_defaults() {
     let destination = std::path::PathBuf::from("root/destination");
     let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -2552,10 +2550,12 @@ fn extract_stage_placement_serializes_and_missing_fields_decode_as_defaults() {
         extract_stage_identity: Some(super::journal::FileIdentity::Unix {
             device: 1,
             inode: 2,
+            created: None,
             fingerprint: None,
         }),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     let value = serde_json::to_value(&journal).expect("serialize journal");
     assert_eq!(
@@ -2580,8 +2580,6 @@ fn extract_stage_placement_serializes_and_missing_fields_decode_as_defaults() {
         .expect("destination parent")
         .join(".zinnia-extract-fedcba9876543210fedcba9876543210");
     let mut legacy = serde_json::to_value(CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: sibling.clone(),
         destination: destination.clone(),
@@ -2597,6 +2595,7 @@ fn extract_stage_placement_serializes_and_missing_fields_decode_as_defaults() {
         extract_stage_identity: None,
         extract_phase: None,
         archive_phase: None,
+        ..CleanupJournal::default()
     })
     .expect("serialize legacy base");
     legacy
@@ -2934,8 +2933,6 @@ fn sibling_extract_journal_validation_accepts_published_destination() {
     std::fs::write(stage.join("new.txt"), b"new").expect("staged file");
     let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -2951,6 +2948,7 @@ fn sibling_extract_journal_validation_accepts_published_destination() {
         extract_stage_identity: Some(stage_identity.clone()),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     let plan = CleanupPlan {
         staged_extract: Some((stage.clone(), destination.clone())),
@@ -3021,7 +3019,7 @@ fn extraction_commit_marker_failure_preserves_new_destination_for_recovery() {
     .expect_err("commit marker failure must abort");
 
     assert!(error.contains("journal write failed"));
-    assert!(error.contains("preserved"));
+    assert!(error.contains("all files are in the new folder"));
     assert!(!staged.exists());
     assert_eq!(
         std::fs::read(destination.join("new.txt")).expect("preserved destination"),
@@ -5085,8 +5083,6 @@ fn archive_journal_committed_when_promote_finished_and_stage_empty() {
     std::fs::create_dir_all(&stage).expect("stage");
     std::fs::write(&destination, b"published").expect("dest");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5104,6 +5100,7 @@ fn archive_journal_committed_when_promote_finished_and_stage_empty() {
         extract_stage_identity: None,
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
+        ..CleanupJournal::default()
     };
     assert!(archive_journal_is_committed(&journal));
     assert_eq!(std::fs::read(&destination).unwrap(), b"published");
@@ -5115,8 +5112,6 @@ fn explicit_extract_phase_controls_cleanup_only_recovery() {
     let destination = std::path::PathBuf::from("root/destination");
     let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     let mut journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage,
         destination,
@@ -5132,6 +5127,7 @@ fn explicit_extract_phase_controls_cleanup_only_recovery() {
         extract_stage_identity: None,
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     assert!(!extract_journal_is_committed(&journal));
     journal.extract_phase = Some(ExtractJournalPhase::Committed);
@@ -5152,8 +5148,6 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
     std::fs::rename(&stage, &destination).expect("simulate whole-stage publish");
 
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5169,6 +5163,7 @@ fn missing_new_destination_stage_preserves_ambiguous_destination() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     let error = recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
@@ -5206,8 +5201,6 @@ fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
     std::fs::remove_dir(&stage).expect("the user removed the stage");
     let journal_path = root.join("active-transaction.json");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5223,6 +5216,7 @@ fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     std::fs::write(
         &journal_path,
@@ -5248,8 +5242,6 @@ fn preserved_ack_predicate_only_accepts_ambiguous_sibling_publish() {
     let stage = root.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     std::fs::create_dir(&destination).expect("destination");
     let base = || CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5265,6 +5257,7 @@ fn preserved_ack_predicate_only_accepts_ambiguous_sibling_publish() {
         extract_stage_identity: Some(super::journal::path_identity(&destination).unwrap()),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     assert!(journal_is_preserved_ambiguous_publish(&base()).expect("predicate"));
 
@@ -5331,8 +5324,6 @@ fn missing_new_destination_stage_preserves_an_identity_mismatch() {
     std::fs::rename(&replacement, &destination).expect("install replacement destination");
 
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5348,6 +5339,7 @@ fn missing_new_destination_stage_preserves_an_identity_mismatch() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     assert!(
@@ -5372,8 +5364,6 @@ fn missing_committed_extract_stage_preserves_the_destination() {
         super::journal::path_identity_with_fingerprint(&stage).expect("stage identity");
     std::fs::rename(&stage, &destination).expect("publish stage");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5389,6 +5379,7 @@ fn missing_committed_extract_stage_preserves_the_destination() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     recover_missing_extract_stage(&journal, &root.join("active-transaction.json"))
@@ -5433,8 +5424,6 @@ fn committed_missing_stage_move_plan_recovery_keeps_published_bytes() {
     std::fs::remove_dir(&stage).expect("the committed stage is empty");
     let journal_path = root.join("active-transaction.json");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5450,6 +5439,7 @@ fn committed_missing_stage_move_plan_recovery_keeps_published_bytes() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     std::fs::write(
         &journal_path,
@@ -5521,8 +5511,6 @@ fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
     std::fs::remove_dir(&stage).expect("the committed stage is empty");
     let journal_path = root.join("active-transaction.json");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5538,6 +5526,7 @@ fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     std::fs::write(
         &journal_path,
@@ -5595,8 +5584,6 @@ fn extraction_cleanup_preserves_stage_when_sidecar_cleanup_fails() {
     // file. Cleanup must fail before deleting the only remaining stage state.
     std::fs::create_dir(move_plan_path(&stage)).expect("invalid sidecar directory");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination,
@@ -5614,6 +5601,7 @@ fn extraction_cleanup_preserves_stage_when_sidecar_cleanup_fails() {
         ),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     assert!(cleanup_extract_journal_artifacts(&journal).is_err());
@@ -5639,8 +5627,6 @@ fn committed_format_one_extraction_reports_an_unreadable_sidecar() {
         super::journal::path_identity(&move_plan_path(&stage)).expect("plan identity");
     let journal_path = root.join("journal.json");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5658,6 +5644,7 @@ fn committed_format_one_extraction_reports_an_unreadable_sidecar() {
         ),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     let result = crate::process::recovery::finish_committed_extract(&journal, &journal_path);
@@ -5702,8 +5689,6 @@ fn archive_journal_not_committed_while_staged_outputs_remain() {
     std::fs::write(stage.join("out.7z"), b"staged").expect("staged output");
     std::fs::write(&destination, b"partial").expect("partial dest");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5721,6 +5706,7 @@ fn archive_journal_not_committed_while_staged_outputs_remain() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     assert!(!archive_journal_is_committed(&journal));
     rollback_archive_journal(&journal).expect("rollback partial new archive");
@@ -5744,8 +5730,6 @@ fn archive_journal_rollback_refuses_family_paths_outside_the_destination() {
     std::fs::write(&nested_victim, b"same name, other folder").expect("nested victim");
 
     let journal_for = |next: std::path::PathBuf| CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5763,6 +5747,7 @@ fn archive_journal_rollback_refuses_family_paths_outside_the_destination() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     for outside in [&victim, &sibling_volume_of_other, &nested_victim] {
@@ -5802,8 +5787,6 @@ fn archive_journal_rollback_accepts_destination_and_numbered_volumes() {
     std::fs::write(&volume_one, b"v1").expect("volume 1");
     std::fs::write(&volume_two, b"v2").expect("volume 2");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5822,6 +5805,7 @@ fn archive_journal_rollback_accepts_destination_and_numbered_volumes() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     rollback_archive_journal(&journal).expect("volumes of the destination roll back");
     assert!(!volume_one.exists() && !volume_two.exists());
@@ -5857,8 +5841,6 @@ fn scrub_retract_removes_partial_archive_publish() {
     std::fs::write(stage.join("out.7z"), b"staged").expect("staged output");
     std::fs::write(&destination, b"partial").expect("partial dest");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5876,6 +5858,7 @@ fn scrub_retract_removes_partial_archive_publish() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     let path = root.join("active-transaction.json");
     std::fs::write(
@@ -5900,8 +5883,6 @@ fn scrub_retract_ignores_non_archive_journals() {
     let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&stage).expect("stage");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5917,6 +5898,7 @@ fn scrub_retract_ignores_non_archive_journals() {
         extract_stage_identity: None,
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     let path = root.join("active-transaction.json");
     std::fs::write(
@@ -5938,8 +5920,6 @@ fn archive_journal_rollback_preserves_legacy_backup_without_identity() {
     std::fs::write(archive_backup_path(&stage, 0), b"old").expect("backup");
     std::fs::write(&destination, b"new-partial").expect("partial new");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -5957,6 +5937,7 @@ fn archive_journal_rollback_preserves_legacy_backup_without_identity() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     assert!(!archive_journal_is_committed(&journal));
     let error = rollback_archive_journal(&journal).expect_err("legacy backup identity is required");
@@ -5985,8 +5966,6 @@ fn archive_journal_rollback_restores_identity_verified_backup() {
     let published_identity =
         super::journal::regular_file_identity_with_fingerprint(&destination).unwrap();
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6002,6 +5981,7 @@ fn archive_journal_rollback_restores_identity_verified_backup() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     rollback_archive_journal(&journal).expect("rollback verified update");
@@ -6033,8 +6013,6 @@ fn archive_journal_rollback_rejects_same_inode_rewritten_backup() {
     let published_identity =
         super::journal::regular_file_identity_with_fingerprint(&destination).unwrap();
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6050,6 +6028,7 @@ fn archive_journal_rollback_rejects_same_inode_rewritten_backup() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error = rollback_archive_journal(&journal).expect_err("rewritten backup must be preserved");
@@ -6084,8 +6063,6 @@ fn archive_journal_rollback_rejects_replaced_backup() {
     let published_identity =
         super::journal::regular_file_identity_with_fingerprint(&destination).unwrap();
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6101,6 +6078,7 @@ fn archive_journal_rollback_rejects_replaced_backup() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error = rollback_archive_journal(&journal).expect_err("replaced backup must be preserved");
@@ -6129,8 +6107,6 @@ fn committed_archive_cleanup_rejects_replaced_backup() {
     std::fs::write(&backup, b"attacker replacement").expect("replacement backup");
     std::fs::write(&destination, b"new-committed").expect("committed archive");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6148,6 +6124,7 @@ fn committed_archive_cleanup_rejects_replaced_backup() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
+        ..CleanupJournal::default()
     };
 
     let error = cleanup_committed_archive_journal(&journal)
@@ -6182,8 +6159,6 @@ fn archive_journal_rollback_continues_after_unpublished_volume_identity() {
         super::journal::regular_file_identity_with_fingerprint(&second_backup).unwrap();
     std::fs::write(&first, b"new-1").expect("published first");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: root.join("out.7z"),
@@ -6205,6 +6180,7 @@ fn archive_journal_rollback_continues_after_unpublished_volume_identity() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     rollback_archive_journal(&journal).expect("rollback partial multi-volume");
     assert_eq!(std::fs::read(&first).unwrap(), b"old-1");
@@ -6239,8 +6215,6 @@ fn archive_journal_rollback_preserves_published_volume_without_identity() {
     let backup_identity = super::journal::regular_file_identity_with_fingerprint(&backup).unwrap();
     std::fs::write(&destination, b"new-unrecorded").expect("published");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6256,6 +6230,7 @@ fn archive_journal_rollback_preserves_published_volume_without_identity() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     let error = rollback_archive_journal(&journal)
         .expect_err("unrecorded published identity must be preserved");
@@ -6282,8 +6257,6 @@ fn archive_journal_rollback_restores_backup_when_prerecorded_publish_is_missing(
     std::fs::write(&backup, b"old").expect("backup");
     let backup_identity = super::journal::regular_file_identity_with_fingerprint(&backup).unwrap();
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6301,6 +6274,7 @@ fn archive_journal_rollback_restores_backup_when_prerecorded_publish_is_missing(
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     rollback_archive_journal(&journal).expect("restore backup before publish");
     assert_eq!(std::fs::read(&destination).unwrap(), b"old");
@@ -6333,8 +6307,6 @@ fn archive_journal_rollback_preserves_a_replacement_output() {
         "replacement must not inherit the published file identity"
     );
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6350,6 +6322,7 @@ fn archive_journal_rollback_preserves_a_replacement_output() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     let error = rollback_archive_journal(&journal).expect_err("user replacement must be preserved");
     assert_offers_to_keep_both(&error, &destination, &backup);
@@ -6376,8 +6349,6 @@ fn archive_journal_rollback_preserves_an_output_modified_in_place() {
         super::journal::regular_file_identity_with_fingerprint(&destination).unwrap();
     std::fs::write(&destination, b"user edit").expect("in-place edit");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6393,6 +6364,7 @@ fn archive_journal_rollback_preserves_an_output_modified_in_place() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error = rollback_archive_journal(&journal).expect_err("modified output must be preserved");
@@ -6411,8 +6383,6 @@ fn archive_journal_rollback_preserves_unfingerprinted_matching_output() {
     std::fs::write(&destination, b"published").expect("published output");
     let identity_only = super::journal::regular_file_identity(&destination).unwrap();
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6428,6 +6398,7 @@ fn archive_journal_rollback_preserves_unfingerprinted_matching_output() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error = rollback_archive_journal(&journal)
@@ -6458,8 +6429,6 @@ fn archive_journal_rollback_preserves_replaced_unfingerprinted_output() {
     std::fs::write(&replacement, b"user replacement").expect("replacement");
     std::fs::rename(&replacement, &destination).expect("replace destination");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6475,6 +6444,7 @@ fn archive_journal_rollback_preserves_replaced_unfingerprinted_output() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error = rollback_archive_journal(&journal)
@@ -6627,8 +6597,6 @@ fn archive_copy_fallback_crash_preserves_edited_same_inode_output() {
     );
     std::fs::write(&destination, vec![b'B'; 32]).expect("same-inode user edit");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6644,6 +6612,7 @@ fn archive_copy_fallback_crash_preserves_edited_same_inode_output() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     let error =
@@ -6677,8 +6646,6 @@ fn interrupted_copy_fallback_stage_cleanup_removes_hidden_temp_and_restores_back
         super::journal::regular_file_identity_with_fingerprint(&backup).expect("backup identity");
     let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: destination.clone(),
@@ -6694,6 +6661,7 @@ fn interrupted_copy_fallback_stage_cleanup_removes_hidden_temp_and_restores_back
         extract_stage_identity: Some(stage_identity.clone()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
 
     rollback_archive_journal(&journal).expect("backup restored after interrupted copy");
@@ -6805,8 +6773,6 @@ fn explicit_archive_phase_controls_recovery_across_partial_backup_cleanup() {
     let second_backup_identity =
         super::journal::regular_file_identity_with_fingerprint(&second_backup).unwrap();
     let mut journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination: root.join("out.7z"),
@@ -6825,6 +6791,7 @@ fn explicit_archive_phase_controls_recovery_across_partial_backup_cleanup() {
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     assert!(!archive_journal_is_committed(&journal));
 
@@ -6962,8 +6929,6 @@ fn archive_stage_identity_mismatch_is_preserved_during_cleanup() {
     std::fs::create_dir(&stage).expect("replacement stage");
     std::fs::write(stage.join("user.txt"), b"replacement").expect("replacement content");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination,
@@ -6979,6 +6944,7 @@ fn archive_stage_identity_mismatch_is_preserved_during_cleanup() {
         extract_stage_identity: Some(identity),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
+        ..CleanupJournal::default()
     };
 
     assert!(cleanup_committed_archive_journal(&journal).is_err());
@@ -7001,8 +6967,6 @@ fn legacy_archive_stage_without_identity_fails_closed() {
     std::fs::create_dir_all(&stage).expect("legacy stage");
     std::fs::write(stage.join("legacy.txt"), b"legacy").expect("legacy content");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination,
@@ -7018,6 +6982,7 @@ fn legacy_archive_stage_without_identity_fails_closed() {
         extract_stage_identity: None,
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::Committed),
+        ..CleanupJournal::default()
     };
 
     assert!(cleanup_committed_archive_journal(&journal).is_err());
@@ -7076,8 +7041,6 @@ fn extract_stage_identity_mismatch_preserves_stage_and_sidecars() {
     let sidecar = move_plan_path(&stage);
     std::fs::write(&sidecar, b"replacement sidecar").expect("replacement sidecar");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage: stage.clone(),
         destination,
@@ -7093,6 +7056,7 @@ fn extract_stage_identity_mismatch_preserves_stage_and_sidecars() {
         extract_stage_identity: Some(identity),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
 
     assert!(cleanup_extract_journal_artifacts(&journal).is_err());
@@ -7137,7 +7101,6 @@ fn whole_stage_commit_failure_preserves_callback_replacement_destination() {
     .expect_err("commit-marker failure must retain recovery ownership");
 
     assert!(error.contains("journal write failed"));
-    assert!(error.contains("preserved"));
     assert_eq!(
         std::fs::read(destination.join("user.txt")).expect("preserved replacement"),
         b"replacement"
@@ -7241,8 +7204,6 @@ fn artifact_extract_journal(
     move_identity_log_identity: Option<super::journal::FileIdentity>,
 ) -> CleanupJournal {
     CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         stage,
         destination,
@@ -7258,6 +7219,7 @@ fn artifact_extract_journal(
         extract_stage_identity: Some(stage_identity),
         extract_phase: Some(ExtractJournalPhase::Committed),
         archive_phase: None,
+        ..CleanupJournal::default()
     }
 }
 
@@ -7925,8 +7887,6 @@ fn partial_archive_journal_fixture(
     std::fs::write(stage.join("out.7z"), b"staged").expect("staged output");
     std::fs::write(&destination, b"partial").expect("partial dest");
     let journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: current_journal_format_version(),
         stage: stage.clone(),
         destination: destination.clone(),
@@ -7944,6 +7904,7 @@ fn partial_archive_journal_fixture(
         extract_stage_identity: Some(super::journal::path_identity(&stage).unwrap()),
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
+        ..CleanupJournal::default()
     };
     let path = root.join("active-transaction.json");
     (root, path, journal)
@@ -8146,8 +8107,6 @@ fn acknowledgment_gate_accepts_newer_journal_without_file_access() {
     // the filesystem, while an ordinary journal in the same state is refused.
     let missing = std::path::PathBuf::from("missing-root/destination");
     let base = |format_version: u32| CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version,
         stage: missing.join(".zinnia-extract-0123456789abcdef0123456789abcdef"),
         destination: missing.clone(),
@@ -8163,10 +8122,12 @@ fn acknowledgment_gate_accepts_newer_journal_without_file_access() {
         extract_stage_identity: Some(super::journal::FileIdentity::Unix {
             device: 1,
             inode: 2,
+            created: None,
             fingerprint: None,
         }),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     let newer = base(newer_journal_format_version());
     assert!(super::recovery::journal_may_be_acknowledged(&newer).expect("newer gate"));
@@ -8182,8 +8143,6 @@ fn sibling_ack_journal(
     identity: FileIdentity,
 ) -> CleanupJournal {
     CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: current_journal_format_version(),
         stage: stage.to_path_buf(),
         destination: destination.to_path_buf(),
@@ -8199,6 +8158,7 @@ fn sibling_ack_journal(
         extract_stage_identity: Some(identity),
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     }
 }
 
@@ -8360,8 +8320,6 @@ fn invalid_rollback_phase_is_not_acknowledgeable() {
     let destination = std::path::PathBuf::from("root/destination");
     let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     let mut journal = CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version: current_journal_format_version(),
         stage,
         destination,
@@ -8377,6 +8335,7 @@ fn invalid_rollback_phase_is_not_acknowledgeable() {
         extract_stage_identity: None,
         extract_phase: Some(ExtractJournalPhase::RolledBack),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     assert!(
         !super::recovery::journal_may_be_acknowledged(&journal)
@@ -8403,8 +8362,6 @@ fn invalid_rollback_phase_is_not_acknowledgeable() {
 fn newer_and_older_formats_remain_acknowledgeable() {
     let missing = std::path::PathBuf::from("missing-root/destination");
     let journal = |format_version: u32| CleanupJournal {
-        backups_kept_once: false,
-        child_process: None,
         format_version,
         stage: missing.join(".zinnia-extract-0123456789abcdef0123456789abcdef"),
         destination: missing.clone(),
@@ -8420,6 +8377,7 @@ fn newer_and_older_formats_remain_acknowledgeable() {
         extract_stage_identity: None,
         extract_phase: Some(ExtractJournalPhase::InProgress),
         archive_phase: None,
+        ..CleanupJournal::default()
     };
     for version in [0, newer_journal_format_version()] {
         assert!(
@@ -12258,8 +12216,6 @@ mod rollback_checkpoint_tests {
         format_version: u32,
     ) -> CleanupJournal {
         CleanupJournal {
-            backups_kept_once: false,
-            child_process: None,
             format_version,
             stage: stage.to_path_buf(),
             destination: destination.to_path_buf(),
@@ -12275,6 +12231,7 @@ mod rollback_checkpoint_tests {
             extract_stage_identity: Some(stage_identity),
             extract_phase: Some(ExtractJournalPhase::InProgress),
             archive_phase: None,
+            ..CleanupJournal::default()
         }
     }
 
@@ -12814,8 +12771,6 @@ mod rollback_checkpoint_tests {
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         std::fs::remove_dir(&stage).expect("remove stage for identity");
         let journal = CleanupJournal {
-            backups_kept_once: false,
-            child_process: None,
             format_version: super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
             stage: stage.clone(),
             destination: destination.to_path_buf(),
@@ -12831,6 +12786,7 @@ mod rollback_checkpoint_tests {
             extract_stage_identity: Some(stage_identity),
             extract_phase: None,
             archive_phase: Some(phase),
+            ..CleanupJournal::default()
         };
         (stage, journal)
     }
@@ -13024,33 +12980,25 @@ mod rollback_checkpoint_tests {
         ));
         std::fs::create_dir_all(&stage).expect("stage");
         let plan = move_plan_path(&stage);
-        std::fs::write(&plan, b"{\"unrecorded\":true}\n").expect("unrecorded plan");
+        std::fs::write(&plan, b"[]").expect("unrecorded plan");
         let journal_path = root.join("active-transaction.json");
         (destination, stage, plan, journal_path)
     }
 
-    fn assert_sidecar_is_acknowledgeable(
-        failure: &super::journal::RecoveryFailure,
-        plan: &std::path::Path,
-        journal_path: &std::path::Path,
-    ) {
-        assert_eq!(failure.kind, RecoveryKind::Ambiguous, "{}", failure.message);
-        assert!(failure.can_acknowledge, "{}", failure.message);
-        assert!(
-            failure
-                .message
-                .contains("nothing from that extraction was published"),
-            "{}",
-            failure.message
-        );
-        assert!(plan.exists(), "the sidecar is never deleted");
-        assert!(journal_path.exists(), "the journal stays for Accept");
+    fn assert_nothing_is_left(destination: &std::path::Path, journal_path: &std::path::Path) {
+        let left: Vec<_> = std::fs::read_dir(destination)
+            .expect("destination")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!journal_path.exists(), "the journal is cleared");
     }
 
     #[test]
-    fn inprogress_plan_without_identity_is_acknowledgeable_and_untouched() {
+    fn inprogress_plan_without_identity_is_deleted_with_its_stage() {
         let root = temp_root("zinnia-plan-unrecorded");
-        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let (destination, stage, _, journal_path) = unrecorded_plan_fixture(&root);
         let journal = journal_for(
             &stage,
             &destination,
@@ -13061,17 +13009,15 @@ mod rollback_checkpoint_tests {
         );
         write_journal(&journal_path, &journal);
 
-        let failure = recover_journal_path_at(&journal_path)
-            .expect_err("a plan written before its identity is acknowledgeable");
-        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
-        assert!(stage.is_dir(), "the stage is kept for Accept");
+        recover_journal_path_at(&journal_path).expect("nothing was moved before the record");
+        assert_nothing_is_left(&destination, &journal_path);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn missing_stage_inprogress_plan_without_identity_is_acknowledgeable() {
+    fn missing_stage_inprogress_plan_without_identity_is_deleted() {
         let root = temp_root("zinnia-plan-unrecorded-missing-stage");
-        let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+        let (destination, stage, _, journal_path) = unrecorded_plan_fixture(&root);
         let journal = journal_for(
             &stage,
             &destination,
@@ -13083,15 +13029,14 @@ mod rollback_checkpoint_tests {
         write_journal(&journal_path, &journal);
         std::fs::remove_dir(&stage).expect("external stage removal");
 
-        let failure =
-            super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
-                .expect_err("a missing stage with an unrecorded plan is acknowledgeable");
-        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
+        super::recovery::recover_missing_extract_stage_outcome(&journal, &journal_path)
+            .expect("nothing was moved before the record");
+        assert_nothing_is_left(&destination, &journal_path);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn inprogress_plan_identity_without_log_identity_is_acknowledgeable() {
+    fn inprogress_log_without_identity_is_deleted_with_its_stage() {
         let root = temp_root("zinnia-log-unrecorded");
         let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
         let plan_identity =
@@ -13107,10 +13052,8 @@ mod rollback_checkpoint_tests {
         );
         write_journal(&journal_path, &journal);
 
-        let failure = recover_journal_path_at(&journal_path)
-            .expect_err("a log written before its identity is acknowledgeable");
-        assert_sidecar_is_acknowledgeable(&failure, &plan, &journal_path);
-        assert!(move_identity_log_path(&stage).exists(), "the log is kept");
+        recover_journal_path_at(&journal_path).expect("nothing was moved before the record");
+        assert_nothing_is_left(&destination, &journal_path);
         let _ = std::fs::remove_dir_all(root);
     }
 

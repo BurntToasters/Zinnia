@@ -6,7 +6,7 @@ gap.
 
 ## Finished files that are only in memory
 
-Suite: `written-to-disk` (virtual disks on Windows and macOS). The suite copies the
+Suite: `written-to-disk` (virtual disks; on Linux only where the test may connect drives). The suite copies the
 raw disk right after the result is shown and connects that copy, which is what a power
 cut leaves.
 
@@ -39,6 +39,14 @@ W11. FAT32 and exFAT on Windows: the flush of a folder does something only for t
 folder of the drive. For a job in any other folder, the renames stay in memory. After a
 power cut the files still have their hidden names, and the archive is gone.
 W12. The same drives on a Mac. The suite ran only on APFS there.
+W13. FAT32 on Linux: after a rename the disk has the new name, but an empty file under it.
+Linux writes the size and the place of the content only together with the file itself, up to
+30 seconds later. Zinnia flushes the folder and not the file, and then deletes the old copy.
+When the stick is pulled out in that time, everything of the job is lost: a new archive, an
+updated one, a Replace, and each file that was added to an existing folder. ext4, btrfs,
+exFAT and both NTFS drivers do not need this.
+W14. The remedy for W13 writes everything on the drive. In a loop over many folders or files
+that takes minutes.
 
 ## Files that appear in a folder that was just published
 
@@ -109,6 +117,34 @@ files to an archive. Found by the second CI run, behind D1.
 D11. FAT has no permissions, so the private folder for the copy of an archive is
 refused, and Zinnia uses its cache instead. The empty `.zinnia-input-` folder stays
 beside the archive, one for every job. Found by the same run.
+
+The same drives on Linux and macOS. `fat-drives` also runs on Linux now, where it lets the
+system forget its file numbers all the time. Seen failing there, and in a run on macOS that
+stopped the app before each of its file operations.
+
+D12. Linux has no lasting file numbers on these drives. It makes new ones when the drive is
+connected again, and also in the middle of a job when it needs memory. Zinnia then takes its
+own folder for a foreign one: the job fails, and hidden files stay in the user's folder.
+D13. After a crash the drive was connected again, or the computer started again. Nothing has
+its recorded number any more, so nothing is put back, and the old files of a Replace stay
+hidden (`extract-fat-replace-reconnected`, `create-fat-reconnected`).
+D14. The creation time stands in for the number on Linux. Two files that were made within the
+same hundredth of a second then look like one. Replace takes an old file for the archive
+that it reads and keeps both files. A new archive is refused, because the old one with its
+name looks like one of its inputs.
+D15. An empty file gets a new number on macOS with each rename, with its first content and
+when the drive is connected again. Zinnia cannot delete its own empty recovery file, and
+every later job is refused. After a crash an untouched empty file counts as changed
+(`extract-fat-empty-file-moved`).
+D16. The archive on such a drive counts as changed between listing and extracting, because
+its number is part of the comparison.
+D17. The user edits a file that the stopped job had already moved to its place, or puts
+another one there. Its content and its creation time or number must still tell them apart
+(`extract-fat-published-files-edited`).
+
+Known limits: Linux before 5.19 does not tell the creation time on FAT32, and drives that are
+connected through FUSE (`sshfs`, `exfat-fuse`) have neither lasting numbers nor a creation
+time. The number is used there as before.
 
 ## Extracting into folders that already exist
 
@@ -359,10 +395,69 @@ S13. The user deletes the hidden folder of the stopped job. Files that the log d
 know yet were never moved, but the start cannot tell and blocks every job
 (`extract-mid-batch-stage-deleted`).
 
+The next ones were found by stopping the app before each single file operation of 15 kinds
+of jobs, and by a review.
+
+S14. Zinnia stops right after it made a hidden folder and before it noted it. No later start
+knows the empty folder, and it stays for good (`extract-before-stage-record`,
+`extract-before-input-record`).
+S15. A new folder is complete and in its place, but the record does not say so yet. The start
+asks the user to accept a state in which nothing is wrong (`extract-new-folder-in-place`).
+S16. Zinnia stops after it wrote its list of moves or its identity log and before the record
+knows that file. Nothing was moved yet, but the start asks the user, and after Accept the
+hidden folder with all unpacked files stays (`extract-before-plan-record`,
+`extract-before-log-record`).
+S17. Zinnia gives a file a second name before it deletes it. When it stops in between, no
+later start knows that name, and the file stays for good with its full size
+(`extract-during-old-file-delete`). After a second stop this can be the new archive itself
+(`create-stopped-twice`).
+S18. After a complete Replace the list of moves is deleted before the identity log. When
+Zinnia stops in between, the start leaves the log and the record behind, and only the next
+job can finish (`extract-between-plan-and-log`).
+S19. The old archive of an update is not where the record says: the drive is not connected
+but its folder is there, the folder was moved, or one volume is missing. The start takes this
+for "nothing to do" and forgets where the old archive is
+(`create-output-folder-emptied`, `create-split-old-volume-missing`).
+S20. A folder was moved while the old file was already hidden and the new one not in place
+yet. The start does not name the hidden old file
+(`extract-nested-replace-folder-moved-early`).
+S21. The user deletes the hidden folder and the log, or only the list of moves. The start
+reports success, but new files stay, or old ones stay hidden
+(`extract-stage-and-log-deleted`, `extract-replace-plan-deleted`).
+S22. The start stopped in the middle of putting an archive back. A later start says that all
+files were left as they are, which is not true any more.
+S23. The user moves the whole folder of the job and leaves a link to it. The start fails
+without Accept (`extract-replace-destination-linked`).
+S24. After Accept a hidden folder with unpacked files stays, and no text names it. Every case
+with Accept checks this now.
+S25. The last lines of the identity log are damaged by a power cut. More than 64 KB of them
+block every job for good.
+S26. A program keeps adding files to a new folder while the start compares it. The start fails
+without Accept until it is quiet.
+S27. After a restart the drive has another device number: btrfs and several drives on Linux,
+external drives on macOS. Nothing is recognized, and old files stay hidden
+(`extract-fat-replace-reconnected`, `create-fat-reconnected`).
+S28. A new number for the drive is accepted although another drive is at that place now.
+Files on it must not be touched.
+S29. FAT on Windows: a finished job fails because the main folder of the drive cannot be
+opened for the flush.
+S30. A message hides the real reason or says something that is wrong: "changed" when only the
+number of the drive differs, "Accept" when no such button is there, or a system error without
+its path.
+S31. A file or folder that Zinnia was about to delete still has its second name, but it is not
+what was recorded any more, or it belongs to another job. It must stay, and the message names
+it when it is from this job. A folder that is already partly deleted must go completely.
+S32. The note about a planned hidden folder is wrong: it names a folder that has files in it, or
+one that is not Zinnia's. That folder must stay. In a new installation the note cannot be
+written, because the folder for it does not exist before the first job.
+S33. The drive of a new folder is not connected at the start. Nothing is left to ask, but the
+hidden folder may still be on that drive, and a later start must delete it.
+S34. An update stopped before it moved the old archive aside, and the user has deleted that
+archive since. The check for S19 must not ask where it is (`create-old-archive-deleted`).
+
 Known limits:
 
 - A new folder is in place, but a following step fails, such as its permissions or a
-  flush. The files are complete, the job is reported as failed, and the next start
-  offers Accept.
+  flush. The job is reported as failed although the files are complete.
 - The old files of a complete Replace could not be deleted at two starts. Zinnia then
   gives up on them, also when they can be deleted later.

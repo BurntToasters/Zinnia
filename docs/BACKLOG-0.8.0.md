@@ -42,11 +42,6 @@ not set an order or a release.
   archives in Explorer and choosing Browse shows only the first in the main
   window. A queue or tabs would keep each listing and let the user move between
   them.
-- **Recovery after an external volume changes its device number:** recovery
-  identifies a destination by device and inode on Unix, or volume serial and
-  file index on Windows. A drive that returns with a different number is treated
-  as a different object, so recovery needs a stable volume identity to resume
-  instead of asking the user to accept.
 - **Verification races after publish:** a same-user process or sync client can
   change a published target between the final identity read and backup or
   sidecar cleanup. Held handles or a post-cleanup verification would narrow the

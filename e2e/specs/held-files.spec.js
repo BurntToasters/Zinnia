@@ -52,8 +52,7 @@ const FILES = { [FILE]: PAYLOAD };
 const OLD_FILES = { [FILE]: "old\n", "kept.txt": "mine\n" };
 /** How long the file stays open after Zinnia needs it. */
 const HOLD_MS = 1_500;
-/** Zinnia waits this long to save the new files, and then for all that it moves. */
-const FLUSH_WAIT_MS = 5_000;
+/** Zinnia waits this long for all files that it moves. */
 const MOVE_WAIT_MS = 10_000;
 /** A user must not wait longer than this for a result. */
 const LIMIT_MS = 30_000;
@@ -326,7 +325,7 @@ describe("a file that another program has open", function () {
       await assertRefused("stays-open-new", WORK, before, goesOnAt);
     });
 
-    // The new volume 3 cannot even be copied, so the old archive must go back. Another
+    // The new volume 3 cannot even be read, so the old archive must go back. Another
     // program looks at its volume 2, which was moved aside.
     itOnWindows("stops a split archive", async () => {
       const archive = path.join(WORK, "parts.7z");
@@ -347,16 +346,17 @@ describe("a file that another program has open", function () {
         splitSize: "custom",
         splitCustom: "1m",
       });
-      const goesOnAt = await openWhileHeld(
-        () => newFile(WORK, ".zinnia-archive-", volume(3)),
-        { share: "None" },
-      );
-      await delay(Math.max(goesOnAt - Date.now(), 0));
-      const moved = await hiddenFile(WORK, ".backup-1");
-      const closeSecond = await openInOtherProgram(moved);
-      const closesAt = goesOnAt + FLUSH_WAIT_MS + MOVE_WAIT_MS + 2_000;
-      assert.ok(Date.now() < closesAt - 2_000, "volume 2 was opened too late");
-      await delay(Math.max(closesAt - Date.now(), 0));
+      await openWhileHeld(() => newFile(WORK, ".zinnia-archive-", volume(3)), {
+        share: "None",
+      });
+      // The app goes on until the next pause, which writes the marker again.
+      fs.rmSync(CASE.marker);
+      await openWhileHeld(() => hiddenFile(WORK, ".backup-1"), {
+        point: "after-old-archive-moved",
+      });
+      const closeSecond = closeFiles.pop();
+      fs.rmSync(CASE.marker);
+      await delay(HOLD_MS);
       const beforeClosing = await toastTexts();
       await closeSecond();
       const { messages } = await waitForToast("the job");

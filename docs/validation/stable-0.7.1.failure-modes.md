@@ -82,7 +82,8 @@ empty. This counts as cleaned and drops the pending record, and the stage stays
 on the drive. Known limit: nothing tells an empty folder from an unmounted one.
 D10. The drive comes back with another device number, so the identity of the
 stage no longer matches. The stage must then stay. It is never removed by its
-name alone.
+name alone. Since 0.8.0-beta.1 it is removed when it still has its file number
+(S27 and S28 in `v080-engine.failure-modes.md`).
 D11. The drive disappears while Zinnia still prepares the job, for example
 during the safe copy of the archive. The next job then needs a restart.
 D12. The system lists a pulled drive for a moment longer (Linux), or a network

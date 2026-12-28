@@ -160,8 +160,10 @@ records, plus at most one torn record, after the journaled prefix.
    `effective_identity_rejects_tail_beyond_one_batch`.
 4. A torn final record after complete records is accepted. Test:
    `effective_identity_accepts_torn_final_record_after_batch`.
-5. A torn final record longer than `MAX_MOVE_IDENTITY_RECORD_BYTES` is
-   rejected. Test: `effective_identity_rejects_oversized_torn_record`.
+5. A damaged end longer than a whole batch is rejected. Since 0.8.0-beta.1 a shorter
+   one is accepted, because a power cut can leave the room of a batch without its
+   content (S25 in `v080-engine.failure-modes.md`). Test:
+   `effective_identity_rejects_damage_longer_than_one_batch`.
 6. A changed journaled prefix ignores the tail entirely. Test:
    `effective_identity_ignores_tail_when_prefix_changed`.
 7. A malformed complete record in the tail is accepted by the shape check and

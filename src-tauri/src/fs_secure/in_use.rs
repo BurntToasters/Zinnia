@@ -48,7 +48,8 @@ pub(crate) use {retry as retry_own_file, std::fs::rename as replace_once_free};
 
 #[cfg(windows)]
 pub(crate) use on_windows::{
-    is_open_elsewhere, rename_once_free, replace_once_free, retry, retry_own_file, retry_to_flush,
+    is_open_elsewhere, name_open_file, rename_once_free, replace_once_free, retry, retry_own_file,
+    retry_to_flush,
 };
 
 #[cfg(windows)]
@@ -134,6 +135,15 @@ mod on_windows {
         let code = error.raw_os_error().unwrap_or_default();
         let text = format!("{file} is being used by another process. (os error {code})");
         io::Error::new(error.kind(), text)
+    }
+
+    /// Makes an error name the file when another program has it open.
+    pub(crate) fn name_open_file(error: io::Error, path: &Path) -> io::Error {
+        if !is_open_elsewhere(&error) {
+            return error;
+        }
+        let name = path.file_name().unwrap_or(OsStr::new("")).to_string_lossy();
+        in_use_error(&error, &format!("\"{name}\""))
     }
 
     /// Runs `rename` again while an open file blocks it. When the time is up, the error

@@ -19,7 +19,7 @@ use super::super::journal::{
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
     recover_before_job, recover_interrupted_transaction, remember_files_left,
-    rollback_archive_journal, wait_for_startup_recovery, with_files_left_note,
+    rollback_archive_journal, text_while_running, wait_for_startup_recovery, with_files_left_note,
 };
 use super::super::staging::{
     assert_extract_archive_members_safe_with_summary, assert_update_encryption_policy,
@@ -440,7 +440,7 @@ fn settle_archive_scrub_failure_at(
             if let Err(retract_error) = rollback_archive_journal(&journal) {
                 return Err(format!(
                     "{error}; also failed to retract partial archive outputs: {}",
-                    retract_error.message
+                    text_while_running(retract_error)
                 ));
             }
             match clear_cleanup_journal_at(journal_path) {
@@ -1486,10 +1486,11 @@ pub(super) async fn run_7z_inner(
                     return Err(format!("Archive recovery worker failed: {error}"));
                 }
             };
-        if let Err(error) = recovery_result {
+        if let Err(failure) = recovery_result {
             release_prepare_slot_best_effort(&state);
             return Err(format!(
-                "A previous archive transaction still requires recovery: {error}"
+                "A previous archive transaction still requires recovery: {}",
+                text_while_running(failure)
             ));
         }
     }
@@ -2533,7 +2534,7 @@ pub(super) async fn run_7z_inner(
             }
         }
         let mut protected = if publication_policy.replaces_files() {
-            match super::super::commit::protected_archive_identities(
+            match super::super::commit::protected_archive_files(
                 finalize_original_archive.as_deref(),
             ) {
                 Ok(identities) => identities,
@@ -3377,8 +3378,7 @@ mod read_only_recovery_tests {
             extract_stage_identity: Some(identity),
             extract_phase: None,
             archive_phase: Some(ArchiveJournalPhase::InProgress),
-            child_process: None,
-            backups_kept_once: false,
+            ..CleanupJournal::default()
         }
     }
 
@@ -3803,8 +3803,7 @@ mod unpublished_checkpoint_tests {
             extract_stage_identity: Some(path_identity(stage).expect("stage identity")),
             extract_phase: Some(ExtractJournalPhase::InProgress),
             archive_phase: None,
-            child_process: None,
-            backups_kept_once: false,
+            ..CleanupJournal::default()
         }
     }
 

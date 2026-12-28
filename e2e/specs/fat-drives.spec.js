@@ -4,14 +4,17 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  confirmSelectiveExtract,
   dismissToasts,
   openBrowseArchive,
+  openSelectiveExtractPicker,
   queueConfirmResult,
   queueDialogResult,
   setSelectValue,
   startPowerCompress,
   startPowerExtract,
   toastTexts,
+  toggleSelectiveMember,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -22,11 +25,15 @@ import {
   writeEvidence,
 } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
-import { connectVirtualDrive } from "../helpers/virtual-drive.js";
+import {
+  connectVirtualDrive,
+  forgetUnusedFiles,
+} from "../helpers/virtual-drive.js";
 
 // Jobs on FAT32 and exFAT drives. Such a drive can give a file a new ID when it
-// is renamed, and Zinnia compares IDs to find out whether a file was changed.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D11).
+// is renamed, or on Linux at any time, and Zinnia compares IDs to find out whether
+// a file was changed.
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D17).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
@@ -60,6 +67,21 @@ function idsAfterRenames(folder, create) {
   return ids;
 }
 
+/** An archive and an old `a.txt` in one folder that were created at the same moment. */
+function makeOfSameAge(folder) {
+  const archive = path.join(folder, "source.7z");
+  const file = path.join(folder, "a.txt");
+  const age = (entry) => fs.statSync(entry).birthtimeMs;
+  for (let tries = 0; tries < 500; tries += 1) {
+    removeFolder(folder);
+    fs.mkdirSync(folder);
+    fs.copyFileSync(ARCHIVE, archive);
+    fs.writeFileSync(file, "old\n");
+    if (age(archive) === age(file)) return { archive, file };
+  }
+  return assert.fail(`never the same: ${age(archive)} and ${age(file)}`);
+}
+
 function errorToasts() {
   return browser.execute(() =>
     [...document.querySelectorAll(".toast--error .toast-message")].map(
@@ -84,6 +106,7 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
 
     let drive = null;
     let work = "";
+    let rememberFiles = () => {};
 
     before(async function () {
       const root = path.join(ROOT, fileSystem);
@@ -102,9 +125,13 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
         emptyFile: idsAfterRenames(work, (file) => fs.writeFileSync(file, "")),
         folder: idsAfterRenames(work, (entry) => fs.mkdirSync(entry)),
       });
+      rememberFiles = forgetUnusedFiles(root);
     });
 
-    after(() => drive?.remove());
+    after(() => {
+      rememberFiles();
+      drive?.remove();
+    });
 
     beforeEach(async () => {
       await waitForArchiveIdle();
@@ -156,6 +183,19 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
       await assertJobWorked("archive-on-drive", folder, FILES);
     });
 
+    it("extracts one file that was selected in Browse", async () => {
+      const archive = path.join(work, "source.7z");
+      const folder = path.join(work, "selected");
+      fs.copyFileSync(ARCHIVE, archive);
+      await openBrowseArchive(archive, "a.txt");
+      await openSelectiveExtractPicker();
+      await toggleSelectiveMember("a.txt");
+      await dismissToasts();
+      await confirmSelectiveExtract(folder);
+      const selected = { "a.txt": FILES["a.txt"] };
+      await assertJobWorked("selected", folder, selected);
+    });
+
     it("adds files to an existing folder", async () => {
       const folder = path.join(work, "existing");
       const kept = { "kept.txt": "old\n", "sub/kept.txt": "" };
@@ -176,6 +216,29 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
       } finally {
         await setSelectValue("#extract-existing-policy", "keep-both");
       }
+    });
+
+    it("replaces a file that is exactly as old as the archive", async () => {
+      const folder = path.join(work, "same-age");
+      const { archive } = makeOfSameAge(folder);
+      await setSelectValue("#extract-existing-policy", "replace");
+      await queueConfirmResult(true);
+      try {
+        await startPowerExtract(archive, folder);
+        await assertJobWorked("same-age", folder, FILES);
+      } finally {
+        await setSelectValue("#extract-existing-policy", "keep-both");
+      }
+    });
+
+    it("replaces an archive that is exactly as old as its input", async () => {
+      const folder = path.join(work, "same-age-input");
+      const { archive, file } = makeOfSameAge(folder);
+      await queueConfirmResult(true);
+      await startPowerCompress(file, archive, { format: "7z" });
+      await assertJobWorked("same-age-input", folder, {});
+      const listing = run7z(requireHostSidecar(), ["l", "-ba", archive]);
+      assert.match(listing.stdout, / a\.txt\s*$/);
     });
 
     it("creates an archive and adds a file to it", async () => {

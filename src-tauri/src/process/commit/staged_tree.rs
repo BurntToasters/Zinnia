@@ -3,8 +3,8 @@
 use super::super::journal::{
     file_identities_match, file_identity, fingerprint_path_bytes, fingerprint_records,
     fingerprint_symlink, held_regular_file_identity_with_fingerprint,
-    identity_with_object_fingerprint, path_entry_identity, path_identity, FileIdentity, MoveRecord,
-    ObjectFingerprint, ReplacedFile,
+    identity_with_object_fingerprint, path_entry_identity, path_identity, FileIdentity, KnownEntry,
+    MoveRecord, ObjectFingerprint, ReplacedFile,
 };
 use super::super::quota::{MAX_EXTRACT_ENTRIES, MAX_EXTRACT_PATH_BYTES};
 use super::super::staging::symbolic_link_target_is_unsafe;
@@ -1016,12 +1016,12 @@ impl ApprovedReplacement {
     }
 }
 
-/// The existing-file rules one plan applies. `protected` holds the identities
-/// that Replace must never touch: the archive being extracted and its volumes.
+/// The existing-file rules one plan applies. `protected` holds what Replace must
+/// never touch: the archive being extracted and its volumes.
 /// `approved`, when set, narrows Replace to one exact path and identity.
 pub(crate) struct ExistingRules<'a> {
     pub(crate) policy: ExistingPolicy,
-    pub(crate) protected: &'a [FileIdentity],
+    pub(crate) protected: &'a [KnownEntry],
     pub(crate) approved: Option<&'a ApprovedReplacement>,
 }
 
@@ -1175,7 +1175,7 @@ fn replaceable_existing(
     if rules
         .protected
         .iter()
-        .any(|protected| file_identities_match(&entry_identity, protected))
+        .any(|protected| protected.is(requested_target, &entry_identity))
     {
         return Ok(None);
     }
@@ -1208,7 +1208,7 @@ fn replaceable_existing(
     if rules
         .protected
         .iter()
-        .any(|protected| file_identities_match(&identity, protected))
+        .any(|protected| protected.is(requested_target, &identity))
     {
         return Ok(None);
     }
@@ -1663,7 +1663,7 @@ mod readonly_folder_tests {
 #[cfg(test)]
 mod replace_plan_tests {
     use super::*;
-    use crate::process::journal::{path_entry_identity, FileIdentity};
+    use crate::process::journal::{path_entry_identity, KnownEntry};
 
     struct Dirs {
         root: std::path::PathBuf,
@@ -1698,7 +1698,7 @@ mod replace_plan_tests {
 
     fn plan_with(
         dirs: &Dirs,
-        protected: &[FileIdentity],
+        protected: &[KnownEntry],
         reserved_targets: &[std::path::PathBuf],
     ) -> Vec<MoveRecord> {
         let rules = ExistingRules {
@@ -1800,7 +1800,9 @@ mod replace_plan_tests {
         let dirs = Dirs::new("zinnia-plan-protected");
         put_file(&dirs.stage.join("archive.7z"), "member\n");
         put_file(&dirs.dest.join("archive.7z"), "the archive\n");
-        let protected = [path_entry_identity(&dirs.dest.join("archive.7z")).expect("id")];
+        let archive = dirs.dest.join("archive.7z");
+        let identity = path_entry_identity(&archive).expect("id");
+        let protected = [KnownEntry::new(&archive, identity)];
         let plan = plan_with(&dirs, &protected, &[]);
         assert_eq!(plan[0].target, dirs.dest.join(kept("archive", ".7z")));
         assert!(plan[0].replaced.is_none());

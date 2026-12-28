@@ -172,9 +172,13 @@ operations:
   is still present or the whole stage is gone, Zinnia never wrote that name: a file
   there belongs to the user, stays as it is and does not block recovery. A publish
   temporary gets its content only after its identity is recorded, so without an
-  identity only an empty one is removed. An interrupted archive job is undone as a
-  whole or not at all: when a file with one of its names was changed or added since
-  then, every file stays as it is, and the user is told where the archive from
+  identity only an empty one is removed. A visible file or folder gets a random
+  `.zinnia-quarantine-<32 hex>` name right before it is deleted. When Zinnia stops in
+  between, the next start deletes it only when its identity and its whole content are
+  still the recorded ones; of a folder, a part of the recorded content is enough. An
+  interrupted archive job is undone as a whole or not at all: when a file with one of
+  its names was changed or added since then, or a file of the archive from before is
+  missing, every file stays as it is, and the user is told where the archive from
   before is. A backup whose identity changed, a missing identity in any other
   state, malformed plans, unsafe paths and real I/O errors remain hard failures.
   The banner names examples, and per-conflict details are logged.
@@ -185,6 +189,11 @@ operations:
   committed run is reported once. The next start or extraction tries once more.
   If that fails too, the backup stays under its hidden name, and only the log
   names its path.
+- FAT32 and exFAT drives do not have lasting file numbers. Where the system makes them
+  up anew, Zinnia compares the creation time (Linux) or only the content (an empty file
+  on macOS) instead. A drive that got another device number since the crash is accepted
+  only when one of the hidden files of that job, under its random name, is still the
+  recorded one.
 - The backend rewrites the overwrite switch. Whatever policy the user chose, 7-Zip
   receives `-aou`, and Zinnia makes the skip and replace decisions itself.
 - Archives are typed by their content. Before list or test, the backend reads the

@@ -62,6 +62,17 @@ pub(crate) fn crash_while_deleting(folder: &std::path::Path) {
     }
 }
 
+/// Stops the app right before a file that was checked is deleted.
+#[cfg(feature = "e2e")]
+pub(crate) fn crash_before_deleting(file: &std::path::Path) {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    crash_point(if name.starts_with(".zinnia-replaced-") {
+        "during-old-file-delete"
+    } else {
+        "during-new-file-delete"
+    });
+}
+
 /// Writes the marker and returns the length of the pause, if `ZINNIA_E2E_PAUSE_AT`
 /// names this point.
 #[cfg(feature = "e2e")]

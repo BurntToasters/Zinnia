@@ -173,6 +173,41 @@ pub(crate) fn create_stage_directory_windows(
     let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
     Ok(std::fs::File::from(owned))
 }
+/// Opens a regular file so that its handle can delete it. A link is not followed.
+#[cfg(windows)]
+pub(crate) fn open_file_to_delete(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+
+    // The default sharing allows everything.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Err(io::Error::other("Cleanup path is not a regular file."));
+    }
+    Ok(file)
+}
+
+/// Gives a file or folder its name back that is not deleted after all, and returns `reason`.
+#[cfg(windows)]
+pub(crate) fn restore_name<T>(current: &Path, original: &Path, reason: String) -> io::Result<T> {
+    if current == original {
+        return Err(io::Error::other(reason));
+    }
+    match crate::process::rename_file_no_replace(current, original) {
+        Ok(()) => Err(io::Error::other(reason)),
+        Err(restore_error) => Err(io::Error::other(format!(
+            "{reason} The entry was preserved beside {} under {} because its original name could not be restored: {restore_error}",
+            original.display(),
+            current.display()
+        ))),
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn open_directory_for_quarantine(path: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -485,7 +520,6 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
     Ok(())
 }
 
-/// Quarantine and recursively remove a directory only when both the pre-rename
 #[cfg(windows)]
 pub(crate) fn clear_windows_readonly_tree(path: &Path) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;

@@ -168,58 +168,68 @@ impl MoveIdentityLogWriter {
     }
 }
 
+/// `recorded_len` is the length of the log in the journal.
 pub(super) fn hydrate_move_plan_identities(
     contents: Option<&[u8]>,
+    recorded_len: u64,
     plan: &mut [MoveRecord],
 ) -> Result<(), String> {
-    hydrate_move_plan_identities_within(contents, plan, MAX_EXTRACT_ENTRIES.saturating_mul(3))
+    let limit = MAX_EXTRACT_ENTRIES.saturating_mul(3);
+    hydrate_move_plan_identities_within(contents, recorded_len, plan, limit)
 }
 
 /// `record_limit` bounds the identity records read. A direct move writes one
 /// record per entry, and a copy on exFAT writes one more.
 pub(super) fn hydrate_move_plan_identities_within(
     contents: Option<&[u8]>,
+    recorded_len: u64,
     plan: &mut [MoveRecord],
     record_limit: u64,
 ) -> Result<(), String> {
-    let Some(contents) = contents else {
-        return Ok(());
-    };
     let mut records = 0u64;
-    for raw_line in contents.split_inclusive(|byte| *byte == b'\n') {
-        if !raw_line.ends_with(b"\n") {
-            // A crash can leave one torn append. Ignore only the incomplete
-            // final record; complete malformed records remain a hard error.
-            break;
-        }
-        if raw_line.len() > MAX_MOVE_IDENTITY_RECORD_BYTES.saturating_add(1) {
-            return Err(
-                "Extraction identity log record exceeds its byte safety limit.".to_string(),
-            );
-        }
-        records = records.saturating_add(1);
+    let mut position = 0u64;
+    for line in contents
+        .unwrap_or_default()
+        .split_inclusive(|byte| *byte == b'\n')
+    {
+        let is_recorded = position < recorded_len;
+        position += line.len() as u64;
+        let record = match read_record(line, plan) {
+            Ok(record) => record,
+            // A crash can leave the last batch torn or damaged. No file of it was moved yet.
+            Err(_) if !is_recorded => break,
+            Err(error) => return Err(error),
+        };
+        records += 1;
         if records > record_limit {
             return Err("Extraction identity log exceeds its record safety limit.".to_string());
-        }
-        let mut line = &raw_line[..raw_line.len() - 1];
-        if line.ends_with(b"\r") {
-            line = &line[..line.len() - 1];
-        }
-        if line.is_empty() {
-            return Err("Extraction identity log contains an empty record.".to_string());
-        }
-        let record: MoveIdentityLogRecord =
-            serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        let Some(planned) = plan.get_mut(record.index) else {
-            return Err("Extraction identity log references an invalid move index.".to_string());
-        };
-        if planned.publish_temp != record.publish_temp {
-            return Err("Extraction identity log does not match its move plan.".to_string());
         }
         // Append-only log: a later record for the same index replaces an
         // earlier one (copy-fallback publish corrections journal the post-copy
         // identity after the pre-publish source identity).
-        planned.publish_identity = Some(record.identity);
+        plan[record.index].publish_identity = Some(record.identity);
     }
     Ok(())
+}
+
+fn read_record(line: &[u8], plan: &[MoveRecord]) -> Result<MoveIdentityLogRecord, String> {
+    let Some(line) = line.strip_suffix(b"\n") else {
+        return Err("Extraction identity log ends within a record.".to_string());
+    };
+    if line.len() > MAX_MOVE_IDENTITY_RECORD_BYTES {
+        return Err("Extraction identity log record exceeds its byte safety limit.".to_string());
+    }
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return Err("Extraction identity log contains an empty record.".to_string());
+    }
+    let record: MoveIdentityLogRecord =
+        serde_json::from_slice(line).map_err(|error| error.to_string())?;
+    let Some(planned) = plan.get(record.index) else {
+        return Err("Extraction identity log references an invalid move index.".to_string());
+    };
+    if planned.publish_temp != record.publish_temp {
+        return Err("Extraction identity log does not match its move plan.".to_string());
+    }
+    Ok(record)
 }

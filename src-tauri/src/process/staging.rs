@@ -225,8 +225,16 @@ pub(crate) fn resolve_new_target(target: &std::path::Path) -> Result<std::path::
 pub(crate) fn path_entry_exists(path: &std::path::Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
+        // The second one means that the parent is a file. Windows has only the first.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(super::journal::could_not_read(path)(error)),
     }
 }
 
@@ -314,6 +322,7 @@ fn create_stage_dir_under(
         let name = candidate
             .file_name()
             .ok_or_else(|| "Staging directory has no file name.".to_string())?;
+        let _note = super::journal::PlannedStage::note(cache_dir, &candidate);
         match create(parent, name) {
             Ok(directory) => {
                 // Capture ownership only from the handle returned by the held-
@@ -330,6 +339,8 @@ fn create_stage_dir_under(
                         )));
                     }
                 };
+                #[cfg(feature = "e2e")]
+                super::e2e_crash::crash_point(&format!("before-{purpose}-record"));
                 if let Some(cache_dir) = cache_dir {
                     if let Err(error) = register_pending_stage(cache_dir, &candidate, &identity) {
                         drop(directory);

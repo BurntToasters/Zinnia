@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::super::journal::FileIdentity;
+use super::super::journal::{FileIdentity, KnownEntry};
 use sha2::Digest as _;
 
 #[cfg(test)]
@@ -196,7 +196,7 @@ mod tests {
             "a resolved volume name must be bound into the token"
         );
         assert!(
-            with_volume.identities.len() > both.identities.len(),
+            with_volume.entries.len() > both.entries.len(),
             "the protected identities must include the new volume"
         );
     }
@@ -417,9 +417,9 @@ mod tests {
         ])
         .expect("alias capture");
         assert!(capture
-            .identities
+            .entries
             .iter()
-            .all(|identity| identity == &original));
+            .all(|entry| entry.is(&archive, &original)));
     }
 
     fn write_bytes(path: &std::path::Path, bytes: &[u8]) {
@@ -834,7 +834,7 @@ mod tests {
         let (policy, protected, approved) =
             publication_policy(&consent, &stage, &destination).expect("single policy");
         assert_eq!(policy, super::super::super::commit::ExistingPolicy::Replace);
-        assert_eq!(protected, capture.identities);
+        assert_eq!(protected, capture.entries);
         assert!(approved.is_none());
 
         let moved = root.join("out-moved");
@@ -869,7 +869,7 @@ const MAX_REPLACE_STAGE_ENTRIES: usize = 65_536;
 
 type PublicationDecision = (
     super::super::commit::ExistingPolicy,
-    Vec<FileIdentity>,
+    Vec<KnownEntry>,
     Option<super::super::commit::ApprovedReplacement>,
 );
 
@@ -903,8 +903,8 @@ struct BatchInspectionRecord {
     shared_parent: Option<SharedParentSnapshot>,
     /// Exact names already granted destructive approval in this batch.
     consumed_shared_names: Mutex<Vec<OsString>>,
-    /// Actual folder identities already used by non-shared batch jobs.
-    used_batch_folders: Mutex<Vec<FileIdentity>>,
+    /// Folders already used by non-shared batch jobs.
+    used_batch_folders: Mutex<Vec<KnownEntry>>,
 }
 
 type BatchInspectionQueue = VecDeque<(String, Arc<BatchInspectionRecord>)>;
@@ -1074,21 +1074,22 @@ fn claim_shared_name(record: &BatchInspectionRecord, name: &OsStr) -> bool {
     true
 }
 
-fn claim_batch_folder(record: &BatchInspectionRecord, identity: &FileIdentity) -> bool {
+fn claim_batch_folder(
+    record: &BatchInspectionRecord,
+    folder: &std::path::Path,
+    identity: &FileIdentity,
+) -> bool {
     let mut used = record
         .used_batch_folders
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if used
-        .iter()
-        .any(|existing| super::super::journal::file_identities_match(identity, existing))
-    {
+    if used.iter().any(|existing| existing.is(folder, identity)) {
         return false;
     }
     if used.len() >= MAX_REPLACE_INPUTS {
         return false;
     }
-    used.push(identity.clone());
+    used.push(KnownEntry::new(folder, identity.clone()));
     true
 }
 
@@ -1096,7 +1097,7 @@ fn claim_batch_folder(record: &BatchInspectionRecord, identity: &FileIdentity) -
 #[derive(Debug)]
 pub(crate) struct ReplaceInputCapture {
     pub(crate) token: String,
-    pub(crate) identities: Vec<FileIdentity>,
+    pub(crate) entries: Vec<KnownEntry>,
 }
 
 fn hash_len_prefixed(hasher: &mut sha2::Sha256, bytes: &[u8]) {
@@ -1238,7 +1239,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
     let mut hasher = sha2::Sha256::new();
     hasher.update(b"zinnia.replace.inputs.v2");
     hasher.update((inputs.len() as u64).to_le_bytes());
-    let mut identities = Vec::new();
+    let mut entries = Vec::new();
     for input in inputs {
         hash_len_prefixed(&mut hasher, input.as_bytes());
         let selected = std::path::Path::new(input);
@@ -1254,7 +1255,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
                 super::super::journal::path_entry_identity(selected).map_err(|error| {
                     format!("Could not protect the archive entry selected for Replace ({input}): {error}")
                 })?;
-            if identities.len() >= MAX_REPLACE_PROTECTED_IDENTITIES {
+            if entries.len() >= MAX_REPLACE_PROTECTED_IDENTITIES {
                 return Err(format!(
                     "The Replace selection has more than {MAX_REPLACE_PROTECTED_IDENTITIES} archive volumes to protect."
                 ));
@@ -1264,7 +1265,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
             })?;
             hasher.update(b"zinnia.replace.selected-link-entry.v1");
             hash_len_prefixed(&mut hasher, &encoded);
-            identities.push(entry_identity);
+            entries.push(KnownEntry::new(selected, entry_identity));
         }
         let resolved =
             crate::path_safety::resolve_regular_file_input(selected).map_err(|error| {
@@ -1282,7 +1283,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
             ));
         }
         hasher.update((family.len() as u64).to_le_bytes());
-        if identities.len().saturating_add(family.len()) > MAX_REPLACE_PROTECTED_IDENTITIES {
+        if entries.len().saturating_add(family.len()) > MAX_REPLACE_PROTECTED_IDENTITIES {
             return Err(format!(
                 "The Replace selection has more than {MAX_REPLACE_PROTECTED_IDENTITIES} archive volumes to protect."
             ));
@@ -1324,7 +1325,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
             hash_len_prefixed(&mut hasher, member.as_os_str().as_encoded_bytes());
             hasher.update(metadata.len().to_le_bytes());
             hash_len_prefixed(&mut hasher, &encoded);
-            identities.push(identity);
+            entries.push(KnownEntry::new(member, identity));
         }
         // A peer that appears, disappears or is renamed during the capture
         // changes the family. Refuse instead of approving a shrunk set.
@@ -1340,7 +1341,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
     }
     Ok(ReplaceInputCapture {
         token: crate::process::hash_as_text(hasher),
-        identities,
+        entries,
     })
 }
 
@@ -1348,12 +1349,12 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
 /// destination is re-resolved last so the approval is checked as close to the
 /// commit as possible. A destination whose folder identity changed, or a
 /// selected peer whose family, name, length or file identity changed, refuses
-/// instead of replacing. The returned live identities go to the protected
+/// instead of replacing. The returned archives go to the protected
 /// planner, which keeps both (including on a hard-link alias).
 pub(crate) fn verify_at_publication(
     consent: &ReplaceConsent,
     destination: &std::path::Path,
-) -> Result<Vec<FileIdentity>, String> {
+) -> Result<Vec<KnownEntry>, String> {
     let capture = capture_inputs(&consent.inputs).map_err(|error| {
         format!(
             "Could not recheck the archives selected for Replace: {error} Nothing was replaced."
@@ -1376,7 +1377,7 @@ pub(crate) fn verify_at_publication(
                 .to_string(),
         );
     }
-    Ok(capture.identities)
+    Ok(capture.entries)
 }
 
 /// Publication policy for a consented Replace run, called immediately before
@@ -1457,7 +1458,7 @@ fn verify_batch_destination(
 fn revalidate_batch_inputs(
     consent: &ReplaceConsent,
     expected_input_token: &str,
-) -> Result<Vec<FileIdentity>, String> {
+) -> Result<Vec<KnownEntry>, String> {
     let capture = capture_inputs(&consent.inputs).map_err(|error| {
         format!(
             "Could not recheck the archives selected for Replace: {error} Nothing was replaced."
@@ -1469,7 +1470,7 @@ fn revalidate_batch_inputs(
                 .to_string(),
         );
     }
-    Ok(capture.identities)
+    Ok(capture.entries)
 }
 
 enum SharedParentDecision {
@@ -1631,7 +1632,7 @@ fn publication_policy_batch_folder(
         StageCollisionScan::Collision => {
             let identities = revalidate_batch_inputs(consent, &record.captured_input_token)?;
             let folder_identity = verify_batch_destination(consent, destination)?;
-            if claim_batch_folder(record, &folder_identity) {
+            if claim_batch_folder(record, destination, &folder_identity) {
                 Ok((ExistingPolicy::Replace, identities, None))
             } else {
                 Ok((ExistingPolicy::KeepBoth, Vec::new(), None))
@@ -1639,7 +1640,7 @@ fn publication_policy_batch_folder(
         }
         StageCollisionScan::None | StageCollisionScan::Uncertain => {
             let folder_identity = verify_batch_destination(consent, destination)?;
-            let _ = claim_batch_folder(record, &folder_identity);
+            let _ = claim_batch_folder(record, destination, &folder_identity);
             Ok((ExistingPolicy::KeepBoth, Vec::new(), None))
         }
     }

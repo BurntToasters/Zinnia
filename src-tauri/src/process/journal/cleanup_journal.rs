@@ -3,9 +3,10 @@
 use tauri::Manager;
 
 use super::identity::{
-    ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match, file_identity,
-    identities_share_volume, identity_with_file_content, remove_own_directory_if_matches,
-    remove_recovery_regular_file_if_matches, FileIdentity, ObjectFingerprint,
+    could_not_read, ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match,
+    file_identity, identities_share_volume, identity_with_file_content, recognize_drive,
+    remove_own_directory_if_matches, remove_recovery_regular_file_if_matches, FileIdentity,
+    ObjectFingerprint, RecognizedDrive,
 };
 use super::{
     MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES, MAX_RECOVERY_JOURNAL_BYTES,
@@ -24,11 +25,11 @@ pub(crate) fn read_bounded_nofollow_bytes(
 
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(path)(error)),
         Ok(_) => {}
     }
     let file = crate::path_safety::open_regular_file_nofollow(path)?;
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let length = file.metadata().map_err(could_not_read(path))?.len();
     if length > max_bytes {
         return Err(format!(
             "Recovery file exceeds its {max_bytes}-byte safety limit: {}",
@@ -39,7 +40,7 @@ pub(crate) fn read_bounded_nofollow_bytes(
     let mut bytes = Vec::with_capacity(capacity);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+        .map_err(could_not_read(path))?;
     if bytes.len() as u64 > max_bytes {
         return Err(format!(
             "Recovery file exceeds its {max_bytes}-byte safety limit: {}",
@@ -132,6 +133,7 @@ pub(crate) fn extract_journal_format_version(replaces_files: bool) -> u32 {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CleanupJournal {
     /// Serialized format version. Missing (0) identifies a pre-0.7 journal that
     /// this build refuses before recovery. Versions above
@@ -188,6 +190,14 @@ pub(crate) struct CleanupJournal {
     /// attempt is the last one before recovery finishes without them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) backups_kept_once: bool,
+    /// Set right before the complete stage is renamed to a new folder, which is the whole job.
+    /// When the stage is gone after that, nothing is left to do or to undo.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) extract_stage_complete: bool,
+    /// How many files of the old archive Zinnia has begun to move aside. A later one that is
+    /// missing was never touched.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) previous_archive_moved: usize,
 }
 
 /// Pid plus start time identify one process. A pid alone can be reused after a
@@ -198,6 +208,16 @@ pub(crate) struct ChildProcessRecord {
     pub(crate) start_time: u64,
 }
 
+/// The extraction publisher appends and fsyncs one batch of identity records, then
+/// journals the grown log's fingerprint. A crash between those two durable
+/// writes leaves at most that batch after the journaled length, whole, torn or
+/// damaged. Its objects have not been published yet, because publication waits
+/// for the journal update.
+///
+/// Return the identity that describes the log as it is on disk when, and only
+/// when, the journaled prefix is intact and the unjournaled suffix is not longer
+/// than a batch. Otherwise return `expected` unchanged so the caller's strict check
+/// fails closed. The reader skips what is damaged (`hydrate_move_plan_identities`).
 pub(crate) fn effective_move_identity_log_identity(
     stage: &std::path::Path,
     expected: Option<&FileIdentity>,
@@ -222,7 +242,7 @@ pub(crate) fn effective_move_identity_log_identity(
             if !crate::path_safety::is_link_or_reparse(&metadata) && metadata.is_file() => {}
         Ok(_) => return unchanged,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return unchanged,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(&path)(error)),
     }
     let mut file = crate::path_safety::open_regular_file_nofollow(&path)?;
     let before_identity = file_identity(&file)?;
@@ -254,17 +274,11 @@ pub(crate) fn effective_move_identity_log_identity(
     {
         return unchanged;
     }
-    let complete_len = suffix
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |last| last + 1);
-    let (complete, torn) = suffix.split_at(complete_len);
-    let complete_records = complete.iter().filter(|byte| **byte == b'\n').count();
-    if complete_records > MOVE_IDENTITY_BATCH_RECORDS
-        || complete.len()
-            > MOVE_IDENTITY_BATCH_RECORDS
-                .saturating_mul(MAX_MOVE_IDENTITY_RECORD_BYTES.saturating_add(1))
-        || torn.len() > MAX_MOVE_IDENTITY_RECORD_BYTES
+    let records = suffix
+        .split(|byte| *byte == b'\n')
+        .take_while(|line| line.starts_with(b"{\"index\":"));
+    if records.count() > MOVE_IDENTITY_BATCH_RECORDS
+        || suffix.len() > MOVE_IDENTITY_BATCH_RECORDS * (MAX_MOVE_IDENTITY_RECORD_BYTES + 1)
     {
         return unchanged;
     }
@@ -274,6 +288,15 @@ pub(crate) fn effective_move_identity_log_identity(
         sha2::Sha256::digest(&bytes).into(),
     )))
 }
+
+/// How much of the log the journal vouches for. Files are moved only after this grew.
+pub(crate) fn recorded_log_length(identity: Option<&FileIdentity>) -> u64 {
+    match identity.and_then(FileIdentity::fingerprint) {
+        Some(ObjectFingerprint::File { len, .. }) => *len,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ArchiveJournalPhase {
@@ -323,7 +346,7 @@ fn validate_recorded_sibling(
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(path)(error)),
     };
     if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_file() {
         return Err(format!(
@@ -339,6 +362,30 @@ fn validate_recorded_sibling(
     })?;
     ensure_recovery_path_unchanged(path, expected)?;
     Ok(true)
+}
+
+/// `recognize_drive` for the files and folders of a job whose names only Zinnia uses.
+pub(crate) fn recognize_drive_of_job(journal: &CleanupJournal) -> Option<RecognizedDrive> {
+    let stage = &journal.stage;
+    let records = [
+        (stage.clone(), &journal.extract_stage_identity),
+        (move_plan_path(stage), &journal.move_plan_identity),
+        (
+            move_identity_log_path(stage),
+            &journal.move_identity_log_identity,
+        ),
+    ];
+    let backups = journal
+        .previous_archive_identities
+        .iter()
+        .enumerate()
+        .map(|(index, identity)| (archive_backup_path(stage, index), identity));
+    recognize_drive(
+        records
+            .into_iter()
+            .chain(backups)
+            .filter_map(|(path, identity)| Some((path, identity.as_ref()?))),
+    )
 }
 
 /// Authenticate the complete sibling recovery set before any artifact is
@@ -370,7 +417,7 @@ pub(crate) fn validate_transaction_artifacts(
             true
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(stage)(error)),
     };
 
     let move_plan_present =
@@ -390,8 +437,8 @@ pub(crate) fn validate_transaction_artifacts(
         .ok_or_else(|| "Transaction stage has an invalid name.".to_string())?;
     let prefix = format!("{stage_name}.backup-");
     let mut archive_backups_present = vec![false; archive_backup_identities.len()];
-    for entry in std::fs::read_dir(parent).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(parent).map_err(could_not_read(parent))? {
+        let entry = entry.map_err(could_not_read(parent))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(raw_index) = name.strip_prefix(&prefix) else {
@@ -452,17 +499,21 @@ pub(crate) fn cleanup_transaction_artifacts(
         move_identity_log_identity,
         archive_backup_identities,
     )?;
-    if present.move_plan_present {
-        remove_recovery_regular_file_if_matches(
-            &move_plan_path(stage),
-            move_plan_identity.ok_or_else(|| "validated move-plan identity missing".to_string())?,
-        )?;
-    }
+    // The log goes first. The next start can read a plan without its log, but not the other way
+    // round.
     if present.move_identity_log_present {
         remove_recovery_regular_file_if_matches(
             &move_identity_log_path(stage),
             move_identity_log_identity
                 .ok_or_else(|| "validated identity-log identity missing".to_string())?,
+        )?;
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("between-plan-and-log");
+    }
+    if present.move_plan_present {
+        remove_recovery_regular_file_if_matches(
+            &move_plan_path(stage),
+            move_plan_identity.ok_or_else(|| "validated move-plan identity missing".to_string())?,
         )?;
     }
     for (index, is_present) in present.archive_backups_present.iter().enumerate() {
@@ -529,6 +580,10 @@ pub(crate) struct ReplacedFile {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 pub(crate) fn cleanup_journal_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -1011,6 +1066,8 @@ pub(crate) fn write_cleanup_journal_at(
             extract_phase: Some(ExtractJournalPhase::InProgress),
             archive_phase: None,
             child_process: None,
+            extract_stage_complete: false,
+            previous_archive_moved: 0,
         })
     } else if let Some((staged_archive, destination)) = &plan.staged_archive {
         let stage = staged_archive
@@ -1052,6 +1109,8 @@ pub(crate) fn write_cleanup_journal_at(
             extract_phase: None,
             archive_phase: Some(ArchiveJournalPhase::InProgress),
             child_process: None,
+            extract_stage_complete: false,
+            previous_archive_moved: 0,
         })
     } else {
         None
@@ -1129,6 +1188,8 @@ pub(crate) fn update_archive_journal_at(
         extract_phase: None,
         archive_phase: Some(ArchiveJournalPhase::InProgress),
         child_process: existing.child_process,
+        extract_stage_complete: false,
+        previous_archive_moved: 0,
     };
     let json = encode_cleanup_journal(&mut journal)?;
     persist_journal(journal_path, &json)
@@ -1243,6 +1304,22 @@ pub(crate) fn record_extract_move_identity_log_identity_at(
     identity: &FileIdentity,
 ) -> Result<(), JournalWriteFailure> {
     record_extract_artifact_identity_at(path, plan, identity, false)
+}
+
+/// Records that the next step is the rename that makes the new folder of the complete stage.
+pub(crate) fn mark_extract_stage_complete_at(
+    path: &std::path::Path,
+    plan: &CleanupPlan,
+) -> Result<(), JournalWriteFailure> {
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared before the new folder was made.",
+        )
+    })?;
+    validate_extract_journal_update(&journal, plan)?;
+    journal.extract_stage_complete = true;
+    let json = encode_cleanup_journal(&mut journal)?;
+    persist_journal(path, &json)
 }
 
 /// True when one rename was the whole job, so that nothing is left to do or to undo.
@@ -1417,6 +1494,7 @@ pub(crate) fn record_archive_journal_backup_at(
     // still-open handle afterward. Some FAT-family filesystems can change their
     // legacy file ID when a rename uses a longer directory entry.
     journal.previous_archive_identities[index] = Some(identity.clone());
+    journal.previous_archive_moved = journal.previous_archive_moved.max(index + 1);
     let json = encode_cleanup_journal(&mut journal)?;
     persist_journal(path, &json)?;
     if let Some(cache_dir) = &plan.cache_dir {
@@ -1681,7 +1759,9 @@ pub(crate) fn terminate_recorded_child(record: &ChildProcessRecord) -> Result<()
 }
 pub(crate) fn sync_directory(path: &std::path::Path) -> Result<(), String> {
     crate::fs_secure::sync_directory(path)
+        .map_err(|error| format!("Could not flush {}: {error}", path.display()))
 }
+
 pub(crate) struct CleanupJournalGuard {
     app: tauri::AppHandle,
     active: bool,
@@ -1833,9 +1913,10 @@ mod batch_tail_tests {
     }
 
     #[test]
-    fn effective_identity_rejects_oversized_torn_record() {
+    fn effective_identity_rejects_damage_longer_than_one_batch() {
         let journaled = record_line(0);
-        let tail = vec![b'x'; MAX_MOVE_IDENTITY_RECORD_BYTES + 1];
+        let longest = MOVE_IDENTITY_BATCH_RECORDS * (MAX_MOVE_IDENTITY_RECORD_BYTES + 1);
+        let tail = vec![b'x'; longest + 1];
         let fixture = LogFixture::new("zinnia-tail-torn-big", &journaled, &tail);
         assert_eq!(fixture.effective(), fixture.expected);
         fixture.remove();
@@ -1864,7 +1945,6 @@ mod format_version_tests {
 
     fn journal(format_version: u32) -> CleanupJournal {
         CleanupJournal {
-            backups_kept_once: false,
             format_version,
             stage: std::path::PathBuf::from(
                 "/out/.zinnia-extract-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1882,7 +1962,7 @@ mod format_version_tests {
             extract_stage_identity: None,
             extract_phase: Some(ExtractJournalPhase::InProgress),
             archive_phase: None,
-            child_process: None,
+            ..CleanupJournal::default()
         }
     }
 

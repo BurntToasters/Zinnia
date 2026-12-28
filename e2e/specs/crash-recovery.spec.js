@@ -30,6 +30,8 @@ const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const OUTPUT_FOLDER_MISSING_MESSAGE =
   /folder that held the archive is missing or its drive is disconnected/;
 
+const HIDDEN_JOB_FOLDER = /^\.zinnia-(extract|archive)-[0-9a-f]{32}$/;
+
 function sha256Text(text) {
   return crypto.createHash("sha256").update(text).digest("hex");
 }
@@ -51,9 +53,16 @@ function fileEntry(manifest, relative) {
 
 /** Destination entries that are not Zinnia recovery leftovers. */
 function visibleDestination(manifest) {
+  // macOS keeps the attributes of a file beside it where the drive cannot store them.
+  const hidden =
+    process.platform === "darwin" && CASE.fileSystem
+      ? [".zinnia-", "._"]
+      : [".zinnia-"];
   return (subtree(manifest, "out") ?? []).filter(
     (entry) =>
-      !entry.path.split("/").some((part) => part.startsWith(".zinnia-")),
+      !entry.path
+        .split("/")
+        .some((part) => hidden.some((start) => part.startsWith(start))),
   );
 }
 
@@ -1269,6 +1278,15 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
         mentions.filter((name) => !text.includes(name)),
         [],
         "the start does not name everything that it left alone",
+      );
+      // After Accept, nobody else tells the user about it.
+      const hiddenFolders = findLeftovers(CASE.root)
+        .map((file) => path.posix.basename(file))
+        .filter((name) => HIDDEN_JOB_FOLDER.test(name));
+      assert.deepEqual(
+        hiddenFolders.filter((name) => !text.includes(name)),
+        [],
+        "the start does not name the hidden folder that stays",
       );
       assertKept("after the start");
       return;

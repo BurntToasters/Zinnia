@@ -74,7 +74,9 @@ pub(crate) fn flush_folders(folders: &[PathBuf]) -> Result<(), String> {
 pub(crate) fn flush_folder(path: &Path, folder: &File, flush: Flush) -> io::Result<()> {
     run(folder, flush)?;
     if flush == Flush::Save && drive_of(folder)?.1 {
-        if let Some(root) = open_folder(&root_folder(path)?, 0)? {
+        // A finished job does not fail because the root folder cannot be opened.
+        let root = root_folder(path).and_then(|root| open_folder(&root, 0));
+        if let Ok(Some(root)) = root {
             run(&root, Flush::Save)?;
         }
     }

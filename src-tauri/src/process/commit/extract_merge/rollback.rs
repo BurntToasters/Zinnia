@@ -9,11 +9,11 @@ use crate::fs_secure::{in_use, Flush};
 use crate::process::commit::publish::rename_file_no_replace_typed;
 use crate::process::commit::{assert_safe_extract_target_ancestors, target_folder_is_gone};
 use crate::process::journal::{
-    ensure_path_entry_identity, ensure_path_identity, ensure_recovery_path_unchanged,
-    ensure_retract_path_matches, file_identities_match, path_entry_identity,
-    path_identity_with_fingerprint, remove_directory_if_matches, remove_regular_file_if_matches,
-    sync_directory, FileIdentity, MoveRecord, ObjectFingerprint, RecoveryFailure,
-    RecoveryOperationError,
+    could_not_read, ensure_path_entry_identity, ensure_path_identity,
+    ensure_recovery_path_unchanged, ensure_retract_path_matches, file_identities_match,
+    finish_started_deletions, identity_with_content, path_entry_identity,
+    remove_directory_if_matches, remove_regular_file_if_matches, sync_directory, ContentError,
+    FileIdentity, MoveRecord, ObjectFingerprint, RecoveryFailure, RecoveryOperationError,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -140,6 +140,8 @@ pub(super) enum RecoveryConflictKind {
     /// The folder of a published target was moved or deleted, or something else is in
     /// its place.
     LostFolder,
+    /// A replaced file is neither under its own name nor under that of its backup.
+    MissingOriginal,
 }
 
 #[derive(Debug)]
@@ -213,6 +215,19 @@ impl RecoveryConflict {
         }
     }
 
+    fn missing_original(target: &std::path::Path, backup: &std::path::Path) -> Self {
+        Self {
+            kind: RecoveryConflictKind::MissingOriginal,
+            paths: vec![target.to_path_buf(), backup.to_path_buf()],
+            detail: format!(
+                "The original of {} was found neither there nor as {}",
+                target.display(),
+                backup.display()
+            ),
+        }
+    }
+
+    /// Whether an original was already moved aside is not known in every case.
     fn lost_folder(record: &MoveRecord) -> Self {
         let mut paths = vec![record.target.clone()];
         let mut detail = format!(
@@ -221,7 +236,7 @@ impl RecoveryConflict {
         );
         if let Some(replaced) = &record.replaced {
             detail.push_str(&format!(
-                "; the replaced original was in it as {}",
+                "; the replaced original may be in it as {}",
                 replaced.backup.display()
             ));
             paths.push(replaced.backup.clone());
@@ -272,7 +287,7 @@ impl RecoveryConflict {
                 path_at(1),
                 path_at(0)
             ),
-            RecoveryConflictKind::LostFolder => {
+            RecoveryConflictKind::LostFolder | RecoveryConflictKind::MissingOriginal => {
                 format!("Recovery conflict: {}", self.detail)
             }
         }
@@ -293,7 +308,7 @@ pub(super) enum RecoveryObjectState {
 
 /// Classify one path against a recorded identity without string matching a
 /// lower-level error. A fingerprinted identity also requires unchanged bytes, so
-/// an in-place edit of the same inode is a change.
+/// an in-place edit of the same inode is a change, also one that happens right now.
 pub(super) fn recovery_object_state(
     path: &std::path::Path,
     expected: &FileIdentity,
@@ -303,10 +318,13 @@ pub(super) fn recovery_object_state(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RecoveryObjectState::Missing)
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(path)(error)),
     }
     let actual = if expected.fingerprint().is_some() {
-        path_identity_with_fingerprint(path)?
+        match identity_with_content(path) {
+            Err(ContentError::Changed(_)) => return Ok(RecoveryObjectState::Changed),
+            identity => identity.map_err(String::from)?,
+        }
     } else {
         path_entry_identity(path)?
     };
@@ -334,11 +352,11 @@ fn remove_unrecorded_copy(publish_temp: &std::path::Path) -> Result<(), Recovery
     } else if !is_link && metadata.is_file() && metadata.len() == 0 {
         in_use::retry(|| std::fs::remove_file(publish_temp))
     } else {
-        Err(std::io::ErrorKind::InvalidData.into())
+        Err(std::io::Error::other("it is not empty"))
     };
-    removed.map_err(|_| {
+    removed.map_err(|error| {
         RecoveryOperationError::hard(format!(
-            "Refusing to remove an extraction copy without a recorded publish identity: {}",
+            "Could not remove an extraction copy without a recorded publish identity: {} ({error})",
             publish_temp.display()
         ))
     })
@@ -542,7 +560,15 @@ pub(super) fn rollback_replaced_record(
         }
         if path_entry_exists(&record.source)? {
             remove_verified_publish_temp(record, crash_recovery)?;
-            return Ok(RollbackRecordOutcome::RolledBack);
+            return Ok(match mode {
+                RollbackMode::Strict => RollbackRecordOutcome::RolledBack,
+                RollbackMode::Recovery | RollbackMode::RecoveryMissingStage => {
+                    RollbackRecordOutcome::Conflict(RecoveryConflict::missing_original(
+                        &record.target,
+                        &replaced.backup,
+                    ))
+                }
+            });
         }
         return if matches!(
             mode,
@@ -705,7 +731,7 @@ pub(super) struct RollbackReport {
 }
 
 /// The first few different errors. A drive that fails gives the same one for each file.
-fn first_errors(errors: &[String]) -> String {
+pub(super) fn first_errors(errors: &[String]) -> String {
     const SHOWN: usize = 5;
     let mut shown: Vec<&str> = Vec::new();
     let mut more = 0usize;
@@ -820,6 +846,15 @@ pub(super) fn recovery_conflict_message(conflicts: &[RecoveryConflict]) -> Strin
     if lost > 0 {
         counts.push(format!(
             "{lost} in a folder that was moved, deleted or replaced"
+        ));
+    }
+    let without_original = conflicts
+        .iter()
+        .filter(|conflict| conflict.kind == RecoveryConflictKind::MissingOriginal)
+        .count();
+    if without_original > 0 {
+        counts.push(format!(
+            "{without_original} where the replaced original was not found"
         ));
     }
     let unproven = conflicts
@@ -1067,16 +1102,53 @@ pub(super) fn rollback_target_local_record_recovery(
 
 /// The folder of the target is gone, with everything in it. Only a record that may have been
 /// published is worth a word: its new file is out of reach, and so is the replaced original.
-/// A staged source tells that a file was not moved, but not that it was not copied.
+/// A staged source tells that a file was not moved, but not that its original is still in place.
 fn settle_record_without_folder(record: &MoveRecord) -> Result<RollbackRecordOutcome, String> {
     let is_lost = record.publish_identity.is_some()
-        && (!path_entry_exists(&record.source)?
-            || (record.replaced.is_some() && record.publish_temp.is_some()));
+        && (record.replaced.is_some() || !path_entry_exists(&record.source)?);
     Ok(if is_lost {
         RollbackRecordOutcome::Conflict(RecoveryConflict::lost_folder(record))
     } else {
         RollbackRecordOutcome::RolledBack
     })
+}
+
+/// Finishes what an earlier rollback was deleting when Zinnia stopped.
+fn finish_deletions(
+    destination: &std::path::Path,
+    plan: &[MoveRecord],
+    report: &mut RollbackReport,
+) {
+    let mut folders = std::collections::BTreeMap::<&std::path::Path, Vec<&MoveRecord>>::new();
+    for record in plan {
+        if let Some(folder) = record.target.parent() {
+            folders.entry(folder).or_default().push(record);
+        }
+    }
+    for (folder, records) in folders {
+        // An error of this check comes up again for each record.
+        if !matches!(
+            target_folder_is_gone(destination, &records[0].target),
+            Ok(false)
+        ) {
+            continue;
+        }
+        let recorded: Vec<_> = records
+            .iter()
+            .filter_map(|record| {
+                let identity = record.publish_identity.as_ref()?;
+                Some((identity, Some(record.source.as_path())))
+            })
+            .collect();
+        match finish_started_deletions(folder, &recorded) {
+            Ok(changed) => report.conflicts.extend(
+                changed
+                    .iter()
+                    .map(|path| RecoveryConflict::changed_target(path, None)),
+            ),
+            Err(error) => report.hard_errors.push(error),
+        }
+    }
 }
 
 pub(super) fn rollback_move_records_report(
@@ -1088,6 +1160,9 @@ pub(super) fn rollback_move_records_report(
 ) -> RollbackReport {
     in_use::begin_step(in_use::TO_PUT_BACK);
     let mut report = RollbackReport::default();
+    if mode != RollbackMode::Strict {
+        finish_deletions(destination, plan, &mut report);
+    }
     for record in plan.iter().rev() {
         if let Err(error) = validate_move_record(staged, destination, record) {
             report.hard_errors.push(error);

@@ -97,6 +97,8 @@ jobs:
           sudo apt-get install -y \
             appstream \
             desktop-file-utils \
+            dosfstools \
+            exfatprogs \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
@@ -477,6 +479,8 @@ jobs:
           sudo apt-get install -y \
             appstream \
             desktop-file-utils \
+            dosfstools \
+            exfatprogs \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
@@ -570,6 +574,8 @@ jobs:
           sudo apt-get install -y \
             appstream \
             desktop-file-utils \
+            dosfstools \
+            exfatprogs \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \

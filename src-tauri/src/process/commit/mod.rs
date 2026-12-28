@@ -50,7 +50,7 @@ pub(crate) use crate::fs_secure::sync_file_best_effort;
 
 use super::journal::{
     file_identities_match, file_identity, identities_share_volume, path_entry_identity,
-    unregister_plan_stages_strict, FileIdentity,
+    unregister_plan_stages_strict, FileIdentity, KnownEntry,
 };
 use super::staging::{assert_real_directory, path_entry_exists};
 use super::{ArchiveDestinationSnapshot, CleanupPlan};
@@ -215,20 +215,17 @@ pub(crate) fn target_folder_is_gone(
     destination: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<bool, String> {
-    assert_real_directory(destination)?;
-    for folder in target_ancestors(destination, target)? {
-        let Err(error) = assert_real_directory(&folder) else {
-            continue;
-        };
-        return match std::fs::symlink_metadata(&folder) {
-            Ok(metadata)
-                if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() =>
-            {
-                Ok(true)
-            }
-            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            _ => Err(error),
-        };
+    let mut folders = vec![destination.to_path_buf()];
+    folders.extend(target_ancestors(destination, target)?);
+    for folder in folders {
+        if !super::staging::path_entry_exists(&folder)? {
+            return Ok(true);
+        }
+        let metadata =
+            std::fs::symlink_metadata(&folder).map_err(super::journal::could_not_read(&folder))?;
+        if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -434,11 +431,6 @@ impl From<super::journal::JournalWriteFailure> for CommitError {
     }
 }
 
-/// For the log, so that it says which folder is still there.
-fn could_not_delete(stage: &std::path::Path, error: &str) -> String {
-    format!("Could not delete {}: {error}", stage.display())
-}
-
 pub(super) fn remove_plan_stage_if_owned(
     plan: &CleanupPlan,
     stage: &std::path::Path,
@@ -564,20 +556,20 @@ impl ExistingPolicy {
     }
 }
 
-/// The identities of the archive being extracted and its volumes, as they are
-/// on disk now. Replace never touches an object with one of these identities.
-pub(crate) fn protected_archive_identities(
+/// The archive being extracted and its volumes, as they are on disk now. Replace
+/// never touches one of them, whatever name leads to it.
+pub(crate) fn protected_archive_files(
     archive: Option<&std::path::Path>,
-) -> Result<Vec<FileIdentity>, String> {
+) -> Result<Vec<KnownEntry>, String> {
     let Some(archive) = archive else {
         return Ok(Vec::new());
     };
-    let mut identities = Vec::new();
+    let mut files = Vec::new();
     // The input family, not the output family: a split input has its own volume
     // names (`.7z.001`, `.part1.rar`, `.r00`, `.z01`).
     for member in crate::process::archive_snapshot::archive_input_family(archive)? {
         match std::fs::symlink_metadata(&member) {
-            Ok(_) => identities.push(path_entry_identity(&member)?),
+            Ok(_) => files.push(KnownEntry::new(&member, path_entry_identity(&member)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(format!(
@@ -587,7 +579,7 @@ pub(crate) fn protected_archive_identities(
             }
         }
     }
-    Ok(identities)
+    Ok(files)
 }
 
 /// 7-Zip only ever sees `-aou`. The merge applies the policy after 7-Zip has
@@ -898,7 +890,7 @@ pub(crate) fn auto_rename_path(
 
 #[cfg(test)]
 mod protected_identity_tests {
-    use super::protected_archive_identities;
+    use super::protected_archive_files;
 
     fn temp_root(prefix: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -914,7 +906,7 @@ mod protected_identity_tests {
         for number in 1..=3 {
             std::fs::write(root.join(format!("a.7z.00{number}")), b"volume").expect("volume");
         }
-        let identities = protected_archive_identities(Some(&root.join("a.7z.001")))
+        let identities = protected_archive_files(Some(&root.join("a.7z.001")))
             .expect("identities for the volume set");
         assert_eq!(identities.len(), 3, "every numbered volume is protected");
         let _ = std::fs::remove_dir_all(&root);
@@ -927,7 +919,7 @@ mod protected_identity_tests {
         for part in 1..=2 {
             std::fs::write(root.join(format!("a.part{part}.rar")), b"volume").expect("part");
         }
-        let identities = protected_archive_identities(Some(&root.join("a.part1.rar")))
+        let identities = protected_archive_files(Some(&root.join("a.part1.rar")))
             .expect("identities for the part set");
         assert_eq!(identities.len(), 2, "every part is protected");
         let _ = std::fs::remove_dir_all(&root);
@@ -949,7 +941,7 @@ mod protected_identity_tests {
         std::fs::write(root.join("a.7z.002"), b"volume").expect("volume");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
             .expect("lock folder");
-        let result = protected_archive_identities(Some(&root.join("a.7z.001")));
+        let result = protected_archive_files(Some(&root.join("a.7z.001")));
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
             .expect("unlock folder");
         assert!(result.is_err(), "an unreadable volume is an error");

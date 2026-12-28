@@ -1,13 +1,13 @@
 //! The old files of a Replace: moved aside, restored or deleted.
 
 use super::move_plan::{load_persisted_move_plan, validate_move_record};
-use super::rollback::{recovery_object_state, RecoveryObjectState};
+use super::rollback::{first_errors, recovery_object_state, RecoveryObjectState};
 use crate::process::commit::publish::{rename_file_no_replace, rename_file_no_replace_typed};
 use crate::process::commit::target_folder_is_gone;
 use crate::process::journal::{
-    checked_state, ensure_path_entry_identity, file_identities_match, path_entry_identity,
-    remove_checked_regular_file, sync_directory, FileIdentity, MoveRecord, RecoveryOperationError,
-    ReplacedFile,
+    checked_state, could_not_read, ensure_path_entry_identity, file_identities_match,
+    move_plan_path, path_entry_identity, remove_checked_regular_file, sync_directory, FileIdentity,
+    MoveRecord, RecoveryOperationError, ReplacedFile,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -93,7 +93,7 @@ pub(super) fn replaced_old_object_state_at(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(RecoveryObjectState::Missing)
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(could_not_read(path)(error)),
     }
 }
 
@@ -161,7 +161,7 @@ pub(super) fn replaced_backup_lacks_fingerprint(
             Ok(metadata.is_file() && !crate::path_safety::is_link_or_reparse(&metadata))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(could_not_read(path)(error)),
     }
 }
 
@@ -172,7 +172,7 @@ fn backup_is_moved_object(replaced: &ReplacedFile) -> Result<bool, String> {
     let metadata = match std::fs::symlink_metadata(&replaced.backup) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(could_not_read(&replaced.backup)(error)),
     };
     if !crate::path_safety::is_link_or_reparse(&metadata) {
         if !metadata.is_file() {
@@ -386,14 +386,17 @@ pub(super) fn target_folders<'a>(
         .collect()
 }
 
-/// Recovery entry point: deletes the backups named by a persisted plan. A
-/// missing plan has nothing to delete.
+/// Recovery entry point: deletes the backups named by a persisted plan. The plan is deleted
+/// after them, so without it there are none, whatever else is still there.
 pub(crate) fn delete_persisted_replaced_backups(
     staged: &std::path::Path,
     destination: &std::path::Path,
     move_plan_identity: Option<&FileIdentity>,
     move_identity_log_identity: Option<&FileIdentity>,
 ) -> Result<(), String> {
+    if !path_entry_exists(&move_plan_path(staged))? {
+        return Ok(());
+    }
     let Some(plan) =
         load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)?
     else {
@@ -403,9 +406,6 @@ pub(crate) fn delete_persisted_replaced_backups(
     if kept.is_empty() {
         return Ok(());
     }
-    Err(kept
-        .iter()
-        .map(|(backup, error)| format!("Could not delete {}: {error}", backup.display()))
-        .collect::<Vec<_>>()
-        .join("; "))
+    let errors: Vec<String> = kept.into_iter().map(|(_, error)| error).collect();
+    Err(first_errors(&errors))
 }

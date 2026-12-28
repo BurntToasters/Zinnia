@@ -6,18 +6,7 @@ pub(crate) struct ArchiveFileIdentity {
     pub(super) len: u64,
     modified: Option<std::time::SystemTime>,
     created: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(windows)]
-    volume_serial: u32,
-    #[cfg(windows)]
-    file_index: u64,
-    #[cfg(windows)]
-    volume_serial_64: Option<u64>,
-    #[cfg(windows)]
-    file_id_128: Option<[u8; 16]>,
+    file: crate::process::FileIdentity,
 }
 
 pub(super) fn archive_file_identity_from_open_file(
@@ -31,82 +20,12 @@ pub(super) fn archive_file_identity_from_open_file(
         return Err("Archive path is no longer a regular file.".to_string());
     }
 
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt as _;
-    #[cfg(windows)]
-    let windows_identity = windows_file_identity(file)?;
-
     Ok(ArchiveFileIdentity {
         canonical_path: canonical_path.to_path_buf(),
         len: metadata.len(),
         modified: metadata.modified().ok(),
         created: metadata.created().ok(),
-        #[cfg(unix)]
-        device: metadata.dev(),
-        #[cfg(unix)]
-        inode: metadata.ino(),
-        #[cfg(windows)]
-        volume_serial: windows_identity.volume_serial,
-        #[cfg(windows)]
-        file_index: windows_identity.file_index,
-        #[cfg(windows)]
-        volume_serial_64: windows_identity.volume_serial_64,
-        #[cfg(windows)]
-        file_id_128: windows_identity.file_id_128,
-    })
-}
-
-#[cfg(windows)]
-struct WindowsArchiveFileIdentity {
-    volume_serial: u32,
-    file_index: u64,
-    volume_serial_64: Option<u64>,
-    file_id_128: Option<[u8; 16]>,
-}
-
-#[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> Result<WindowsArchiveFileIdentity, String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
-    };
-
-    let handle = file.as_raw_handle() as HANDLE;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is the raw handle of `file`, which is borrowed for this call, and `info` is
-    // a live, writable BY_HANDLE_FILE_INFORMATION that the API fills.
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    if ok == 0 {
-        return Err(format!(
-            "Could not read Windows archive file identity: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-
-    // ReFS uses 128-bit file IDs; the legacy 64-bit index is not guaranteed
-    // unique there. Keep the legacy pair as a compatibility fallback for
-    // filesystems and SMB servers that do not implement FileIdInfo.
-    // SAFETY: FILE_ID_INFO holds only integers and byte arrays, so all-zero is valid. It is read
-    // only when the call below succeeds.
-    let mut extended: FILE_ID_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: `handle` is still open. The pointer and size describe `extended`, a live
-    // FILE_ID_INFO, and the API writes at most `size_of::<FILE_ID_INFO>()` bytes into it.
-    let has_extended_id = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&mut extended as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0;
-    Ok(WindowsArchiveFileIdentity {
-        volume_serial: info.dwVolumeSerialNumber,
-        file_index,
-        volume_serial_64: has_extended_id.then_some(extended.VolumeSerialNumber),
-        file_id_128: has_extended_id.then_some(extended.FileId.Identifier),
+        file: crate::process::file_identity(file)?,
     })
 }
 
@@ -158,30 +77,8 @@ fn hash_archive_file_identity(hasher: &mut sha2::Sha256, identity: &ArchiveFileI
     hasher.update(identity.len.to_le_bytes());
     hash_identity_time(hasher, identity.modified);
     hash_identity_time(hasher, identity.created);
-    #[cfg(unix)]
-    {
-        hasher.update(identity.device.to_le_bytes());
-        hasher.update(identity.inode.to_le_bytes());
-    }
-    #[cfg(windows)]
-    {
-        hasher.update(identity.volume_serial.to_le_bytes());
-        hasher.update(identity.file_index.to_le_bytes());
-        match identity.volume_serial_64 {
-            Some(value) => {
-                hasher.update([1]);
-                hasher.update(value.to_le_bytes());
-            }
-            None => hasher.update([0]),
-        }
-        match identity.file_id_128 {
-            Some(value) => {
-                hasher.update([1]);
-                hasher.update(value);
-            }
-            None => hasher.update([0]),
-        }
-    }
+    // A token is compared only by the app run that made it, so any fixed text will do.
+    hash_identity_bytes(hasher, format!("{:?}", identity.file).as_bytes());
 }
 
 fn archive_identity_token_from_family(

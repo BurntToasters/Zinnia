@@ -16,12 +16,12 @@ use self::publish_records::{
     MergeBatchEvent,
 };
 use self::replaced::{remove_committed_backups, target_folders};
-use self::rollback::rollback_move_records_impl;
+use self::rollback::{first_errors, rollback_move_records_impl};
 use super::super::journal::{
     ensure_path_identity, file_identities_match, leave_stages_for_later, move_plan_path,
     path_entry_identity, path_identity_with_fingerprint, remove_regular_file_if_matches,
     sync_directory, unregister_plan_stages, unregister_plan_stages_strict, FileIdentity,
-    JournalWriteFailure, MoveRecord,
+    JournalWriteFailure, KnownEntry, MoveRecord,
 };
 use super::super::staging::{assert_real_directory, path_entry_exists};
 use super::super::CleanupPlan;
@@ -212,6 +212,8 @@ fn install_move_records<R: ExtractArtifactRecorder>(
     recorder: &mut R,
 ) -> Result<(FileIdentity, MoveIdentityLogWriter), CommitError> {
     let plan_identity = write_move_plan(staged, plan)?;
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("before-plan-record");
     if let Err(failure) = recorder.record_move_plan(&plan_identity) {
         return Err(discard_move_records(
             staged,
@@ -231,6 +233,8 @@ fn install_move_records<R: ExtractArtifactRecorder>(
             ))
         }
     };
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("before-log-record");
     match recorder.record_move_identity_log(&log.current_identity()) {
         Ok(()) => Ok((plan_identity, log)),
         Err(failure) => Err(discard_move_records(
@@ -259,7 +263,7 @@ fn discard_move_records(
     }
     let path = move_plan_path(staged);
     if let Err(cleanup) = remove_regular_file_if_matches(&path, plan_identity) {
-        eprintln!("Could not delete {}: {cleanup}", path.display());
+        eprintln!("{cleanup}");
     }
     error
 }
@@ -328,6 +332,11 @@ where
                     .to_string(),
             ));
         }
+        // Without this mark, a start after a crash asks about a folder that is complete. That
+        // is no reason to stop now, as on a full drive.
+        if let Err(failure) = recorder.record_stage_complete() {
+            eprintln!("Could not record that the new folder is complete: {failure}");
+        }
         // The content was checked after 7-Zip exited. From this rename on, the
         // folder is visible and may be used, so only its identity is compared.
         *moving = true;
@@ -336,6 +345,8 @@ where
             *moving = ensure_path_identity(staged, expected_stage_identity).is_err();
             return Err(error.into());
         }
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("after-folder-rename");
         let verification_error = match path_entry_identity(destination) {
             Ok(actual) if file_identities_match(&actual, expected_stage_identity) => None,
             // Some shared drives give a renamed folder a new ID. Only there the
@@ -352,16 +363,17 @@ where
                 "Extraction destination did not retain the creation-bound stage identity and was preserved for recovery: {verification_error}"
             )));
         }
+        let files_are_there = format!("all files are in the new folder {}", destination.display());
         if let Err(error) = crate::fs_secure::apply_parent_directory_mode(destination) {
             return Err(CommitError::rollback_safe(format!(
-                "{error}; the published extraction destination was preserved for journal recovery"
+                "{error}; {files_are_there}"
             )));
         }
         let mut changed = vec![destination.to_path_buf()];
         changed.extend(destination.parent().map(std::path::Path::to_path_buf));
         if let Err(error) = crate::fs_secure::sync_directories(&changed) {
             return Err(CommitError::rollback_safe(format!(
-                "{error}; the published extraction destination was preserved for journal recovery"
+                "{error}; {files_are_there}"
             )));
         }
         #[cfg(feature = "e2e")]
@@ -374,9 +386,9 @@ where
                      durable; the published destination and recovery journal were retained",
                 ));
             }
-            return Err(error.with_context(
-                "the published extraction destination was preserved for journal recovery",
-            ));
+            return Err(CommitError::rollback_safe(format!(
+                "{error}; {files_are_there}"
+            )));
         }
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("after-commit");
@@ -613,16 +625,15 @@ where
             .collect(),
     };
     if !kept.is_empty() {
-        for (backup, error) in &kept {
-            eprintln!("Could not delete {}: {error}", backup.display());
-        }
+        let (kept_backups, errors): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
+        eprintln!("{}", first_errors(&errors));
         return Ok(MergeOutcome {
             promoted,
             strategy: publish_strategy,
             skips,
             replaced,
             journal_retained: true,
-            kept_backups: kept.into_iter().map(|(backup, _)| backup).collect(),
+            kept_backups,
             files_left: None,
         });
     }
@@ -636,8 +647,7 @@ where
         Some(&move_identity_log_identity),
         &[],
     )
-    .err()
-    .map(|error| super::could_not_delete(staged, &error));
+    .err();
     Ok(MergeOutcome {
         promoted,
         strategy: publish_strategy,
@@ -736,7 +746,7 @@ pub(crate) fn commit_cleanup(
     app: &tauri::AppHandle,
     plan: &CleanupPlan,
     policy: ExistingPolicy,
-    protected: &[FileIdentity],
+    protected: &[KnownEntry],
     approved: Option<&ApprovedReplacement>,
 ) -> Result<CommitOutcome, CommitError> {
     let journal_path = super::super::journal::cleanup_journal_path(app).map_err(|error| {
@@ -765,7 +775,7 @@ pub(crate) fn commit_cleanup_at(
     journal_path: &std::path::Path,
     plan: &CleanupPlan,
     policy: ExistingPolicy,
-    protected: &[FileIdentity],
+    protected: &[KnownEntry],
 ) -> Result<CommitOutcome, CommitError> {
     commit_cleanup_at_with_approval(journal_path, plan, policy, protected, None)
 }
@@ -774,7 +784,7 @@ fn commit_cleanup_at_with_approval(
     journal_path: &std::path::Path,
     plan: &CleanupPlan,
     policy: ExistingPolicy,
-    protected: &[FileIdentity],
+    protected: &[KnownEntry],
     approved: Option<&ApprovedReplacement>,
 ) -> Result<CommitOutcome, CommitError> {
     let mut publish_strategy = None;
@@ -799,7 +809,7 @@ fn commit_cleanup_at_with_approval(
             if !ours {
                 return Err(format!("Could not remove archive input snapshot: {error}").into());
             }
-            copy_left = Some(super::could_not_delete(stage, &error));
+            copy_left = Some(error);
         }
         if input_only {
             super::super::journal::unregister_plan_stages(plan);
@@ -935,6 +945,10 @@ impl ExtractArtifactRecorder for PathJournalExtractArtifactRecorder<'_> {
             self.plan,
             identity,
         )
+    }
+
+    fn record_stage_complete(&mut self) -> Result<(), JournalWriteFailure> {
+        super::super::journal::mark_extract_stage_complete_at(self.journal_path, self.plan)
     }
 }
 

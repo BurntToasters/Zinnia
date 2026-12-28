@@ -30,7 +30,12 @@ import {
   CRASH_SPEC,
   RECOVERY_SPEC,
   changeFolderAfterCrash,
+  deleteMoveRecordsAfterCrash,
+  editPublishedFilesAfterCrash,
+  deleteOldArchiveAfterCrash,
+  deleteOldVolumeAfterCrash,
   deleteStageAfterCrash,
+  emptyOutputFolderAfterCrash,
   collectEvidence,
   corruptVerifiedJournalAfterCrash,
   crashCaseHasOrphanSweepRestart,
@@ -950,6 +955,33 @@ async function runWdio(
   return logFile;
 }
 
+/** Starts the app alone, and lets it stop at `point` while it tidies up. */
+async function crashDuringStart(profile, info, point, logFile, onCleanup) {
+  const marker = `${info.marker}.second`;
+  const webdriver = await reserveE2eWebdriverPort();
+  await webdriver.release();
+  const env = {
+    ...process.env,
+    ...profile.env,
+    ZINNIA_E2E: "1",
+    ZINNIA_E2E_WORK: profile.work,
+    ZINNIA_E2E_PAUSE_AT: "",
+    ZINNIA_E2E_CRASH_AT: point,
+    ZINNIA_E2E_CRASH_MARKER: marker,
+    TAURI_WEBDRIVER_PORT: String(webdriver.port),
+  };
+  const stopped = await runBoundedCommand(e2eBinaryPath(), [], {
+    env,
+    timeoutMs: 120_000,
+    logFile,
+    onProcessTreeCleanup: onCleanup,
+  }).catch((error) => error);
+  const reached = fs.existsSync(marker) && fs.readFileSync(marker, "utf8");
+  if (reached !== `${point}\n`) {
+    throw new Error(`the start did not stop at ${point}`, { cause: stopped });
+  }
+}
+
 function currentCommit(root) {
   const result = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
     cwd: root,
@@ -1237,6 +1269,11 @@ export async function runRecoveryScenarios({
     ["folderAfterCrash", changeFolderAfterCrash],
     ["deleteStageAfterCrash", deleteStageAfterCrash],
     ["userArchiveAfterCrash", replaceArchiveAfterCrash],
+    ["outputFolderEmptiedAfterCrash", emptyOutputFolderAfterCrash],
+    ["oldVolumeDeletedAfterCrash", deleteOldVolumeAfterCrash],
+    ["oldArchiveDeletedAfterCrash", deleteOldArchiveAfterCrash],
+    ["recordsDeletedAfterCrash", deleteMoveRecordsAfterCrash],
+    ["publishedFilesEditedAfterCrash", editPublishedFilesAfterCrash],
     ["moveOutputFolderAwayAfterCrash", moveOutputFolderAway],
     ["corruptJournalAfterCrash", corruptJournal],
     [
@@ -1383,6 +1420,23 @@ export async function runRecoveryScenarios({
                 null,
                 2,
               )}\n`,
+            );
+          }
+          if (runRecovery && testCase.reconnectDriveAfterCrash) {
+            const numbers = drive?.reconnect?.() ?? "not on this system";
+            fs.writeFileSync(
+              path.join(evidenceDir, `${testCase.id}.reconnected.json`),
+              `${JSON.stringify({ scenario: testCase.id, phase: "reconnected", numbers }, null, 2)}\n`,
+            );
+          }
+          if (runRecovery && testCase.crashAgainAt) {
+            const log = `recovery-${testCase.id}-second-crash.log`;
+            await crashDuringStart(
+              profile,
+              info,
+              testCase.crashAgainAt,
+              path.join(reportDir, log),
+              (record) => processCleanup.push(record),
             );
           }
           if (runRecovery) {
