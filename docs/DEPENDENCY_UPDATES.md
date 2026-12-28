@@ -30,6 +30,16 @@ After you change a version requirement in `src-tauri/Cargo.toml`, the old
 and run the command again. Every package is then selected from scratch, so all of
 them have to pass the 72-hour rule. Expect a larger diff.
 
+Two generated or reviewed files often have to follow a Tauri update. CI stops when
+one of them is behind:
+
+- `src-tauri/gen/schemas/`: the build writes these files. The job
+  `e2e-runner-windows` prints the difference. Commit the files of a build that ran
+  in CI or in the disposable VM. The four platform schemas have the same content.
+- `SOURCE_REVISION_OVERRIDES` in `scripts/generate-cargo-licenses.js`: a crate
+  without a license file and without a repository entry needs its exact upstream
+  revision there. Compare it with the upstream release tag first.
+
 Both updaters serialize their own runs. npm rollback and final Cargo lock installation compare expected bytes, preserving a concurrent process's lockfile edit instead of overwriting it.
 
 Review both lockfile diffs before committing. Push the update branch and let GitHub-hosted CI perform code-executing validation. CI installs npm packages with lifecycle scripts disabled, verifies registry signatures, and only then runs dependency code. CI is intentionally the first environment that installs or executes newly selected dependency code.

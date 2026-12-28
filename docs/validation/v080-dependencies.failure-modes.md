@@ -56,3 +56,7 @@ The new code runs in CI first, never first on a workstation
     and the final gate still asks for it there.
 16. A manual run cancels a run for `main` or `beta`. Check: the concurrency group
     contains the branch and the commit.
+17. The build writes other permission schemas than the committed ones, so a later
+    build leaves the tree changed. Check: the schema step in `e2e-runner-windows`.
+18. A new crate version has no license text, and the notices are incomplete. Check:
+    `licenses:cargo:strict`.

@@ -34,10 +34,10 @@ const sourceCheckouts = new Map();
 // release revisions here; never infer a moving branch or a latest tag.
 const SOURCE_REVISION_OVERRIDES = new Map([
   [
-    "libappindicator-sys@0.9.0",
+    "libappindicator-sys@0.10.0",
     {
       repository: "https://github.com/tauri-apps/libappindicator-rs",
-      revision: "eafd1e3682a1247f595410266091e9684021cb6f",
+      revision: "d9cfa26a20f9f1f91869d0253acd7d5adeda9999",
       pathInRepository: "sys",
     },
   ],
