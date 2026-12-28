@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
@@ -26,7 +25,7 @@ import { connectVirtualDrive } from "../helpers/virtual-drive.js";
 
 // Jobs on FAT32 and exFAT drives. Such a drive can give a file a new ID when it
 // is renamed, and Zinnia compares IDs to find out whether a file was changed.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D9).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (D1 to D11).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
@@ -63,35 +62,25 @@ function wrongFiles(folder, files) {
   });
 }
 
-/** What the system tells about a file or folder. Evidence only. */
-function describeEntry(entry) {
-  const fsutil = (question) =>
-    spawnSync("fsutil", ["file", question, entry], { encoding: "utf8" })
-      .stdout.trim()
-      .split(/\r?\n/)[0];
-  return {
-    id: String(fs.statSync(entry, { bigint: true }).ino),
-    ...(process.platform === "win32" && {
-      extents: fsutil("queryextents"),
-      fileId: fsutil("queryfileid"),
-    }),
-  };
+/** The ID that the system gives a file or folder. Evidence only. */
+function entryId(entry) {
+  return String(fs.statSync(entry, { bigint: true }).ino);
 }
 
 /** The same entry under its first name, another name and in another folder. */
-function describeRenames(folder, create) {
+function idsAfterRenames(folder, create) {
   const first = path.join(folder, "first");
   const second = path.join(folder, "a-longer-second-name");
   const moved = path.join(folder, "other", "first");
   fs.mkdirSync(path.dirname(moved));
   create(first);
-  const states = { created: describeEntry(first) };
+  const ids = { created: entryId(first) };
   fs.renameSync(first, second);
-  states.renamed = describeEntry(second);
+  ids.renamed = entryId(second);
   fs.renameSync(second, moved);
-  states.moved = describeEntry(moved);
+  ids.moved = entryId(moved);
   fs.rmSync(path.dirname(moved), { recursive: true });
-  return states;
+  return ids;
 }
 
 function errorToasts() {
@@ -132,9 +121,9 @@ for (const fileSystem of ["FAT32", "exFAT"]) {
       fs.mkdirSync(work);
       writeEvidence(EVIDENCE_DIR, `fat-drives-${fileSystem}-ids`, {
         scenario: `fat-drives-${fileSystem}-ids`,
-        file: describeRenames(work, (file) => fs.writeFileSync(file, "text")),
-        emptyFile: describeRenames(work, (file) => fs.writeFileSync(file, "")),
-        folder: describeRenames(work, (entry) => fs.mkdirSync(entry)),
+        file: idsAfterRenames(work, (file) => fs.writeFileSync(file, "text")),
+        emptyFile: idsAfterRenames(work, (file) => fs.writeFileSync(file, "")),
+        folder: idsAfterRenames(work, (entry) => fs.mkdirSync(entry)),
       });
     });
 

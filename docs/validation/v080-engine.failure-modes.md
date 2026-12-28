@@ -97,6 +97,13 @@ D8. 0.7.x left a journal on such a drive with the old kind of ID. Recovery must 
 delete anything, and the user can accept the state.
 D9. The suite leaves its virtual disk attached, and the next group cannot start. On
 CI this hid the results for exFAT.
+D10. FAT has no place for the download mark (`Zone.Identifier`). Asking for it is an
+error there, and Zinnia takes that for a read error. Every job that copies a file
+from such a drive fails: extraction into an existing folder, Replace and adding
+files to an archive. Found by the second CI run, behind D1.
+D11. FAT has no permissions, so the private folder for the copy of an archive is
+refused, and Zinnia uses its cache instead. The empty `.zinnia-input-` folder stays
+beside the archive, one for every job. Found by the same run.
 
 ## Extracting into folders that already exist
 

@@ -1398,11 +1398,21 @@ pub(crate) fn create_private_dir_windows(path: &Path) -> io::Result<std::fs::Fil
             expected_descriptor.cast(),
         )
         .map_err(|error| map_windows_directory_create_error(path, error))?;
-        let actual_storage = read_directory_security_descriptor(&directory)?;
-        let actual_descriptor = actual_storage.as_ptr().cast_mut().cast();
-        verify_private_directory_security(actual_descriptor, expected_descriptor).map_err(
-            |error| io::Error::other(format!("Could not verify staging directory ACL: {error}")),
-        )?;
+        let verified = read_directory_security_descriptor(&directory).and_then(|storage| {
+            let actual_descriptor = storage.as_ptr().cast_mut().cast();
+            verify_private_directory_security(actual_descriptor, expected_descriptor).map_err(
+                |error| {
+                    io::Error::other(format!("Could not verify staging directory ACL: {error}"))
+                },
+            )
+        });
+        if let Err(error) = verified {
+            // FAT and exFAT have no permissions, so this fails there every time. The
+            // new folder is still empty, and only an empty folder can be removed.
+            drop(directory);
+            let _ = std::fs::remove_dir(path);
+            return Err(error);
+        }
         Ok(directory)
     })();
 
