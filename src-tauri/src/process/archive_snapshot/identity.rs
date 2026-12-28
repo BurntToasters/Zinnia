@@ -214,7 +214,7 @@ fn archive_identity_token_from_family(
     if after != family {
         return Err("Archive volume family changed while its identity was generated.".to_string());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::process::hash_as_text(hasher))
 }
 
 pub(crate) fn archive_identity_token_from_open_file(

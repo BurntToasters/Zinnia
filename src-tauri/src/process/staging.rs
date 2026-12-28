@@ -161,7 +161,7 @@ fn archive_output_family_token_from_snapshots(family: &[ArchiveDestinationSnapsh
         hasher.update(member.len.to_le_bytes());
         hasher.update(member.sha256);
     }
-    format!("{:x}", hasher.finalize())
+    super::hash_as_text(hasher)
 }
 
 fn archive_family_content_matches(

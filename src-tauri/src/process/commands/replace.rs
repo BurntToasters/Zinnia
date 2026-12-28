@@ -950,7 +950,7 @@ fn selection_fingerprint(inputs: &[String]) -> String {
     for input in inputs {
         hash_len_prefixed(&mut hasher, input.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::process::hash_as_text(hasher)
 }
 
 fn count_shared_single_stream_inputs(inputs: &[String]) -> usize {
@@ -1222,7 +1222,7 @@ fn destination_binding(path: &std::path::Path) -> Result<(String, FileIdentity),
     hasher.update(b"zinnia.replace.destination.v1");
     hash_len_prefixed(&mut hasher, resolved.as_os_str().as_encoded_bytes());
     hash_len_prefixed(&mut hasher, &encoded);
-    Ok((format!("{:x}", hasher.finalize()), identity))
+    Ok((crate::process::hash_as_text(hasher), identity))
 }
 
 /// Capture the approved selection from one held no-follow handle per member:
@@ -1339,7 +1339,7 @@ pub(crate) fn capture_inputs(inputs: &[String]) -> Result<ReplaceInputCapture, S
         }
     }
     Ok(ReplaceInputCapture {
-        token: format!("{:x}", hasher.finalize()),
+        token: crate::process::hash_as_text(hasher),
         identities,
     })
 }

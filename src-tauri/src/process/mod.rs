@@ -582,6 +582,12 @@ impl RunningProcess {
     }
 }
 
+fn hash_as_text(hasher: sha2::Sha256) -> String {
+    use sha2::Digest as _;
+    let hash = hasher.finalize();
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub(crate) fn lock_process(
     state: &RunningProcess,
 ) -> Result<std::sync::MutexGuard<'_, ProcessState>, String> {
