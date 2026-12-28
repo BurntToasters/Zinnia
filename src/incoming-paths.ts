@@ -425,9 +425,7 @@ function sameInputs(
   a: readonly string[],
   b: readonly string[] | null,
 ): boolean {
-  return (
-    b !== null && a.length === b.length && a.every((path, i) => path === b[i])
-  );
+  return a.length === b?.length && a.every((path, i) => path === b[i]);
 }
 
 /** Every path has the same parent folder (compared exactly). */

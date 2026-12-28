@@ -13,9 +13,6 @@ not set an order or a release.
   space.
 - **Creating compound TAR archives:** `.tar.gz` and the similar names cannot be
   created today. Users must create a `.tar` first and compress that file.
-- **One verification pass after rename:** publishing a large extraction reads the
-  file identities several times. One pass after the rename would be enough and
-  would be faster.
 - **`tauri-plugin-updater` 2.14.x:** the vendored crate is a local patch of
   2.10.1. A newer base version needs the patch re-applied and tested.
 - **Own Windows ProgIds with migration:** the Open verbs use bare extension
@@ -50,9 +47,6 @@ not set an order or a release.
   file index on Windows. A drive that returns with a different number is treated
   as a different object, so recovery needs a stable volume identity to resume
   instead of asking the user to accept.
-- **Replace on Windows FAT and exFAT:** Replace has not been run on a real
-  Windows FAT or exFAT volume. A packaged-volume test should cover backup
-  creation, verified restore and cleanup there.
 - **Verification races after publish:** a same-user process or sync client can
   change a published target between the final identity read and backup or
   sidecar cleanup. Held handles or a post-cleanup verification would narrow the
@@ -60,9 +54,6 @@ not set an order or a release.
 - **10 MiB stderr cap:** a long 7-Zip failure can fill the 10 MiB stderr bound,
   and the truncation hides the line that explains it. Streaming a bounded tail,
   or raising the bound with a clear truncation notice, would keep the reason.
-- **Persistent I/O recovery:** a transient I/O error during recovery is a hard
-  failure that blocks archive jobs until it clears. A bounded retry with a
-  resumable recovery state would avoid a restart on a temporary disconnect.
 - **UI polish:** completion cards, banners and settings rows have accumulated
   one-off spacing and wording. A shared pass over spacing, focus rings and short
   labels would reduce the drift and the per-screen fixes.

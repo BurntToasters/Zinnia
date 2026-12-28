@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.7.1</string>
+	<string>0.8.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.7.19999</string>
+	<string>0.8.3001</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<!-- Set by the build script. Both the app and this extension must use it. -->

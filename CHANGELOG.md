@@ -1,9 +1,12 @@
+> [!NOTE]
+> 🅱️ This is a Beta build.
+
 # ⬇️ Downloads
 
 | <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                            | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
-| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-macOS.dmg)**          | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Linux-x64.AppImage) |
-| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->       | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-macOS.zip)**          | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Linux-x64.flatpak)   |
+| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-macOS.dmg)**          | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-Linux-x64.AppImage) |
+| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->       | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-macOS.zip)**          | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.8.0-beta.1/Zinnia-Linux-x64.flatpak)   |
 
 > macOS downloads require macOS 15 or later.
 
@@ -15,6 +18,44 @@
 ### ℹ️ Enjoying Zinnia? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
+
+## Changes in `v0.8.0-beta.1:`
+
+These notes cover everything since `v0.7.1`.
+
+### New
+
+- **Browse:** An archive opens folder by folder, with a path bar, a search and columns to sort by. Dates follow the format of your system.
+- **Basic:** Browse has `Extract selected…` to take only some files out of an archive.
+- **Basic:** Several archives are listed before you start, and you can take one out. During the job you see which archive is running.
+- **Quick extract:** When you decline the question about an existing folder or close the password prompt, you can choose another folder or try again.
+
+### Changed
+
+- **Extract:** Adding files to an existing folder is much faster and needs less free space. In our tests, updating 2,000 files took 2 seconds instead of 107 on a Mac, and 13 to 22 instead of 89 on a Windows PC.
+- **Basic:** Files that you drop on Compress are added to the list. Before, they replaced it.
+- **Power:** A job in Basic no longer changes the compression settings of Power.
+- **Password:** A password that worked is not asked for again while the archive stays in the list. Zinnia keeps it in memory only.
+- **Windows:** An update no longer changes which program opens an archive type. A first installation still makes Zinnia the default for all of them.
+
+### Fixed
+
+- **Windows:** A power cut right after a job could destroy the new folder or an updated archive, including its old content. New files are now saved on the drive before old ones are deleted.
+- **Windows:** Extracting to FAT32 and exFAT drives works. Before, it ended with an error although the files were there, and every later job was refused. Replace and adding files to an archive work there too.
+- **Windows:** A job waits for a file that a virus scanner or a preview has open for a moment. Before, it failed.
+- **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts.
+- **Windows:** The Windows 11 menu is there too when the installer was started from PowerShell 7.
+- **Recovery:** Files that cannot be cleaned up after a job no longer block the next one. Before, you had to start Zinnia again.
+- **Extract:** A full or unplugged drive gives a clear message and leaves no hidden files that keep it full.
+- **macOS:** A finished extraction no longer fails because Finder adds a `.DS_Store` at the same moment.
+- **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.
+- **Progress:** The time left no longer counts the time in which you type a password, and it is right for every archive of a batch.
+- **Quick extract:** A long result can be read to its end.
+- **UI:** Files dropped while several archives start are no longer ignored.
+
+### Under the hood
+
+- **Codebase:** Updated Tauri to `2.13`.
 
 ## Changes in `v0.7.1:`
 
