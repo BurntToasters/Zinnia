@@ -440,7 +440,7 @@ pub(crate) fn cleanup_transaction_artifacts(
     move_identity_log_identity: Option<&FileIdentity>,
     archive_backup_identities: &[Option<FileIdentity>],
 ) -> Result<(), String> {
-    in_use::begin_step(in_use::TO_CLEAN_UP);
+    let _step = in_use::begin_inner_step(in_use::TO_CLEAN_UP);
     let move_identity_log_identity =
         effective_move_identity_log_identity(stage, move_identity_log_identity)?;
     let move_identity_log_identity = move_identity_log_identity.as_ref();

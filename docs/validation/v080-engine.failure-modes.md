@@ -207,6 +207,8 @@ H7. The open file is the TAR that Zinnia has unpacked from a compressed TAR. It 
 so a scanner needs long for it.
 H8. A job has used up its waiting time. The next one cannot wait at all. Opening or
 testing a compressed TAR is such a job too, although it changes no files of the user.
+H9. Zinnia deletes its copy of the archive right before it moves the new files. The short
+waiting time of that cleanup then also counts for the files of the user.
 
 ## A cleanup that does not work at once
 

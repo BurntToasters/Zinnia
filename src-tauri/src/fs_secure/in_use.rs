@@ -18,6 +18,21 @@ pub(crate) fn begin_step(limit: u64) {
     WAIT_LEFT.store(limit, Ordering::Relaxed);
 }
 
+/// A part of a step with its own time. When it ends, the step has the time back that it
+/// had left.
+#[must_use]
+pub(crate) struct InnerStep(u64);
+
+pub(crate) fn begin_inner_step(limit: u64) -> InnerStep {
+    InnerStep(WAIT_LEFT.swap(limit, Ordering::Relaxed))
+}
+
+impl Drop for InnerStep {
+    fn drop(&mut self) {
+        WAIT_LEFT.store(self.0, Ordering::Relaxed);
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) fn retry<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     action()
