@@ -2,6 +2,8 @@
 
 use tauri::Manager;
 
+use crate::fs_secure::in_use;
+
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MAX_SETTINGS_BYTES: usize = 512 * 1024;
@@ -332,7 +334,7 @@ fn write_text_atomically(
     // the settings path did not exist, and treated backup-file cleanup
     // failure as an overall failure even though the new settings were already
     // durably in place by that point.
-    if let Err(error) = std::fs::rename(&tmp, path) {
+    if let Err(error) = in_use::replace_once_free(&tmp, path) {
         if let Err(cleanup_error) = std::fs::remove_file(&tmp) {
             eprintln!(
                 "Warning: could not clean up temp file {}: {cleanup_error}",
@@ -392,6 +394,9 @@ fn read_bounded_settings_file(path: &std::path::Path) -> Result<Option<String>, 
     if metadata.len() > MAX_SETTINGS_BYTES as u64 {
         return Err("Settings file exceeds maximum allowed size.".to_string());
     }
+    // Another program can have the file open for a moment.
+    #[cfg(windows)]
+    let _ = in_use::retry_own_file(|| std::fs::File::open(path));
     let file = crate::path_safety::open_regular_file_nofollow(path)?;
     let mut raw = String::new();
     use std::io::Read as _;
@@ -441,9 +446,9 @@ fn utc_compact_timestamp(now: std::time::SystemTime) -> String {
     )
 }
 
-/// Move an unparsable settings file aside as `settings.json.corrupt-<UTC>`.
+/// Move a settings file that Zinnia could not read aside as `settings.json.corrupt-<UTC>`.
 /// A same-second collision gets a numeric suffix instead of overwriting.
-fn quarantine_unparsable_settings(
+fn quarantine_unreadable_settings(
     path: &std::path::Path,
     now: std::time::SystemTime,
 ) -> Result<std::path::PathBuf, String> {
@@ -462,7 +467,9 @@ fn quarantine_unparsable_settings(
         if std::fs::symlink_metadata(&target).is_ok() {
             continue;
         }
-        std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+        in_use::retry_own_file(|| std::fs::rename(path, &target)).map_err(|error| {
+            format!("Could not keep the old settings file under another name: {error}")
+        })?;
         return Ok(target);
     }
     Err("Could not find a free name for the unreadable settings file.".to_string())
@@ -565,53 +572,70 @@ fn injected_write_fault(
     None
 }
 
-/// Merge an incoming payload into the settings file at `path`.
+/// Merge an incoming payload into the settings file at `path`. With `replace_unread`, the
+/// app could not read that file and the user has agreed to replace it. It is then kept
+/// under another name, whatever it is, because it can be readable again by now.
 fn save_settings_to_path(
     path: &std::path::Path,
     json: &str,
+    replace_unread: bool,
     now: std::time::SystemTime,
 ) -> Result<(), String> {
     if json.len() > MAX_SETTINGS_BYTES {
         return Err("Settings payload exceeds maximum allowed size.".to_string());
     }
     let mut incoming = parse_json_object(json)?;
-    match read_bounded_settings_file(path).map_err(|e| {
-        format!(
-            "Failed to read existing settings for reserved-key preservation: {e}. \
-             Refusing to overwrite to avoid data loss."
-        )
-    })? {
-        None => {
-            // First save: still reject planted backend-owned `_` keys.
-            strip_untrusted_reserved_settings(&mut incoming);
-        }
-        Some(existing_raw) => match serde_json::from_str::<serde_json::Value>(&existing_raw) {
-            Ok(serde_json::Value::Object(existing)) => {
-                merge_reserved_settings(&existing, &mut incoming);
-            }
-            _ => {
-                // Unparsable, or valid JSON that is not an object: there are no
-                // reserved keys to keep, so move the file aside and start over.
-                let moved = quarantine_unparsable_settings(path, now)?;
-                eprintln!(
-                    "Warning: settings.json could not be read; moved it to {} and wrote new settings.",
-                    moved.display()
-                );
-                strip_untrusted_reserved_settings(&mut incoming);
-            }
-        },
-    }
-
+    let raw = if replace_unread {
+        None
+    } else {
+        read_bounded_settings_file(path).map_err(|e| {
+            format!(
+                "Failed to read existing settings for reserved-key preservation: {e}. \
+                 Refusing to overwrite to avoid data loss."
+            )
+        })?
+    };
+    let existing = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+    let current = if let Some(serde_json::Value::Object(existing)) = &existing {
+        merge_reserved_settings(existing, &mut incoming);
+        true
+    } else {
+        // Still reject planted backend-owned `_` keys.
+        strip_untrusted_reserved_settings(&mut incoming);
+        false
+    };
     let merged = serde_json::Value::Object(incoming);
     let serialized = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
-    atomic_write_text(path, &serialized)
+
+    if current || std::fs::symlink_metadata(path).is_err() {
+        return atomic_write_text(path, &serialized);
+    }
+    let kept = quarantine_unreadable_settings(path, now)?;
+    match atomic_write_text(path, &serialized) {
+        Ok(()) => {
+            eprintln!(
+                "Warning: settings.json could not be read; moved it to {} and wrote new settings.",
+                kept.display()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::rename(&kept, path);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command(async)]
-pub fn save_settings(app: tauri::AppHandle, json: String) -> Result<(), String> {
+pub fn save_settings(
+    app: tauri::AppHandle,
+    json: String,
+    replace_unread: bool,
+) -> Result<(), String> {
     let _guard = lock_settings()?;
     let path = settings_path(&app)?;
-    save_settings_to_path(&path, &json, std::time::SystemTime::now())
+    let now = std::time::SystemTime::now();
+    save_settings_to_path(&path, &json, replace_unread, now)
 }
 
 #[tauri::command(async)]
@@ -726,7 +750,7 @@ mod tests {
         let path = base.join("settings.json");
         std::fs::write(&path, "{ bad").expect("seed file should be written");
 
-        let first = quarantine_unparsable_settings(&path, epoch_plus(1_794_227_696))
+        let first = quarantine_unreadable_settings(&path, epoch_plus(1_794_227_696))
             .expect("quarantine should succeed");
         assert!(!path.exists(), "original settings path should be vacated");
         let first_name = first
@@ -744,7 +768,7 @@ mod tests {
         );
 
         std::fs::write(&path, "{ worse").expect("second seed should be written");
-        let second = quarantine_unparsable_settings(&path, epoch_plus(1_794_227_696))
+        let second = quarantine_unreadable_settings(&path, epoch_plus(1_794_227_696))
             .expect("second quarantine should succeed");
         assert_ne!(first, second, "a same-second quarantine must not overwrite");
         assert_eq!(
@@ -765,6 +789,7 @@ mod tests {
         save_settings_to_path(
             &path,
             r#"{"theme":"dark","_setupWizardVersion":3}"#,
+            false,
             epoch_plus(1_794_227_696),
         )
         .expect("save over a corrupt file should succeed");
@@ -792,8 +817,13 @@ mod tests {
         std::fs::write(&path, r#"{"theme":"light","_setupWizardVersion":2}"#)
             .expect("seed file should be written");
 
-        save_settings_to_path(&path, r#"{"theme":"dark"}"#, epoch_plus(1_794_227_696))
-            .expect("valid save should succeed");
+        save_settings_to_path(
+            &path,
+            r#"{"theme":"dark"}"#,
+            false,
+            epoch_plus(1_794_227_696),
+        )
+        .expect("valid save should succeed");
 
         let saved = std::fs::read_to_string(&path).expect("settings readable");
         assert!(
@@ -817,8 +847,13 @@ mod tests {
         let path = base.join("settings.json");
         std::fs::write(&path, "[1,2]").expect("seed file should be written");
 
-        save_settings_to_path(&path, r#"{"theme":"dark"}"#, epoch_plus(1_794_227_696))
-            .expect("save over a non-object file should succeed");
+        save_settings_to_path(
+            &path,
+            r#"{"theme":"dark"}"#,
+            false,
+            epoch_plus(1_794_227_696),
+        )
+        .expect("save over a non-object file should succeed");
 
         assert_eq!(
             std::fs::read_to_string(&path).expect("settings readable"),

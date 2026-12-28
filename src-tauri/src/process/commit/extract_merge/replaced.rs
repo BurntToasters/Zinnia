@@ -327,7 +327,8 @@ pub(super) fn remove_one_backup(replaced: &ReplacedFile) -> Result<bool, String>
     if replaced.empty {
         // Quarantining would change the inode of an empty file on exFAT, so the
         // kind and length checked above are the whole test here.
-        std::fs::remove_file(&replaced.backup).map_err(|error| error.to_string())?;
+        crate::fs_secure::in_use::retry(|| std::fs::remove_file(&replaced.backup))
+            .map_err(|error| error.to_string())?;
     } else {
         let metadata =
             std::fs::symlink_metadata(&replaced.backup).map_err(|error| error.to_string())?;

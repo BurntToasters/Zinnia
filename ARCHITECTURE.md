@@ -20,14 +20,14 @@ split into focused modules:
 | `process/`                | Process lifecycle: journal/recovery/staging/commit, `run_7z`/`probe_7z`/`cancel_7z`, 7z version attestation   |
 | `progress.rs`             | Parse 7z stdout into structured `{percent, filesDone, currentFile}`                                           |
 | `archive_detect.rs`       | Magic-byte / TAR detection, extension-vs-header validation                                                    |
-| `settings_store.rs`       | Atomic settings load/save (carries `_setupWizardVersion` across saves; other legacy `_` keys dropped)         |
+| `settings_store.rs`       | Atomic settings load/save (carries `_setupWizardVersion` over; keeps an unreadable file under another name)   |
 | `logging.rs`              | Rolling local diagnostics log                                                                                 |
 | `launch/`                 | CLI/file-association routing, extract windows, pending-path queues, quick-extract warm-idle / tray            |
 | `platform/`               | Platform/OS-integration queries, defaults commands, xdg-mime / macOS UTI                                      |
 | `output.rs`               | Byte-bounded, UTF-8-safe output buffering                                                                     |
 | `window_fx.rs`            | Basic-mode native glass (macOS vibrancy, Windows Mica/Acrylic); Linux stays opaque                            |
 | `path_safety.rs`          | Symlink / reparse rejection; Unix `O_NOFOLLOW` opens for promote                                              |
-| `fs_secure.rs`            | Private stage dirs, nofollow opens, durable sync; platform helpers in `fs_secure/{unix,windows}.rs`           |
+| `fs_secure.rs`            | Private stage dirs, nofollow opens, durable sync, waiting for open files; platform helpers in `fs_secure/`    |
 | `tempdir.rs`              | Managed temp directories under one app-owned base; stale-dir sweeps; removal refused outside that base        |
 | `app_menu.rs`             | Native macOS menu bar; queues menu actions until the main window can receive them                             |
 | `macos_services.rs`       | macOS Finder Services provider (Extract / Compress with Zinnia); reads paths from the pasteboard (macOS only) |
@@ -56,6 +56,18 @@ in batches of up to `MOVE_IDENTITY_BATCH_RECORDS` (256): one identity-log fsync
 and one journal update per batch, with each rename still checked. The move-plan
 and identity-log sidecars are capped at 512 MiB and 1 GiB (`process/journal.rs`),
 and recovery accepts an unjournaled tail of up to one batch.
+
+New files and folders are written to the drive before the commit marker, because
+recovery then deletes the old ones. Windows does that only through a handle that may
+write (`fs_secure/windows_flush.rs`). There and on macOS each file is handed over to
+the drive, and one flush of the whole drive at the end makes it save them.
+
+Windows refuses to rename or delete a file that another program has open, and to
+rename every folder above it. `fs_secure/in_use.rs` waits for such files. Each step of
+a job has its own time for all of them together: 10 s to publish, 5 s to put files
+back, and 1 s to clean up, because the next job tries that again. A single file of
+Zinnia itself, such as the journal or the settings, gets 3 s. When the time is up, the
+error names the open file.
 
 ### Run notices
 

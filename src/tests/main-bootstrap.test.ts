@@ -142,6 +142,7 @@ vi.mock("../settings", () => ({
   toggleSettingsModal: mocks.settings.toggleSettingsModal,
   populateSettingsModal: mocks.settings.populateSettingsModal,
   setSettingsClosedListener: vi.fn(),
+  setUnreadableFileReplacedListener: vi.fn(),
   syncSettingsSecurityControlsForFormat:
     mocks.settings.syncSettingsSecurityControlsForFormat,
   syncSettingsMethodForSelectedFormat:

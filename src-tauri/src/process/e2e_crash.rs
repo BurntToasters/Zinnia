@@ -8,10 +8,11 @@
 //! name to `ZINNIA_E2E_CRASH_MARKER` (atomically, when set) and aborts. Without
 //! a matching variable the call is a no-op.
 //!
-//! `pause_point` is the async counterpart. When `ZINNIA_E2E_PAUSE_AT` equals
-//! the named point, it writes the name to `ZINNIA_E2E_PAUSE_MARKER` (atomically,
-//! when set) and sleeps for `ZINNIA_E2E_PAUSE_MS` milliseconds (default 4000,
-//! capped at 30000) so a test can open a race window deterministically.
+//! `pause_point` is the async counterpart. When `ZINNIA_E2E_PAUSE_AT` contains
+//! the named point (several are separated by commas), it writes the name to
+//! `ZINNIA_E2E_PAUSE_MARKER` (atomically, when set) and sleeps for
+//! `ZINNIA_E2E_PAUSE_MS` milliseconds (default 4000, capped at 30000) so a test
+//! can open a race window deterministically.
 
 /// Write the point name to the marker file named by `variable`, when it is set.
 #[cfg(feature = "e2e")]
@@ -38,7 +39,8 @@ pub(crate) fn crash_point(name: &str) {
 /// Sleep if `ZINNIA_E2E_PAUSE_AT` names this pause point.
 #[cfg(feature = "e2e")]
 pub(crate) async fn pause_point(name: &str) {
-    if std::env::var("ZINNIA_E2E_PAUSE_AT").as_deref() != Ok(name) {
+    let points = std::env::var("ZINNIA_E2E_PAUSE_AT").unwrap_or_default();
+    if !points.split(',').any(|point| point == name) {
         return;
     }
     write_marker("ZINNIA_E2E_PAUSE_MARKER", name);

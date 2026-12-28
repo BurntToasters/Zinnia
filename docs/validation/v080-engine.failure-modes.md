@@ -6,8 +6,9 @@ gap.
 
 ## Finished files that are only in memory
 
-Suite: `written-to-disk` (virtual disks on Windows and macOS; the disk is read
-below the file system right after the result is shown).
+Suite: `written-to-disk` (virtual disks on Windows and macOS). The suite copies the
+raw disk right after the result is shown and connects that copy, which is what a power
+cut leaves.
 
 On Windows, a file can only be flushed through a handle that may write to it.
 Zinnia opens finished files for reading, so every flush is refused, and the
@@ -195,11 +196,17 @@ fails the job at the very end.
 H2. The same with a file that goes into an existing folder, with the old file of a
 Replace, and with a new archive.
 H3. The file stays open for a long time. Zinnia must not wait forever, and the message
-must say that another program uses the file.
+must say that another program uses the file. It must name a file of the user.
 H4. A rename that can never work, such as one without permission, now takes seconds for
 each file. All waits of one job together need a limit.
 H5. Zinnia waits although the reason has nothing to do with another program, for example
 because the target name is taken.
+H6. The open file is the recovery journal, which Zinnia replaces several times in every
+job. The job fails although nothing is wrong with its files.
+H7. The open file is the TAR that Zinnia has unpacked from a compressed TAR. It is large,
+so a scanner needs long for it.
+H8. A job has used up its waiting time. The next one cannot wait at all. Opening or
+testing a compressed TAR is such a job too, although it changes no files of the user.
 
 ## A cleanup that does not work at once
 
@@ -231,3 +238,5 @@ virus scanner looks at it. An extraction that was finished is undone, and openin
 archive shows an error instead of its files.
 R9. Each file fails for the same reason, and the message repeats it for each file. The log
 says that something is left but not where.
+R10. Something blocks the files for good. The user waits for each result and before each
+later job, although nothing depends on the cleanup.

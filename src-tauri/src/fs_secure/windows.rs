@@ -473,14 +473,14 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
         if name == "." || name == ".." || name.is_empty() {
             continue;
         }
-        let child = open_relative_for_cleanup(directory, &name)?;
+        let child = super::in_use::retry(|| open_relative_for_cleanup(directory, &name))?;
         let attributes = child.metadata()?.file_attributes();
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
         {
             remove_directory_contents_relative(&child)?;
         }
-        mark_handle_deleted(&child)?;
+        super::in_use::retry(|| mark_handle_deleted(&child))?;
     }
     Ok(())
 }

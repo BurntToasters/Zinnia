@@ -20,6 +20,7 @@ use super::{
     archive_backup_path, archive_destination_for, archive_destination_snapshot_from_open_file,
     archive_family, CommitError,
 };
+use crate::fs_secure::in_use;
 
 fn restore_archive_backups(
     backups: Vec<(
@@ -28,6 +29,7 @@ fn restore_archive_backups(
         super::super::journal::FileIdentity,
     )>,
 ) -> Vec<String> {
+    in_use::begin_step(in_use::TO_PUT_BACK);
     let mut restore_errors = Vec::new();
     for (backup, target, identity) in backups.into_iter().rev() {
         let restore = ensure_recovery_path_unchanged(&backup, &identity)

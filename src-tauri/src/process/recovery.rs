@@ -13,6 +13,7 @@ use super::journal::{
     RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
     RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
 };
+use crate::fs_secure::in_use;
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Evidence for the last acknowledgment decision. It is recorded under
@@ -907,6 +908,7 @@ pub(crate) fn recover_before_job(app: &tauri::AppHandle) -> Result<(), RecoveryF
             Err(error) => eprintln!("Could not delete the files of an earlier job: {error}"),
         }
     }
+    in_use::begin_step(in_use::TO_PUBLISH);
     Ok(())
 }
 
@@ -1019,6 +1021,7 @@ pub(crate) fn recover_journal_path_at(path: &std::path::Path) -> Result<(), Reco
 }
 
 fn recover_journal_path(path: &std::path::Path) -> Result<(), RecoveryFailure> {
+    in_use::begin_step(in_use::TO_PUT_BACK);
     let bytes = match read_bounded_nofollow_bytes(path, MAX_RECOVERY_JOURNAL_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {

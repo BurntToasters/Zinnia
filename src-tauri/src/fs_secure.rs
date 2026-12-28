@@ -6,11 +6,14 @@ use std::path::Path;
 
 use crate::process::FileIdentity;
 
+pub(crate) mod in_use;
 mod passed_on;
 #[cfg(unix)]
 mod unix;
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(windows)]
+mod windows_flush;
 
 pub(crate) use passed_on::{passed_on_to_new_entries, PassedOn};
 #[cfg(unix)]
@@ -194,7 +197,7 @@ pub fn apply_parent_directory_mode(_path: &Path) -> io::Result<()> {
 pub fn remove_dir_all_for_cleanup(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     windows::clear_windows_readonly_tree(path)?;
-    std::fs::remove_dir_all(path)
+    in_use::retry(|| std::fs::remove_dir_all(path))
 }
 
 /// Remove an app-owned regular file, clearing the Windows read-only attribute
@@ -209,7 +212,7 @@ pub fn remove_file_for_cleanup(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     windows::clear_windows_readonly(path, &metadata)?;
-    std::fs::remove_file(path)
+    in_use::retry(|| std::fs::remove_file(path))
 }
 
 fn quarantine_component() -> io::Result<String> {
@@ -245,7 +248,7 @@ where
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        sync_directory_nofollow(parent).map_err(io::Error::other)?;
+        sync_directory_nofollow(parent, Flush::Save).map_err(io::Error::other)?;
     }
     Ok(removed)
 }
@@ -509,7 +512,7 @@ where
         // substitution remains a documented Windows residual. Deletion is bound
         // to the creation/quarantine handle: contents and the directory itself
         // are removed through that object, never through a later pathname walk.
-        let source = match windows::open_directory_for_quarantine(path) {
+        let source = match in_use::retry(|| windows::open_directory_for_quarantine(path)) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
@@ -552,7 +555,7 @@ where
         }
         drop(named);
         windows::remove_directory_contents_relative(&source)?;
-        windows::mark_handle_deleted(&source)?;
+        in_use::retry(|| windows::mark_handle_deleted(&source))?;
         Ok(true)
     }
 
@@ -595,23 +598,12 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
-        // Plain `File::open` never sets FILE_FLAG_BACKUP_SEMANTICS, so opening a
-        // directory with it always fails with ERROR_ACCESS_DENIED (5) before a
-        // handle is even obtained. That used to make every Windows call in this
-        // function silently succeed without ever touching FlushFileBuffers, which
-        // defeated the durability semantics this helper promises to callers. Open
-        // with backup semantics explicitly so a real handle can be flushed.
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-        let open_result = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path);
         // Separate open failures from flush failures: an unopenable path is a
         // real I/O error (only the volume-root NotFound is benign), whereas the
-        // tolerated codes below are per-filesystem FlushFileBuffers results.
-        let directory = match open_result {
-            Ok(directory) => directory,
+        // flush itself is not supported by every file system.
+        let directory = match windows_flush::open_folder(path, 0) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Ok(()),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && path.parent().is_none() =>
             {
@@ -624,12 +616,7 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
                 ));
             }
         };
-        match directory.sync_all() {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(1 | 6 | 50 | 87)) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        windows_flush::run(&directory, Flush::Save).map_err(|error| error.to_string())
     }
 
     #[cfg(unix)]
@@ -645,8 +632,8 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Flush several folders. On macOS, one flush of the drive at the end covers all of
-/// them, and that step is what takes the time.
+/// Flush several folders. On macOS and Windows, one flush of the drive at the end covers
+/// all of them and every finished file, and that step is what takes the time.
 pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -667,7 +654,12 @@ pub(crate) fn sync_directories(folders: &[std::path::PathBuf]) -> Result<(), Str
         last_on_drive.values().try_for_each(sync_file_best_effort)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows_flush::flush_folders(folders)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     folders.iter().try_for_each(|folder| sync_directory(folder))
 }
 
@@ -679,10 +671,41 @@ pub(crate) fn is_out_of_space(error: &io::Error) -> bool {
     )
 }
 
+/// How far a flush goes. Only Windows tells the two apart.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Flush {
+    /// Gives it to the drive, which can still have it only in its own memory.
+    HandOver,
+    /// Also makes the drive save everything that it was given so far.
+    Save,
+}
+
+/// Flush a finished file that `file` has open for reading.
+pub(crate) fn sync_finished_file(
+    path: &Path,
+    file: &std::fs::File,
+    flush: Flush,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        windows_flush::flush_file(path, flush).map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (path, flush);
+        sync_file_best_effort(file)
+    }
+}
+
 /// Flush a directory through a handle that refuses a link/reparse final component.
 /// Security-sensitive staged-tree callers use this variant; the general helper
 /// above still permits redirected application-data directories.
-pub fn sync_directory_nofollow(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = flush;
+
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
@@ -698,25 +721,21 @@ pub fn sync_directory_nofollow(path: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        let directory = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let directory = windows_flush::open_folder(path, FILE_FLAG_OPEN_REPARSE_POINT)
             .map_err(|error| error.to_string())?;
-        let metadata = directory.metadata().map_err(|error| error.to_string())?;
+        let metadata = match &directory {
+            Some(directory) => directory.metadata(),
+            None => std::fs::symlink_metadata(path),
+        }
+        .map_err(|error| error.to_string())?;
         if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
             return Err(format!("Expected a real directory: {}", path.display()));
         }
-        match directory.sync_all() {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(1 | 6 | 50 | 87)) => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
+        directory
+            .map_or(Ok(()), |directory| windows_flush::run(&directory, flush))
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(not(any(unix, windows)))]

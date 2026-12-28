@@ -8,6 +8,7 @@ use super::is_apple_double_sidecar_name;
 use super::refresh_identity_after_first_write;
 use super::sync_file_best_effort;
 use super::PublishStrategy;
+use crate::fs_secure::Flush;
 
 /// Bytes copied before the identity of a new empty target is refreshed. exFAT
 /// allocates the real inode at the first write, so this is the smallest unit
@@ -40,9 +41,7 @@ pub(super) fn publish_file_no_replace_with_created(
     journal: impl FnMut(&std::path::Path, &FileIdentity, CopyJournalPhase) -> Result<(), String>,
 ) -> Result<PublishStrategy, String> {
     let source_file = crate::path_safety::open_regular_file_nofollow(source)?;
-    // Same as directory fsync: some Windows setups deny FlushFileBuffers.
-    sync_file_best_effort(&source_file)?;
-
+    crate::fs_secure::sync_finished_file(source, &source_file, Flush::Save)?;
     drop(source_file);
 
     // Stage directories are siblings of their destinations, so rename is a
@@ -599,7 +598,7 @@ pub(super) fn copy_tree_with_inherited_acl(
             copy_windows_directory_metadata(&source_child, &target_child)?;
             // Flush each directory after its children and metadata are written,
             // so a crash cannot keep the parent entry without its contents.
-            crate::fs_secure::sync_directory_nofollow(&target_child)?;
+            crate::fs_secure::sync_directory_nofollow(&target_child, Flush::HandOver)?;
         } else if metadata.is_file() {
             copy_file_no_replace_with_created(&source_child, &target_child, |_, _, _| Ok(()))?;
         } else {
@@ -633,13 +632,16 @@ pub(crate) fn rename_file_no_replace_typed(
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: both wide paths are NUL-terminated and alive for the call. MoveFileW only reads them,
-    // and without MOVEFILE_REPLACE_EXISTING it fails rather than overwriting.
-    if unsafe { MoveFileW(source_wide.as_ptr(), target_wide.as_ptr()) } != 0 {
-        Ok(())
-    } else {
-        Err(rename_io_failure(std::io::Error::last_os_error()))
-    }
+    crate::fs_secure::in_use::rename_once_free(source, target, || {
+        // SAFETY: both wide paths are NUL-terminated and alive for the call. MoveFileW only reads
+        // them, and without MOVEFILE_REPLACE_EXISTING it fails rather than overwriting.
+        if unsafe { MoveFileW(source_wide.as_ptr(), target_wide.as_ptr()) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+    .map_err(rename_io_failure)
 }
 
 /// Classify a no-replace rename I/O failure at its origin. Only the Unix errno

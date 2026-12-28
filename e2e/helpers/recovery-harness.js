@@ -1936,6 +1936,12 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  // The program that holds the file needs some seconds to start on Windows.
+  "held-files": {
+    point: "run-spawned,compound-tar-spawned",
+    pauseMs: 8_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
 };
 
 /** Whether a scenario spec needs a pause point in its launch environment. */

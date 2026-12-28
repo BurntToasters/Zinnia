@@ -10,8 +10,9 @@ use super::super::quota::{MAX_EXTRACT_ENTRIES, MAX_EXTRACT_PATH_BYTES};
 use super::super::staging::symbolic_link_target_is_unsafe;
 use super::{
     auto_rename_path, folds_names, is_apple_double_sidecar_name, is_reserved,
-    rename_file_no_replace, reserve_target, sync_file_best_effort, ExistingPolicy,
+    rename_file_no_replace, reserve_target, ExistingPolicy,
 };
+use crate::fs_secure::Flush;
 use crate::validation::archive_member_path_is_unsafe;
 
 const UNMATCHED_SKIP_MESSAGE: &str =
@@ -263,7 +264,7 @@ fn validate_staged_tree_impl(
         if !fingerprint_contents {
             directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
             for directory in directories {
-                crate::fs_secure::sync_directory_nofollow(&directory)?;
+                crate::fs_secure::sync_directory_nofollow(&directory, Flush::HandOver)?;
             }
             return Ok(None);
         }
@@ -304,7 +305,7 @@ fn validate_staged_tree_impl(
         }
         directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         for directory in directories {
-            crate::fs_secure::sync_directory_nofollow(&directory)?;
+            crate::fs_secure::sync_directory_nofollow(&directory, Flush::HandOver)?;
         }
         return Ok(Some(fingerprint_records(records)));
     }
@@ -354,7 +355,8 @@ fn sync_staged_regular_files(
                             path.display()
                         ));
                     }
-                    sync_file_best_effort(&file)?;
+                    // The drive is flushed once, before the job commits.
+                    crate::fs_secure::sync_finished_file(path, &file, Flush::HandOver)?;
                     if !fingerprint_contents {
                         let after_identity = path_identity(path)?;
                         if !file_identities_match(&opened_identity, &after_identity) {
@@ -923,7 +925,7 @@ pub(crate) fn flatten_redundant_stage_root_with_hook(
     }
 
     for sidecar in &sidecars {
-        std::fs::remove_file(sidecar).map_err(|e| {
+        crate::fs_secure::in_use::retry(|| std::fs::remove_file(sidecar)).map_err(|e| {
             format!(
                 "Could not drop the archive sidecar {}: {e}",
                 sidecar.display()
@@ -963,7 +965,7 @@ pub(crate) fn flatten_redundant_stage_root_with_hook(
         before_move(&target)?;
         rename_file_no_replace(&source, &target)?;
     }
-    std::fs::remove_dir(&private).map_err(|e| {
+    crate::fs_secure::in_use::retry(|| std::fs::remove_dir(&private)).map_err(|e| {
         format!(
             "Could not remove the emptied wrapper folder {}: {e}",
             private.display()

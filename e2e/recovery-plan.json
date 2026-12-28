@@ -367,7 +367,10 @@
     "./specs/published-folder-touched.spec.js",
     "./specs/nested-merge.spec.js",
     "./specs/full-drive.spec.js",
-    "./specs/cleanup-retry.spec.js"
+    "./specs/cleanup-retry.spec.js",
+    "./specs/held-files.spec.js",
+    "./specs/written-to-disk.spec.js",
+    "./specs/unreadable-settings.spec.js"
   ],
-  "suiteCount": 148
+  "suiteCount": 151
 }

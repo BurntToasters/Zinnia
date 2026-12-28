@@ -6,17 +6,25 @@ import { browser, $ } from "@wdio/globals";
 // patterns in e2e/specs/main.spec.js; kept separate so that spec stays as is.
 
 export async function waitForMainWindow() {
-  await $("#app").waitForExist({ timeout: 30_000 });
+  await waitForAppShell();
   await $("#basic-workspace").waitForDisplayed({ timeout: 30_000 });
 }
 
 /**
- * Wait for the app shell only. A relaunch on a profile whose crash phase
- * switched to Power has persisted workspaceMode=power, so it must not assume
- * the Basic workspace is the one that appears first.
+ * Waits for the end of the start in any workspace, because clicks before it are lost.
+ * A relaunch after a crash can begin in Power. The setup wizard comes before that end.
  */
 export async function waitForAppShell() {
   await $("#app").waitForExist({ timeout: 30_000 });
+  await browser.waitUntil(
+    () =>
+      browser.execute(
+        () =>
+          document.getElementById("version-label").textContent !== "" ||
+          !document.getElementById("setup-wizard-overlay").hidden,
+      ),
+    { timeout: 30_000, timeoutMsg: "Zinnia did not finish its start" },
+  );
 }
 
 export async function waitForE2eHook() {
@@ -587,32 +595,44 @@ export async function invokeBackend(command, args = {}) {
 
 /**
  * Hands a request to the running app. `paths` opens a quick extract window, as a
- * file open from the system does. `argv` stands for a second start of Zinnia.
+ * file open from the system does. `argv` stands for a second start of Zinnia, and
+ * `dropped` for files that the user drops on the main window.
  */
 export function sendOpenRequest(request) {
   const file = path.join(process.env.ZINNIA_E2E_WORK, "e2e-open-extract.json");
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(request));
   fs.renameSync(`${file}.tmp`, file);
+  return file;
 }
 
 /** Opens a quick extract window for one archive and switches to it. */
 export async function openQuickExtract(archive) {
   const before = new Set(await browser.tauri.listWindows());
-  sendOpenRequest({ paths: [archive] });
+  const request = sendOpenRequest({ paths: [archive] });
   let label;
-  await browser.waitUntil(
-    async () => {
-      label = (await browser.tauri.listWindows()).find(
-        (name) => name.startsWith("extract-") && !before.has(name),
-      );
-      return label !== undefined;
-    },
-    {
-      timeout: 30_000,
-      interval: 100,
-      timeoutMsg: `no quick extract window opened for ${archive}`,
-    },
-  );
+  let seen;
+  await browser
+    .waitUntil(
+      async () => {
+        seen = "no answer";
+        seen = await browser.tauri.listWindows();
+        label = seen.find(
+          (name) => name.startsWith("extract-") && !before.has(name),
+        );
+        return label !== undefined;
+      },
+      { timeout: 30_000, interval: 100 },
+    )
+    .catch((error) => {
+      const state = {
+        archive,
+        requestTaken: !fs.existsSync(request),
+        windowsBefore: [...before],
+        windows: seen,
+        lastProblem: error.message,
+      };
+      throw new Error(`no quick extract window: ${JSON.stringify(state)}`);
+    });
   await browser.tauri.switchWindow(label);
   await $("#extract-app").waitForExist({ timeout: 30_000 });
   return label;

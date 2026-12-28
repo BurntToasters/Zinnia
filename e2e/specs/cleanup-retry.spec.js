@@ -34,7 +34,7 @@ import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // A job ends while its own files cannot be deleted. That must not block Zinnia, and
 // the next job must finish the cleanup.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R9).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R10).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -51,8 +51,11 @@ const LARGE = path.join(ROOT, "large.bin");
 const TEXT = "This line gets damaged.\n";
 const EXISTING = { "kept.txt": "mine\n" };
 const CLEANUP_WAITS = /files of this job could not be cleaned up yet/i;
+/** No job here needs longer once the app goes on. */
+const SOON_MS = 8_000;
 
 let unblock = null;
+let goesOnAt = 0;
 
 /** Windows keeps the folder that a program was started in. */
 async function startProgramIn(folder) {
@@ -104,6 +107,7 @@ async function blockWhileHeld(folder, name, block = blockDeletion) {
   const stage = fs.readdirSync(folder).find((entry) => entry.startsWith(name));
   assert.ok(stage, `no ${name} folder in ${fs.readdirSync(folder)}`);
   await block(path.join(folder, stage));
+  goesOnAt = heldAt + CASE.pauseMs;
   return heldAt;
 }
 
@@ -129,9 +133,11 @@ async function smallJob(name) {
   await dismissToasts();
   fs.rmSync(CASE.marker, { force: true });
   await startPowerExtract(CASE.archive, folder);
+  const startedAt = Date.now();
   const messages = await waitForToast(name);
+  const waitedMs = Date.now() - startedAt - CASE.pauseMs;
   const files = { [CASE.payloadFile]: PAYLOAD };
-  return { messages, wrongFiles: wrongFiles(folder, files) };
+  return { messages, waitedMs, wrongFiles: wrongFiles(folder, files) };
 }
 
 /** What the user sees in the work folder. */
@@ -157,6 +163,7 @@ const NOTHING = { leftovers: [], journal: null, pending: [], unchanged: true };
  * user. The next one that changes files must then say why it cannot start.
  */
 async function assertRecovers(name, before, messages, { blocked } = {}) {
+  const waitedMs = blocked ? 0 : Date.now() - goesOnAt;
   const log = (await activityLogText()).trim().split("\n").slice(-6);
   const waiting = findLeftovers(ROOT);
   await dismissToasts();
@@ -168,6 +175,7 @@ async function assertRecovers(name, before, messages, { blocked } = {}) {
   writeEvidence(EVIDENCE_DIR, `cleanup-retry-${name}`, {
     scenario: `cleanup-retry-${name}`,
     messages,
+    waitedMs,
     log,
     waiting,
     meanwhile,
@@ -175,6 +183,9 @@ async function assertRecovers(name, before, messages, { blocked } = {}) {
     after,
   });
   assert.notDeepEqual(waiting, [], "the cleanup was not blocked");
+  for (const time of [waitedMs, meanwhile.waitedMs]) {
+    assert.ok(time < SOON_MS, `the user waited ${time} ms for the cleanup`);
+  }
   assert.doesNotMatch(messages.join("\n"), /restart/i);
   for (const line of log.filter((text) => text.includes("Could not clean"))) {
     assert.match(line, /\.zinnia-/, "the log does not name the folder");

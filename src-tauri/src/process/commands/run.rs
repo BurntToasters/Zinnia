@@ -7,7 +7,8 @@ use tauri::{Emitter, Manager};
 use super::super::archive_snapshot::assert_archive_identity_unchanged;
 use super::super::commit::validate_staged_tree;
 use super::super::commit::{
-    commit_cleanup, commit_failure_should_scrub_staging, rollback_cleanup, PublishStrategy,
+    commit_cleanup, commit_failure_should_scrub_staging, rename_file_no_replace, rollback_cleanup,
+    PublishStrategy,
 };
 use super::super::journal::{
     cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, leave_stages_for_later,
@@ -40,6 +41,7 @@ use super::spawn::{
 use super::{
     assert_probed_version_matches_bundle, parse_7z_version, parse_run_7z_request, Run7zRequest,
 };
+use crate::fs_secure::in_use;
 use crate::output::{
     output_limit_for_command, sanitize_output, visible_stdout_line, StdoutLineFilter, WarningScan,
     MAX_OUTPUT_BYTES,
@@ -1179,10 +1181,11 @@ pub(super) async fn prepare_compound_tar_snapshot(
         };
 
         let max_bytes = cleanup_plan.max_extract_bytes.unwrap_or(u64::MAX);
+        in_use::begin_step(in_use::TO_PUBLISH);
         validate_staged_tree(&outer_stage, max_bytes)?;
         let inner = find_single_compound_tar(&outer_stage)?;
         let promoted = snapshot_parent.join(format!(".zinnia-compound-{token}.tar"));
-        std::fs::rename(&inner, &promoted)
+        rename_file_no_replace(&inner, &promoted)
             .map_err(|error| format!("Could not stage the inner TAR archive: {error}"))?;
         crate::fs_secure::remove_dir_all_for_cleanup(&outer_stage)
             .map_err(|error| format!("Could not finish compound TAR staging cleanup: {error}"))?;
@@ -1199,6 +1202,7 @@ pub(super) async fn prepare_compound_tar_snapshot(
             .map(|process| process.child.is_some())
             .unwrap_or(true);
         if !keep_stage {
+            in_use::begin_step(in_use::TO_CLEAN_UP);
             let _ = crate::fs_secure::remove_dir_all_for_cleanup(&outer_stage);
         }
     }
@@ -2279,6 +2283,7 @@ pub(super) async fn run_7z_inner(
     let finalization_started = std::time::Instant::now();
     let cancelled_by_user = was_cancelled && abort_reason.is_none();
     let finalize_join = tokio::task::spawn_blocking(move || {
+    in_use::begin_step(in_use::TO_PUBLISH);
     // Exit 1 is usually partial data. Publish only the narrow metadata-only
     // warning class identified above; every other warning rolls back.
     // The outer Result tracks whether cleanup is complete. The inner Result

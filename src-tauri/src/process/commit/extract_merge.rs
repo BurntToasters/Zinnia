@@ -254,12 +254,9 @@ where
                 "{error}; the published extraction destination was preserved for journal recovery"
             )));
         }
-        let durability = if let Some(parent) = destination.parent() {
-            sync_directory(parent)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = durability {
+        let mut changed = vec![destination.to_path_buf()];
+        changed.extend(destination.parent().map(std::path::Path::to_path_buf));
+        if let Err(error) = crate::fs_secure::sync_directories(&changed) {
             return Err(CommitError::rollback_safe(format!(
                 "{error}; the published extraction destination was preserved for journal recovery"
             )));

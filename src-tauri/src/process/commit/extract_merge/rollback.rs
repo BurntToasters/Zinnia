@@ -5,6 +5,7 @@ use super::replaced::{
     replaced_backup_lacks_fingerprint, replaced_backup_state_at, replaced_old_object_state_at,
     restore_verified_backup,
 };
+use crate::fs_secure::{in_use, Flush};
 use crate::process::commit::assert_safe_extract_target_ancestors;
 use crate::process::commit::publish::rename_file_no_replace_typed;
 use crate::process::journal::{
@@ -1064,6 +1065,7 @@ pub(super) fn rollback_move_records_report(
     crash_recovery: bool,
     mode: RollbackMode,
 ) -> RollbackReport {
+    in_use::begin_step(in_use::TO_PUT_BACK);
     let mut report = RollbackReport::default();
     for record in plan.iter().rev() {
         if let Err(error) = validate_move_record(staged, destination, record) {
@@ -1179,7 +1181,7 @@ pub(super) fn sync_recovery_target_parent(parent: &std::path::Path) -> Result<()
     if parent.parent().is_none() {
         return crate::fs_secure::sync_directory(parent);
     }
-    crate::fs_secure::sync_directory_nofollow(parent)
+    crate::fs_secure::sync_directory_nofollow(parent, Flush::Save)
 }
 
 pub(super) fn rollback_persisted_move_plan_recovery_mode(
