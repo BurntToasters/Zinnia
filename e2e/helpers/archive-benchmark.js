@@ -18,7 +18,8 @@ const VENDORED_UPDATER_DIR = path.join(
 );
 export const ARCHIVE_BENCHMARK_E2E_STAMP_VERSION = "archive-io-e2e-v2";
 const DEFAULT_ARCHIVE_BENCHMARK_BUILD_TIMEOUT_MS = 45 * 60 * 1000;
-const WINDOWS_PROCESS_CLEANUP_TIMEOUT_MS = 10_000;
+// One process scan takes seconds on a slow runner, and a cleanup needs several.
+const WINDOWS_PROCESS_CLEANUP_TIMEOUT_MS = 30_000;
 const WINDOWS_PROCESS_QUIET_ROUNDS = 3;
 const WINDOWS_PROCESS_SCAN_DELAY_MS = 50;
 const WINDOWS_PROCESS_CAPTURE_INTERVAL_MS = 50;

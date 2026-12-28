@@ -2,9 +2,21 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
 
+/** The numbers that end a tag right after prefix, highest first. */
+function tagNumbers(tags, prefix) {
+  return tags
+    .filter((name) => name.startsWith(prefix))
+    .map((name) => name.slice(prefix.length))
+    .filter((number) => /^\d+$/.test(number))
+    .map(Number)
+    .sort((left, right) => right - left);
+}
+
 /**
- * The accepted beta that a promotion is measured against: the version's own tag
- * for a beta, or the newest beta of the same version for a stable release.
+ * The accepted release that a promotion is measured against: the version's own
+ * tag for a beta, or the newest beta of the same version for a stable release.
+ * A patch release may skip its beta. It is then compared with the stable
+ * release before it.
  */
 export function resolveBetaBaseline(
   packageVersion,
@@ -15,16 +27,17 @@ export function resolveBetaBaseline(
   if (/^\d+\.\d+\.\d+-beta\.\d+$/.test(packageVersion)) {
     tag = `v${packageVersion}`;
   } else if (/^\d+\.\d+\.\d+$/.test(packageVersion)) {
-    const prefix = `v${packageVersion}-beta.`;
-    const newest = listTags()
-      .filter((name) => name.startsWith(prefix))
-      .map((name) => name.slice(prefix.length))
-      .filter((number) => /^\d+$/.test(number))
-      .sort((left, right) => Number(right) - Number(left))[0];
-    if (newest === undefined) {
+    const tags = listTags();
+    const betas = `v${packageVersion}-beta.`;
+    const [beta] = tagNumbers(tags, betas);
+    const [, line, patch] = /^(.*\.)(\d+)$/.exec(`v${packageVersion}`);
+    const stable = tagNumbers(tags, line).find(
+      (number) => number < Number(patch),
+    );
+    if (beta === undefined && stable === undefined) {
       throw new Error(`No beta tag exists for ${packageVersion}.`);
     }
-    tag = `${prefix}${newest}`;
+    tag = beta === undefined ? `${line}${stable}` : `${betas}${beta}`;
   } else {
     throw new Error(
       `Candidate package version ${packageVersion} must be a beta or stable version.`,

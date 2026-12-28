@@ -2799,6 +2799,22 @@ export async function runBenchmark(options) {
     failures: [],
   };
 
+  // Deletes the output of a finished case, between two measurements. Keeping
+  // every case until the end filled the disk of a Windows runner.
+  const discardOutput = (caseRoot) => {
+    if (options.keepWorkdir) return;
+    try {
+      rmSync(caseRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
+    } catch (error) {
+      console.warn(`Could not delete benchmark output: ${safeError(error)}`);
+    }
+  };
+
   try {
     for (const workload of options.workloads) {
       const fixture = fixtures.get(workload);
@@ -2846,6 +2862,7 @@ export async function runBenchmark(options) {
           report.failures.push(`${workload}/${format} fixture: ${reason}`);
           continue;
         }
+        const caseRoot = join(runRoot, `${workload}-${format}`);
         const item = executor
           ? await caseReportAsync({
               fixture,
@@ -2854,7 +2871,7 @@ export async function runBenchmark(options) {
               workload,
               sidecar,
               executor,
-              runRoot: join(runRoot, `${workload}-${format}`),
+              runRoot: caseRoot,
             })
           : caseReport({
               fixture,
@@ -2863,8 +2880,9 @@ export async function runBenchmark(options) {
               workload,
               sidecar,
               zinniaCommand: zinniaTemplates?.extract || null,
-              runRoot: join(runRoot, `${workload}-${format}`),
+              runRoot: caseRoot,
             });
+        discardOutput(caseRoot);
         report.cases.push(item);
         if (item.direct.error)
           report.failures.push(
@@ -2950,6 +2968,7 @@ export async function runBenchmark(options) {
             });
             continue;
           }
+          const caseRoot = join(runRoot, `operation-${workload}-${format}`);
           const item = executor
             ? await operationReportAsync({
                 operation,
@@ -2960,7 +2979,7 @@ export async function runBenchmark(options) {
                 sidecar,
                 executor,
                 batchExecutor,
-                runRoot: join(runRoot, `operation-${workload}-${format}`),
+                runRoot: caseRoot,
               })
             : operationReport({
                 operation,
@@ -2970,8 +2989,9 @@ export async function runBenchmark(options) {
                 workload,
                 sidecar,
                 zinniaTemplates,
-                runRoot: join(runRoot, `operation-${workload}-${format}`),
+                runRoot: caseRoot,
               });
+          discardOutput(caseRoot);
           report.operations.push(item);
           if (item.direct?.error) {
             report.failures.push(
