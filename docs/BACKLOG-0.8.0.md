@@ -57,6 +57,14 @@ not set an order or a release.
 - **UI polish:** completion cards, banners and settings rows have accumulated
   one-off spacing and wording. A shared pass over spacing, focus rings and short
   labels would reduce the drift and the per-screen fixes.
+- **The level leaves the dictionary large:** in Power, "1 - Fastest" still uses a
+  dictionary of 256 MB and a word size of 64. For an app of 12 MB, that took 0.51 s
+  instead of 0.04 s with 7-Zip's own values for this level, and saved 8 %. The
+  window of 7-Zip sets both values with the level.
+- **Updating an archive reads it about nine times:** each check before and after the
+  job hashes the whole archive again. For an archive of 10 GB, that is about 90 GB
+  of reading for one small added file. Some checks could compare the size and time
+  of a file that is still open.
 - **Link loops refuse the archive:** a symbolic link that points to itself makes
   the whole archive fail. It should be skipped with a notice, like a link that
   points outside the destination.

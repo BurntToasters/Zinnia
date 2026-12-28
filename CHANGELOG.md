@@ -33,6 +33,7 @@ These notes cover everything since `v0.7.1`.
 ### Changed
 
 - **Extract:** Adding files to an existing folder is much faster and needs less free space. In our tests, updating 2,000 files took 2 seconds instead of 107 on a Mac, and 13 to 22 instead of 89 on a Windows PC.
+- **macOS:** On Macs with Apple silicon, Zinnia checks archives about five times faster before and after a job.
 - **Basic:** Files that you drop on Compress are added to the list. Before, they replaced it.
 - **Power:** A job in Basic no longer changes the compression settings of Power.
 - **Password:** A password that worked is not asked for again while the archive stays in the list. Zinnia keeps it in memory only.
@@ -43,15 +44,17 @@ These notes cover everything since `v0.7.1`.
 - **Windows:** A power cut right after a job could destroy the new folder or an updated archive, including its old content. New files are now saved on the drive before old ones are deleted.
 - **Windows:** Extracting to FAT32 and exFAT drives works. Before, it ended with an error although the files were there, and every later job was refused. Replace and adding files to an archive work there too.
 - **Windows:** A job waits for a file that a virus scanner or a preview has open for a moment. Before, it failed.
-- **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts.
+- **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts, and it no longer gives an archive type to a program that is gone.
 - **Windows:** The Windows 11 menu is there too when the installer was started from PowerShell 7.
 - **Recovery:** Files that cannot be cleaned up after a job no longer block the next one. Before, you had to start Zinnia again.
+- **Recovery:** After a crash, a folder that you moved or deleted, or an archive that you changed, no longer blocks every later job. Your files stay as they are, and Zinnia names what it could not undo.
 - **Extract:** A full or unplugged drive gives a clear message and leaves no hidden files that keep it full.
 - **macOS:** A finished extraction no longer fails because Finder adds a `.DS_Store` at the same moment.
 - **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.
 - **Progress:** The time left no longer counts the time in which you type a password, and it is right for every archive of a batch.
 - **Quick extract:** A long result can be read to its end.
 - **UI:** Files dropped while several archives start are no longer ignored.
+- **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added.
 
 ### Under the hood
 
