@@ -125,12 +125,16 @@ export function treeManifest(root) {
   return entries;
 }
 
+/** Windows creates it at the top of a drive, and nobody else can read it. */
+const WINDOWS_ONLY_FOLDER = "System Volume Information";
+
 /** Relative paths of recovery leftovers (stage dirs, sidecars) anywhere under root. */
 export function findLeftovers(root) {
   const found = [];
   if (!fs.existsSync(root)) return found;
   const walk = (dir, relative) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === WINDOWS_ONLY_FOLDER) continue;
       const rel = relative ? `${relative}/${entry.name}` : entry.name;
       if (LEFTOVER_NAME.test(entry.name)) found.push(rel);
       if (entry.isDirectory() && !entry.isSymbolicLink()) {

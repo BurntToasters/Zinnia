@@ -94,11 +94,12 @@ function watchNames(folder) {
 /** Group, access rules and special attributes, as the system shows them. */
 function describePermissions(entry) {
   if (WINDOWS) {
+    // Get-Acl does not load when the tests were started from PowerShell 7.
     const quoted = entry.replaceAll("'", "''");
     return run(
       "powershell",
       ...["-NoProfile", "-NonInteractive", "-Command"],
-      `$item = Get-Item -LiteralPath '${quoted}' -Force; (Get-Acl -LiteralPath '${quoted}').Sddl; ($item.Attributes -band [IO.FileAttributes]'Compressed, NotContentIndexed')`,
+      `$ErrorActionPreference = 'Stop'; $item = Get-Item -LiteralPath '${quoted}' -Force; $item.GetAccessControl().Sddl; ($item.Attributes -band [IO.FileAttributes]'Compressed, NotContentIndexed')`,
     ).trim();
   }
   const { gid, mode } = fs.statSync(entry);
