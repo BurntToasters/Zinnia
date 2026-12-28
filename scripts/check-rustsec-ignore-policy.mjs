@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
 
 const REVIEW_EXPIRES = "2027-03-01";
-const EXPECTED_IGNORES = new Set(["RUSTSEC-2024-0429", "RUSTSEC-2024-0370"]);
+const EXPECTED_IGNORES = new Set([]);
 
 function ignoredAdvisories(text) {
   const section = text.match(
@@ -28,13 +28,17 @@ function ignoredAdvisories(text) {
   );
 }
 
-function evaluateIgnorePolicy(text, now = new Date()) {
+function evaluateIgnorePolicy(
+  text,
+  now = new Date(),
+  expected = EXPECTED_IGNORES,
+) {
   const actual = ignoredAdvisories(text);
   const errors = [];
   for (const id of actual) {
-    if (!EXPECTED_IGNORES.has(id)) errors.push(`unreviewed ignore ${id}`);
+    if (!expected.has(id)) errors.push(`unreviewed ignore ${id}`);
   }
-  for (const id of EXPECTED_IGNORES) {
+  for (const id of expected) {
     if (!actual.has(id))
       errors.push(`expected reviewed ignore ${id} is missing`);
   }

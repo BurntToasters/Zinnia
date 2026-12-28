@@ -11,78 +11,19 @@ import {
   openFolder,
   openInBrowse,
 } from "../helpers/browse.js";
-
-async function waitForMainWindow() {
-  await $("#app").waitForExist({ timeout: 30_000 });
-  await $("#basic-workspace").waitForDisplayed({ timeout: 30_000 });
-}
-
-async function waitForE2eHook() {
-  await browser.waitUntil(
-    async () => browser.execute(() => Boolean(window.__ZINNIA_E2E__)),
-    {
-      timeout: 30_000,
-      timeoutMsg: "window.__ZINNIA_E2E__ was not installed",
-    },
-  );
-}
-
-async function applyIncomingPaths(paths, mode) {
-  await waitForE2eHook();
-  const error = await browser.executeAsync(
-    (nextPaths, nextMode, done) => {
-      window.__ZINNIA_E2E__
-        .applyIncomingPaths(nextPaths, nextMode)
-        .then(() => done(null))
-        .catch((err) => done(err instanceof Error ? err.message : String(err)));
-    },
-    paths,
-    mode,
-  );
-  if (error) throw new Error(String(error));
-}
-
-async function queueDialogResult(result) {
-  await waitForE2eHook();
-  await browser.execute((next) => {
-    window.__ZINNIA_E2E__.queueDialogResult(next);
-  }, result);
-}
-
-async function domValue(selector) {
-  return browser.execute(
-    (target) => document.querySelector(target)?.value ?? null,
-    selector,
-  );
-}
-
-async function domText(selector) {
-  return browser.execute(
-    (target) => document.querySelector(target)?.textContent ?? null,
-    selector,
-  );
-}
-
-async function uiDiagnostics() {
-  return browser.execute(() =>
-    JSON.stringify({
-      status: document.getElementById("status")?.textContent ?? null,
-      toasts: [...document.querySelectorAll(".toast-message")].map(
-        (toast) => toast.textContent,
-      ),
-      log: (document.getElementById("log")?.textContent ?? "")
-        .split("\n")
-        .slice(-15),
-    }),
-  );
-}
-
-async function waitForDomText(selector, expected, timeoutMsg) {
-  await browser.waitUntil(async () => (await domText(selector)) === expected, {
-    timeout: 20_000,
-    timeoutMsg,
-  });
-}
+import {
+  applyIncomingPaths,
+  domText,
+  domValue,
+  queueDialogResult,
+  setInputValue,
+  switchToPowerWorkspace,
+  uiDiagnostics,
+  waitForArchiveIdle,
+  waitForDomText,
+  waitForE2eHook,
+  waitForMainWindow,
+} from "../helpers/ui-driver.js";
 
 function writeIncompressibleFile(file, bytes) {
   const handle = fs.openSync(file, "w");
@@ -97,26 +38,6 @@ function writeIncompressibleFile(file, bytes) {
   } finally {
     fs.closeSync(handle);
   }
-}
-
-async function setInputValue(selector, value) {
-  const el = await $(selector);
-  await el.waitForExist({ timeout: 10_000 });
-  await el.setValue(value);
-}
-
-async function waitForArchiveIdle() {
-  await browser.waitUntil(
-    async () =>
-      browser.execute(() => {
-        const button = document.getElementById("workspace-mode-power");
-        return Boolean(button && !button.disabled);
-      }),
-    {
-      timeout: 60_000,
-      timeoutMsg: "Archive operation stayed active after its output appeared",
-    },
-  );
 }
 
 async function extractArchiveTo(archive, dest, options = {}) {
@@ -134,25 +55,6 @@ async function extractArchiveTo(archive, dest, options = {}) {
   }
   await setInputValue("#extract-path", dest);
   await $("#extract-run").click();
-}
-
-async function switchToPowerWorkspace() {
-  await waitForArchiveIdle();
-  // Header controls can sit over native drag regions in WebKit; invoke the
-  // same DOM click handler used by a real user while avoiding missed hit tests.
-  await browser.execute(() => {
-    document.getElementById("workspace-mode-power")?.click();
-  });
-  await browser.waitUntil(
-    async () =>
-      browser.execute(
-        () => document.getElementById("app")?.dataset.workspaceMode === "power",
-      ),
-    {
-      timeout: 10_000,
-      timeoutMsg: "Power workspace did not activate",
-    },
-  );
 }
 
 describe("Zinnia main window", () => {
@@ -202,7 +104,7 @@ describe("Zinnia main window", () => {
     );
   });
 
-  it("extracts hello.7z from Basic using a typed destination", async () => {
+  it("extracts hello.7z from Basic into a chosen folder", async () => {
     const archive = process.env.ZINNIA_E2E_HELLO_7Z;
     const work = process.env.ZINNIA_E2E_WORK;
     const dest = path.join(work, "basic-extract");
@@ -219,7 +121,7 @@ describe("Zinnia main window", () => {
     assert.equal(fs.readFileSync(extracted, "utf8"), payload);
   });
 
-  it("compresses hello.txt from Basic using a typed destination", async () => {
+  it("compresses hello.txt from Basic to a chosen file", async () => {
     const input = process.env.ZINNIA_E2E_HELLO_TXT;
     const output = path.join(process.env.ZINNIA_E2E_WORK, "basic-compress.7z");
     await waitForArchiveIdle();
@@ -270,7 +172,7 @@ describe("Zinnia main window", () => {
       "automatic Basic destination must follow the new archive",
     );
 
-    // A typed destination belongs to the archive it was typed for; a replacement re-derives it.
+    // A chosen destination belongs to its archive; a replacement re-derives it.
     const typed = path.join(process.env.ZINNIA_E2E_WORK, "basic-replaced");
     fs.mkdirSync(typed, { recursive: true });
     await setInputValue("#basic-extract-path", typed);
@@ -288,7 +190,7 @@ describe("Zinnia main window", () => {
     assert.equal(
       await domValue("#basic-extract-path"),
       derivedFirst,
-      "a replacement must re-derive the typed destination for the new archive",
+      "a replacement must re-derive the chosen destination for the new archive",
     );
     await $("#basic-run-extract").click();
     const extracted = path.join(derivedFirst, "hello.txt");

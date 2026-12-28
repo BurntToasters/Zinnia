@@ -10,10 +10,10 @@ describe("unpackaged E2E must not ship in release builds", () => {
   it("keeps the WebDriver plugin behind Cargo feature e2e", () => {
     const cargo = read("src-tauri/Cargo.toml");
     expect(cargo).toMatch(
-      /tauri-plugin-wdio = \{ version = "1", optional = true \}/,
+      /tauri-plugin-wdio = \{ version = "2", optional = true \}/,
     );
     expect(cargo).toMatch(
-      /tauri-plugin-wdio-webdriver = \{ version = "1", optional = true \}/,
+      /tauri-plugin-wdio-webdriver = \{ version = "2", optional = true \}/,
     );
     expect(cargo).toMatch(
       /e2e = \["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"\]/,

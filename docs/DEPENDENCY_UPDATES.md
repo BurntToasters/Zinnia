@@ -25,6 +25,21 @@ The command requires Node.js `^24.22.1 || >=26.13.0`, npm 12.2.1 or newer, and t
 6. Run `sync-version` and `update-metainfo.js` so Cargo, Tauri, Windows shell
    resources, changelog URLs, and AppStream match `package.json`.
 
+After you change a version requirement in `src-tauri/Cargo.toml`, the old
+`Cargo.lock` no longer matches it and the Cargo step stops. Delete the lock file
+and run the command again. Every package is then selected from scratch, so all of
+them have to pass the 72-hour rule. Expect a larger diff.
+
+Two generated or reviewed files often have to follow a Tauri update. CI stops when
+one of them is behind:
+
+- `src-tauri/gen/schemas/`: the build writes these files. The job
+  `e2e-runner-windows` prints the difference. Commit the files of a build that ran
+  in CI or in the disposable VM. The four platform schemas have the same content.
+- `SOURCE_REVISION_OVERRIDES` in `scripts/generate-cargo-licenses.js`: a crate
+  without a license file and without a repository entry needs its exact upstream
+  revision there. Compare it with the upstream release tag first.
+
 Both updaters serialize their own runs. npm rollback and final Cargo lock installation compare expected bytes, preserving a concurrent process's lockfile edit instead of overwriting it.
 
 Review both lockfile diffs before committing. Push the update branch and let GitHub-hosted CI perform code-executing validation. CI installs npm packages with lifecycle scripts disabled, verifies registry signatures, and only then runs dependency code. CI is intentionally the first environment that installs or executes newly selected dependency code.
@@ -54,12 +69,11 @@ Confirm the affected nodes are dev-only, add each GHSA id and package to
 audit no longer reports. A reviewed advisory becoming production-reachable
 still fails closed regardless of the list.
 
-Cargo audit's reviewed transitive warning set is also fail-closed. The exact
+Cargo audit's reviewed exceptions are also fail-closed. The exact
 `src-tauri/.cargo/audit.toml` ignore IDs are checked by
-`npm run check:rustsec-ignore-policy`, and the review date expires so the GTK3
-and other transitive debt must be re-evaluated rather than silently growing.
-
-The `audit.toml` ignores expire on 2027-03-01. No ignore is due before then.
+`npm run check:rustsec-ignore-policy`, and they have an expiry date in that
+script, so they must be reviewed again rather than silently growing. The list is
+empty since Tauri 2.13.
 
 ## Tauri updater plugin
 
@@ -106,5 +120,5 @@ without an equivalent upstream fix.
 
 ## Lucide
 
-`lucide` is bumped from 1.68.0 to 1.70.0, with the caret range kept as
-`^1.70.0`. It is a shipped runtime dependency, so the production audit covers it.
+`lucide` has a caret range (`^1.70.0`). It is a shipped runtime dependency, so
+the production audit covers it.
