@@ -1932,6 +1932,10 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  "full-drive-last-step": {
+    point: "before-promote,before-commit",
+    source: (profile) => profile.copies["hello.7z"],
+  },
   "cleanup-retry": {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],

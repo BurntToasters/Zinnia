@@ -364,10 +364,14 @@ impl PublishStrategy {
 /// retract the publication, dispose replaced backups, or clear the journal.
 /// The caller keeps the slot and asks for a restart, where recovery reconciles
 /// the visible phase.
+///
+/// `nothing_was_moved` is the harmless state: only the stage of the job is there, and
+/// it can be deleted without the recovery, which has to save its own state first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommitError {
     message: String,
     visible_but_unconfirmed: bool,
+    nothing_was_moved: bool,
 }
 
 impl CommitError {
@@ -375,6 +379,7 @@ impl CommitError {
         Self {
             message: message.into(),
             visible_but_unconfirmed: false,
+            nothing_was_moved: false,
         }
     }
 
@@ -382,7 +387,15 @@ impl CommitError {
         Self {
             message: message.into(),
             visible_but_unconfirmed: true,
+            nothing_was_moved: false,
         }
+    }
+
+    /// For an error from before the first move. A journal write that may have happened
+    /// stays unconfirmed, because the journal then knows more than this job.
+    pub(crate) fn before_first_move(mut self) -> Self {
+        self.nothing_was_moved = !self.visible_but_unconfirmed;
+        self
     }
 
     pub(crate) fn from_journal_write(failure: super::journal::JournalWriteFailure) -> Self {
@@ -395,6 +408,10 @@ impl CommitError {
 
     pub(crate) fn is_visible_but_unconfirmed(&self) -> bool {
         self.visible_but_unconfirmed
+    }
+
+    pub(crate) fn nothing_was_moved(&self) -> bool {
+        self.nothing_was_moved
     }
 
     pub(crate) fn into_message(self) -> String {

@@ -6,9 +6,10 @@ use crate::fs_secure::{passed_on_to_new_entries, PassedOn};
 use crate::process::commit::staged_tree::is_publish_temp_name;
 use crate::process::commit::sync_file_best_effort;
 use crate::process::journal::{
-    ensure_path_identity, file_identity, identity_with_file_content, move_identity_log_path,
-    move_plan_path, sync_directory, FileIdentity, MoveRecord, MAX_MOVE_IDENTITY_LOG_BYTES,
-    MAX_MOVE_PLAN_BYTES,
+    ensure_path_identity, file_identity, held_regular_file_identity_with_fingerprint,
+    identity_with_file_content, move_identity_log_path, move_plan_path,
+    remove_regular_file_if_matches, sync_directory, FileIdentity, MoveRecord,
+    MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_PLAN_BYTES,
 };
 use crate::process::quota::{free_space_for_path, readable_size, MAX_EXTRACT_ENTRIES};
 use crate::process::staging::path_entry_exists;
@@ -347,6 +348,33 @@ pub(super) fn prepare_planned_links(
     Ok(())
 }
 
+/// Deletes a new file of this merge that the journal does not need.
+pub(super) fn discard_new_file(path: &std::path::Path, file: std::fs::File) {
+    // The identity is read now, because FAT gives a file a new one with its first bytes.
+    let identity = file_identity(&file);
+    // Windows does not delete it while it is open here.
+    drop(file);
+    let removed = identity.and_then(|identity| remove_regular_file_if_matches(path, &identity));
+    if let Err(error) = removed {
+        eprintln!("Could not delete {}: {error}", path.display());
+    }
+}
+
+/// Runs the steps that fill a new file, and deletes it again when one of them fails.
+pub(super) fn fill_new_file<T>(
+    path: &std::path::Path,
+    mut file: std::fs::File,
+    fill: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
+) -> Result<(T, std::fs::File), String> {
+    match fill(&mut file) {
+        Ok(filled) => Ok((filled, file)),
+        Err(error) => {
+            discard_new_file(path, file);
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn write_move_plan(
     staged: &std::path::Path,
     plan: &[MoveRecord],
@@ -375,24 +403,26 @@ pub(crate) fn write_move_plan(
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
         options.share_mode(FILE_SHARE_READ);
     }
-    let mut file = options.open(&path).map_err(|error| error.to_string())?;
-    file.write_all(&bytes).map_err(|error| error.to_string())?;
-    sync_file_best_effort(&file)?;
-    let expected = identity_with_file_content(
-        file_identity(&file)?,
-        bytes.len() as u64,
-        sha2::Sha256::digest(&bytes).into(),
-    );
-    let held = crate::process::journal::held_regular_file_identity_with_fingerprint(&mut file)?;
-    if held != expected {
-        return Err("Extraction move plan changed while it was installed.".to_string());
-    }
-    ensure_path_identity(&path, &expected).map_err(|error| {
-        format!("Extraction move plan final name changed during creation: {error}")
+    let file = options.open(&path).map_err(|error| error.to_string())?;
+    let (expected, _) = fill_new_file(&path, file, |file| {
+        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        sync_file_best_effort(file)?;
+        let expected = identity_with_file_content(
+            file_identity(file)?,
+            bytes.len() as u64,
+            sha2::Sha256::digest(&bytes).into(),
+        );
+        if held_regular_file_identity_with_fingerprint(file)? != expected {
+            return Err("Extraction move plan changed while it was installed.".to_string());
+        }
+        ensure_path_identity(&path, &expected).map_err(|error| {
+            format!("Extraction move plan final name changed during creation: {error}")
+        })?;
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
+        Ok(expected)
     })?;
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
     Ok(expected)
 }
 

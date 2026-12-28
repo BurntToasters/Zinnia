@@ -367,6 +367,7 @@
     "./specs/published-folder-touched.spec.js",
     "./specs/nested-merge.spec.js",
     "./specs/full-drive.spec.js",
+    "./specs/full-drive-last-step.spec.js",
     "./specs/cleanup-retry.spec.js",
     "./specs/held-files.spec.js",
     "./specs/written-to-disk.spec.js",
@@ -378,5 +379,5 @@
     "./specs/basic-keeps-power.spec.js",
     "./specs/known-password.spec.js"
   ],
-  "suiteCount": 157
+  "suiteCount": 158
 }

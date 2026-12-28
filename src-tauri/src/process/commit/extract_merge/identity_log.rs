@@ -1,10 +1,11 @@
 //! The append-only log of published object identities.
 
+use super::move_plan::{discard_new_file, fill_new_file};
 use crate::process::commit::{refresh_identity_after_first_write, sync_file_best_effort};
 use crate::process::journal::{
-    ensure_path_identity, file_identity, identity_with_file_content, move_identity_log_path,
-    sync_directory, FileIdentity, MoveRecord, MAX_MOVE_IDENTITY_LOG_BYTES,
-    MAX_MOVE_IDENTITY_RECORD_BYTES, MOVE_IDENTITY_BATCH_RECORDS,
+    ensure_path_identity, file_identity, held_regular_file_identity_with_fingerprint,
+    identity_with_file_content, move_identity_log_path, sync_directory, FileIdentity, MoveRecord,
+    MAX_MOVE_IDENTITY_LOG_BYTES, MAX_MOVE_IDENTITY_RECORD_BYTES, MOVE_IDENTITY_BATCH_RECORDS,
 };
 use crate::process::quota::MAX_EXTRACT_ENTRIES;
 
@@ -54,23 +55,24 @@ impl MoveIdentityLogWriter {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).map_err(|error| error.to_string())?;
-        sync_file_best_effort(&file)?;
-        let creation_identity = file_identity(&file)?;
-        ensure_path_identity(&path, &creation_identity)?;
-        let empty_identity = identity_with_file_content(
-            creation_identity.clone(),
-            0,
-            sha2::Sha256::digest([]).into(),
-        );
-        if crate::process::journal::held_regular_file_identity_with_fingerprint(&mut file)?
-            != empty_identity
-        {
-            return Err("Extraction identity log changed during creation.".to_string());
-        }
-        if let Some(parent) = path.parent() {
-            sync_directory(parent)?;
-        }
+        let file = options.open(&path).map_err(|error| error.to_string())?;
+        let (creation_identity, file) = fill_new_file(&path, file, |file| {
+            sync_file_best_effort(file)?;
+            let creation_identity = file_identity(file)?;
+            ensure_path_identity(&path, &creation_identity)?;
+            let empty_identity = identity_with_file_content(
+                creation_identity.clone(),
+                0,
+                sha2::Sha256::digest([]).into(),
+            );
+            if held_regular_file_identity_with_fingerprint(file)? != empty_identity {
+                return Err("Extraction identity log changed during creation.".to_string());
+            }
+            if let Some(parent) = path.parent() {
+                sync_directory(parent)?;
+            }
+            Ok(creation_identity)
+        })?;
         Ok(Self {
             path,
             file,
@@ -152,13 +154,17 @@ impl MoveIdentityLogWriter {
     pub(super) fn seal(mut self) -> Result<FileIdentity, String> {
         sync_file_best_effort(&self.file)?;
         let expected = self.current_identity();
-        let held =
-            crate::process::journal::held_regular_file_identity_with_fingerprint(&mut self.file)?;
+        let held = held_regular_file_identity_with_fingerprint(&mut self.file)?;
         if held != expected {
             return Err("Extraction identity log changed before it was sealed.".to_string());
         }
         ensure_path_identity(&self.path, &expected)?;
         Ok(expected)
+    }
+
+    /// Deletes the log of a merge that moved nothing.
+    pub(super) fn discard(self) {
+        discard_new_file(&self.path, self.file);
     }
 }
 

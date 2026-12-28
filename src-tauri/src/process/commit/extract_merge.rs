@@ -18,13 +18,14 @@ use self::publish_records::{
 use self::replaced::{remove_committed_backups, target_folders};
 use self::rollback::rollback_move_records_impl;
 use super::super::journal::{
-    ensure_path_identity, file_identities_match, leave_stages_for_later, path_entry_identity,
-    path_identity_with_fingerprint, sync_directory, unregister_plan_stages,
-    unregister_plan_stages_strict, FileIdentity, JournalWriteFailure,
+    ensure_path_identity, file_identities_match, leave_stages_for_later, move_plan_path,
+    path_entry_identity, path_identity_with_fingerprint, remove_regular_file_if_matches,
+    sync_directory, unregister_plan_stages, unregister_plan_stages_strict, FileIdentity,
+    JournalWriteFailure, MoveRecord,
 };
 use super::super::staging::{assert_real_directory, path_entry_exists};
 use super::super::CleanupPlan;
-use super::archive_promote::promote_archive_family_with_commit;
+use super::archive_promote::{ownership_error, promote_archive_family_with_commit};
 use super::publish::rename_file_no_replace;
 use super::staged_tree::{
     plan_staged_contents, sync_staged_tree_without_fingerprint, validate_and_sync_staged_tree,
@@ -182,6 +183,103 @@ where
     R: ExtractArtifactRecorder,
     F: FnOnce() -> Result<(), JournalWriteFailure>,
 {
+    let mut moving = false;
+    merge_staged_extract_steps(
+        staged,
+        destination,
+        expected_stage_identity,
+        max_bytes,
+        rules,
+        recorder,
+        mark_committed,
+        &mut moving,
+    )
+    .map_err(|error| {
+        if moving {
+            error
+        } else {
+            error.before_first_move()
+        }
+    })
+}
+
+/// Writes the plan and its empty log, and saves in the journal whose files they are.
+/// They are deleted again when a step fails, because a later start would find files
+/// that the journal does not know, and ask the user about them.
+fn install_move_records<R: ExtractArtifactRecorder>(
+    staged: &std::path::Path,
+    plan: &[MoveRecord],
+    recorder: &mut R,
+) -> Result<(FileIdentity, MoveIdentityLogWriter), CommitError> {
+    let plan_identity = write_move_plan(staged, plan)?;
+    if let Err(failure) = recorder.record_move_plan(&plan_identity) {
+        return Err(discard_move_records(
+            staged,
+            &plan_identity,
+            None,
+            failure.into(),
+        ));
+    }
+    let log = match MoveIdentityLogWriter::create(staged) {
+        Ok(log) => log,
+        Err(error) => {
+            return Err(discard_move_records(
+                staged,
+                &plan_identity,
+                None,
+                error.into(),
+            ))
+        }
+    };
+    match recorder.record_move_identity_log(&log.current_identity()) {
+        Ok(()) => Ok((plan_identity, log)),
+        Err(failure) => Err(discard_move_records(
+            staged,
+            &plan_identity,
+            Some(log),
+            failure.into(),
+        )),
+    }
+}
+
+/// Deletes the plan and its log before anything was moved, and returns the error. An
+/// unconfirmed journal write may name them, so they stay for it.
+fn discard_move_records(
+    staged: &std::path::Path,
+    plan_identity: &FileIdentity,
+    log: Option<MoveIdentityLogWriter>,
+    error: CommitError,
+) -> CommitError {
+    if error.is_visible_but_unconfirmed() {
+        return error;
+    }
+    // The log goes first: the recovery refuses one without its plan.
+    if let Some(log) = log {
+        log.discard();
+    }
+    let path = move_plan_path(staged);
+    if let Err(cleanup) = remove_regular_file_if_matches(&path, plan_identity) {
+        eprintln!("Could not delete {}: {cleanup}", path.display());
+    }
+    error
+}
+
+/// `moving` is set before the first change at the destination.
+#[allow(clippy::too_many_arguments)]
+fn merge_staged_extract_steps<R, F>(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    expected_stage_identity: &FileIdentity,
+    max_bytes: u64,
+    rules: ExistingRules<'_>,
+    recorder: &mut R,
+    mark_committed: F,
+    moving: &mut bool,
+) -> Result<MergeOutcome, CommitError>
+where
+    R: ExtractArtifactRecorder,
+    F: FnOnce() -> Result<(), JournalWriteFailure>,
+{
     ensure_path_identity(staged, expected_stage_identity).map_err(|error| {
         format!("Extraction stage changed after creation and was preserved: {error}")
     })?;
@@ -232,7 +330,12 @@ where
         }
         // The content was checked after 7-Zip exited. From this rename on, the
         // folder is visible and may be used, so only its identity is compared.
-        rename_file_no_replace(staged, destination)?;
+        *moving = true;
+        if let Err(error) = rename_file_no_replace(staged, destination) {
+            // A network drive can report an error for a rename that happened.
+            *moving = ensure_path_identity(staged, expected_stage_identity).is_err();
+            return Err(error.into());
+        }
         let verification_error = match path_entry_identity(destination) {
             Ok(actual) if file_identities_match(&actual, expected_stage_identity) => None,
             // Some shared drives give a renamed folder a new ID. Only there the
@@ -261,6 +364,8 @@ where
                 "{error}; the published extraction destination was preserved for journal recovery"
             )));
         }
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::pause_thread_point("before-commit");
         if let Err(failure) = mark_committed() {
             let error = CommitError::from_journal_write(failure);
             if error.is_visible_but_unconfirmed() {
@@ -313,14 +418,11 @@ where
     // Install both recovery siblings with create-new semantics. Each identity is
     // persisted to the active journal and exact pending record before any
     // destination publication begins.
-    let move_plan_identity = write_move_plan(staged, &plan)?;
-    recorder.record_move_plan(&move_plan_identity)?;
-    let mut identity_log = MoveIdentityLogWriter::create(staged)?;
-    let mut move_identity_log_identity = identity_log.current_identity();
-    recorder.record_move_identity_log(&move_identity_log_identity)?;
+    let (move_plan_identity, mut identity_log) = install_move_records(staged, &plan, recorder)?;
     let mut index = 0;
     while index < plan.len() {
         if plan[index].publish_temp.is_some() {
+            *moving = true;
             let published = preflight_publish_target(staged, destination, &plan[index])
                 .map_err(CommitError::rollback_safe)
                 .and_then(|()| {
@@ -356,6 +458,14 @@ where
         ) {
             Ok(checked) => checked,
             Err(error) if error.is_visible_but_unconfirmed() => return Err(error),
+            Err(error) if !*moving => {
+                return Err(discard_move_records(
+                    staged,
+                    &move_plan_identity,
+                    Some(identity_log),
+                    error,
+                ))
+            }
             Err(error) => {
                 return Err(rollback_after_publish_error(
                     staged,
@@ -366,6 +476,7 @@ where
                 .into())
             }
         };
+        *moving = true;
         for (batch_index, checked) in (index..end).zip(&checked) {
             let published = publish_direct_record(
                 recorder,
@@ -411,7 +522,9 @@ where
         }
         index = end;
     }
-    move_identity_log_identity = match identity_log
+    // The records stay from here on, also when there was nothing to move.
+    *moving = true;
+    let move_identity_log_identity = match identity_log
         .seal()
         .map_err(JournalWriteFailure::not_published)
         .and_then(|identity| {
@@ -745,8 +858,7 @@ fn commit_cleanup_at_with_approval(
     }
     if let Some((staged, destination)) = &plan.staged_archive {
         super::super::journal::update_archive_journal_at(journal_path, plan)
-            .map_err(CommitError::from_journal_write)
-            .map_err(|error| error.with_context("Archive recovery ownership update failed"))?;
+            .map_err(|failure| ownership_error(failure).before_first_move())?;
         let stage = staged
             .parent()
             .ok_or_else(|| "Archive staging directory is missing.".to_string())?;

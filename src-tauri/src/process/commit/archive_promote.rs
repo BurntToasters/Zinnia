@@ -44,7 +44,7 @@ fn restore_archive_backups(
 /// Archive ownership-record failures keep the context that
 /// `commit_failure_should_scrub_staging` keys on to retain the stage and
 /// journal. The typed durability state is preserved.
-fn ownership_error(failure: super::super::journal::JournalWriteFailure) -> CommitError {
+pub(super) fn ownership_error(failure: super::super::journal::JournalWriteFailure) -> CommitError {
     CommitError::from_journal_write(failure)
         .with_context("Archive recovery ownership update failed")
 }
@@ -140,6 +140,9 @@ where
             if error.is_visible_but_unconfirmed() {
                 return Err(error);
             }
+            if index == 0 {
+                return Err(error.before_first_move());
+            }
             let restore_errors = restore_archive_backups(backups);
             return if restore_errors.is_empty() {
                 Err(error)
@@ -212,7 +215,14 @@ where
             // A crash can therefore never leave a published target with a blank
             // identity record that recovery might mistake for safe to delete.
             let expected_identity = regular_file_identity_with_fingerprint(&source)?;
-            record_published(&target, &expected_identity).map_err(ownership_error)?;
+            record_published(&target, &expected_identity).map_err(|failure| {
+                let error = ownership_error(failure);
+                if backups.is_empty() && promoted.is_empty() {
+                    error.before_first_move()
+                } else {
+                    error
+                }
+            })?;
             let mut created_identity = None;
             journal_publish_failure = None;
             let selected_strategy = publish_file_no_replace_with_created(

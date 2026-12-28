@@ -12,7 +12,8 @@
 //! the named point (several are separated by commas), it writes the name to
 //! `ZINNIA_E2E_PAUSE_MARKER` (atomically, when set) and sleeps for
 //! `ZINNIA_E2E_PAUSE_MS` milliseconds (default 4000, capped at 30000) so a test
-//! can open a race window deterministically.
+//! can open a race window deterministically. `pause_thread_point` does the same in
+//! code that is not async.
 
 /// Write the point name to the marker file named by `variable`, when it is set.
 #[cfg(feature = "e2e")]
@@ -36,12 +37,13 @@ pub(crate) fn crash_point(name: &str) {
     std::process::abort();
 }
 
-/// Sleep if `ZINNIA_E2E_PAUSE_AT` names this pause point.
+/// Writes the marker and returns the length of the pause, if `ZINNIA_E2E_PAUSE_AT`
+/// names this point.
 #[cfg(feature = "e2e")]
-pub(crate) async fn pause_point(name: &str) {
+fn begin_pause(name: &str) -> Option<std::time::Duration> {
     let points = std::env::var("ZINNIA_E2E_PAUSE_AT").unwrap_or_default();
     if !points.split(',').any(|point| point == name) {
-        return;
+        return None;
     }
     write_marker("ZINNIA_E2E_PAUSE_MARKER", name);
     let millis = std::env::var("ZINNIA_E2E_PAUSE_MS")
@@ -49,5 +51,21 @@ pub(crate) async fn pause_point(name: &str) {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4000)
         .min(30_000);
-    tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+    Some(std::time::Duration::from_millis(millis))
+}
+
+/// Sleep if `ZINNIA_E2E_PAUSE_AT` names this pause point.
+#[cfg(feature = "e2e")]
+pub(crate) async fn pause_point(name: &str) {
+    if let Some(pause) = begin_pause(name) {
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// `pause_point` for code that runs on a thread of its own.
+#[cfg(feature = "e2e")]
+pub(crate) fn pause_thread_point(name: &str) {
+    if let Some(pause) = begin_pause(name) {
+        std::thread::sleep(pause);
+    }
 }

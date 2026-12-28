@@ -11005,7 +11005,9 @@ mod journal_durability_tests {
     };
     use super::recovery::recover_journal_path_at;
     use super::*;
-    use crate::settings_store::{arm_write_fault, clear_write_faults_for, WriteFault};
+    use crate::settings_store::{
+        arm_full_drive_after, arm_write_fault, clear_write_faults_for, WriteFault,
+    };
 
     fn stage_name(purpose: &str) -> String {
         format!(
@@ -11476,6 +11478,189 @@ mod journal_durability_tests {
             .expect("journal retained");
         assert_eq!(journal.archive_phase, Some(ArchiveJournalPhase::InProgress));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    type Tree = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
+
+    /// Every folder and every file with its content.
+    fn tree(folder: &std::path::Path) -> Tree {
+        let mut found = Tree::new();
+        let mut pending = vec![folder.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(&folder).expect("readable folder") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    found.insert(path.clone(), None);
+                    pending.push(path);
+                } else {
+                    let content = std::fs::read(&path).expect("readable file");
+                    found.insert(path, Some(content));
+                }
+            }
+        }
+        found
+    }
+
+    fn write_all(folder: &std::path::Path, files: &[(String, &str)]) {
+        for (name, content) in files {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+            std::fs::write(path, content).expect("file");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FullDriveJob {
+        NewFolder,
+        ExistingFolder,
+        NewArchive,
+        ChangedArchive,
+    }
+
+    struct FullDriveFixture {
+        root: std::path::PathBuf,
+        /// Everything here is the user's, apart from the stage.
+        place: std::path::PathBuf,
+        before: Tree,
+        after: Tree,
+        journal_path: std::path::PathBuf,
+        plan: CleanupPlan,
+    }
+
+    /// A job at the point where 7-Zip has finished and nothing is moved yet.
+    fn full_drive_fixture(job: FullDriveJob) -> FullDriveFixture {
+        // Two batches of moves, so that the drive can get full between them.
+        const FILES: usize = 300;
+        let extract = matches!(job, FullDriveJob::NewFolder | FullDriveJob::ExistingFolder);
+        let root = temp_root("zinnia-full-drive-journal");
+        let (cache, place) = (root.join("cache"), root.join("place"));
+        std::fs::create_dir_all(&cache).expect("cache");
+        std::fs::create_dir_all(&place).expect("place");
+        let destination = place.join(if extract { "out" } else { "out.7z" });
+        match job {
+            FullDriveJob::ExistingFolder => write_all(
+                &destination,
+                &[
+                    ("0.txt".into(), "old"),
+                    ("sub/kept.txt".into(), "kept"),
+                    ("sub/299.txt".into(), "old too"),
+                ],
+            ),
+            FullDriveJob::ChangedArchive => {
+                std::fs::write(&destination, "old archive").expect("old archive")
+            }
+            _ => {}
+        }
+        let before = tree(&place);
+        let mut after = before.clone();
+
+        let stage = match job {
+            FullDriveJob::NewFolder => place.join(stage_name("extract")),
+            FullDriveJob::ExistingFolder => destination.join(stage_name("extract")),
+            _ => place.join(stage_name("archive")),
+        };
+        std::fs::create_dir_all(&stage).expect("stage");
+        let mut plan = extraction_plan(&stage, &destination, &cache);
+        if extract {
+            let mut files: Vec<_> = (0..FILES).map(|i| (format!("{i}.txt"), "new")).collect();
+            files.push(("sub/299.txt".into(), "new"));
+            write_all(&stage, &files);
+            after.insert(destination.clone(), None);
+            after.insert(destination.join("sub"), None);
+            for (name, content) in files {
+                after.insert(destination.join(name), Some(content.into()));
+            }
+        } else {
+            write_all(&stage, &[("out.7z".into(), "new archive")]);
+            after.insert(destination.clone(), Some("new archive".into()));
+            plan.staged_extract = None;
+            plan.staged_archive = Some((stage.join("out.7z"), destination.clone()));
+            plan.expected_archive_family =
+                super::commit::archive_destination_family_snapshot(&destination)
+                    .expect("destination family");
+        }
+        let identity = plan.stage_identity(&stage).expect("stage identity");
+        register_pending_stage(&cache, &stage, identity).expect("pending registration");
+        // With a second entry, the list has to be written and not only deleted.
+        let other = root.join(stage_name("input"));
+        std::fs::create_dir_all(&other).expect("other stage");
+        let identity = super::journal::path_identity(&other).expect("other identity");
+        register_pending_stage(&cache, &other, &identity).expect("other registration");
+        let journal_path = cache.join("active-transaction.json");
+        write_cleanup_journal_at(&journal_path, &plan, job == FullDriveJob::ExistingFolder)
+            .expect("registration");
+        FullDriveFixture {
+            root,
+            place,
+            before,
+            after,
+            journal_path,
+            plan,
+        }
+    }
+
+    /// V9 to V13 in docs/validation/v080-engine.failure-modes.md: the drive with the
+    /// records gets full before each write in turn, and stays full.
+    #[test]
+    fn journal_on_a_full_drive_leaves_everything_or_nothing() {
+        for (job, failures) in [
+            (FullDriveJob::NewFolder, 0),
+            (FullDriveJob::ExistingFolder, 11),
+            (FullDriveJob::NewArchive, 3),
+            (FullDriveJob::ChangedArchive, 7),
+        ] {
+            let failed = (0..20)
+                .take_while(|passing| !works_on_a_full_drive(job, *passing))
+                .count();
+            assert_eq!(failed, failures, "{job:?}");
+        }
+    }
+
+    /// True when the job finished. Otherwise nothing of it may be left.
+    fn works_on_a_full_drive(job: FullDriveJob, passing: usize) -> bool {
+        let step = format!("{job:?} after {passing} writes");
+        let FullDriveFixture {
+            root,
+            place,
+            before,
+            after,
+            journal_path,
+            plan,
+        } = full_drive_fixture(job);
+        let cache = root.join("cache");
+        arm_full_drive_after(&cache, passing);
+        let result =
+            super::commit::commit_cleanup_at(&journal_path, &plan, ExistingPolicy::Replace, &[]);
+        let worked = match result {
+            Ok(outcome) => {
+                assert_eq!(outcome.files_left, None, "{step}");
+                assert!(!outcome.journal_retained, "{step}");
+                assert!(tree(&place) == after, "{step}");
+                super::journal::clear_cleanup_journal_at(&journal_path).expect(&step);
+                true
+            }
+            Err(error) => {
+                assert!(!error.is_visible_but_unconfirmed(), "{step}: {error}");
+                assert!(passing > 0 || error.nothing_was_moved(), "{step}: {error}");
+                if error.nothing_was_moved() {
+                    super::commit::rollback_cleanup(&plan).expect(&step);
+                    super::journal::clear_cleanup_journal_at(&journal_path).expect(&step);
+                } else {
+                    clear_write_faults_for(&cache);
+                    recover_journal_path_at(&journal_path)
+                        .map_err(|failure| failure.message)
+                        .expect(&step);
+                }
+                assert!(tree(&place) == before, "{step}: {error}");
+                false
+            }
+        };
+        clear_write_faults_for(&cache);
+        cleanup_orphan_stages_at(&cache).expect(&step);
+        let pending = read_pending_stages(&cache).expect(&step);
+        assert!(pending.is_empty(), "{step}");
+        let _ = std::fs::remove_dir_all(root);
+        worked
     }
 }
 

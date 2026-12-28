@@ -183,6 +183,30 @@ V8. The drive gets full while files are moved into an existing folder. They cann
 moved back without a rename. The files and the record must stay until there is space, and
 the next start finishes it. No suite, because the moment is too short to hit.
 
+Suite: `full-drive-last-step`, which fills the drive when 7-Zip has finished and Zinnia has
+not moved anything yet. Found by `full-drive` on a slower Mac.
+
+V9. The first file cannot be moved, or the list of the moves cannot be saved. Zinnia then
+wants to save that everything is undone, which fails too. The complete unpacked files stay
+in the hidden folder and keep the drive full until the next job. Nothing was moved, so they
+can go at once. The same is true for a new archive and for a changed one.
+V10. The list of the moves is only saved in part, or its owner is not saved. The next job
+then stops and asks the user to accept a state in which nothing is wrong.
+V11. A clean-up that does not wait for the saved state deletes files that were moved
+already. It may only run while Zinnia knows that it has moved nothing.
+V12. A new folder is in its place with all files, but the mark that the job is done cannot be
+saved. The job is reported as failed, and every later job stops until the user accepts a
+state in which nothing is wrong.
+V13. Everything is clean, but Zinnia cannot update its list of hidden folders. It then says
+that files are left over, although there are none.
+
+The isolated test `journal_on_a_full_drive_leaves_everything_or_nothing` stops each write
+of the records in turn, for new and existing folders and for new and changed archives.
+
+Known limit: when the drive gets full after the first files were moved, they go back, but
+the hidden folder stays until there is room for the saved state of the recovery. A few
+kilobytes are enough. The message says so, and the next job deletes the folder.
+
 ## Another program has a file open
 
 Suite: `held-files`. Only Windows refuses to rename or delete an open file. The other

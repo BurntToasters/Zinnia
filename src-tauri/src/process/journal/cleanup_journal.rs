@@ -13,6 +13,7 @@ use super::{
 };
 use crate::fs_secure::in_use;
 use crate::process::commit::{archive_backup_path, archive_destination_for, archive_family};
+use crate::process::staging::path_entry_exists;
 use crate::process::CleanupPlan;
 
 pub(crate) fn read_bounded_nofollow_bytes(
@@ -1244,6 +1245,13 @@ pub(crate) fn record_extract_move_identity_log_identity_at(
     record_extract_artifact_identity_at(path, plan, identity, false)
 }
 
+/// True when one rename was the whole job, so that nothing is left to do or to undo.
+fn stage_became_the_destination(journal: &CleanupJournal) -> bool {
+    journal.extract_stage_placement == Some(ExtractStagePlacement::Sibling)
+        && journal.move_plan_identity.is_none()
+        && matches!(path_entry_exists(&journal.stage), Ok(false))
+}
+
 pub(crate) fn mark_extract_journal_committed_at(
     path: &std::path::Path,
     plan: &CleanupPlan,
@@ -1277,7 +1285,19 @@ pub(crate) fn mark_extract_journal_committed_at(
     }
     journal.extract_phase = Some(ExtractJournalPhase::Committed);
     let json = encode_cleanup_journal(&mut journal)?;
-    persist_journal(path, &json)
+    match persist_journal(path, &json) {
+        // A missing journal then says the same as the mark, and a full drive has room for that.
+        Err(failure)
+            if !failure.is_visible_but_unconfirmed() && stage_became_the_destination(&journal) =>
+        {
+            remove_cleanup_journal_file(path).map_err(|_| failure)?;
+            if let Err(error) = crate::settings_store::sync_parent_directory(path) {
+                eprintln!("Could not flush the folder of {}: {error}", path.display());
+            }
+            Ok(())
+        }
+        saved => saved,
+    }
 }
 
 /// Two recorded sidecar identities name the same durable object only when both

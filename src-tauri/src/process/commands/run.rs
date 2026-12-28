@@ -142,8 +142,9 @@ fn record_unpublished_extract_rollback_at(
     }
 }
 
-/// `rollback_cleanup` for a stage whose publication has not started. The
-/// checkpoint goes first, and it is never written after `commit_cleanup`.
+/// `rollback_cleanup` for a stage whose publication has not started. The checkpoint
+/// goes first if it can be saved. After `commit_cleanup` this is only for an error
+/// that says that nothing was moved.
 fn rollback_unpublished_extract(
     app: &tauri::AppHandle,
     plan: &CleanupPlan,
@@ -2492,6 +2493,8 @@ pub(super) async fn run_7z_inner(
         );
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("before-promote");
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::pause_thread_point("before-promote");
         // R01/R03: the consent captured at inspection is rechecked against the
         // live filesystem immediately before publication. A destination whose
         // folder identity changed, or a selected peer whose family, name or
@@ -2598,6 +2601,16 @@ pub(super) async fn run_7z_inner(
                     // contradict it. The next job runs recovery against the
                     // visible phase, after it has flushed the journal's folder.
                     return Err(error.into_message());
+                }
+                if error.nothing_was_moved() {
+                    // The recovery has to save its state before it deletes the stage,
+                    // and on a full drive it cannot. So the stage goes right away.
+                    return match rollback_unpublished_extract(&finalize_app, &finalize_plan, finalize_owns_journal) {
+                        Ok(()) => Ok(Err(error.into_message())),
+                        Err(rollback_error) => {
+                            Err(format!("{error}; rollback also failed: {rollback_error}"))
+                        }
+                    };
                 }
                 let error = error.into_message();
                 match commit_failure_cleanup_action(

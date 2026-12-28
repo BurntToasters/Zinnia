@@ -14,6 +14,9 @@ struct BatchRecorder {
     log_identities: Vec<FileIdentity>,
     events: Vec<MergeBatchEvent>,
     panic_on_log_call: Option<usize>,
+    /// What the journal answers when the owner of the plan is saved.
+    plan_answer: Option<JournalWriteFailure>,
+    fail_on_log_call: Option<usize>,
     hook: Hook,
 }
 
@@ -25,6 +28,8 @@ impl BatchRecorder {
             log_identities: Vec::new(),
             events: Vec::new(),
             panic_on_log_call: None,
+            plan_answer: None,
+            fail_on_log_call: None,
             hook,
         }
     }
@@ -39,6 +44,9 @@ impl BatchRecorder {
 
 impl ExtractArtifactRecorder for BatchRecorder {
     fn record_move_plan(&mut self, identity: &FileIdentity) -> Result<(), JournalWriteFailure> {
+        if let Some(failure) = self.plan_answer.take() {
+            return Err(failure);
+        }
         self.plan_identity = Some(identity.clone());
         Ok(())
     }
@@ -49,6 +57,9 @@ impl ExtractArtifactRecorder for BatchRecorder {
     ) -> Result<(), JournalWriteFailure> {
         if self.panic_on_log_call == Some(self.log_identities.len() + 1) {
             panic!("injected crash before the batch journal update");
+        }
+        if self.fail_on_log_call == Some(self.log_identities.len() + 1) {
+            return Err(JournalWriteFailure::not_published("injected: no space"));
         }
         self.log_identities.push(identity.clone());
         Ok(())
@@ -147,6 +158,14 @@ fn run_merge_with(
     recorder: &mut BatchRecorder,
     policy: ExistingPolicy,
 ) -> Result<MergeOutcome, String> {
+    run_merge_typed(fixture, recorder, policy).map_err(CommitError::into_message)
+}
+
+fn run_merge_typed(
+    fixture: &Fixture,
+    recorder: &mut BatchRecorder,
+    policy: ExistingPolicy,
+) -> Result<MergeOutcome, CommitError> {
     let stage_identity = path_identity(&fixture.staged)?;
     merge_staged_extract_recorded(
         &fixture.staged,
@@ -161,7 +180,6 @@ fn run_merge_with(
         recorder,
         || Ok(()),
     )
-    .map_err(CommitError::into_message)
 }
 
 fn no_hook() -> Hook {
@@ -299,6 +317,91 @@ fn batch_journal_failure_publishes_nothing() {
         vec!["keep.txt".to_string()]
     );
     assert_original_stage(&fixture, 3);
+    fixture.remove();
+}
+
+fn move_records_present(fixture: &Fixture) -> [bool; 2] {
+    [
+        move_plan_path(&fixture.staged).exists(),
+        move_identity_log_path(&fixture.staged).exists(),
+    ]
+}
+
+/// V9 and V10 in docs/validation/v080-engine.failure-modes.md.
+#[test]
+fn failure_before_the_first_move_leaves_only_the_stage() {
+    let journaled_fails: fn() -> Hook = || {
+        Box::new(|event| match event {
+            MergeBatchEvent::Journaled { .. } => Err("injected: no space".to_string()),
+            _ => Ok(()),
+        })
+    };
+    let no_space = || Some(JournalWriteFailure::not_published("injected: no space"));
+    type Injection = (
+        &'static str,
+        Option<JournalWriteFailure>,
+        Option<usize>,
+        Hook,
+    );
+    let steps: [Injection; 4] = [
+        ("owner of the plan", no_space(), None, no_hook()),
+        ("owner of the log", None, Some(1), no_hook()),
+        ("owner of the first batch", None, Some(2), no_hook()),
+        ("first batch", None, None, journaled_fails()),
+    ];
+    for (step, plan_answer, fail_on_log_call, hook) in steps {
+        let fixture = flat_fixture("zinnia-before-first-move", 3);
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        recorder.plan_answer = plan_answer;
+        recorder.fail_on_log_call = fail_on_log_call;
+        let error =
+            run_merge_typed(&fixture, &mut recorder, ExistingPolicy::KeepBoth).expect_err(step);
+        assert!(error.nothing_was_moved(), "{step}: {error}");
+        assert!(error.to_string().contains("injected"), "{step}: {error}");
+        assert_eq!(move_records_present(&fixture), [false, false], "{step}");
+        assert_eq!(entry_names(&fixture.destination), ["keep.txt"], "{step}");
+        assert_original_stage(&fixture, 3);
+        fixture.remove();
+    }
+}
+
+/// V11: the records stay, because only they say what was moved.
+#[test]
+fn failure_after_the_first_move_keeps_the_records() {
+    let after_first_move: Hook = Box::new(|event| match event {
+        MergeBatchEvent::Renamed { .. } => Err("injected".to_string()),
+        _ => Ok(()),
+    });
+    let second_batch: Hook = Box::new(|event| match event {
+        MergeBatchEvent::Journaled { len: 1 } => Err("injected".to_string()),
+        _ => Ok(()),
+    });
+    for (step, count, hook) in [
+        ("after the first move", 3, after_first_move),
+        ("second batch", 257, second_batch),
+    ] {
+        let fixture = flat_fixture("zinnia-after-first-move", count);
+        let mut recorder = BatchRecorder::new(&fixture, hook);
+        let error =
+            run_merge_typed(&fixture, &mut recorder, ExistingPolicy::KeepBoth).expect_err(step);
+        assert!(!error.nothing_was_moved(), "{step}: {error}");
+        assert_eq!(move_records_present(&fixture), [true, true], "{step}");
+        assert_original_stage(&fixture, count);
+        fixture.remove();
+    }
+}
+
+/// The journal may already name the plan, so the next start has to find it.
+#[test]
+fn unconfirmed_owner_of_the_plan_keeps_the_plan() {
+    let fixture = flat_fixture("zinnia-unconfirmed-plan", 3);
+    let mut recorder = BatchRecorder::new(&fixture, no_hook());
+    recorder.plan_answer = Some(JournalWriteFailure::visible_but_unconfirmed("injected"));
+    let error = run_merge_typed(&fixture, &mut recorder, ExistingPolicy::KeepBoth)
+        .expect_err("unconfirmed");
+    assert!(error.is_visible_but_unconfirmed());
+    assert!(!error.nothing_was_moved());
+    assert_eq!(move_records_present(&fixture), [true, false]);
     fixture.remove();
 }
 

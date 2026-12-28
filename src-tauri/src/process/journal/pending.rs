@@ -312,11 +312,12 @@ pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), St
     for stage in plan_stage_dirs(plan) {
         match transaction_artifacts_present(&stage) {
             Ok(false) => {
+                // An entry without files does no harm. The next clean-up drops it.
                 if let Err(error) = unregister_pending_stage(cache_dir, &stage) {
-                    failures.push(format!(
+                    eprintln!(
                         "Could not unregister cleaned stage {}: {error}",
                         stage.display()
-                    ));
+                    );
                 }
             }
             Ok(true) => failures.push(format!(

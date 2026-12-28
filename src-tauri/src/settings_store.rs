@@ -501,8 +501,11 @@ pub(crate) enum WriteFault {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 struct ArmedWriteFault {
+    /// A file, or a folder with everything in it.
     path: std::path::PathBuf,
     fault: WriteFault,
+    /// Writes that still pass before the first one fails.
+    passing: usize,
     remaining: usize,
 }
 
@@ -511,12 +514,30 @@ static WRITE_FAULTS: std::sync::Mutex<Vec<ArmedWriteFault>> = std::sync::Mutex::
 
 #[cfg(test)]
 pub(crate) fn arm_write_fault(path: &std::path::Path, fault: WriteFault, remaining: usize) {
+    arm_write_fault_after(path, fault, 0, remaining);
+}
+
+/// Fails every write in a folder after the first `passing` ones, as on a drive that
+/// gets full.
+#[cfg(test)]
+pub(crate) fn arm_full_drive_after(folder: &std::path::Path, passing: usize) {
+    arm_write_fault_after(folder, WriteFault::FileSync, passing, usize::MAX);
+}
+
+#[cfg(test)]
+fn arm_write_fault_after(
+    path: &std::path::Path,
+    fault: WriteFault,
+    passing: usize,
+    remaining: usize,
+) {
     let mut faults = WRITE_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     faults.push(ArmedWriteFault {
         path: path.to_path_buf(),
         fault,
+        passing,
         remaining: remaining.max(1),
     });
 }
@@ -539,7 +560,7 @@ fn injected_write_fault(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let index = faults.iter().position(|fault| {
-        if fault.path != path {
+        if !path.starts_with(&fault.path) {
             return false;
         }
         match fault.fault {
@@ -552,6 +573,10 @@ fn injected_write_fault(
         }
     })?;
     let fault = &mut faults[index];
+    if fault.passing > 0 {
+        fault.passing -= 1;
+        return None;
+    }
     let armed = fault.fault;
     fault.remaining = fault.remaining.saturating_sub(1);
     let remaining = fault.remaining;
