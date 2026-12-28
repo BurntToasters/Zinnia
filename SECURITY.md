@@ -320,23 +320,20 @@ reinstalled sideload bundle instead.
 
 ### Upstream Rust advisory review
 
-`src-tauri/.cargo/audit.toml` contains a deliberately narrow, documented list
-of transitive Tauri/wry/GTK3 advisories. CI fails for every advisory outside
-that list. Before each stable release, review the ignored list against the
-resolved dependency tree and remove an ignore as soon as Tauri provides an
-upgrade path. In particular, the GTK `glib` `VariantStrIter` soundness advisory
-is not reached by Zinnia's code, but it remains a Linux runtime dependency and
-must not be treated as resolved merely because `cargo audit` allows it.
+`src-tauri/.cargo/audit.toml` can hold a narrow, documented list of advisories
+that only an upstream release can fix. The list is empty at the moment. CI fails
+for every advisory outside it. Before each stable release, review the list
+against the resolved dependency tree and remove an entry as soon as an upgrade
+exists. An entry only allows the build. It does not mean that the problem is
+solved.
 
-### Vendored test-only plugin
+### Test-only plugins
 
-`src-tauri/vendor/tauri-plugin-wdio-webdriver` (and the crates.io
-`tauri-plugin-wdio`) are optional dependencies behind the `e2e` feature in
-`src-tauri/Cargo.toml`. They are never linked into release builds. The vendored
-crate's own `Cargo.lock` is not used by the build; the workspace resolves from
-`src-tauri/Cargo.lock`, which lists the wdio packages. `cargo audit` scans that
-lockfile, so these crates get no audit exemption. Before each stable release,
-confirm `e2e` is still the only feature that enables them.
+`tauri-plugin-wdio` and `tauri-plugin-wdio-webdriver` are optional dependencies
+behind the `e2e` feature in `src-tauri/Cargo.toml`. They are never linked into
+release builds. `cargo audit` scans `src-tauri/Cargo.lock`, which lists them, so
+these crates get no audit exemption. Before each stable release, confirm `e2e`
+is still the only feature that enables them.
 
 The direct `rustix` dependency (`fs` and `std` features, declared in
 `src-tauri/Cargo.toml`) backs `fs_secure` and is covered by the same audit.

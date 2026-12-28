@@ -62,24 +62,20 @@ function minorLine(version) {
 function findMisalignments(cargoText, npmText, npmFile = "npm lock") {
   const cargo = cargoPackages(cargoText);
   const npm = npmPackages(npmText, npmFile);
-  const tauriVersions = cargo.filter(([name]) => name === "tauri");
-  if (tauriVersions.length !== 1) {
-    throw new Error(
-      `Cargo.lock must contain exactly one tauri crate (found ${tauriVersions.length}).`,
-    );
+  // Cargo picks the runtime crates that fit tauri, and their version lines can
+  // differ from it. A second copy is what would go unnoticed.
+  for (const crate of ["tauri", "tauri-runtime", "tauri-runtime-wry"]) {
+    const { length } = cargo.filter(([name]) => name === crate);
+    if (length !== 1) {
+      throw new Error(
+        `Cargo.lock must contain exactly one ${crate} crate (found ${length}).`,
+      );
+    }
   }
-  const tauri = tauriVersions[0][1];
+  const tauri = cargo.find(([name]) => name === "tauri")[1];
   const line = minorLine(tauri);
   const problems = [];
 
-  for (const [name, version] of cargo) {
-    if (
-      (name === "tauri-runtime" || name === "tauri-runtime-wry") &&
-      minorLine(version) !== line
-    ) {
-      problems.push(`${name} ${version} is not on the line of tauri ${tauri}`);
-    }
-  }
   for (const name of ["@tauri-apps/api", "@tauri-apps/cli"]) {
     const version = npm.get(name);
     if (version && minorLine(version) !== line) {

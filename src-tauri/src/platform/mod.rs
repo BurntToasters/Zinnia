@@ -129,6 +129,7 @@ pub fn get_beta_updater_target() -> String {
     let installer = match tauri::utils::platform::bundle_type() {
         Some(BundleType::Deb) => Some("deb"),
         Some(BundleType::Rpm) => Some("rpm"),
+        Some(BundleType::Pacman) => Some("pacman"),
         Some(BundleType::AppImage) => Some("appimage"),
         Some(BundleType::Msi) => Some("msi"),
         Some(BundleType::Nsis) => Some("nsis"),

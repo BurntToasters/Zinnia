@@ -77,24 +77,3 @@ upstream. 2.13.3 only adds the `minisign-verify` 0.3 update, which is
 backported here.
 
 Do not drop the path patch without an equivalent upstream fix.
-
-## Also vendored: tauri-plugin-wdio-webdriver 1.4.0
-
-Used only for E2E runs. It is an optional dependency behind the `e2e` Cargo
-feature (`src-tauri/Cargo.toml`), and `e2e` is not in `default`. The plugin is
-registered only under `#[cfg(feature = "e2e")]` in `src-tauri/src/main.rs`, so
-release builds do not compile or link it.
-
-Compared with crates.io 1.4.0, the only build-affecting changes are in
-`Cargo.toml` and `Cargo.toml.orig`: `webview2-com` 0.38 to 0.39, `windows` and
-`windows-core` 0.61 to 0.62, and the extra `windows` feature
-`Win32_System_Com_StructuredStorage`. Rust source differs only in comments and
-dash punctuation. Reason: wry 0.57.0, used by tauri 2.12.0 (per
-`src-tauri/Cargo.lock`), depends on `webview2-com` 0.39 and `windows` 0.62, so
-the 1.4.0 pins would give the plugin different WebView2 types from the webview.
-
-Drop this vendored copy once upstream publishes a release that builds against
-wry 0.57. As of 2026-10-07, the newest crates.io release is 1.4.0, which still
-pins `webview2-com` 0.38 and `windows` 0.61. When it is dropped, remove the
-`[patch.crates-io]` entry for `tauri-plugin-wdio-webdriver` and delete this
-directory.
