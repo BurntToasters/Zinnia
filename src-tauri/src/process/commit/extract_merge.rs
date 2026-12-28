@@ -44,10 +44,12 @@ pub(crate) use self::move_plan::write_move_plan;
 pub(crate) use self::replaced::delete_persisted_replaced_backups;
 pub(super) use self::replaced::fold_name_case;
 pub(crate) use self::rollback::{
-    rollback_persisted_move_plan_recovery, rollback_persisted_move_plan_recovery_missing_stage,
+    remove_unpublished_copies, rollback_persisted_move_plan_recovery,
+    rollback_persisted_move_plan_recovery_missing_stage,
 };
 #[cfg(test)]
 pub(crate) use self::{
+    identity_log::write_identity_log,
     move_plan::validate_move_record,
     rollback::{rollback_move_records, rollback_persisted_move_plan},
 };
@@ -864,8 +866,6 @@ fn commit_cleanup_at_with_approval(
                 outcome.kept_backups.len() as u64,
                 &examples,
             ));
-            super::super::journal::mark_replaced_backups_kept(journal_path)
-                .map_err(CommitError::from_journal_write)?;
         }
     }
     if let Some((staged, destination)) = &plan.staged_archive {

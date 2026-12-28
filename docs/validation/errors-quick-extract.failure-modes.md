@@ -84,6 +84,13 @@ encrypted archive`), so the path is not always last.
 6. Other hint classes (symlink, split, method, disk) never get a suffix.
    Covered by V-hint-symlink-privilege and V-hint-split-missing, whose
    exact-text checks fail if a suffix is added.
+7. Zinnia itself may not read a file, for example one volume of the archive that it
+   replaces, and says `Could not open <path>: Permission denied (os error 13)`. The hint
+   without the name leaves the user searching among many volumes. Covered by
+   `held-files` ("stops a split archive whose old volume 2 is open") and, with the
+   Windows text and a colon in the path, by V-affected-file-backend.
+8. That file is a hidden one of Zinnia, or the text names no path at all. Then there is
+   no suffix. Covered by V-affected-file-backend.
 
 ## R: quick-extract failure text (`run-core.ts`)
 

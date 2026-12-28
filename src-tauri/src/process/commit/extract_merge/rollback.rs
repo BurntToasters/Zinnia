@@ -376,6 +376,19 @@ fn identity_of_copy(
     Ok(recorded.clone())
 }
 
+/// Whether Zinnia gave the file of a record its final name. It does that with a rename, and
+/// with a copy only after its complete identity was logged. While the file still has its name
+/// from before, whatever has the final name belongs to the user. On a FAT drive an empty file
+/// of theirs has the same identity as an empty one of Zinnia.
+fn has_final_name(record: &MoveRecord, identity: &FileIdentity) -> Result<bool, String> {
+    let name_before = match &record.publish_temp {
+        Some(_) if identity.fingerprint().is_none() => return Ok(false),
+        Some(copy) => copy,
+        None => &record.source,
+    };
+    Ok(recovery_object_state(name_before, identity)? != RecoveryObjectState::Matches)
+}
+
 /// Settles a record without a recorded identity. Nothing gets its final name before that
 /// record, so what has the name now belongs to the user. When the stage is still there, the
 /// staged file must be there too.
@@ -548,7 +561,7 @@ pub(super) fn rollback_replaced_record(
             )));
         };
         return match recovery_object_state(&record.target, identity)? {
-            RecoveryObjectState::Matches => {
+            RecoveryObjectState::Matches if has_final_name(record, identity)? => {
                 if let RollbackRecordOutcome::Conflict(_) =
                     retract_published_object(record, crash_recovery, mode)?
                 {
@@ -559,9 +572,11 @@ pub(super) fn rollback_replaced_record(
                 restore_verified_backup(record, replaced)?;
                 Ok(RollbackRecordOutcome::RolledBack)
             }
-            RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
-                RecoveryConflict::changed_target(&record.target, Some(&replaced.backup)),
-            )),
+            RecoveryObjectState::Matches | RecoveryObjectState::Changed => {
+                Ok(RollbackRecordOutcome::Conflict(
+                    RecoveryConflict::changed_target(&record.target, Some(&replaced.backup)),
+                ))
+            }
             RecoveryObjectState::Missing => Err(RecoveryOperationError::hard(format!(
                 "Extraction target disappeared while recovery was classifying it: {}",
                 record.target.display()
@@ -610,18 +625,12 @@ pub(super) fn rollback_replaced_record(
         // edit of the original.
         return settle_unpublished_record(record, mode);
     };
-    let target_state = recovery_object_state(&record.target, identity)?;
-    if target_state == RecoveryObjectState::Changed
-        && path_entry_exists(&record.source)?
-        && publish_temp_is_unplanned_or_verified(record, identity)?
-    {
-        // The staged source is still here, so the new object was never
-        // published. The visible file is the user's own edit of the original.
-        // Only a verified publish copy is removed; the user's file is kept.
+    if !has_final_name(record, identity)? {
+        // The visible file is the user's own edit of the original, so it stays.
         remove_verified_publish_temp(record, crash_recovery)?;
         return Ok(RollbackRecordOutcome::RolledBack);
     }
-    match target_state {
+    match recovery_object_state(&record.target, identity)? {
         RecoveryObjectState::Matches | RecoveryObjectState::Changed => {
             Ok(RollbackRecordOutcome::Conflict(
                 RecoveryConflict::missing_backup(&record.target, &replaced.backup),
@@ -632,22 +641,6 @@ pub(super) fn rollback_replaced_record(
             record.target.display()
         ))),
     }
-}
-
-/// True when no publish temp was planned, or the planned one is still present
-/// and matches the recorded publish identity.
-pub(super) fn publish_temp_is_unplanned_or_verified(
-    record: &MoveRecord,
-    identity: &FileIdentity,
-) -> Result<bool, String> {
-    let Some(publish_temp) = &record.publish_temp else {
-        return Ok(true);
-    };
-    if !path_entry_exists(publish_temp)? {
-        return Ok(false);
-    }
-    let identity = identity_of_copy(publish_temp, identity)?;
-    Ok(recovery_object_state(publish_temp, &identity)? == RecoveryObjectState::Matches)
 }
 
 pub(super) fn rollback_target_local_record(
@@ -673,11 +666,14 @@ pub(super) fn rollback_target_local_record(
         };
     };
 
+    let is_published = target_exists
+        && has_final_name(record, identity)?
+        && ensure_path_identity(&record.target, identity).is_ok();
     if source_exists {
         // A target-local publish is a copy, so the source remains until the
         // whole stage is committed. Quarantine-delete only the recorded object;
         // a same-name replacement is preserved.
-        if target_exists && ensure_path_identity(&record.target, identity).is_ok() {
+        if is_published {
             if crash_recovery {
                 ensure_retract_path_matches(&record.target, identity)?;
             }
@@ -696,7 +692,7 @@ pub(super) fn rollback_target_local_record(
     // This state is not expected during normal copy publishing, but supporting
     // it makes recovery safe if a future implementation retires the source
     // before commit or a manual repair moved it.
-    if target_exists && ensure_path_identity(&record.target, identity).is_ok() {
+    if is_published {
         if crash_recovery {
             ensure_retract_path_matches(&record.target, identity)?;
         }
@@ -746,6 +742,8 @@ pub(super) struct RollbackReport {
     pub(super) hard_errors: Vec<String>,
     pub(super) unsupported_errors: Vec<String>,
     pub(super) conflicts: Vec<RecoveryConflict>,
+    /// Everything was tried, but the folders could not be saved after it.
+    pub(super) not_saved: Option<String>,
 }
 
 /// The first few different errors. A drive that fails gives the same one for each file.
@@ -779,6 +777,7 @@ impl RollbackReport {
                 .iter()
                 .map(|conflict| conflict.detail.clone()),
         );
+        parts.extend(self.not_saved.clone());
         first_errors(&parts)
     }
 
@@ -793,6 +792,7 @@ impl RollbackReport {
         if self.hard_errors.is_empty()
             && self.unsupported_errors.is_empty()
             && self.conflicts.is_empty()
+            && self.not_saved.is_none()
         {
             Ok(())
         } else {
@@ -818,13 +818,22 @@ impl RollbackReport {
             ))
             .with_details(details));
         }
-        if self.conflicts.is_empty() {
-            return Ok(());
+        if let Some(error) = &self.not_saved {
+            eprintln!("{error}");
         }
-        Err(
-            RecoveryFailure::acknowledgeable(recovery_conflict_message(&self.conflicts))
-                .with_details(details),
-        )
+        if !self.conflicts.is_empty() {
+            return Err(RecoveryFailure::acknowledgeable(recovery_conflict_message(
+                &self.conflicts,
+            ))
+            .with_details(details));
+        }
+        // Each start does all of it again, so the user can wait for a better moment.
+        match self.not_saved {
+            Some(error) => Err(RecoveryFailure::acknowledgeable(format!(
+                "{error} Start Zinnia again to repeat this, or Accept to keep everything as it is and continue."
+            ))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -903,27 +912,16 @@ pub(super) fn recovery_conflict_message(conflicts: &[RecoveryConflict]) -> Strin
     )
 }
 
-/// A plain record is published by moving its staged object. While that object is
-/// still staged, whatever has the target name does not come from Zinnia.
-pub(super) fn direct_record_was_never_published(
-    record: &MoveRecord,
-    identity: &FileIdentity,
-) -> Result<bool, String> {
-    Ok(recovery_object_state(&record.source, identity)? == RecoveryObjectState::Matches)
-}
-
 /// Strict live rollback of a plain (not replaced) record.
 pub(super) fn rollback_direct_record(
     record: &MoveRecord,
     crash_recovery: bool,
 ) -> Result<(), RecoveryOperationError> {
-    let source_exists = path_entry_exists(&record.source)?;
-    let target_metadata = match std::fs::symlink_metadata(&record.target) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+    let Some(identity) = &record.publish_identity else {
+        return settle_unpublished_record(record, RollbackMode::Strict).map(|_| ());
     };
-    let Some(_target_metadata) = target_metadata else {
+    let source_exists = path_entry_exists(&record.source)?;
+    if !path_entry_exists(&record.target)? {
         if !source_exists {
             return Err(RecoveryOperationError::hard(format!(
                 "Both extraction source and promoted target are missing: {}",
@@ -931,24 +929,12 @@ pub(super) fn rollback_direct_record(
             )));
         }
         return Ok(());
-    };
+    }
+    if !has_final_name(record, identity)? {
+        return Ok(());
+    }
     if source_exists {
-        // Hard-link / exclusive-copy publish can leave the stage source while
-        // the target is already visible. Retract the published target so a
-        // failed commit does not leave partial extract output behind.
-        // (Rename-only publishes remove the source, so both existing means
-        // a non-move publish path ran.)
-        let Some(identity) = &record.publish_identity else {
-            return Err(RecoveryOperationError::hard(format!(
-                "Refusing to retract published extraction target without a recorded identity: {}",
-                record.target.display()
-            )));
-        };
-        if recovery_object_state(&record.target, identity)? == RecoveryObjectState::Changed
-            && direct_record_was_never_published(record, identity)?
-        {
-            return Ok(());
-        }
+        // Something else has the name of the staged file now.
         if crash_recovery {
             ensure_retract_path_matches(&record.target, identity)?;
         }
@@ -961,12 +947,6 @@ pub(super) fn rollback_direct_record(
     }
     // Rename operates on the link/reparse entry itself and does not follow it.
     // Ancestors were verified above, so links are safe to roll back.
-    let Some(identity) = &record.publish_identity else {
-        return Err(RecoveryOperationError::hard(format!(
-            "Refusing to roll back an extraction target without a recorded identity: {}",
-            record.target.display()
-        )));
-    };
     let unchanged = if crash_recovery {
         ensure_retract_path_matches(&record.target, identity)
     } else {
@@ -1001,7 +981,11 @@ pub(super) fn rollback_direct_record_recovery(
         return settle_unpublished_record(record, mode);
     };
     let source_exists = path_entry_exists(&record.source)?;
-    match recovery_object_state(&record.target, identity)? {
+    let target_state = recovery_object_state(&record.target, identity)?;
+    if target_state != RecoveryObjectState::Missing && !has_final_name(record, identity)? {
+        return Ok(RollbackRecordOutcome::RolledBack);
+    }
+    match target_state {
         RecoveryObjectState::Missing => {
             if source_exists {
                 Ok(RollbackRecordOutcome::RolledBack)
@@ -1020,9 +1004,6 @@ pub(super) fn rollback_direct_record_recovery(
                 }
                 rename_file_no_replace_typed(&record.target, &record.source)?;
             }
-            Ok(RollbackRecordOutcome::RolledBack)
-        }
-        RecoveryObjectState::Changed if direct_record_was_never_published(record, identity)? => {
             Ok(RollbackRecordOutcome::RolledBack)
         }
         RecoveryObjectState::Changed => Ok(RollbackRecordOutcome::Conflict(
@@ -1044,7 +1025,6 @@ pub(super) fn rollback_target_local_record_recovery(
     let Some(identity) = &record.publish_identity else {
         return settle_unpublished_record(record, mode);
     };
-    let source_exists = path_entry_exists(&record.source)?;
     let temp_state =
         recovery_object_state(publish_temp, &identity_of_copy(publish_temp, identity)?)?;
     if temp_state == RecoveryObjectState::Changed {
@@ -1055,68 +1035,18 @@ pub(super) fn rollback_target_local_record_recovery(
             publish_temp.display()
         )));
     }
-    let target_state = recovery_object_state(&record.target, identity)?;
-
-    if source_exists {
-        // A target-local publish is a copy, so the source remains until the
-        // whole stage is committed. Remove only the recorded objects, but keep
-        // and report a target the user changed. A copy that still has its
-        // temporary name was never published, so that target is not Zinnia's.
-        match target_state {
-            RecoveryObjectState::Missing => {}
-            RecoveryObjectState::Matches => {
-                remove_retracted_target(record, identity, crash_recovery, mode)?;
-            }
-            RecoveryObjectState::Changed if temp_state == RecoveryObjectState::Matches => {}
-            RecoveryObjectState::Changed => {
-                return Ok(RollbackRecordOutcome::Conflict(
-                    RecoveryConflict::changed_target(&record.target, None),
-                ));
-            }
-        }
-        if temp_state == RecoveryObjectState::Matches {
+    let is_hidden = temp_state == RecoveryObjectState::Matches;
+    if is_hidden || identity.fingerprint().is_none() {
+        // Only the copy goes. What has the final name is not from Zinnia.
+        if is_hidden && !path_entry_exists(&record.source)? {
+            settle_verified_publish_temp(record, publish_temp, crash_recovery, mode)?;
+        } else {
             remove_verified_publish_temp(record, crash_recovery)?;
         }
         return Ok(RollbackRecordOutcome::RolledBack);
     }
-
-    match target_state {
-        RecoveryObjectState::Matches => {
-            if mode == RollbackMode::RecoveryMissingStage {
-                remove_retracted_target(record, identity, crash_recovery, mode)?;
-            } else {
-                if let Some(parent) = record.source.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                rename_file_no_replace_typed(&record.target, &record.source)?;
-            }
-            if temp_state == RecoveryObjectState::Matches {
-                remove_verified_publish_temp(record, crash_recovery)?;
-            }
-            Ok(RollbackRecordOutcome::RolledBack)
-        }
-        RecoveryObjectState::Changed => {
-            // Restore the staged copy from a verified temp when one exists, then
-            // report the changed target that remains at the destination. When
-            // the stage is gone, the verified temp is retracted instead.
-            if temp_state == RecoveryObjectState::Matches {
-                settle_verified_publish_temp(record, publish_temp, crash_recovery, mode)?;
-            }
-            Ok(RollbackRecordOutcome::Conflict(
-                RecoveryConflict::changed_target(&record.target, None),
-            ))
-        }
-        RecoveryObjectState::Missing => {
-            if temp_state == RecoveryObjectState::Matches {
-                settle_verified_publish_temp(record, publish_temp, crash_recovery, mode)?;
-                Ok(RollbackRecordOutcome::RolledBack)
-            } else {
-                Ok(RollbackRecordOutcome::Conflict(
-                    RecoveryConflict::missing_published(&record.source, &record.target),
-                ))
-            }
-        }
-    }
+    // The copy has its final name, or it was complete and is gone.
+    rollback_direct_record_recovery(record, crash_recovery, mode)
 }
 
 /// The folder of the target is gone, with everything in it. Only a record that may have been
@@ -1246,11 +1176,35 @@ pub(super) fn rollback_move_records_report(
         .map(std::path::Path::to_path_buf)
         .collect();
     if let Err(error) = crate::fs_secure::sync_directories(&folders) {
-        report.hard_errors.push(format!(
-            "The interrupted extraction was undone, but its folders could not be saved: {error}"
+        report.not_saved = Some(format!(
+            "An interrupted extraction was undone, but the folders could not be saved: {error}."
         ));
     }
     report
+}
+
+/// Deletes the copies of an extraction that had not given any file its final name.
+pub(crate) fn remove_unpublished_copies(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    move_plan_identity: Option<&FileIdentity>,
+    move_identity_log_identity: Option<&FileIdentity>,
+) -> Result<(), String> {
+    let plan = load_persisted_move_plan(staged, move_plan_identity, move_identity_log_identity)?;
+    let mut folders = std::collections::BTreeSet::new();
+    for record in plan.iter().flatten() {
+        validate_move_record(staged, destination, record)?;
+        if record.publish_temp.is_none() || target_folder_is_gone(destination, &record.target)? {
+            continue;
+        }
+        remove_verified_publish_temp(record, true).map_err(RecoveryOperationError::into_message)?;
+        folders.extend(record.target.parent().map(std::path::Path::to_path_buf));
+    }
+    let folders: Vec<_> = folders.into_iter().collect();
+    if let Err(error) = crate::fs_secure::sync_directories(&folders) {
+        eprintln!("Could not save the folders of deleted copies: {error}");
+    }
+    Ok(())
 }
 
 pub(super) fn rollback_move_records_impl(

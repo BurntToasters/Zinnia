@@ -40,7 +40,9 @@ import {
   collectEvidence,
   corruptVerifiedJournalAfterCrash,
   crashCaseHasOrphanSweepRestart,
+  crashCaseMovesFolderAway,
   deleteVerifiedPublishedItem,
+  disconnectDriveAfterCrash,
   expectedRecoverySuiteCount,
   journalPathForProfile,
   hasPauseCase,
@@ -957,7 +959,16 @@ async function runWdio(
 }
 
 /** Starts the app alone, and lets it stop at `point` while it tidies up. */
-async function crashDuringStart(profile, info, point, logFile, onCleanup) {
+export async function crashDuringStart(
+  profile,
+  info,
+  point,
+  logFile,
+  onCleanup,
+  { command = e2eBinaryPath(), args = [] } = {},
+) {
+  // Without its folders the app would use the data of the person who runs the tests.
+  if (!profile.env) throw new Error("The start needs a test profile.");
   const marker = `${info.marker}.second`;
   const webdriver = await reserveE2eWebdriverPort();
   await webdriver.release();
@@ -971,7 +982,7 @@ async function crashDuringStart(profile, info, point, logFile, onCleanup) {
     ZINNIA_E2E_CRASH_MARKER: marker,
     TAURI_WEBDRIVER_PORT: String(webdriver.port),
   };
-  const stopped = await runBoundedCommand(e2eBinaryPath(), [], {
+  const stopped = await runBoundedCommand(command, args, {
     env,
     timeoutMs: 120_000,
     logFile,
@@ -979,7 +990,12 @@ async function crashDuringStart(profile, info, point, logFile, onCleanup) {
   }).catch((error) => error);
   const reached = fs.existsSync(marker) && fs.readFileSync(marker, "utf8");
   if (reached !== `${point}\n`) {
-    throw new Error(`the start did not stop at ${point}`, { cause: stopped });
+    const error = new Error(`the start did not stop at ${point}`, {
+      cause: stopped,
+    });
+    error.logFile = logFile;
+    error.e2eSuiteResult = stopped?.e2eSuiteResult;
+    throw error;
   }
 }
 
@@ -1245,6 +1261,7 @@ export async function runRecoveryScenarios({
   const createProfile = hooks.createProfile ?? createE2eProfile;
   const cleanupProfile = hooks.cleanupProfile ?? cleanupE2eProfile;
   const prepareCrash = hooks.prepareCrashCase ?? prepareCrashCase;
+  const crashAgain = hooks.crashDuringStart ?? crashDuringStart;
   const applyFixtureChange =
     hooks.applyFixtureChange ?? removeVerifiedEmptyExtractStage;
   const deletePublishedItem =
@@ -1419,6 +1436,7 @@ export async function runRecoveryScenarios({
                   ...writeUserFilesAfterCrash(
                     info,
                     testCase.userFilesAfterCrash,
+                    { empty: testCase.userFilesAreEmpty },
                   ),
                 },
                 null,
@@ -1435,7 +1453,8 @@ export async function runRecoveryScenarios({
           }
           if (runRecovery && testCase.crashAgainAt) {
             const log = `recovery-${testCase.id}-second-crash.log`;
-            await crashDuringStart(
+            phase = "recovery";
+            await crashAgain(
               profile,
               info,
               testCase.crashAgainAt,
@@ -1446,6 +1465,9 @@ export async function runRecoveryScenarios({
           if (runRecovery && testCase.oldArchiveDeletedAfterSecondCrash) {
             applyChange(deleteOldArchiveAfterCrash);
           }
+          if (runRecovery && testCase.driveDisconnectedAfterCrash) {
+            applyChange(disconnectDriveAfterCrash);
+          }
           if (runRecovery) {
             phase = "recovery";
             await runPhase(
@@ -1455,7 +1477,7 @@ export async function runRecoveryScenarios({
               caseEnv,
             );
             if (crashCaseHasOrphanSweepRestart(testCase)) {
-              if (testCase.rollBackAndMoveDestinationAwayAfterCrash) {
+              if (crashCaseMovesFolderAway(testCase)) {
                 moveDestinationBack(info, fixtureChange);
               }
               phase = "orphan-sweep";

@@ -259,7 +259,9 @@ checker and update each copy it names.
   transport) run on blocking pool threads via `spawn_blocking`, not on the async
   runtime worker that serves Tauri commands.
 - The pending-stage registry (`pending-stages.json`) only accepts
-  identity-bearing records; legacy plain path strings are ignored.
+  identity-bearing records; legacy plain path strings are ignored. It also takes over
+  the journal of a finished or undone job whose files cannot be deleted yet
+  (`process/recovery/settled.rs`), so such a job never blocks a start or another job.
 
 Critical coverage gates in `scripts/test-all.js` cover `archive/`, `basic/`,
 `power-helpers.ts`, `power-shortcuts.ts`, and other high-risk modules.

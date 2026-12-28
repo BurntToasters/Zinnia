@@ -16,8 +16,8 @@ pub(crate) use extract_merge::commit_cleanup_at;
 pub(crate) use extract_merge::merge_staged_extract_with_policy;
 pub(crate) use extract_merge::{
     clear_staged_directory_shell_attributes, commit_cleanup, delete_persisted_replaced_backups,
-    ensure_extract_stage_has_output, rollback_persisted_move_plan_recovery,
-    rollback_persisted_move_plan_recovery_missing_stage,
+    ensure_extract_stage_has_output, remove_unpublished_copies,
+    rollback_persisted_move_plan_recovery, rollback_persisted_move_plan_recovery_missing_stage,
 };
 #[cfg(test)]
 pub(crate) use extract_merge::{
@@ -25,7 +25,7 @@ pub(crate) use extract_merge::{
     rollback_persisted_move_plan,
 };
 #[cfg(test)]
-pub(crate) use extract_merge::{validate_move_record, write_move_plan};
+pub(crate) use extract_merge::{validate_move_record, write_identity_log, write_move_plan};
 pub(crate) use publish::rename_file_no_replace;
 pub(crate) use publish::rename_file_no_replace_typed;
 #[cfg(test)]

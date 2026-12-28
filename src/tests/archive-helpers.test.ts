@@ -372,6 +372,25 @@ describe("describe7zError", () => {
     );
   });
 
+  it("V-affected-file-backend: a file that Zinnia itself may not open is named", () => {
+    const hint =
+      "Zinnia does not have permission to read or write one of these files. Check the file and the destination folder.";
+    const denied = "Permission denied (os error 13)";
+    const expected = {
+      [`Could not open /work/a: b/parts.7z.002: ${denied}`]: "parts.7z.002",
+      [`Could not open archive input /work/photos.zip: ${denied}`]:
+        "photos.zip",
+      "Could not open \\\\?\\C:\\work\\parts.7z.002: Access is denied. (os error 5)":
+        "parts.7z.002",
+      [`Could not open /work/.zinnia-replaced-0: ${denied}`]: "",
+      [`Could not open the private archive snapshot: ${denied}`]: "",
+    };
+    for (const [text, name] of Object.entries(expected)) {
+      const suffix = name ? ` First affected file: ${name}.` : "";
+      expect(describe7zError("", text)).toBe(hint + suffix);
+    }
+  });
+
   it("V-affected-file-long: the file name is cut at 80 characters", () => {
     const longName = `${"a".repeat(90)}.txt`;
     expect(describe7zError("", `ERROR: CRC Failed : dir/${longName}`)).toBe(

@@ -2665,11 +2665,8 @@ pub(super) async fn run_7z_inner(
                         if finalize_plan.staged_extract.is_some()
                             && recover_interrupted_transaction(&finalize_app).is_ok()
                         {
-                            // Recovery owns its own clear or retention decision. It
-                            // can return success while deliberately retaining a
-                            // committed marker for the backups_kept_once retry, so
-                            // suppress the outer clear. When recovery did clear,
-                            // there is nothing left for that clear to remove.
+                            // Recovery has cleared the journal itself, so nothing is left
+                            // for the outer clear.
                             journal_retained_slot
                                 .store(true, std::sync::atomic::Ordering::Release);
                             return Ok(Err(error));

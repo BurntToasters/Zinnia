@@ -2193,6 +2193,7 @@ async function driveRecoveryScenarios({
   fail = {},
   logs = {},
   only = null,
+  plan = keepGoingPlan(),
 }) {
   const root = temporaryRoot();
   const reportDir = join(root, "report");
@@ -2217,9 +2218,18 @@ async function driveRecoveryScenarios({
         failedSuites,
         notRunSuites,
         hooks: {
-          plan: keepGoingPlan(),
+          plan,
+          // Any program that ends without a marker is a start that missed its point.
+          crashDuringStart: (...start) =>
+            e2eRunner.crashDuringStart(...start, {
+              command: process.execPath,
+              args: ["-e", "process.exit(3)"],
+            }),
           createProfile: () => {
-            const profile = { profileDir: `profile-${created.length}` };
+            const profile = {
+              profileDir: `profile-${created.length}`,
+              env: {},
+            };
             created.push(profile.profileDir);
             return profile;
           },
@@ -2435,6 +2445,43 @@ test("keep-going records a failed recovery launch after a good crash launch", as
   assert.deepEqual(run.failedSuites, ["recovery-c1-restart", "b"]);
   assert.deepEqual(run.notRunSuites, []);
   assert.equal(run.suites.length, 8);
+});
+
+test("keep-going records a start that misses its second crash point", async () => {
+  const [first, second] = keepGoingPlan().crashCases;
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    plan: {
+      ...keepGoingPlan(),
+      crashCases: [{ ...first, crashAgainAt: "during-stage-delete" }, second],
+    },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["recovery-c1-restart"]);
+  assert.equal(run.launched.includes("recovery-c1-restart.log"), false);
+  assert.deepEqual(
+    run.launched.filter((name) => name.startsWith("recovery-c2")),
+    ["recovery-c2-crash.log", "recovery-c2-restart.log"],
+  );
+  assert.match(
+    run.suites.find(({ status }) => status === "failed").logFile,
+    /recovery-c1-second-crash\.log$/,
+  );
+  assert.equal(run.suites.length + run.notRunSuites.length, 8);
+});
+
+test("a start without a test profile is refused", async () => {
+  await assert.rejects(
+    e2eRunner.crashDuringStart(
+      { profileDir: "none" },
+      { marker: "marker" },
+      "during-stage-delete",
+      undefined,
+      () => {},
+      { command: process.execPath, args: ["-e", "process.exit(3)"] },
+    ),
+    /needs a test profile/,
+  );
 });
 
 test("keep-going does not report a not-run recovery when only the crash launch was selected", async () => {

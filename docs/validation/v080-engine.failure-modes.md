@@ -310,6 +310,11 @@ H10. The flush of a finished file waits for the other program too. That uses up 
 and the move that needs the same file fails at once.
 H11. One volume of a split archive stays open, so the volumes before it must go back.
 Another program has one of those open for a moment, and no time is left to wait for it.
+H12. An old volume after the first one cannot even be opened, or its folder cannot be saved to the
+drive. The job stops there, and the volumes before it stay hidden, so the user has no complete archive
+until the next job.
+H13. Another program reads an old volume for a moment and lets nobody else read it. The job fails at
+once, although it waits for every other file.
 
 ## A cleanup that does not work at once
 
@@ -490,12 +495,50 @@ empty, as with an entry in `fstab`. The start takes the hidden folder for delete
 Isolated test: `an_empty_folder_of_a_missing_drive_does_not_count_as_clean`. When the folder is
 on the same drive or has files in it, the hidden folder was deleted.
 
+Found by the third review.
+
+S40. An update stopped when the old archive was hidden. The hidden file is gone, and another file
+has its name: one that the user put there, or a new volume. The start takes it for the old archive
+and deletes the new one, which is the only complete archive (`create-hidden-old-archive-replaced`).
+With a split archive a mix of both is left. Only the recorded old file counts as the old one.
+S41. The same with a record of 0.7.x, which does not say how many old files were moved
+(`create-hidden-old-archive-deleted-0.7`). It names the new files right before the first old one is
+moved, so from then on all of them can be hidden. A user who deleted the old archive before that
+gets a question too many.
+S42. A complete or undone job, and its own files cannot be deleted: another program has one open, or
+the user has changed one. Nothing is left to decide, but the start and every later job stop, and
+there is no Accept. The files must wait for a later start instead (`cleanup-retry`).
+S43. The drive of a job is not connected, and nothing is left to decide: the job is complete, it was
+undone, or it had not moved a file yet. The start asks, and after Accept nobody deletes the hidden
+files when the drive is back (`create-committed-drive-missing`, `create-undone-drive-missing`,
+`create-unpublished-drive-missing`, `extract-replace-committed-drive-missing`,
+`extract-unpublished-drive-missing`, `extract-unlogged-copy-drive-missing`). When an old file can
+still be hidden there, the question stays (`create-mid-promotion-parent-moved`).
+S44. The user deletes the hidden folder of a new archive. The folder around it is empty then, and its
+drive got another number. The start says that the drive is not connected.
+S45. A changed file of the user and a folder that cannot be saved to the drive, both at once. The
+start fails without Accept, and says that everything was undone. Without a changed file the user must
+be able to go on too, because the folder can stay that way.
+S46. FAT and exFAT on macOS and Windows: all empty files look the same. An empty file from the archive
+was not moved yet, and the user makes one with that name. The start deletes it
+(`extract-fat-empty-user-file`). The same with a file that is copied, with a Replace, and when the
+file appears while the job runs. What still has its name from before was not published.
+S47. A clean-up for a later start gets a wrong record: one that names old files which are not back in
+their place, or one of a job that is still undecided. It must never delete an old archive or a replaced
+file that is not proven to be unused.
+
+A job is settled when it is complete, when it was undone, or when it had not given a file its final
+name. The start tries once to delete its files. What stays goes to the pending list together with the
+whole journal (`settled_job` in `pending-stages.json`), and each start tries again. Before that it
+checks the state again. 0.7.x ignores the new field and keeps files that a record names.
+
 Known limits:
 
 - A new folder is in place, but a following step fails, such as its permissions or a
   flush. The job is reported as failed although the files are complete.
-- The old files of a complete Replace could not be deleted at two starts. Zinnia then
-  gives up on them, also when they can be deleted later.
+- An old file of a complete Replace was changed after it was hidden, for example by a program that
+  still had it open. It stays under its hidden name, and only the log names it. When a hidden volume
+  of an updated archive was changed, all hidden files of that job stay.
 - Somebody changes a hidden `.zinnia-publish-` file or folder after a crash, or Finder adds a
   `.DS_Store` to such a folder. The start refuses every job until it is deleted by hand. The
   message names it.

@@ -25,13 +25,15 @@ reopen Zinnia before accepting, and names `<stage file name>.backup-N`.
    fails in `read_dir(parent)` and the failure is a hard error that locks every
    start. Covered by `archive_stage_parent_missing_in_progress_is_acknowledgeable_and_keeps_journal`.
 2. B6-F1b: The same state for a committed archive journal, which previously
-   failed in `cleanup_committed_archive_journal`. Covered by
-   `archive_stage_parent_missing_committed_is_acknowledgeable_and_keeps_journal`.
+   failed in `cleanup_committed_archive_journal`. Since 0.8.0-beta.1 it asks
+   nothing, because nothing is left to decide, and a later start deletes the
+   files (S43 in `v080-engine.failure-modes.md`). Covered by
+   `archive_stage_parent_missing_committed_is_left_for_later`.
 3. B6-F1c: Regression control. The parent exists and only the stage is missing.
    The old path must still roll back and clear the journal. Covered by
    `archive_stage_missing_with_parent_present_still_clears_journal`.
 4. B6-F1d: The check must run before anything touches the disk. Covered by the
-   two parent-missing tests, which assert the journal file remains and that
+   in-progress test, which asserts that the journal file remains and that
    nothing is created in the missing folder.
 5. B6-F1e: Accept on this failure must clear only the journal. Not covered by a
    dedicated test. It uses the existing `RecoveryDecision` acceptance path,
@@ -47,11 +49,13 @@ move plan file exists and `move_plan_identity` is None, or (b) the plan
 identity is Some, the plan file and the log file exist, and
 `move_identity_log_identity` is None. It deletes nothing.
 
-Since 0.8.0-beta.1 the helper (`delete_unrecorded_move_files`) deletes the
-unrecorded file and recovery goes on, because nothing was moved before the record
+Since 0.8.0-beta.1 recovery deletes the unrecorded file (`unrecorded_move_file`
+finds it) and goes on, because nothing was moved before the record
 (S16 in `v080-engine.failure-modes.md`). It still asks when the state is not one
 that Zinnia makes: an unrecorded plan with a log beside it, or an unrecorded log
-that is not empty.
+that is not empty. Somebody else was there then, and without the question these
+files would stay for good. With and without the stage, covered by
+`unrecorded_files_in_an_unknown_state_lead_to_a_question`.
 
 6. B6-F2a: Crash between creating the move plan and recording its identity.
    Nothing was published, because publication starts only after both identities
@@ -65,17 +69,18 @@ that is not empty.
 9. B6-F2d: A log present with no plan file stays the documented hard failure.
    Covered by the existing `uncommitted_log_without_plan_still_refuses_recovery`
    and `missing_stage_uncommitted_log_without_plan_still_refuses`.
-10. B6-F2e: Committed journals are unaffected. A committed journal whose plan
-    lacks an identity must still fail hard, since publication already happened
-    and the sidecar cannot be authenticated. Covered by
-    `committed_plan_without_identity_still_fails_hard`.
+10. B6-F2e: Committed journals are unaffected. The plan of a committed journal
+    that lacks its identity must never be deleted, since publication already
+    happened and the plan can name old files that are still hidden. Until 0.7.1
+    this state failed hard. Now the files stay and nothing is blocked. Covered by
+    `committed_plan_without_identity_is_kept`.
 11. B6-F2f: Accepting these failures leaves the sidecar file in the destination
     folder on disk. This is accepted residue, not a regression: nothing scans
     the destination for it, and the random stage name prevents collisions. The
     failure text names the sidecar so the user can remove it. Since 0.8.0-beta.1
     this is left only in the two states that Zinnia does not make.
 12. B6-F2g: The helper must never run for rolled-back or committed phases.
-    Covered by `committed_plan_without_identity_still_fails_hard` and the
+    Covered by `committed_plan_without_identity_is_kept` and the
     rolled-back control `rolled_back_sibling_checkpoint_recovers_cleanly`.
 
 ## Fix 3: identity-change message names where originals may be

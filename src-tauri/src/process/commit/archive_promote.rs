@@ -22,13 +22,10 @@ use super::{
 };
 use crate::fs_secure::in_use;
 
-fn restore_archive_backups(
-    backups: Vec<(
-        std::path::PathBuf,
-        std::path::PathBuf,
-        super::super::journal::FileIdentity,
-    )>,
-) -> Vec<String> {
+/// Where an old volume is now, where it belongs, and what it is.
+type MovedVolume = (std::path::PathBuf, std::path::PathBuf, FileIdentity);
+
+fn restore_archive_backups(backups: Vec<MovedVolume>) -> Vec<String> {
     in_use::begin_step(in_use::TO_PUT_BACK);
     let mut restore_errors = Vec::new();
     for (backup, target, identity) in backups.iter().rev() {
@@ -51,6 +48,77 @@ fn restore_archive_backups(
 pub(super) fn ownership_error(failure: super::super::journal::JournalWriteFailure) -> CommitError {
     CommitError::from_journal_write(failure)
         .with_context("Archive recovery ownership update failed")
+}
+
+/// Moves the volumes of the old archive aside, one after the other. After an error, the caller
+/// puts those in `backups` back.
+fn move_old_archive_aside(
+    stage_dir: &std::path::Path,
+    old_volumes: &[ArchiveDestinationSnapshot],
+    record_backup: &mut impl FnMut(
+        &std::path::Path,
+        &FileIdentity,
+    ) -> Result<(), super::super::journal::JournalWriteFailure>,
+    backups: &mut Vec<MovedVolume>,
+) -> Result<(), CommitError> {
+    // Not for the rename itself, because on a network drive it can work and still give an error.
+    let before_move = |error: CommitError, index: usize| match index {
+        0 => error.before_first_move(),
+        _ => error,
+    };
+    for (index, expected) in old_volumes.iter().enumerate() {
+        let path = &expected.path;
+        // Another program can have it open for a moment.
+        #[cfg(windows)]
+        let _ = in_use::retry(|| std::fs::File::open(path));
+        // Keep the original object open across the rename. Besides closing the
+        // final path-component race, this lets filesystems such as FAT report a
+        // changed stable ID after a longer backup name is assigned.
+        let opened =
+            crate::path_safety::open_regular_file_nofollow(path).and_then(|mut original_file| {
+                let actual = archive_destination_snapshot_from_open_file(path, &mut original_file)?;
+                if actual != *expected {
+                    return Err(format!(
+                        "Archive destination changed during commit: {}",
+                        path.display()
+                    ));
+                }
+                Ok(original_file)
+            });
+        let original_file = opened.map_err(|error| before_move(error.into(), index))?;
+        let original_identity =
+            identity_with_file_content(expected.identity.clone(), expected.len, expected.sha256);
+        // Persist an identity before moving the old volume aside. If the process
+        // stops immediately after rename, recovery has a fail-closed record.
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("before-old-archive-record");
+        record_backup(path, &original_identity)
+            .map_err(|failure| before_move(ownership_error(failure), index))?;
+        let backup = archive_backup_path(stage_dir, index);
+        rename_file_no_replace(path, &backup).map_err(|error| {
+            format!(
+                "Could not protect existing archive volume {}: {error}",
+                path.display()
+            )
+        })?;
+        backups.push((backup.clone(), path.clone(), original_identity.clone()));
+        let backup_identity =
+            identity_with_fingerprint_from(file_identity(&original_file)?, &original_identity)?;
+        if let Some((_, _, rollback_identity)) = backups.last_mut() {
+            *rollback_identity = backup_identity.clone();
+        }
+        // Always persist the final fingerprinted identity from the still-
+        // open post-rename handle. Even filesystems whose stable ID did not
+        // change need both active-journal and pending-registry ownership of
+        // the sibling backup before commit can proceed.
+        record_backup(path, &backup_identity).map_err(ownership_error)?;
+        ensure_recovery_path_unchanged(&backup, &backup_identity)?;
+    }
+    if let Some(parent) = stage_dir.parent() {
+        sync_directory(parent)?;
+    }
+    sync_directory(stage_dir)?;
+    Ok(())
 }
 
 /// Returns the strategy, and why its own files could not be deleted after the commit.
@@ -101,114 +169,27 @@ where
                 .to_string(),
         ));
     }
-    let mut backups: Vec<(
-        std::path::PathBuf,
-        std::path::PathBuf,
-        super::super::journal::FileIdentity,
-    )> = Vec::new();
-    for (index, expected) in expected_existing.iter().enumerate() {
-        let path = expected.path.clone();
-        // Keep the original object open across the rename. Besides closing the
-        // final path-component race, this lets filesystems such as FAT report a
-        // changed stable ID after a longer backup name is assigned.
-        let mut original_file = crate::path_safety::open_regular_file_nofollow(&path)?;
-        let actual_snapshot =
-            archive_destination_snapshot_from_open_file(&path, &mut original_file)?;
-        let original_identity = identity_with_file_content(
-            actual_snapshot.identity.clone(),
-            actual_snapshot.len,
-            actual_snapshot.sha256,
-        );
-        if actual_snapshot != *expected {
-            let restore_errors = restore_archive_backups(backups);
-            let error = format!(
-                "Archive destination changed during commit: {}",
-                path.display()
-            );
-            return if restore_errors.is_empty() {
-                Err(error.into())
-            } else {
-                Err(CommitError::rollback_safe(format!(
-                    "{error}; recovery also failed: {}",
-                    restore_errors.join("; ")
-                )))
-            };
+    let mut backups = Vec::new();
+    if let Err(error) = move_old_archive_aside(
+        stage_dir,
+        expected_existing,
+        &mut record_backup,
+        &mut backups,
+    ) {
+        // The journal may already own the last volume. Recovery puts it back then.
+        if error.is_visible_but_unconfirmed() {
+            return Err(error);
         }
-        // Persist an identity before moving the old volume aside. If the process
-        // stops immediately after rename, recovery has a fail-closed record.
-        // A visible-but-unconfirmed record stops here without restoring: the
-        // journal may already own the renamed backup, and recovery reconciles
-        // it from the visible phase.
-        #[cfg(feature = "e2e")]
-        crate::process::e2e_crash::crash_point("before-old-archive-record");
-        if let Err(failure) = record_backup(&path, &original_identity) {
-            let error = ownership_error(failure);
-            if error.is_visible_but_unconfirmed() {
-                return Err(error);
-            }
-            if index == 0 {
-                return Err(error.before_first_move());
-            }
-            let restore_errors = restore_archive_backups(backups);
-            return if restore_errors.is_empty() {
-                Err(error)
-            } else {
-                Err(error.with_context(format!(
-                    "recovery also failed: {}",
-                    restore_errors.join("; ")
-                )))
-            };
-        }
-        let backup = archive_backup_path(stage_dir, index);
-        if let Err(e) = rename_file_no_replace(&path, &backup) {
-            let restore_errors = restore_archive_backups(backups);
-            let error = format!(
-                "Could not protect existing archive volume {}: {e}",
-                path.display()
-            );
-            return if restore_errors.is_empty() {
-                Err(error.into())
-            } else {
-                Err(CommitError::rollback_safe(format!(
-                    "{error}; recovery also failed: {}",
-                    restore_errors.join("; ")
-                )))
-            };
-        }
-        backups.push((backup.clone(), path.clone(), original_identity.clone()));
-        let post_rename = (|| {
-            let backup_identity =
-                identity_with_fingerprint_from(file_identity(&original_file)?, &original_identity)?;
-            if let Some((_, _, rollback_identity)) = backups.last_mut() {
-                *rollback_identity = backup_identity.clone();
-            }
-            // Always persist the final fingerprinted identity from the still-
-            // open post-rename handle. Even filesystems whose stable ID did not
-            // change need both active-journal and pending-registry ownership of
-            // the sibling backup before commit can proceed.
-            record_backup(&path, &backup_identity).map_err(ownership_error)?;
-            ensure_recovery_path_unchanged(&backup, &backup_identity)?;
-            Ok::<(), CommitError>(())
-        })();
-        if let Err(error) = post_rename {
-            if error.is_visible_but_unconfirmed() {
-                return Err(error);
-            }
-            let restore_errors = restore_archive_backups(backups);
-            return if restore_errors.is_empty() {
-                Err(error)
-            } else {
-                Err(error.with_context(format!(
-                    "recovery also failed: {}",
-                    restore_errors.join("; ")
-                )))
-            };
-        }
+        let restore_errors = restore_archive_backups(backups);
+        return Err(if restore_errors.is_empty() {
+            error
+        } else {
+            error.with_context(format!(
+                "recovery also failed: {}",
+                restore_errors.join("; ")
+            ))
+        });
     }
-    if let Some(parent) = destination.parent() {
-        sync_directory(parent)?;
-    }
-    sync_directory(stage_dir)?;
     #[cfg(feature = "e2e")]
     if !backups.is_empty() {
         crate::process::e2e_crash::crash_point("after-old-archive-moved");
@@ -473,4 +454,93 @@ pub(crate) fn commit_failure_should_scrub_staging(plan: &CleanupPlan, error: &st
     // Add-mode orphan (no backups) or post-publish leftover: safe to remove.
     let _ = error;
     true
+}
+
+/// H12 in `docs/validation/v080-engine.failure-modes.md`.
+#[cfg(all(test, unix))]
+mod put_back_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+    }
+
+    /// Publishes over an old archive with three volumes, which must fail. `on_record` gets the
+    /// folder and the number of records so far. Each old volume is recorded twice, before and
+    /// after it is moved. Returns the error, and which volumes are complete in their place.
+    fn publish(prepare: impl Fn(&Path), on_record: impl Fn(&Path, usize)) -> (CommitError, String) {
+        let token = crate::process::staging::random_token().expect("random name");
+        let folder = std::env::temp_dir().join(format!("zinnia-put-back-{token}"));
+        let stage = folder.join(format!(".zinnia-archive-{}", "1".repeat(32)));
+        std::fs::create_dir_all(&stage).expect("stage");
+        let volume = |number| format!("archive.7z.00{number}");
+        for number in 1..=3 {
+            std::fs::write(folder.join(volume(number)), "old").expect("old volume");
+            std::fs::write(stage.join(volume(number)), "new").expect("new volume");
+        }
+        let destination = folder.join("archive.7z");
+        let expected = archive_destination_family_snapshot(&destination).expect("old archive");
+        let stage_identity = path_identity(&stage).expect("stage identity");
+        prepare(&folder);
+        let mut records = 0;
+        let error = promote_archive_family_with_commit(
+            &stage.join("archive.7z"),
+            &destination,
+            &expected,
+            &stage_identity,
+            |_, _| {
+                records += 1;
+                on_record(&folder, records);
+                Ok(())
+            },
+            |_, _| Ok(()),
+            || Ok(()),
+        )
+        .expect_err("the job cannot go on");
+        set_mode(&folder, 0o755);
+        let complete = (1..=3)
+            .filter(|number| {
+                let old = folder.join(volume(*number));
+                let new = std::fs::read(stage.join(volume(*number)));
+                if old.exists() {
+                    set_mode(&old, 0o644);
+                }
+                std::fs::read(old).is_ok_and(|text| text == b"old")
+                    && new.is_ok_and(|text| text == b"new")
+            })
+            .map(|number| number.to_string())
+            .collect();
+        std::fs::remove_dir_all(folder).expect("clean up");
+        (error, complete)
+    }
+
+    #[test]
+    fn old_volumes_go_back_when_the_job_stops_between_them() {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut wrong = Vec::new();
+        for number in 1..=3 {
+            let (error, complete) = publish(
+                |folder| set_mode(&folder.join(format!("archive.7z.00{number}")), 0o000),
+                |_, _| {},
+            );
+            if complete != "123" || error.nothing_was_moved() != (number == 1) {
+                wrong.push(format!("volume {number}: only {complete} there, {error:?}"));
+            }
+        }
+        let lock_after_last = |folder: &Path, records| {
+            if records == 6 {
+                set_mode(folder, 0o300);
+            }
+        };
+        let (error, complete) = publish(|_| {}, lock_after_last);
+        if complete != "123" {
+            wrong.push(format!("unsaved folder: only {complete} there, {error:?}"));
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
 }

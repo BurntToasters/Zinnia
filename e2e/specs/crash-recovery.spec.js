@@ -560,9 +560,13 @@ function assertKept(when) {
   }
 }
 
-function assertDestinationState(preManifest, currentManifest) {
+function assertDestinationState(
+  preManifest,
+  currentManifest,
+  expect = CASE.expect,
+) {
   if (CASE.operation === "extract") {
-    if (CASE.expect === "committed") {
+    if (expect === "committed") {
       const hello = fileEntry(currentManifest, "out/hello.txt");
       assert.ok(hello, "committed extraction is missing hello.txt");
       assert.equal(
@@ -597,9 +601,11 @@ function assertDestinationState(preManifest, currentManifest) {
     return;
   }
 
-  const output = fileEntry(currentManifest, "out/archive.7z");
-  const before = fileEntry(preManifest, "out/archive.7z");
-  if (CASE.expect === "committed") {
+  // `assertArchiveFolderState` compares the other volumes of a split archive.
+  const name = CASE.split ? "out/archive.7z.001" : "out/archive.7z";
+  const output = fileEntry(currentManifest, name);
+  const before = fileEntry(preManifest, name);
+  if (expect === "committed") {
     assert.ok(output, "committed archive output is missing");
     assert.notEqual(
       output.sha256,
@@ -623,8 +629,12 @@ function assertDestinationState(preManifest, currentManifest) {
 }
 
 /** A rolled-back archive job leaves nothing new beside the archive either. */
-function assertArchiveFolderState(preManifest, currentManifest) {
-  if (CASE.operation !== "create" || CASE.expect !== "rolled-back") return;
+function assertArchiveFolderState(
+  preManifest,
+  currentManifest,
+  expect = CASE.expect,
+) {
+  if (CASE.operation !== "create" || expect !== "rolled-back") return;
   assert.deepEqual(
     visibleDestination(currentManifest),
     visibleDestination(preManifest),
@@ -669,11 +679,10 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       const fixture = CASE.fixtureChange;
       const preManifest = readJsonIfPresent(CASE.preManifestFile);
       const currentManifest = treeManifest(CASE.root);
-      assert.deepEqual(
-        subtree(currentManifest, "out"),
-        subtree(preManifest, "out"),
-        "the reconnected folder still holds the stage, or lost a file",
-      );
+      const manifests = [preManifest, currentManifest];
+      assertInputsUnchanged(...manifests);
+      assertDestinationState(...manifests, CASE.expectWithDrive);
+      assertArchiveFolderState(...manifests, CASE.expectWithDrive);
       assert.deepEqual(
         pendingRecordsForStage(fixture),
         [],
@@ -866,7 +875,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.equal(
         status.value,
         null,
-        `a rolled back extraction on a missing drive was reported: ${JSON.stringify(status.value)}`,
+        `a job with nothing to decide was reported: ${JSON.stringify(status.value)}`,
       );
       const banner = await bannerState();
       assert.equal(
@@ -877,7 +886,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       assert.equal(
         fs.existsSync(CASE.journal),
         false,
-        "the journal of a rolled back extraction was kept",
+        "the journal of a job with nothing to decide was kept",
       );
       assert.equal(
         fs.existsSync(fixture.destination),
@@ -1817,7 +1826,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     }
     if (CASE.expect === "cleared-parent-missing") {
       const fixture = CASE.fixtureChange;
-      const extracted = await assertNextExtractionWorks();
+      const output = await runNextJob();
       assert.deepEqual(
         treeManifest(fixture.movedDestination),
         fixture.movedManifest,
@@ -1832,8 +1841,8 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
         scenario: CASE.id,
         phase: "next-job-with-folder-missing",
         operation: CASE.operation,
-        output: extracted,
-        sha256: sha256File(extracted),
+        output,
+        sha256: sha256File(output),
         stageStillRegistered: true,
       });
       return;

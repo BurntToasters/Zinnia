@@ -118,6 +118,10 @@ struct PendingStageRecord {
     move_identity_log_identity: Option<FileIdentity>,
     #[serde(default)]
     archive_backup_identities: Vec<Option<FileIdentity>>,
+    /// The journal of a job that needs no decision any more. Without it, the files that the
+    /// other fields name are never deleted. Older versions ignore it and keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_job: Option<CleanupJournal>,
 }
 
 impl PendingStageRecord {
@@ -226,28 +230,54 @@ pub(crate) fn register_pending_stage(
             stage.display()
         )
     })?;
-    let key = stage.to_string_lossy().to_string();
-    let identity = identity.clone();
+    save_pending_stage_record(
+        cache_dir,
+        PendingStageRecord {
+            path: stage.to_string_lossy().to_string(),
+            identity: identity.clone(),
+            move_plan_identity: None,
+            move_identity_log_identity: None,
+            archive_backup_identities: Vec::new(),
+            settled_job: None,
+        },
+    )
+}
+
+/// Adds the record, or puts it in the place of the one that the stage already has.
+fn save_pending_stage_record(
+    cache_dir: &std::path::Path,
+    record: PendingStageRecord,
+) -> Result<(), String> {
     let _guard = lock_pending_stages()?;
     let mut stages = read_pending_stage_records(cache_dir)?;
-    if let Some(existing) = stages.iter_mut().find(|record| record.path() == key) {
-        *existing = PendingStageRecord {
-            path: key,
-            identity,
-            move_plan_identity: None,
-            move_identity_log_identity: None,
-            archive_backup_identities: Vec::new(),
-        };
-    } else {
-        stages.push(PendingStageRecord {
-            path: key,
-            identity,
-            move_plan_identity: None,
-            move_identity_log_identity: None,
-            archive_backup_identities: Vec::new(),
-        });
+    match stages.iter_mut().find(|known| known.path == record.path) {
+        Some(known) => *known = record,
+        None => stages.push(record),
     }
     write_pending_stage_records(cache_dir, &stages)
+}
+
+/// Leaves the files of a settled job for `cleanup_orphan_stages`. The folder does not have to
+/// be reachable. An older version keeps the old files that the record names.
+pub(crate) fn leave_settled_job(
+    cache_dir: &std::path::Path,
+    journal: &CleanupJournal,
+) -> Result<(), String> {
+    let identity = journal
+        .extract_stage_identity
+        .clone()
+        .ok_or_else(|| "The journal has no stage identity.".to_string())?;
+    save_pending_stage_record(
+        cache_dir,
+        PendingStageRecord {
+            path: journal.stage.to_string_lossy().to_string(),
+            identity,
+            move_plan_identity: journal.move_plan_identity.clone(),
+            move_identity_log_identity: journal.move_identity_log_identity.clone(),
+            archive_backup_identities: journal.previous_archive_identities.clone(),
+            settled_job: Some(journal.clone()),
+        },
+    )
 }
 
 fn pending_record_mut<'a>(
@@ -493,7 +523,7 @@ fn transaction_artifacts_present(stage: &std::path::Path) -> Result<bool, String
 }
 
 /// The move plan, its log, and the old archives of an update.
-fn files_beside_stage(stage: &std::path::Path) -> Result<bool, String> {
+pub(crate) fn files_beside_stage(stage: &std::path::Path) -> Result<bool, String> {
     if path_entry_exists(&move_plan_path(stage))?
         || path_entry_exists(&move_identity_log_path(stage))?
     {
@@ -517,8 +547,8 @@ fn files_beside_stage(stage: &std::path::Path) -> Result<bool, String> {
 }
 
 /// Remove stage directories left behind when a crash happened after create but
-/// before (or without) a durable transaction journal, or by `leave_stages_for_later`.
-/// Safe names only. True when none is left.
+/// before (or without) a durable transaction journal, or by `leave_stages_for_later`,
+/// and the files of settled jobs. Safe names only. True when none is left.
 pub fn cleanup_orphan_stages(app: &tauri::AppHandle) -> Result<bool, String> {
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     cleanup_orphan_stages_in(&cache_dir)
@@ -540,10 +570,10 @@ fn stage_named_by_active_journal(
     journal.is_some_and(|journal| journal.stage == stage)
 }
 
-/// Pending records prove artifact identity, never transaction disposition.
+/// These fields prove artifact identity, never transaction disposition.
 /// Sidecars and archive backups can carry the only remaining recovery evidence
-/// or the user's original files, so absent recovery proof they stay together
-/// with the record that names them.
+/// or the user's original files, so without the journal of a settled job they
+/// stay together with the record that names them.
 fn pending_record_has_evidence(record: &PendingStageRecord) -> bool {
     record.move_plan_identity.is_some()
         || record.move_identity_log_identity.is_some()
@@ -571,26 +601,31 @@ fn cleanup_orphan_stages_in(cache_dir: &std::path::Path) -> Result<bool, String>
             remaining.push(stage);
             continue;
         }
-        if pending_record_has_evidence(&stage) {
+        if stage.settled_job.is_some() || pending_record_has_evidence(&stage) {
             match transaction_artifacts_present(&path) {
                 Ok(false) => {
                     // No files remain for this stale identity record.
                     continue;
                 }
+                Ok(true) if stage.settled_job.is_some() => {}
                 Ok(true) | Err(_) => {
                     remaining.push(stage);
                     continue;
                 }
             }
         }
-        let _drive = recognize_drive([(path.clone(), &stage.identity)]);
-        let cleanup = cleanup_transaction_artifacts(
-            &path,
-            Some(&stage.identity),
-            stage.move_plan_identity.as_ref(),
-            stage.move_identity_log_identity.as_ref(),
-            &stage.archive_backup_identities,
-        );
+        let cleanup = if let Some(job) = &stage.settled_job {
+            crate::process::recovery::delete_files_left_by(&path, job)
+        } else {
+            let _drive = recognize_drive([(path.clone(), &stage.identity)]);
+            cleanup_transaction_artifacts(
+                &path,
+                Some(&stage.identity),
+                stage.move_plan_identity.as_ref(),
+                stage.move_identity_log_identity.as_ref(),
+                &stage.archive_backup_identities,
+            )
+        };
         if let Err(error) = cleanup {
             eprintln!(
                 "Keeping pending transaction artifacts for {} because cleanup failed closed: {error}",

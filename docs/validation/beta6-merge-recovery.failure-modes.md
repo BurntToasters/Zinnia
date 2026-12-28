@@ -65,8 +65,9 @@ No other source file is touched.
    both checked. Covered by the same test (details contain both paths).
 4. F2.4: `Strict` rollback must stay a hard error for the same record, so a live
    failure is still not accepted. Covered by `strict_rollback_refuses_an_unproven_replaced_backup`.
-5. F2.5: The committed-cleanup check `backup_is_old_object` must stay a hard
-   error. Covered by the existing `legacy_nonempty_backup_without_fingerprint_is_never_deleted`.
+5. F2.5: The committed-cleanup check `backup_is_old_object` must never let such a
+   file be deleted. Since 0.8.0-beta.1 it is no error any more, and the rest of the job
+   is cleaned up. Covered by `legacy_nonempty_backup_without_fingerprint_is_never_deleted`.
 6. F2.6: The banner must count the new conflict, otherwise the message names no
    kind and the examples are not explained. The count text is checked by the
    same recovery test (the message contains "kept because the replaced original

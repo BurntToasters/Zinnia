@@ -64,12 +64,19 @@ const WINDOWS_LINK_PRIVILEGE_HINT =
 // last. Only these reasons name a member that the user can act on.
 const MEMBER_ERROR_LINE =
   /^ERROR:\s+(?:CRC Failed|Data Error|Cannot open output file|Can not open output file|Access is denied|Permission denied|Operation not permitted|Sharing violation|The process cannot access the file)\b/i;
-/** The backend's own text for a file that stayed open. */
-const OPEN_FILE_TEXT = /"([^"]+)" is being used by another process/;
+/** The backend's own texts for a file that stayed open and for one that it may not open. */
+const BACKEND_FILE_TEXTS = [
+  /"([^"]+)" is being used by another process/,
+  /Could not open (?:archive input )?((?:[\\/]|[A-Z]:[\\/]).*?): (?:Permission denied|Operation not permitted|Access is denied)/i,
+];
 const AFFECTED_FILE_MAX_CHARS = 80;
 const WINDOWS_LINK_PRIVILEGE_SIGNAL =
   "a required privilege is not held by the client";
 const SPLIT_PART_NAME_PATTERN = /\.\d{3}(?![\w.])/;
+
+function baseName(path: string): string {
+  return (path.split(/[\\/]/).pop() ?? "").trim();
+}
 
 /**
  * Base name of the one file that every error names, or "" when the output names
@@ -80,8 +87,10 @@ function firstAffectedFileName(diagnostic: string): string {
   const members = new Set<string>();
   for (const line of diagnostic.split(/\r?\n/)) {
     const trimmed = line.trim();
-    const openFile = OPEN_FILE_TEXT.exec(trimmed)?.[1] ?? "";
-    if (openFile && !openFile.startsWith(".zinnia-")) members.add(openFile);
+    for (const text of BACKEND_FILE_TEXTS) {
+      const name = baseName(text.exec(trimmed)?.[1] ?? "");
+      if (name && !name.startsWith(".zinnia-")) members.add(name);
+    }
     if (!MEMBER_ERROR_LINE.test(trimmed)) continue;
     const parts = trimmed.split(" : ");
     if (parts.length < 2) continue;
@@ -89,8 +98,7 @@ function firstAffectedFileName(diagnostic: string): string {
     if (member) members.add(member);
   }
   if (members.size !== 1) return "";
-  const member = [...members][0] ?? "";
-  const name = (member.split(/[\\/]/).pop() ?? "").trim();
+  const name = baseName([...members][0] ?? "");
   if (!name) return "";
   const chars = [...name];
   if (chars.length <= AFFECTED_FILE_MAX_CHARS) return name;

@@ -508,7 +508,7 @@
       "destination": "preexisting",
       "fileSystem": "FAT32",
       "entries": 3,
-      "emptyFile": true,
+      "emptyFiles": ["empty.txt"],
       "expect": "rolled-back"
     },
     {
@@ -518,7 +518,7 @@
       "destination": "preexisting",
       "fileSystem": "FAT32",
       "entries": 3,
-      "emptyFile": true,
+      "emptyFiles": ["empty.txt"],
       "publishedFilesEditedAfterCrash": ["out/empty.txt", "out/entry-0001.txt"],
       "expect": "acknowledgeable-kept"
     },
@@ -639,6 +639,100 @@
       "expect": "rolled-back"
     },
     {
+      "id": "create-hidden-old-archive-replaced",
+      "operation": "create",
+      "point": "after-old-archive-moved",
+      "output": "existing",
+      "userArchiveAfterCrash": "out/archive.7z",
+      "oldVolumeDeletedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-hidden-old-archive-deleted-0.7",
+      "operation": "create",
+      "point": "after-old-archive-moved",
+      "output": "existing",
+      "journalOf07AfterCrash": true,
+      "oldVolumeDeletedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-committed-drive-missing",
+      "operation": "create",
+      "point": "after-commit",
+      "output": "existing",
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing",
+      "expectWithDrive": "committed"
+    },
+    {
+      "id": "create-undone-drive-missing",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "crashAgainAt": "during-stage-delete",
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing"
+    },
+    {
+      "id": "create-unpublished-drive-missing",
+      "operation": "create",
+      "point": "before-promote",
+      "output": "existing",
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing"
+    },
+    {
+      "id": "extract-replace-committed-drive-missing",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "conflict",
+      "policy": "replace",
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing",
+      "expectWithDrive": "committed"
+    },
+    {
+      "id": "extract-unpublished-drive-missing",
+      "operation": "extract",
+      "point": "before-log-record",
+      "destination": "conflict",
+      "policy": "replace",
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing"
+    },
+    {
+      "id": "extract-unlogged-copy-drive-missing",
+      "operation": "extract",
+      "point": "after-copy-created",
+      "destination": "conflict",
+      "policy": "skip",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "driveDisconnectedAfterCrash": true,
+      "orphanSweepRestart": true,
+      "expect": "cleared-parent-missing"
+    },
+    {
+      "id": "extract-fat-empty-user-file",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "fileSystem": "FAT32",
+      "entries": 3,
+      "emptyFiles": ["first-empty.txt", "last-empty.txt"],
+      "userFilesAfterCrash": ["out/last-empty.txt"],
+      "userFilesAreEmpty": true,
+      "expect": "rolled-back"
+    },
+    {
       "id": "create-fat-reconnected",
       "operation": "create",
       "point": "mid-promotion",
@@ -738,5 +832,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 236
+  "suiteCount": 260
 }

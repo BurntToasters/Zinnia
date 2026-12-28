@@ -132,7 +132,7 @@ pub(crate) fn extract_journal_format_version(replaces_files: bool) -> u32 {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct CleanupJournal {
     /// Serialized format version. Missing (0) identifies a pre-0.7 journal that
@@ -186,18 +186,14 @@ pub(crate) struct CleanupJournal {
     /// orphan before any rollback touches the stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) child_process: Option<ChildProcessRecord>,
-    /// Set when a committed Replace could not delete every backup. The next
-    /// attempt is the last one before recovery finishes without them.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) backups_kept_once: bool,
     /// Set right before the complete stage is renamed to a new folder, which is the whole job.
     /// When the stage is gone after that, nothing is left to do or to undo.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) extract_stage_complete: bool,
     /// How many files of the old archive Zinnia has begun to move aside. A later one that is
-    /// missing was never touched.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub(crate) previous_archive_moved: usize,
+    /// missing was never touched. An archive journal without this number is from 0.7.x.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_archive_moved: Option<usize>,
 }
 
 /// Pid plus start time identify one process. A pid alone can be reused after a
@@ -582,10 +578,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
 pub(crate) fn cleanup_journal_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
         .path()
@@ -900,8 +892,8 @@ pub(crate) fn ensure_journal_path_writable_at(path: &std::path::Path) -> Result<
             );
         }
         // A committed extraction journal is retained only when a replaced-file
-        // backup could not be deleted and the documented retry is still owed.
-        // Overwriting it here would erase that promise.
+        // backup could not be deleted. Overwriting it here would lose the only
+        // record of that file.
         if !journal.archive && journal.extract_phase == Some(ExtractJournalPhase::Committed) {
             return Err(
                 "A committed extraction still needs its replaced-file backup cleanup and retry; recovery must finish before a new transaction starts."
@@ -983,21 +975,6 @@ fn persist_journal(path: &std::path::Path, json: &str) -> Result<(), JournalWrit
         .map_err(JournalWriteFailure::from_durable_write)
 }
 
-/// Records on a committed journal that a backup could not be deleted. The
-/// journal stays, and the next recovery makes its last attempt.
-pub(crate) fn mark_replaced_backups_kept(
-    path: &std::path::Path,
-) -> Result<(), JournalWriteFailure> {
-    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
-        JournalWriteFailure::not_published(
-            "Extraction recovery journal disappeared before it was marked.".to_string(),
-        )
-    })?;
-    journal.backups_kept_once = true;
-    let json = encode_cleanup_journal(&mut journal)?;
-    persist_journal(path, &json)
-}
-
 /// Serialize a journal in the format this build writes. Every write stamps the
 /// current format version, including rewrites of journals read from disk.
 pub(crate) fn encode_cleanup_journal(journal: &mut CleanupJournal) -> Result<String, String> {
@@ -1049,7 +1026,6 @@ pub(crate) fn write_cleanup_journal_at(
 ) -> Result<bool, JournalWriteFailure> {
     let journal = if let Some((stage, destination)) = &plan.staged_extract {
         Some(CleanupJournal {
-            backups_kept_once: false,
             format_version: extract_journal_format_version(replaces_files),
             stage: stage.clone(),
             destination: destination.clone(),
@@ -1067,7 +1043,7 @@ pub(crate) fn write_cleanup_journal_at(
             archive_phase: None,
             child_process: None,
             extract_stage_complete: false,
-            previous_archive_moved: 0,
+            previous_archive_moved: None,
         })
     } else if let Some((staged_archive, destination)) = &plan.staged_archive {
         let stage = staged_archive
@@ -1092,7 +1068,6 @@ pub(crate) fn write_cleanup_journal_at(
             })
             .collect();
         Some(CleanupJournal {
-            backups_kept_once: false,
             format_version: CLEANUP_JOURNAL_FORMAT_VERSION,
             stage,
             destination: destination.clone(),
@@ -1110,7 +1085,7 @@ pub(crate) fn write_cleanup_journal_at(
             archive_phase: Some(ArchiveJournalPhase::InProgress),
             child_process: None,
             extract_stage_complete: false,
-            previous_archive_moved: 0,
+            previous_archive_moved: Some(0),
         })
     } else {
         None
@@ -1161,7 +1136,6 @@ pub(crate) fn update_archive_journal_at(
         .map(|snapshot| snapshot.path.clone())
         .collect::<Vec<_>>();
     let mut journal = CleanupJournal {
-        backups_kept_once: false,
         format_version: CLEANUP_JOURNAL_FORMAT_VERSION,
         stage,
         destination: destination.clone(),
@@ -1189,7 +1163,7 @@ pub(crate) fn update_archive_journal_at(
         archive_phase: Some(ArchiveJournalPhase::InProgress),
         child_process: existing.child_process,
         extract_stage_complete: false,
-        previous_archive_moved: 0,
+        previous_archive_moved: Some(0),
     };
     let json = encode_cleanup_journal(&mut journal)?;
     persist_journal(journal_path, &json)
@@ -1399,11 +1373,11 @@ fn same_recorded_identity(actual: Option<&FileIdentity>, expected: Option<&FileI
 /// instead of rejecting a log without a plan. The journal is re-read and its
 /// stage, destination, stage identity, sidecar identities and phase are matched
 /// first, so a journal that changed after the rollback is never overwritten
-/// with stale state.
+/// with stale state. Returns the journal as it is now.
 pub(crate) fn mark_extract_journal_rolled_back_at(
     path: &std::path::Path,
     expected: &CleanupJournal,
-) -> Result<(), JournalWriteFailure> {
+) -> Result<CleanupJournal, JournalWriteFailure> {
     let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
         JournalWriteFailure::not_published(
             "Extraction recovery journal disappeared before its rollback checkpoint was recorded."
@@ -1438,7 +1412,8 @@ pub(crate) fn mark_extract_journal_rolled_back_at(
     }
     journal.extract_phase = Some(ExtractJournalPhase::RolledBack);
     let json = encode_cleanup_journal(&mut journal)?;
-    persist_journal(path, &json)
+    persist_journal(path, &json)?;
+    Ok(journal)
 }
 
 pub(crate) fn record_archive_journal_backup_at(
@@ -1494,7 +1469,7 @@ pub(crate) fn record_archive_journal_backup_at(
     // still-open handle afterward. Some FAT-family filesystems can change their
     // legacy file ID when a rename uses a longer directory entry.
     journal.previous_archive_identities[index] = Some(identity.clone());
-    journal.previous_archive_moved = journal.previous_archive_moved.max(index + 1);
+    journal.previous_archive_moved = journal.previous_archive_moved.max(Some(index + 1));
     let json = encode_cleanup_journal(&mut journal)?;
     persist_journal(path, &json)?;
     if let Some(cache_dir) = &plan.cache_dir {
@@ -1571,8 +1546,14 @@ pub(crate) fn record_archive_journal_published_at(
 /// Records that an archive job was undone, before its hidden folder is deleted. That deletion
 /// can stop or fail, and the user can move the archive away before the next start. So the record
 /// must not say any more that a file of it was moved or published. Without this mark the next
-/// start asks a question too many, so a failure is no reason to stop.
-pub(crate) fn mark_archive_journal_undone(path: &std::path::Path, expected: &CleanupJournal) {
+/// start asks a question too many, so a failure is no reason to stop. Returns the new record.
+pub(crate) fn mark_archive_journal_undone(
+    path: &std::path::Path,
+    expected: &CleanupJournal,
+) -> CleanupJournal {
+    let mut undone = expected.clone();
+    undone.previous_archive_moved = Some(0);
+    undone.next_archive_identities.fill(None);
     let is_same_job = |journal: &CleanupJournal| {
         let stages = (
             journal.extract_stage_identity.as_ref(),
@@ -1585,12 +1566,10 @@ pub(crate) fn mark_archive_journal_undone(path: &std::path::Path, expected: &Cle
             && matches!(stages, (Some(actual), Some(want)) if file_identities_match(actual, want))
     };
     let marked = (|| {
-        let mut journal = read_cleanup_journal_at(path)?
+        read_cleanup_journal_at(path)?
             .filter(is_same_job)
             .ok_or_else(|| JournalWriteFailure::not_published("it is not the same job any more"))?;
-        journal.previous_archive_moved = 0;
-        journal.next_archive_identities.fill(None);
-        let json = encode_cleanup_journal(&mut journal)?;
+        let json = encode_cleanup_journal(&mut undone)?;
         persist_journal(path, &json)
     })();
     if let Err(failure) = marked {
@@ -1599,6 +1578,7 @@ pub(crate) fn mark_archive_journal_undone(path: &std::path::Path, expected: &Cle
             failure.message()
         );
     }
+    undone
 }
 
 pub(crate) fn mark_archive_journal_committed_at(

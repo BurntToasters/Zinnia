@@ -16,6 +16,7 @@ import {
   dismissToasts,
   openBrowseArchive,
   openQuickExtract,
+  queueConfirmResult,
   startPowerCompress,
   startPowerExtract,
   toastTexts,
@@ -30,11 +31,17 @@ import {
   treeManifest,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
-import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
+import {
+  createSplitArchive,
+  makeUnreadable,
+  removeFolder,
+  writeFiles,
+  wrongFiles,
+} from "../helpers/files.js";
 
 // A job ends while its own files cannot be deleted. That must not block Zinnia, and
 // the next job must finish the cleanup.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R10).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R10, S42).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -53,6 +60,8 @@ const EXISTING = { "kept.txt": "mine\n" };
 const CLEANUP_WAITS = /files of this job could not be cleaned up yet/i;
 /** No job here needs longer once the app goes on. */
 const SOON_MS = 8_000;
+/** Only the owner of the parent folder can keep a folder there on Linux. */
+const NO_DELETION_BLOCK = process.platform === "linux";
 
 let unblock = null;
 let goesOnAt = 0;
@@ -297,10 +306,31 @@ describe("a job whose files cannot be deleted at first", function () {
     await assertRecovers("moving-files", before, messages, { blocked: true });
   });
 
+  // The volume that was moved aside is back, so nothing is left to decide.
+  it("fails to replace a split archive", async function () {
+    if (NO_DELETION_BLOCK) this.skip();
+    const archive = createSplitArchive(WORK);
+    const before = treeManifest(WORK);
+    await queueConfirmResult(true);
+    await startPowerCompress(LARGE, archive, {
+      format: "7z",
+      level: "0",
+      splitSize: "custom",
+      splitCustom: "10m",
+    });
+    const held = [WORK, ".zinnia-archive-", blockOnlyDeletion];
+    const heldAt = await blockWhileHeld(...held);
+    const makeReadable = makeUnreadable(`${archive}.002`);
+    assertStillHeld(heldAt);
+    const messages = await waitForToast("the failed archive");
+    makeReadable();
+    assert.match(messages.join("\n"), /permission|denied/i);
+    await assertRecovers("replaced-archive", before, messages);
+  });
+
   describe("and that has worked", () => {
     before(function () {
-      // Only the owner of a parent folder can keep a folder there.
-      if (process.platform === "linux") this.skip();
+      if (NO_DELETION_BLOCK) this.skip();
     });
 
     it("extracts into an existing folder", async () => {

@@ -254,11 +254,11 @@ or a rename with no backup.
 3. A stage removed while its sibling plan still names a backup: recovery first
    checks the journal phase. An uncommitted journal uses the existing rollback
    path. A committed journal must never roll back: it finishes the transaction
-   with `finish_committed_extract`, which removes only identity-matched backups
-   and sidecars, keeps the published bytes, and clears the journal (or retains
-   it once when a backup cannot be deleted). The committed case can occur
-   because the stage and the plan are siblings, so removing the stage on its
-   own leaves the plan behind.
+   with `finish_settled_job`, which removes only identity-matched backups
+   and sidecars, keeps the published bytes, and clears the journal. When a
+   backup cannot be deleted, the job goes to the pending list first. The
+   committed case can occur because the stage and the plan are siblings, so
+   removing the stage on its own leaves the plan behind.
 - Rust tests: `committed_missing_stage_move_plan_recovery_keeps_published_bytes`
   (new), `committed_missing_stage_move_plan_recovery_retains_journal_once`
   (new, Unix).
@@ -320,22 +320,21 @@ or a rename with no backup.
 ## F12: Backup that cannot be deleted after the commit (retry 1)
 
 1. The run that could not delete a backup stays a success and keeps the stage,
-   plan, identity log and journal. The journal records `backups_kept_once`. The
-   run result carries the notice `replaced-backup-kept` with the count and the
-   backup paths as examples.
+   plan, identity log and journal. The run result carries the notice
+   `replaced-backup-kept` with the count and the backup paths as examples.
 2. Every backup is tried, not only the first one that fails.
 3. The next run (every extraction or create calls recovery first) or the next
-   start tries again. If that attempt fails too, recovery writes the backup
-   paths to stderr, removes the stage, plan and identity log, clears the
-   journal and returns Ok. Nothing is blocked. An old copy left under its backup
-   name is acceptable.
+   start tries again. If that attempt fails too, recovery moves the job to the
+   pending list and clears the journal, so nothing is blocked. Every later start
+   tries again (S42 in `v080-engine.failure-modes.md`). Until 0.7.1 the second
+   attempt was the last one, and the old copy stayed under its backup name.
 4. At startup, `cleanup_orphan_stages` skips the stage that the retained journal
    names. Otherwise it would remove the plan right after recovery returned Ok.
 5. The refusal in `ensure_journal_path_writable_at` that asked for a restart is
    removed. It cannot trigger, because recovery runs before every write and
    either clears a retained committed journal or returns an error that stops the
    run.
-- Rust tests: `committed_backup_delete_failure_is_kept_once_then_finished` (new),
+- Rust tests: `committed_backup_delete_failure_is_left_for_later`,
   `delete_persisted_replaced_backups_tries_every_backup` (new),
   `startup_orphan_cleanup_keeps_the_stage_of_a_retained_journal` (new).
 - Vitest: `replaced-backup-kept` text in utils.test.ts (new tests).
@@ -495,8 +494,8 @@ Failure inventory:
    acknowledgeable `UnprovenReplacedBackup` conflict before anything for that
    record is touched. The conflict names the target and the backup, says the
    replaced original is at the backup path, and is counted in the Ambiguous
-   banner, so the app is not locked out. Strict rollback and the committed
-   cleanup check (`backup_is_old_object`) stay hard errors.
+   banner, so the app is not locked out. Strict rollback stays a hard error. The
+   committed cleanup (`backup_is_old_object`) keeps such a file and only logs it.
 4. R08-F4: The check after the backup rename must accept the unchanged old
    object and reject the same-length rewrite, so a live Replace fails closed.
 5. R08-F5: An empty old file on exFAT still matches by kind and length, and a
@@ -504,7 +503,7 @@ Failure inventory:
 
 Checks (written before the code): `replace_plan_fingerprints_nonempty_old_files`,
 `committed_replace_keeps_an_edited_backup_and_deletes_an_untouched_control`,
-`retained_edited_backup_survives_two_committed_cleanup_launches`,
+`an_edited_backup_is_all_that_stays_of_a_committed_replace`,
 `rollback_keeps_a_same_length_rewritten_replaced_backup`,
 `legacy_nonempty_backup_without_fingerprint_is_never_deleted` in
 `commit/extract_merge.rs`, plus the existing empty-file and link tests. The
@@ -517,8 +516,8 @@ file through `open_regular_file_nofollow` and
 identity, so the plan's `ReplacedFile.identity` carries
 `ObjectFingerprint::File { len, sha256 }`. Empty files and links keep the old
 rules. `backup_is_old_object` accepts the unchanged fingerprinted object,
-returns false for a foreign object at the generated name, and reports a
-same-inode rewrite or a legacy nonempty record without a fingerprint as kept.
+and returns false for a foreign object at the generated name, for a same-inode
+rewrite, and for a legacy nonempty record without a fingerprint. Those are kept.
 Restore classifies the backup through `replaced_backup_state_at`: a nonempty
 regular backup without a fingerprint is refused before any target or temp is
 touched, so the backup and the visible target are both preserved. Empty files

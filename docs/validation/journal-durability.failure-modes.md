@@ -80,9 +80,10 @@ keep the "Archive recovery ownership update failed" context so
 `commit_failure_should_scrub_staging` retains the stage and journal instead of
 scrubbing a recovery-owned transaction.
 
-F8. The `backups_kept_once` marker is visible but unconfirmed.
-Expected: no live backup disposal. The journal and backups are retained; the
-next launch retries the documented two-attempt policy.
+F8. A committed Replace could not delete a backup, and the job moves from the
+journal to the pending list.
+Expected: the list is written first, and the journal is cleared after that. When
+the list cannot be written, the journal stays and the start reports it.
 
 F9. Unsupported directory flush (Windows access denied, invalid function, not
 supported, invalid parameter; Unix full-sync fallback).
@@ -99,7 +100,8 @@ the write as durable. This does not weaken a real `EIO`-class failure.
 - `src-tauri/src/process/commit/archive_promote.rs`: archive commit point.
 - `src-tauri/src/process/commands/run.rs`: preparation registration branch.
 - `src-tauri/src/process/recovery.rs`: pre-recovery journal-directory proof,
-  committed-marker recovery, and the `backups_kept_once` retry.
+  committed-marker recovery.
+- `src-tauri/src/process/recovery/settled.rs`: the move to the pending list.
 
 ## Evidence
 

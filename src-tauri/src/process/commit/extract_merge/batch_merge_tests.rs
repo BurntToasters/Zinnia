@@ -2786,8 +2786,10 @@ fn replace_plan_fingerprints_nonempty_old_files() {
     let edited = plan[0].replaced.as_ref().expect("edited record");
     std::fs::write(&edited.backup, "NEW CONTENTS\n").expect("same-length rewrite");
     assert_eq!(std::fs::read(&edited.backup).unwrap().len(), OLD_TEXT.len());
-    let error = remove_one_backup(edited).expect_err("a same-length edit is not the old object");
-    assert!(error.contains("no longer the old file"), "{error}");
+    assert!(
+        !remove_one_backup(edited).expect("the edited backup can be read"),
+        "a same-length edit is not the old object"
+    );
     assert_eq!(
         std::fs::read(&edited.backup).unwrap(),
         b"NEW CONTENTS\n",
@@ -2800,8 +2802,8 @@ fn replace_plan_fingerprints_nonempty_old_files() {
     fixture.remove();
 }
 
-/// R08: committed cleanup reports and keeps an edited backup while the
-/// untouched control in the same plan is deleted.
+/// R08: committed cleanup keeps an edited backup while the untouched control
+/// in the same plan is deleted.
 #[test]
 fn committed_replace_keeps_an_edited_backup_and_deletes_an_untouched_control() {
     let entries = ["a.txt", "b.txt"];
@@ -2831,17 +2833,13 @@ fn committed_replace_keeps_an_edited_backup_and_deletes_an_untouched_control() {
     std::fs::write(&edited_backup, "NEW CONTENTS\n").expect("same-length rewrite");
     let plan_identity = write_move_plan(&fixture.staged, &plan).expect("move plan");
 
-    let error = delete_persisted_replaced_backups(
+    delete_persisted_replaced_backups(
         &fixture.staged,
         &fixture.destination,
         Some(&plan_identity),
         None,
     )
-    .expect_err("the edited backup is kept and reported");
-    assert!(
-        error.contains(&edited_backup.display().to_string()),
-        "{error}"
-    );
+    .expect("the edited backup is no reason to keep the job");
     assert_eq!(
         std::fs::read(&edited_backup).unwrap(),
         b"NEW CONTENTS\n",
@@ -2926,8 +2924,8 @@ fn legacy_nonempty_backup_without_fingerprint_is_never_deleted() {
         old_name: None,
     };
     assert!(
-        backup_is_old_object(&legacy).is_err(),
-        "an unproven nonempty backup is reported, not accepted"
+        !backup_is_old_object(&legacy).expect("the legacy backup can be read"),
+        "an unproven nonempty backup is not accepted"
     );
     let plan = vec![MoveRecord {
         source: staged.join("doc.txt"),
@@ -2938,27 +2936,22 @@ fn legacy_nonempty_backup_without_fingerprint_is_never_deleted() {
     }];
     let plan_identity = write_move_plan(&staged, &plan).expect("move plan");
 
-    let error =
-        delete_persisted_replaced_backups(&staged, &destination, Some(&plan_identity), None)
-            .expect_err("legacy content is never silently deleted");
-    assert!(
-        error.contains("without a content fingerprint") || error.contains("no longer the old file"),
-        "{error}"
+    delete_persisted_replaced_backups(&staged, &destination, Some(&plan_identity), None)
+        .expect("legacy content is no reason to keep the job");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        OLD_TEXT.as_bytes(),
+        "legacy content is never deleted"
     );
-    assert_eq!(std::fs::read(&backup).unwrap(), OLD_TEXT.as_bytes());
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// R08 acceptance: the edited backup survives two committed-cleanup
-/// launches, the untouched control cleans up, and the journal is cleared.
+/// R08 acceptance: the edited backup survives the committed cleanup, and
+/// everything else of the job is gone after it.
 #[test]
-fn retained_edited_backup_survives_two_committed_cleanup_launches() {
+fn an_edited_backup_is_all_that_stays_of_a_committed_replace() {
     let entries = ["a.txt", "b.txt"];
-    let fixture = replace_fixture(
-        "zinnia-replace-fingerprint-two-launches",
-        &entries,
-        &entries,
-    );
+    let fixture = replace_fixture("zinnia-replace-fingerprint-launch", &entries, &entries);
     let mut reserved = std::collections::HashSet::new();
     let mut plan = Vec::new();
     let mut skips = ExistingSkips::default();
@@ -3009,27 +3002,9 @@ fn retained_edited_backup_survives_two_committed_cleanup_launches() {
     let journal: crate::process::journal::CleanupJournal =
         serde_json::from_value(journal_json).expect("journal parses");
 
-    crate::process::recovery::finish_committed_extract(&journal, &journal_path)
-        .expect("the first failure is kept for the next launch");
-    assert!(
-        !untouched_backup.exists(),
-        "the untouched control is removed on the first retry"
-    );
-    assert_eq!(
-        std::fs::read(&edited_backup).expect("edited backup"),
-        b"NEW CONTENTS\n"
-    );
-    let kept = crate::process::journal::read_cleanup_journal_at(&journal_path)
-        .expect("journal reads")
-        .expect("journal stays for the retry");
-    assert!(kept.backups_kept_once);
-
-    crate::process::recovery::finish_committed_extract(&kept, &journal_path)
-        .expect("the second launch finishes without deleting the edit");
-    assert!(
-        !journal_path.exists(),
-        "the second attempt clears the journal"
-    );
+    crate::process::recovery::recover_missing_extract_stage(&journal, &journal_path)
+        .expect("the edited backup does not stop the start");
+    assert!(!journal_path.exists(), "the journal is cleared");
     assert_eq!(
         std::fs::read(&edited_backup).expect("edited backup survives"),
         b"NEW CONTENTS\n",
@@ -3121,7 +3096,7 @@ fn delete_persisted_replaced_backups_tries_every_backup() {
 
 #[cfg(unix)]
 #[test]
-fn committed_backup_delete_failure_is_kept_once_then_finished() {
+fn committed_backup_delete_failure_is_left_for_later() {
     // Root ignores directory permissions, so this check needs a normal user.
     // SAFETY: geteuid takes no arguments and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
@@ -3165,24 +3140,28 @@ fn committed_backup_delete_failure_is_kept_once_then_finished() {
     let journal: crate::process::journal::CleanupJournal =
         serde_json::from_value(journal_json).expect("journal parses");
 
-    crate::process::recovery::finish_committed_extract(&journal, &journal_path)
-        .expect("the first failure is kept for the next attempt");
-    let kept = crate::process::journal::read_cleanup_journal_at(&journal_path)
-        .expect("journal reads")
-        .expect("journal stays");
-    assert!(kept.backups_kept_once, "the first failure is recorded");
+    crate::process::recovery::recover_missing_extract_stage(&journal, &journal_path)
+        .expect("the failure does not block the app");
+    assert!(!journal_path.exists(), "the journal is cleared");
     assert!(move_plan_path(&fixture.staged).exists(), "the plan stays");
-
-    crate::process::recovery::finish_committed_extract(&kept, &journal_path)
-        .expect("the second failure does not block the app");
-    assert!(
-        !journal_path.exists(),
-        "the journal is cleared after the second failure"
-    );
 
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
         .expect("unlock destination");
+    assert_eq!(
+        crate::process::cleanup_orphan_stages_at(&fixture.root),
+        Ok(true)
+    );
+    let names: Vec<_> = std::fs::read_dir(&fixture.destination)
+        .expect("destination")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with(".zinnia-")),
+        "{names:?}"
+    );
     fixture.remove();
 }
 
@@ -3387,9 +3366,8 @@ fn strict_rollback_refuses_an_unproven_replaced_backup() {
     fixture.remove();
 }
 
-/// A Replace record after the new object was published and the user then
-/// edited the target. The backup is absent. The identity is not the edited
-/// file's, so the target is Changed against it.
+/// A Replace record whose new object is still staged, while the user has
+/// edited the old file. So nothing was moved, and the backup is absent.
 fn user_edit_replace_fixture(prefix: &str) -> (Fixture, MoveRecord) {
     let root = temp_root(prefix);
     let destination = root.join("out");
@@ -3397,6 +3375,7 @@ fn user_edit_replace_fixture(prefix: &str) -> (Fixture, MoveRecord) {
     std::fs::create_dir_all(&staged).expect("stage");
     let source = staged.join("doc.txt");
     std::fs::write(&source, "new bytes\n").expect("staged new bytes");
+    let staged_identity = path_identity_with_fingerprint(&source).expect("staged identity");
     let target = destination.join("doc.txt");
     std::fs::write(&target, "user edit\n").expect("user edit");
     let old = root.join("old.txt");
@@ -3407,7 +3386,7 @@ fn user_edit_replace_fixture(prefix: &str) -> (Fixture, MoveRecord) {
         source,
         target,
         publish_temp: None,
-        publish_identity: Some(missing_published_identity(&destination)),
+        publish_identity: Some(staged_identity),
         replaced: Some(ReplacedFile {
             backup: destination.join(format!(".zinnia-replaced-{}", "4".repeat(32))),
             identity: old_identity,

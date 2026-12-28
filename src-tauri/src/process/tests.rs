@@ -3770,10 +3770,10 @@ fn directory_partial_publish_rollback_preserves_replacement_tree() {
 }
 
 #[test]
-fn hardlink_partial_publish_rollback_fails_closed_without_identity() {
+fn rollback_keeps_a_file_with_the_name_of_an_unrecorded_one() {
     use super::commit::rollback_move_records;
 
-    let root = temp_root("zinnia-hardlink-rollback-missing-id");
+    let root = temp_root("zinnia-rollback-missing-id");
     let staged = root.join("staged");
     let destination = root.join("destination");
     std::fs::create_dir_all(&staged).expect("staged tree");
@@ -3781,15 +3781,16 @@ fn hardlink_partial_publish_rollback_fails_closed_without_identity() {
     let source = staged.join("new.txt");
     let target = destination.join("new.txt");
     std::fs::write(&source, b"staged copy").expect("staged source");
-    std::fs::write(&target, b"published").expect("published target");
+    std::fs::write(&target, b"user file").expect("user file");
     let plan = vec![MoveRecord {
         source,
-        target,
+        target: target.clone(),
         publish_temp: None,
         publish_identity: None,
         replaced: None,
     }];
-    assert!(rollback_move_records(&staged, &destination, &plan).is_err());
+    rollback_move_records(&staged, &destination, &plan).expect("nothing was published");
+    assert_eq!(std::fs::read(&target).expect("user file"), b"user file");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5197,6 +5198,7 @@ fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
         replaced: None,
     }];
     let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+    let log_identity = write_identity_log(&stage, &plan).expect("identity log");
     let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
     std::fs::remove_dir(&stage).expect("the user removed the stage");
     let journal_path = root.join("active-transaction.json");
@@ -5208,7 +5210,7 @@ fn missing_stage_user_deleted_file_recovery_is_acknowledgeable() {
         extract_stage_placement: Some(ExtractStagePlacement::InsideDestination),
         move_plan_sidecar: true,
         move_plan_identity: Some(plan_identity),
-        move_identity_log_identity: None,
+        move_identity_log_identity: Some(log_identity),
         previous_archive_family: Vec::new(),
         previous_archive_identities: Vec::new(),
         next_archive_family: Vec::new(),
@@ -5471,7 +5473,7 @@ fn committed_missing_stage_move_plan_recovery_keeps_published_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
+fn committed_missing_stage_move_plan_recovery_is_finished_later() {
     use std::os::unix::fs::PermissionsExt as _;
 
     // Root ignores directory permissions, so this case needs a normal user.
@@ -5537,7 +5539,7 @@ fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
     std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o555))
         .expect("lock the destination");
     recover_missing_extract_stage(&journal, &journal_path)
-        .expect("the first backup deletion failure is kept for the next attempt");
+        .expect("the backup deletion failure does not stop the start");
     assert_eq!(
         std::fs::read(&target).expect("published file"),
         b"new bytes",
@@ -5548,17 +5550,15 @@ fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
         move_plan_path(&stage).exists(),
         "the plan is kept for the next attempt"
     );
-    let kept = super::journal::read_cleanup_journal_at(&journal_path)
-        .expect("retained journal reads")
-        .expect("the journal is retained once");
-    assert!(
-        kept.backups_kept_once,
-        "the first backup deletion failure is recorded"
-    );
+    assert!(!journal_path.exists(), "the journal is cleared");
 
     std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
         .expect("unlock the destination");
-    recover_missing_extract_stage(&kept, &journal_path).expect("the second attempt finishes");
+    assert_eq!(
+        cleanup_orphan_stages_at(&root),
+        Ok(true),
+        "the next attempt finishes"
+    );
     assert_eq!(
         std::fs::read(&target).expect("published file"),
         b"new bytes",
@@ -5569,7 +5569,6 @@ fn committed_missing_stage_move_plan_recovery_retains_journal_once() {
         !move_plan_path(&stage).exists(),
         "the retry removes the plan"
     );
-    assert!(!journal_path.exists(), "the retry clears the journal");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -5614,14 +5613,14 @@ fn extraction_cleanup_preserves_stage_when_sidecar_cleanup_fails() {
 }
 
 #[test]
-fn committed_format_one_extraction_reports_an_unreadable_sidecar() {
+fn committed_format_one_extraction_keeps_an_unreadable_sidecar() {
     let root = temp_root("zinnia-format-one-committed");
     let destination = root.join("destination");
     let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&stage).expect("stage");
     std::fs::write(stage.join("payload.txt"), b"payload").expect("stage payload");
-    // Format 1 never recorded a backup plan. Its sidecar is not parsed for one,
-    // so an unparsable plan must not keep the stage.
+    // Format 1 never recorded a backup plan, so its sidecar is not parsed for one.
+    // But a file that is not the recorded plan is not deleted.
     std::fs::write(move_plan_path(&stage), b"not a move plan").expect("sidecar");
     let plan_identity =
         super::journal::path_identity(&move_plan_path(&stage)).expect("plan identity");
@@ -5647,11 +5646,12 @@ fn committed_format_one_extraction_reports_an_unreadable_sidecar() {
         ..CleanupJournal::default()
     };
 
-    let result = crate::process::recovery::finish_committed_extract(&journal, &journal_path);
-    // Before the backup step was limited to format 2, this error was swallowed.
-    assert!(
-        result.is_err(),
-        "an unreadable format 1 sidecar is reported"
+    recover_missing_extract_stage(&journal, &journal_path)
+        .expect("the sidecar of a complete job does not stop the start");
+    assert_eq!(
+        cleanup_orphan_stages_at(&root),
+        Ok(false),
+        "the job is noted"
     );
     assert!(stage.exists(), "the stage stays with its sidecar");
     let _ = std::fs::remove_dir_all(root);
@@ -12267,7 +12267,7 @@ mod rollback_checkpoint_tests {
         let record = published_direct(&stage, &destination, "published.txt", b"published\n");
         let plan = vec![record];
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12281,21 +12281,23 @@ mod rollback_checkpoint_tests {
         write_journal(&journal_path, &journal);
 
         // Cleanup fails after the rollback and checkpoint because an unexpected
-        // backup artifact is present. This leaves the same on-disk state as a
-        // crash between the two unlinks, with the checkpoint observable.
+        // backup artifact is present. This leaves the same files as a crash
+        // between the two unlinks, and the checkpoint goes to the pending list.
         let blocker = stage.with_file_name(format!(
             "{}.backup-0",
             stage.file_name().expect("stage name").to_string_lossy()
         ));
         std::fs::write(&blocker, b"not owned").expect("blocker");
-        recover_journal_path_at(&journal_path).expect_err("cleanup fails closed");
+        recover_journal_path_at(&journal_path).expect("the undone job does not stop the start");
         assert!(
             !destination.join("published.txt").exists(),
             "the verified publication was retracted"
         );
-        let checkpoint = read_cleanup_journal_at(&journal_path)
-            .expect("journal reads")
-            .expect("checkpoint retained");
+        assert!(!journal_path.exists(), "the next job can start");
+        let list = std::fs::read(root.join("pending-stages.json")).expect("pending list");
+        let list: serde_json::Value = serde_json::from_slice(&list).expect("list json");
+        let checkpoint: CleanupJournal =
+            serde_json::from_value(list[0]["settled_job"].clone()).expect("checkpoint kept");
         assert_eq!(
             checkpoint.extract_phase,
             Some(ExtractJournalPhase::RolledBack)
@@ -12307,9 +12309,10 @@ mod rollback_checkpoint_tests {
         assert_eq!(checkpoint.stage, stage);
         assert!(stage.is_dir());
 
+        assert_eq!(cleanup_orphan_stages_at(&root), Ok(false));
+        assert!(blocker.exists(), "a file without a record stays");
         std::fs::remove_file(&blocker).expect("clear the interruption");
-        recover_journal_path_at(&journal_path).expect("cleanup resumes");
-        assert!(!journal_path.exists(), "the checkpoint was cleared");
+        assert_eq!(cleanup_orphan_stages_at(&root), Ok(true));
         assert!(!stage.exists(), "the owned stage was removed");
         assert!(!move_plan_path(&stage).exists());
         assert!(!move_identity_log_path(&stage).exists());
@@ -12522,7 +12525,7 @@ mod rollback_checkpoint_tests {
         )];
         std::fs::write(destination.join("keep.txt"), b"keep\n").expect("keep control");
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12572,7 +12575,7 @@ mod rollback_checkpoint_tests {
             b"nested\n",
         )];
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12624,7 +12627,7 @@ mod rollback_checkpoint_tests {
             },
         ];
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12681,7 +12684,7 @@ mod rollback_checkpoint_tests {
             }),
         }];
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12723,7 +12726,7 @@ mod rollback_checkpoint_tests {
         std::fs::write(destination.join("edited.txt"), b"user edit\n").expect("same-length edit");
         let plan = vec![record];
         let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
-        let log_identity = create_test_identity_log(&stage, b"");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let stage_identity = super::journal::path_identity(&stage).expect("stage identity");
         let journal_path = root.join("active-transaction.json");
         let journal = journal_for(
@@ -12791,6 +12794,14 @@ mod rollback_checkpoint_tests {
         (stage, journal)
     }
 
+    /// Makes it a job that had begun to move the old archive aside.
+    fn with_moved_old_archive(mut journal: CleanupJournal) -> CleanupJournal {
+        journal.previous_archive_family = vec![journal.destination.clone()];
+        journal.previous_archive_identities = vec![journal.extract_stage_identity.clone()];
+        journal.previous_archive_moved = Some(1);
+        journal
+    }
+
     #[test]
     fn archive_stage_parent_missing_in_progress_is_acknowledgeable_and_keeps_journal() {
         let root = temp_root("zinnia-archive-parent-missing");
@@ -12803,7 +12814,7 @@ mod rollback_checkpoint_tests {
             ArchiveJournalPhase::InProgress,
         );
         let journal_path = root.join("active-transaction.json");
-        write_journal(&journal_path, &journal);
+        write_journal(&journal_path, &with_moved_old_archive(journal));
         std::fs::remove_dir_all(&drive).expect("unplug the drive folder");
 
         let failure = recover_journal_path_at(&journal_path)
@@ -12832,12 +12843,12 @@ mod rollback_checkpoint_tests {
     }
 
     #[test]
-    fn archive_stage_parent_missing_committed_is_acknowledgeable_and_keeps_journal() {
+    fn archive_stage_parent_missing_committed_is_left_for_later() {
         let root = temp_root("zinnia-archive-parent-missing-committed");
         let drive = root.join("drive");
         std::fs::create_dir_all(&drive).expect("drive folder");
         let destination = drive.join("out.7z");
-        let (_stage, journal) = archive_journal_with_removed_stage(
+        let (_, journal) = archive_journal_with_removed_stage(
             &drive,
             &destination,
             ArchiveJournalPhase::Committed,
@@ -12846,15 +12857,9 @@ mod rollback_checkpoint_tests {
         write_journal(&journal_path, &journal);
         std::fs::remove_dir_all(&drive).expect("unplug the drive folder");
 
-        let failure = recover_journal_path_at(&journal_path)
-            .expect_err("a committed archive with a missing parent is acknowledgeable");
-        assert!(failure.can_acknowledge, "{}", failure.message);
-        assert!(
-            failure.message.contains("Reconnect the drive"),
-            "{}",
-            failure.message
-        );
-        assert!(journal_path.exists(), "the journal stays for Accept");
+        recover_journal_path_at(&journal_path).expect("there is nothing to decide");
+        assert!(!journal_path.exists(), "the next job can start");
+        assert_eq!(cleanup_orphan_stages_at(&root), Ok(false), "it is noted");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12896,7 +12901,7 @@ mod rollback_checkpoint_tests {
         journal.extract_stage_identity =
             Some(super::journal::path_identity(&other).expect("other"));
         let journal_path = root.join("active-transaction.json");
-        write_journal(&journal_path, &journal);
+        write_journal(&journal_path, &with_moved_old_archive(journal));
 
         let failure = recover_journal_path_at(&journal_path)
             .expect_err("a changed stage identity is acknowledgeable");
@@ -12922,14 +12927,17 @@ mod rollback_checkpoint_tests {
         std::fs::create_dir_all(&stage).expect("stage");
         std::fs::create_dir_all(&other).expect("other");
         let other_identity = super::journal::path_identity(&other).expect("other identity");
+        let plan = [published_direct(&stage, &destination, "new.txt", b"new\n")];
+        let plan_identity = write_move_plan(&stage, &plan).expect("move plan");
+        let log_identity = write_identity_log(&stage, &plan).expect("identity log");
         let journal_path = root.join("active-transaction.json");
 
         let replace = journal_for(
             &stage,
             &destination,
             other_identity.clone(),
-            None,
-            None,
+            Some(plan_identity.clone()),
+            Some(log_identity.clone()),
             super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
         );
         write_journal(&journal_path, &replace);
@@ -12946,8 +12954,8 @@ mod rollback_checkpoint_tests {
             &stage,
             &destination,
             other_identity,
-            None,
-            None,
+            Some(plan_identity),
+            Some(log_identity),
             super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
         );
         write_journal(&journal_path, &plain);
@@ -13057,8 +13065,53 @@ mod rollback_checkpoint_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Zinnia records its log before it writes into it, and makes none before its plan is
+    /// recorded. Somebody else was there then, so only the user can decide.
     #[test]
-    fn committed_plan_without_identity_still_fails_hard() {
+    fn unrecorded_files_in_an_unknown_state_lead_to_a_question() {
+        let mut wrong = Vec::new();
+        for (what, plan_is_recorded, log, has_stage) in [
+            ("log with content", true, b"{}\n".as_slice(), true),
+            ("log with content, no stage", true, b"{}\n", false),
+            ("plan with a log", false, b"", true),
+            ("plan with a log, no stage", false, b"", false),
+        ] {
+            let root = temp_root("zinnia-unrecorded-unknown");
+            let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
+            let plan_identity = plan_is_recorded.then(|| {
+                super::journal::regular_file_identity_with_fingerprint(&plan)
+                    .expect("plan identity")
+            });
+            create_test_identity_log(&stage, log);
+            let journal = journal_for(
+                &stage,
+                &destination,
+                super::journal::path_identity(&stage).expect("stage identity"),
+                plan_identity,
+                None,
+                super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            );
+            write_journal(&journal_path, &journal);
+            if !has_stage {
+                std::fs::remove_dir(&stage).expect("external stage removal");
+            }
+
+            let asks = recover_journal_path_at(&journal_path)
+                .is_err_and(|failure| failure.can_acknowledge);
+            let is_kept = [&journal_path, &plan, &move_identity_log_path(&stage)]
+                .iter()
+                .all(|path| path.exists())
+                && stage.exists() == has_stage;
+            if !asks || !is_kept {
+                wrong.push(format!("{what}: asks {asks}, kept {is_kept}"));
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn committed_plan_without_identity_is_kept() {
         let root = temp_root("zinnia-committed-plan-unrecorded");
         let (destination, stage, plan, journal_path) = unrecorded_plan_fixture(&root);
         let mut journal = journal_for(
@@ -13067,15 +13120,18 @@ mod rollback_checkpoint_tests {
             super::journal::path_identity(&stage).expect("stage identity"),
             None,
             None,
-            super::journal::CLEANUP_JOURNAL_FORMAT_VERSION,
+            super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION,
         );
         journal.extract_phase = Some(ExtractJournalPhase::Committed);
         write_journal(&journal_path, &journal);
 
-        let failure = recover_journal_path_at(&journal_path)
-            .expect_err("a committed publish cannot be accepted over an unauthenticated plan");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
-        assert!(plan.exists(), "the plan is preserved");
+        recover_journal_path_at(&journal_path).expect("a complete job does not stop the start");
+        assert!(!journal_path.exists(), "the next job can start");
+        assert_eq!(cleanup_orphan_stages_at(&root), Ok(false));
+        assert!(
+            plan.exists() && stage.exists(),
+            "the plan can name old files that are still hidden"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

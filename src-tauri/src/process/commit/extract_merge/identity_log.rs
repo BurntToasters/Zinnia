@@ -168,6 +168,28 @@ impl MoveIdentityLogWriter {
     }
 }
 
+/// Writes the log of a job that has recorded all identities of `plan`.
+#[cfg(test)]
+pub(crate) fn write_identity_log(
+    staged: &std::path::Path,
+    plan: &[MoveRecord],
+) -> Result<FileIdentity, String> {
+    let records: Vec<_> = plan
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            Some(MoveIdentityLogRecord {
+                index,
+                publish_temp: record.publish_temp.clone(),
+                identity: record.publish_identity.clone()?,
+            })
+        })
+        .collect();
+    let mut log = MoveIdentityLogWriter::create(staged)?;
+    log.append_batch(&records)?;
+    log.seal()
+}
+
 /// `recorded_len` is the length of the log in the journal.
 pub(super) fn hydrate_move_plan_identities(
     contents: Option<&[u8]>,

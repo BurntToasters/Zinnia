@@ -124,6 +124,8 @@ Skipping and bookkeeping:
 
 - A crash launch fails but its recovery launch still runs, finds no transaction state, and passes vacuously.
 - A crash launch fails and its recovery suite is neither run nor reported, so the final list hides it.
+- The start after a crash does not stop at its second crash point (`crashAgainAt`), and the whole run ends there, so the crash cases after it never run. It has to count as the failed recovery launch of its own case.
+- That start runs without the folders of a test profile, and the app reads and writes the data of the person who runs the tests.
 - A failed suite is reported twice (retries, or crash and recovery), or a startup-only crash launch retry is recorded as a failure before its attempts are used up.
 - A failed suite skips the per-suite cleanup, so the next suite sees a leftover profile directory, app or driver process, held port, or stage folder.
 - A failure in the shared main profile suites (`main`, `extract-window`) leaves app state that the next suite reads.

@@ -89,7 +89,7 @@ pub(crate) use commit::{
     archive_backup_path, archive_stage_has_recovery_backups, assert_safe_extract_target_ancestors,
     commit_failure_should_scrub_staging, merge_staged_extract, merge_staged_extract_with_commit,
     promote_archive_family, rollback_cleanup, rollback_persisted_move_plan, validate_move_record,
-    write_move_plan, MAX_EXTRACTED_BYTES,
+    write_identity_log, write_move_plan, MAX_EXTRACTED_BYTES,
 };
 #[cfg(test)]
 pub(crate) use commit::{

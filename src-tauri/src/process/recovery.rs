@@ -19,6 +19,11 @@ use super::journal::{
 use super::staging::path_entry_exists;
 use crate::fs_secure::in_use;
 
+mod settled;
+
+pub(crate) use settled::delete_files_left_by;
+use settled::{finish_settled_job, is_settled};
+
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Evidence for the last acknowledgment decision. It is recorded under
 /// `RECOVERY_LOCK`, binds the decision to the exact journal bytes, and is
@@ -117,7 +122,7 @@ pub(crate) fn extract_journal_is_rolled_back(journal: &CleanupJournal) -> bool {
 fn record_extract_rollback_checkpoint(
     journal: &CleanupJournal,
     journal_path: &std::path::Path,
-) -> Result<(), RecoveryFailure> {
+) -> Result<CleanupJournal, RecoveryFailure> {
     super::journal::mark_extract_journal_rolled_back_at(journal_path, journal).map_err(|failure| {
         RecoveryFailure::error(format!(
             "Extraction rollback completed, but its cleanup-only checkpoint was not proven durable; the stage, sidecars and recovery journal were retained: {failure}"
@@ -197,52 +202,6 @@ fn archive_drive_missing_failure(journal: &CleanupJournal) -> RecoveryFailure {
     ))
 }
 
-/// An in-progress extraction creates its move plan and then its identity log, and records each
-/// of them in the journal before the next step. Files are moved only after that, so one that is
-/// not recorded proves that nothing was moved, and it is deleted.
-fn delete_unrecorded_move_files(journal: &CleanupJournal) -> Result<(), RecoveryFailure> {
-    if journal.archive || !matches!(journal.extract_phase, Some(ExtractJournalPhase::InProgress)) {
-        return Ok(());
-    }
-    let plan = move_plan_path(&journal.stage);
-    let log = move_identity_log_path(&journal.stage);
-    let has_log = path_entry_exists(&log)?;
-    let (kind, path, reason) = if journal.move_plan_identity.is_none() {
-        match (path_entry_exists(&plan)?, has_log) {
-            (false, false) => return Ok(()),
-            // Zinnia never leaves this behind, so nothing about it is known.
-            (false, true) => {
-                return Err(
-                    "Extraction identity log is present without an authenticated move plan; preserving the recovery journal and sidecars."
-                        .into(),
-                )
-            }
-            (true, _) => {}
-        }
-        let reason = has_log.then(|| "its identity log is there too".to_string());
-        ("move plan", plan, reason)
-    } else if journal.move_identity_log_identity.is_none() && has_log {
-        let length = std::fs::symlink_metadata(&log)
-            .map_err(could_not_read(&log))?
-            .len();
-        let reason = (length > 0).then(|| "it is not empty".to_string());
-        ("identity log", log, reason)
-    } else {
-        return Ok(());
-    };
-    let reason = match reason {
-        Some(reason) => reason,
-        None => match crate::fs_secure::remove_regular_file_nofollow_if_exists(&path) {
-            Ok(_) => return Ok(()),
-            Err(error) => error.to_string(),
-        },
-    };
-    Err(RecoveryFailure::acknowledgeable(format!(
-        "Extraction stopped before the identity of its {kind} was recorded in the recovery journal; {} was left in place because {reason}, and nothing from that extraction was published. Accept to clear the recovery marker without changing files.",
-        path.display()
-    )))
-}
-
 /// Whether a rollback of the moved files is needed. Without the plan and its log it is not
 /// possible, and then only the user can decide.
 fn moved_files_can_be_rolled_back(journal: &CleanupJournal) -> Result<bool, RecoveryFailure> {
@@ -303,7 +262,7 @@ pub(crate) fn recover_missing_extract_stage(
     journal: &CleanupJournal,
     journal_path: &std::path::Path,
 ) -> Result<(), String> {
-    recover_missing_extract_stage_failure(journal, journal_path).map_err(|failure| failure.message)
+    recover_missing_extract_stage_outcome(journal, journal_path).map_err(|failure| failure.message)
 }
 
 #[cfg(test)]
@@ -311,49 +270,19 @@ pub(crate) fn recover_missing_extract_stage_outcome(
     journal: &CleanupJournal,
     journal_path: &std::path::Path,
 ) -> Result<(), RecoveryFailure> {
-    recover_missing_extract_stage_failure(journal, journal_path)
+    finish_or_undo_job(journal_path, journal)
 }
 
+/// For an extraction that is not settled. Either it had moved files, or its hidden folder can be
+/// the new folder now.
 fn recover_missing_extract_stage_failure(
     journal: &CleanupJournal,
     journal_path: &std::path::Path,
 ) -> Result<(), RecoveryFailure> {
-    let stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
-        "Refusing extraction recovery because the journal has no stage identity.".to_string()
-    })?;
-    if journal.extract_phase.is_none() {
-        return Err(
-            "Refusing extraction recovery because the journal has no explicit phase.".into(),
-        );
-    }
-    if extract_journal_is_rolled_back(journal) {
-        // Rollback finished before the crash or the prior launch. Only owned
-        // stage and sidecars remain, and a previously interrupted cleanup
-        // resumes by verified identities instead of refusing a log-only state.
-        // On a missing drive they wait for a later start, through their pending
-        // record, instead of blocking every job until the drive is back.
-        if let Err(error) = cleanup_extract_journal_artifacts(journal) {
-            if !stage_folder_unreachable(&journal.stage, Some(stage_identity)) {
-                return Err(error.into());
-            }
-        }
-        return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
-    }
     if journal.extract_stage_complete && journal.move_plan_identity.is_none() {
         return finish_new_folder(journal, journal_path);
     }
-
-    delete_unrecorded_move_files(journal)?;
     if extraction_move_plan_exists(journal)? {
-        if extract_journal_is_committed(journal) {
-            // The durable commit marker says publication finished. The plan is
-            // a sibling of the stage, so it can survive an independently
-            // removed stage. Finish the committed transaction instead of
-            // rolling back: only identity-matched backups and sidecars go, and
-            // the journal is cleared or retained exactly as when the stage is
-            // still present.
-            return finish_committed_extract(journal, journal_path);
-        }
         moved_files_can_be_rolled_back(journal)?;
         // The stage is gone but its authenticated plan survives. Never recreate
         // the stage at its stale creation-bound name: retract only positively
@@ -364,9 +293,8 @@ fn recover_missing_extract_stage_failure(
             journal.move_plan_identity.as_ref(),
             journal.move_identity_log_identity.as_ref(),
         )?;
-        record_extract_rollback_checkpoint(journal, journal_path)?;
-        cleanup_extract_journal_artifacts(journal).map_err(RecoveryFailure::from)?;
-        return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
+        let undone = record_extract_rollback_checkpoint(journal, journal_path)?;
+        return finish_settled_job(journal_path, &undone);
     }
 
     // Without its drive, everything of the job is missing. The records are judged after this.
@@ -398,51 +326,23 @@ fn recover_missing_extract_stage_failure(
             journal.destination.display()
         )));
     }
-    if !extract_journal_is_committed(journal) {
-        moved_files_can_be_rolled_back(journal)?;
-    }
+    moved_files_can_be_rolled_back(journal)?;
 
-    match journal.extract_stage_placement {
-        Some(super::journal::ExtractStagePlacement::InsideDestination) => {
-            if !extract_journal_is_committed(journal) {
-                // No move plan means publication never started. The destination
-                // predated the transaction, so preserve it and clear only
-                // sidecars. Record the cleanup-only phase first so an
-                // interrupted sidecar unlink can resume.
-                record_extract_rollback_checkpoint(journal, journal_path)?;
-            }
-        }
-        Some(super::journal::ExtractStagePlacement::Sibling) => {
-            if !extract_journal_is_committed(journal) {
-                // The rename and committed-marker write cannot be one durable
-                // operation. Once an in-progress sibling stage is missing, no
-                // destination identity or content fingerprint can prove that
-                // Zinnia published the live name rather than another actor
-                // installing a replacement. Preserve both it and the journal.
-                if journal_is_preserved_ambiguous_publish(journal)? {
-                    let mut failure = RecoveryFailure::acknowledgeable(
-                        "Extraction stage is missing before its sibling publish was durably committed; the destination still matches the transaction's recorded stage identity and the recovery journal was preserved. Accept to clear the recovery marker without changing files and continue.",
-                    );
-                    failure.acknowledgment_basis = AcknowledgmentBasis::LiveJournal;
-                    failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
-                    return Err(failure);
-                }
-                return Err(RecoveryFailure::acknowledgeable(
-                    "Extraction stage is missing before its sibling publish was durably committed, and the destination no longer matches the transaction's recorded stage identity. The destination and recovery journal were preserved. Accept to clear the recovery marker without changing files and continue.",
-                ));
-            }
-            // A durable commit marker authorizes cleanup of Zinnia's sidecars,
-            // but never removal, movement, or ownership claims for destination.
-        }
-        None => {
-            return Err(
-                "Refusing extraction recovery because the journal has no recorded stage placement."
-                    .into(),
-            )
-        }
+    // The rename to the new folder and the committed-marker write cannot be one durable
+    // operation. Once an in-progress sibling stage is missing, no destination identity or
+    // content fingerprint can prove that Zinnia published the live name rather than another
+    // actor installing a replacement. Preserve both it and the journal.
+    if journal_is_preserved_ambiguous_publish(journal)? {
+        let mut failure = RecoveryFailure::acknowledgeable(
+            "Extraction stage is missing before its sibling publish was durably committed; the destination still matches the transaction's recorded stage identity and the recovery journal was preserved. Accept to clear the recovery marker without changing files and continue.",
+        );
+        failure.acknowledgment_basis = AcknowledgmentBasis::LiveJournal;
+        failure.can_acknowledge = failure.acknowledgment_basis.permits_acknowledgment();
+        return Err(failure);
     }
-    cleanup_extract_journal_artifacts(journal).map_err(RecoveryFailure::from)?;
-    clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
+    Err(RecoveryFailure::acknowledgeable(
+        "Extraction stage is missing before its sibling publish was durably committed, and the destination no longer matches the transaction's recorded stage identity. The destination and recovery journal were preserved. Accept to clear the recovery marker without changing files and continue.",
+    ))
 }
 
 fn archive_backup_identity(
@@ -598,51 +498,44 @@ fn old_archive_files(
         .collect()
 }
 
-/// How many files of the old archive Zinnia had moved aside. Records of 0.7.x do not say it.
-/// They were moved one after the other, and all of them before the first new one was published.
-fn moved_old_archive_files(journal: &CleanupJournal, backup_presence: &[bool]) -> usize {
-    let mut new_files = journal
-        .next_archive_family
-        .iter()
-        .zip(&journal.next_archive_identities);
-    let has_new_file = new_files.any(|(target, identity)| {
-        identity
-            .as_ref()
-            .is_some_and(|identity| ensure_path_identity(target, identity).is_ok())
-    });
-    if has_new_file {
-        return backup_presence.len();
+/// How many files of the old archive Zinnia had begun to move aside, as the journal tells it.
+/// They are moved one after the other, and all of them before the first new one is recorded.
+fn recorded_old_archive_files(journal: &CleanupJournal) -> usize {
+    let all = journal.previous_archive_family.len();
+    if journal.next_archive_identities.iter().any(Option::is_some) {
+        return all;
     }
+    // 0.7.x does not count, but it names the new files right before it moves the first old one.
+    let is_named = !journal.next_archive_family.is_empty();
+    journal
+        .previous_archive_moved
+        .unwrap_or(if is_named { all } else { 0 })
+}
+
+fn moved_old_archive_files(journal: &CleanupJournal, backup_presence: &[bool]) -> usize {
     let last_hidden = backup_presence.iter().rposition(|is_hidden| *is_hidden);
     last_hidden
         .map_or(0, |index| index + 1)
-        .max(journal.previous_archive_moved)
+        .max(recorded_old_archive_files(journal))
 }
 
 /// Files of the old archive that Zinnia moved aside and that are neither hidden nor back in
-/// their place. The new archive can then be the only one, so it must stay.
+/// their place. The new archive can then be the only complete one, so it must stay. Any other
+/// file can have the old name, so its content counts.
 fn missing_old_archive_files(
     journal: &CleanupJournal,
     backup_presence: &[bool],
-) -> Result<Vec<std::path::PathBuf>, String> {
-    let mut missing = Vec::new();
-    let old_files = journal.previous_archive_family.iter().enumerate();
-    for (index, target) in old_files.take(moved_old_archive_files(journal, backup_presence)) {
-        if backup_presence[index] {
-            continue;
-        }
-        let new_one = journal
-            .next_archive_family
-            .iter()
-            .position(|next| next == target)
-            .and_then(|next| journal.next_archive_identities.get(next)?.as_ref());
-        if !path_entry_exists(target)?
-            || new_one.is_some_and(|new_one| ensure_path_identity(target, new_one).is_ok())
-        {
-            missing.push(archive_backup_path(&journal.stage, index));
-        }
-    }
-    Ok(missing)
+) -> Vec<std::path::PathBuf> {
+    let is_back = |index: usize| {
+        let target = &journal.previous_archive_family[index];
+        journal.previous_archive_identities[index]
+            .as_ref()
+            .is_some_and(|old| ensure_recovery_path_unchanged(target, old).is_ok())
+    };
+    (0..moved_old_archive_files(journal, backup_presence))
+        .filter(|index| !backup_presence[*index] && !is_back(*index))
+        .map(|index| archive_backup_path(&journal.stage, index))
+        .collect()
 }
 
 fn missing_old_archive_failure(
@@ -746,7 +639,7 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), R
         &journal.previous_archive_identities,
     )?;
     let backup_presence = validated.archive_backups_present;
-    let missing = missing_old_archive_files(journal, &backup_presence)?;
+    let missing = missing_old_archive_files(journal, &backup_presence);
     if !missing.is_empty() {
         return Err(missing_old_archive_failure(
             journal,
@@ -1229,45 +1122,6 @@ fn stop_recorded_child(_journal: &CleanupJournal) -> Result<(), String> {
     Ok(())
 }
 
-/// Finishes a committed extraction. Backups of replaced files go first, since
-/// the plan that names them goes with the stage. A backup that cannot be
-/// deleted keeps the journal for the next attempt, which is the last one: then
-/// the stage, plan and log are removed, the paths go to stderr, and the journal
-/// is cleared so that nothing stays blocked. The publish is not in doubt.
-pub(crate) fn finish_committed_extract(
-    journal: &CleanupJournal,
-    journal_path: &std::path::Path,
-) -> Result<(), RecoveryFailure> {
-    // Format 1 never recorded a backup, so only the stage and sidecars remain.
-    if journal.format_version < super::journal::CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION {
-        cleanup_extract_journal_artifacts(journal)?;
-        return clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from);
-    }
-    match super::commit::delete_persisted_replaced_backups(
-        &journal.stage,
-        &journal.destination,
-        journal.move_plan_identity.as_ref(),
-        journal.move_identity_log_identity.as_ref(),
-    ) {
-        Ok(()) => {
-            cleanup_extract_journal_artifacts(journal)?;
-            clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
-        }
-        Err(error) if !journal.backups_kept_once => {
-            eprintln!("Replaced files are kept until the next start or extraction: {error}");
-            super::journal::mark_replaced_backups_kept(journal_path)
-                .map_err(|failure| RecoveryFailure::from(failure.into_message()))
-        }
-        Err(error) => {
-            eprintln!("Could not delete the old copies of replaced files; they were left in place: {error}");
-            if let Err(cleanup) = cleanup_extract_journal_artifacts(journal) {
-                eprintln!("Could not remove the extraction stage: {cleanup}");
-            }
-            clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
-        }
-    }
-}
-
 fn recover_journal_at(
     _app: &tauri::AppHandle,
     path: &std::path::Path,
@@ -1367,10 +1221,8 @@ fn recover_loaded_journal(
     finish_or_undo_job(path, journal).map_err(|failure| name_hidden_folder(failure, journal))
 }
 
-fn finish_or_undo_job(
-    path: &std::path::Path,
-    journal: &CleanupJournal,
-) -> Result<(), RecoveryFailure> {
+/// The recorded identity of the hidden folder, when its name and its place are those of a job.
+fn checked_stage_identity(journal: &CleanupJournal) -> Result<&FileIdentity, String> {
     let stage_name = journal
         .stage
         .file_name()
@@ -1388,29 +1240,33 @@ fn finish_or_undo_job(
             .unwrap_or(false)
     };
     if !placement_is_valid || !is_safe_stage_dir_name(stage_name) {
-        return Err("Refusing unsafe interrupted-transaction recovery path.".into());
+        return Err("Refusing unsafe interrupted-transaction recovery path.".to_string());
     }
-    let stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
+    journal.extract_stage_identity.as_ref().ok_or_else(|| {
         "Refusing interrupted-transaction recovery because the journal has no mandatory stage identity."
             .to_string()
-    })?;
-    let metadata = match std::fs::symlink_metadata(&journal.stage) {
-        Ok(metadata) => metadata,
-        // The archive's folder is gone too, so no cleanup or rollback can run
-        // safely. Keep the journal for Accept and nothing else.
-        Err(_)
-            if journal.archive
-                && stage_folder_unreachable(&journal.stage, Some(stage_identity)) =>
-        {
-            return Err(archive_drive_missing_failure(journal));
-        }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && journal.archive
-                && archive_journal_is_committed(journal) =>
-        {
-            cleanup_committed_archive_journal(journal)?;
-            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
+    })
+}
+
+fn finish_or_undo_job(
+    path: &std::path::Path,
+    journal: &CleanupJournal,
+) -> Result<(), RecoveryFailure> {
+    let stage_identity = checked_stage_identity(journal)?;
+    if is_settled(journal)? {
+        return finish_settled_job(path, journal);
+    }
+    // The archive's folder is gone too, so no rollback can run safely. Keep the journal for
+    // Accept and nothing else.
+    if journal.archive && stage_folder_unreachable(&journal.stage, Some(stage_identity)) {
+        return Err(archive_drive_missing_failure(journal));
+    }
+    match std::fs::symlink_metadata(&journal.stage) {
+        Ok(metadata) => {
+            if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
+                return Err("Refusing unsafe interrupted-transaction staging directory.".into());
+            }
+            ensure_stage_identity(journal, stage_identity)?;
         }
         Err(error)
             if matches!(
@@ -1418,26 +1274,10 @@ fn finish_or_undo_job(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
+            // Without its stage an archive job can still have left a part of the new archive.
             if !journal.archive {
-                // The extraction helper owns the journal outcome: it clears on
-                // success and keeps it when a committed backup retry is due.
-                recover_missing_extract_stage_failure(journal, path)?;
-                return Ok(());
+                return recover_missing_extract_stage_failure(journal, path);
             }
-            if !archive_journal_is_committed(journal) {
-                // Stage may have been scrubbed after a failed add-mode commit
-                // while partial destinations remain. Retract them before drop.
-                rollback_archive_journal(journal)?;
-            }
-            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
-        }
-        // A drive that is gone does not always answer with "not found".
-        Err(_)
-            if !journal.archive
-                && extract_journal_is_rolled_back(journal)
-                && stage_folder_unreachable(&journal.stage, Some(stage_identity)) =>
-        {
-            return recover_missing_extract_stage_failure(journal, path);
         }
         Err(error) => {
             if destination_missing_or_unreachable(journal) {
@@ -1448,30 +1288,12 @@ fn finish_or_undo_job(
             }
             return Err(could_not_read(&journal.stage)(error).into());
         }
-    };
-    if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() {
-        return Err("Refusing unsafe interrupted-transaction staging directory.".into());
     }
-    ensure_stage_identity(journal, stage_identity)?;
 
-    if journal.archive {
-        if archive_journal_is_committed(journal) {
-            // Publish already crossed its durable commit point. Only remove
-            // recovery leftovers; never delete or roll back destinations.
-            cleanup_committed_archive_journal(journal)?;
-            return clear_cleanup_journal_at(path).map_err(RecoveryFailure::from);
-        }
+    let undone = if journal.archive {
         rollback_archive_journal(journal)?;
-        mark_archive_journal_undone(path, journal);
-    } else if extract_journal_is_committed(journal) {
-        // All targets crossed the durable extraction commit point. Preserve
-        // them and remove only the source stage and recovery sidecars.
-        return finish_committed_extract(journal, path);
-    } else if extract_journal_is_rolled_back(journal) {
-        // The checkpoint proves rollback finished before the crash. A partial
-        // previous cleanup resumes below by verified identities.
+        mark_archive_journal_undone(path, journal)
     } else {
-        delete_unrecorded_move_files(journal)?;
         if moved_files_can_be_rolled_back(journal)? {
             rollback_persisted_move_plan_recovery(
                 &journal.stage,
@@ -1480,20 +1302,9 @@ fn finish_or_undo_job(
                 journal.move_identity_log_identity.as_ref(),
             )?;
         }
-        record_extract_rollback_checkpoint(journal, path)?;
-    }
-    if journal.archive {
-        super::journal::cleanup_transaction_artifacts(
-            &journal.stage,
-            Some(stage_identity),
-            journal.move_plan_identity.as_ref(),
-            journal.move_identity_log_identity.as_ref(),
-            &journal.previous_archive_identities,
-        )?;
-    } else {
-        cleanup_extract_journal_artifacts(journal)?;
-    }
-    clear_cleanup_journal_at(path).map_err(RecoveryFailure::from)
+        record_extract_rollback_checkpoint(journal, path)?
+    };
+    finish_settled_job(path, &undone)
 }
 
 #[cfg(test)]
@@ -1839,6 +1650,7 @@ mod tests {
             replaced: None,
         }];
         let plan_identity = super::super::commit::write_move_plan(&stage, &plan).expect("plan");
+        let log_identity = super::super::commit::write_identity_log(&stage, &plan).expect("log");
         let stage_identity = super::super::journal::path_identity(&stage).expect("stage identity");
         std::fs::remove_dir(&stage).expect("simulate an independently removed stage");
         let journal_path = root.join("active-transaction.json");
@@ -1852,7 +1664,7 @@ mod tests {
             ),
             move_plan_sidecar: true,
             move_plan_identity: Some(plan_identity),
-            move_identity_log_identity: None,
+            move_identity_log_identity: Some(log_identity),
             previous_archive_family: Vec::new(),
             previous_archive_identities: Vec::new(),
             next_archive_family: Vec::new(),

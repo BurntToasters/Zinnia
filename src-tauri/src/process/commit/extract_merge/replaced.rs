@@ -182,9 +182,9 @@ fn backup_is_moved_object(replaced: &ReplacedFile) -> Result<bool, String> {
     path_has_identity(&replaced.backup, &replaced.identity)
 }
 
-/// True when the backup is the old object with its old content. A same-inode
-/// rewrite is reported rather than deleted. So is a legacy nonempty record
-/// without a fingerprint; unproven content is never silently deleted.
+/// True when the backup is the old object with its old content. Anything else is never
+/// deleted, also not a file from an old record without a fingerprint. It does not become
+/// deletable later, so it is only logged, and the rest of the job is cleaned up.
 pub(crate) fn backup_is_old_object(replaced: &ReplacedFile) -> Result<bool, String> {
     if !backup_is_moved_object(replaced)? {
         // A different object at the generated name is not ours to touch.
@@ -195,20 +195,20 @@ pub(crate) fn backup_is_old_object(replaced: &ReplacedFile) -> Result<bool, Stri
     if replaced.empty || crate::path_safety::is_link_or_reparse(&metadata) {
         return Ok(true);
     }
-    if replaced.identity.fingerprint().is_none() {
-        return Err(format!(
-            "The backup at {} was recorded without a content fingerprint and was kept.",
-            replaced.backup.display()
-        ));
-    }
-    match recovery_object_state(&replaced.backup, &replaced.identity)? {
-        RecoveryObjectState::Matches => Ok(true),
-        RecoveryObjectState::Missing => Ok(false),
-        RecoveryObjectState::Changed => Err(format!(
-            "The backup at {} is no longer the old file and was kept.",
-            replaced.backup.display()
-        )),
-    }
+    let reason = if replaced.identity.fingerprint().is_none() {
+        "was recorded without a content fingerprint"
+    } else {
+        match recovery_object_state(&replaced.backup, &replaced.identity)? {
+            RecoveryObjectState::Matches => return Ok(true),
+            RecoveryObjectState::Missing => return Ok(false),
+            RecoveryObjectState::Changed => "is no longer the old file",
+        }
+    };
+    eprintln!(
+        "The backup at {} {reason} and was kept.",
+        replaced.backup.display()
+    );
+    Ok(false)
 }
 
 /// Where the old file goes back to: the name it had in the folder.

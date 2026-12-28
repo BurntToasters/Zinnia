@@ -29,13 +29,19 @@ import {
   treeManifest,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
-import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
+import {
+  createSplitArchive,
+  makeUnreadable,
+  removeFolder,
+  writeFiles,
+  wrongFiles,
+} from "../helpers/files.js";
 import { openInOtherProgram } from "../helpers/open-file.js";
 
 // Another program has a file open that Zinnia must rename, like a virus scanner
 // that looks at every new file. Only Windows refuses that. The other systems run
 // the same steps as a control.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (H1 to H11).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (H1 to H13).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -186,6 +192,25 @@ describe("a file that another program has open", function () {
     await startPowerExtract(CASE.archive, folder);
   }
 
+  const THREE_VOLUMES = "three volumes.bin";
+  const volume = (number) => `parts.7z.00${number}`;
+
+  /** Starts to replace an archive of two volumes by one of three. */
+  async function startSplitArchive() {
+    const archive = createSplitArchive(WORK);
+    const input = path.join(WORK, THREE_VOLUMES);
+    randomBytesFile(input, 2.5 * 1024 * 1024);
+    const before = visibleFiles(WORK);
+    await queueConfirmResult(true);
+    await startPowerCompress(input, archive, {
+      format: "7z",
+      level: "0",
+      splitSize: "custom",
+      splitCustom: "1m",
+    });
+    return before;
+  }
+
   describe("for a moment", () => {
     it("is extracted into a new folder", async () => {
       const folder = path.join(WORK, "new");
@@ -230,6 +255,16 @@ describe("a file that another program has open", function () {
       await assertWaited("replaced", folder, files, result);
     });
 
+    /** Unpacks the new archive, if it is there, and compares its files. */
+    async function assertArchiveWaited(name, archive, files, result) {
+      const unpacked = path.join(ROOT, "unpacked");
+      removeFolder(unpacked);
+      if (fs.existsSync(archive)) {
+        run7z(requireHostSidecar(), ["x", archive, `-o${unpacked}`]);
+      }
+      await assertWaited(name, unpacked, files, result);
+    }
+
     it("is a new archive", async () => {
       const input = path.join(WORK, FILE);
       const archive = path.join(WORK, "new.7z");
@@ -239,12 +274,18 @@ describe("a file that another program has open", function () {
         newFile(WORK, ".zinnia-archive-", "new.7z"),
       );
       const result = await closeLate(goesOnAt);
-      const unpacked = path.join(ROOT, "unpacked");
-      removeFolder(unpacked);
-      if (fs.existsSync(archive)) {
-        run7z(requireHostSidecar(), ["x", archive, `-o${unpacked}`]);
-      }
-      await assertWaited("new-archive", unpacked, FILES, result);
+      await assertArchiveWaited("new-archive", archive, FILES, result);
+    });
+
+    it("is an old volume that nobody else may read", async () => {
+      await startSplitArchive();
+      const second = path.join(WORK, volume(2));
+      const goesOnAt = await openWhileHeld(() => second, { share: "None" });
+      const result = await closeLate(goesOnAt);
+      const input = path.join(WORK, THREE_VOLUMES);
+      const files = { [THREE_VOLUMES]: fs.readFileSync(input, "utf8") };
+      const archive = path.join(WORK, volume(1));
+      await assertArchiveWaited("old-volume", archive, files, result);
     });
 
     it("is the unpacked TAR of a compressed TAR", async () => {
@@ -325,27 +366,34 @@ describe("a file that another program has open", function () {
       await assertRefused("stays-open-new", WORK, before, goesOnAt);
     });
 
+    // Its volume 1 was already moved aside then, and must go back at once.
+    it("stops a split archive whose old volume 2 is open", async function () {
+      // Permissions do not stop root.
+      if (process.getuid?.() === 0) this.skip();
+      const before = await startSplitArchive();
+      const second = path.join(WORK, volume(2));
+      if (WINDOWS) await openWhileHeld(() => second, { share: "None" });
+      else {
+        await waitForPauseMarker(CASE.marker, "run-spawned");
+        closeFiles.push(makeUnreadable(second));
+      }
+      fs.rmSync(CASE.marker);
+      const { messages } = await waitForToast("the job");
+      await endHold();
+      const unchanged = visibleFiles(WORK) === before;
+      const details = { messages, unchanged };
+      const state = await record("split-archive-old-volume", details);
+      const text = messages.join("\n");
+      assert.ok(unchanged, text);
+      assert.deepEqual(state, CLEAN);
+      assert.match(text, WINDOWS ? IN_USE : /permission/i);
+      assert.ok(text.includes(volume(2)), `no file name in: ${text}`);
+    });
+
     // The new volume 3 cannot even be read, so the old archive must go back. Another
     // program looks at its volume 2, which was moved aside.
     itOnWindows("stops a split archive", async () => {
-      const archive = path.join(WORK, "parts.7z");
-      const volume = (number) => `parts.7z.00${number}`;
-      const input = path.join(WORK, "three volumes.bin");
-      randomBytesFile(path.join(WORK, "two volumes.bin"), 1.5 * 1024 * 1024);
-      run7z(
-        requireHostSidecar(),
-        ["a", "-mx0", "-v1m", archive, "two volumes.bin"],
-        { cwd: WORK },
-      );
-      randomBytesFile(input, 2.5 * 1024 * 1024);
-      const before = visibleFiles(WORK);
-      await queueConfirmResult(true);
-      await startPowerCompress(input, archive, {
-        format: "7z",
-        level: "0",
-        splitSize: "custom",
-        splitCustom: "1m",
-      });
+      const before = await startSplitArchive();
       await openWhileHeld(() => newFile(WORK, ".zinnia-archive-", volume(3)), {
         share: "None",
       });

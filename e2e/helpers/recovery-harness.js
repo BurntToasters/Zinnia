@@ -26,6 +26,14 @@ export function crashCaseHasOrphanSweepRestart(testCase) {
   return testCase.orphanSweepRestart === true;
 }
 
+/** Whether the folder of the job is away at the first start, and back at the second. */
+export function crashCaseMovesFolderAway(testCase) {
+  return (
+    testCase.rollBackAndMoveDestinationAwayAfterCrash === true ||
+    testCase.driveDisconnectedAfterCrash === true
+  );
+}
+
 /** Launches per crash case: crash and recovery, plus the orphan-sweep restart. */
 export function crashCaseLaunchCount(testCase) {
   return 2 + (crashCaseHasOrphanSweepRestart(testCase) ? 1 : 0);
@@ -157,10 +165,22 @@ export function readJsonIfPresent(file) {
 }
 
 /**
+ * The journal for a change of it. A file number of Windows can be too large for a number
+ * of JavaScript, so such a number keeps its digits as text.
+ */
+function readExactJournal(info) {
+  const keepDigits = (_field, value, { source }) =>
+    typeof value === "number" && !Number.isSafeInteger(value)
+      ? JSON.rawJSON(source)
+      : value;
+  return JSON.parse(fs.readFileSync(info.journal, "utf8"), keepDigits);
+}
+
+/**
  * Name and content of the members of an archive with many entries. With
  * `nestedFolders`, all but the first are spread over that many folders, and with
  * `newFolders` they are in a folder in there that the destination does not have.
- * `emptyFile` adds a file without content.
+ * `emptyFiles` are the names of files without content. 7-Zip unpacks them first.
  */
 function manyEntries(testCase, manifest) {
   const { entries: count, nestedFolders = 0, newFolders = false } = testCase;
@@ -168,7 +188,7 @@ function manyEntries(testCase, manifest) {
     throw new Error(`entries must be an integer of at least 2, got ${count}`);
   }
   const files = { [manifest.payloadFile]: manifest.payloadText };
-  if (testCase.emptyFile) files["empty.txt"] = "";
+  for (const name of testCase.emptyFiles ?? []) files[name] = "";
   for (let index = 1; index < count; index += 1) {
     const inner = newFolders ? "new/" : "";
     const folder = nestedFolders
@@ -276,10 +296,10 @@ export function prepareCrashCase(profile, testCase, drive = null) {
   if (
     testCase.orphanSweepRestart !== undefined &&
     testCase.corruptJournalAfterCrash !== true &&
-    testCase.rollBackAndMoveDestinationAwayAfterCrash !== true
+    !crashCaseMovesFolderAway(testCase)
   ) {
     throw new Error(
-      `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash or rollBackAndMoveDestinationAwayAfterCrash`,
+      `crash case ${testCase.id}: orphanSweepRestart needs a journal or a folder that changes after the crash`,
     );
   }
   if (
@@ -311,6 +331,7 @@ export function prepareCrashCase(profile, testCase, drive = null) {
     operation: testCase.operation,
     point: testCase.point,
     expect: testCase.expect,
+    expectWithDrive: testCase.expectWithDrive ?? "rolled-back",
     root,
     marker: path.join(root, "crash-marker.txt"),
     journal: journalPathForProfile(profile.profileDir),
@@ -490,7 +511,7 @@ function resolveUserFileNames(info, names) {
  * crash and before the next start. Recovery must leave them as they are, so they
  * become part of the expected state in the pre-state manifest.
  */
-export function writeUserFilesAfterCrash(info, names) {
+export function writeUserFilesAfterCrash(info, names, { empty = false } = {}) {
   const expected = readJsonIfPresent(info.preManifestFile);
   if (!Array.isArray(expected)) {
     throw new Error(`crash case ${info.id}: pre-state manifest is missing`);
@@ -518,10 +539,8 @@ export function writeUserFilesAfterCrash(info, names) {
         `crash case ${info.id}: the interrupted job already reached ${relative}`,
       );
     }
-    fs.writeFileSync(
-      file,
-      `written by the user after the crash: ${relative}\n`,
-    );
+    const text = `written by the user after the crash: ${relative}\n`;
+    fs.writeFileSync(file, empty ? "" : text);
     return {
       path: relative,
       chosenAs: names[position],
@@ -695,7 +714,7 @@ const FIELDS_SINCE_08 = [
 
 /** Inter-launch fixture change: the stopped job was one of 0.7.x. */
 export function useJournalOf07AfterCrash(_profile, info) {
-  const journal = readJsonIfPresent(info.journal);
+  const journal = readExactJournal(info);
   if (!journal[FIELDS_SINCE_08[0]]) {
     throw new Error(`crash case ${info.id}: no old file was moved`);
   }
@@ -1834,28 +1853,41 @@ export function rollBackVerifiedJournalAndMoveDestinationAway(profile, info) {
       `crash case ${info.id}: the job had already started to publish`,
     );
   }
-  const movedDestination = `${destination}${OUTPUT_FOLDER_AWAY_SUFFIX}`;
-  if (fs.existsSync(movedDestination)) {
-    throw new Error(
-      `crash case ${info.id}: destination already exists: ${movedDestination}`,
-    );
-  }
   // Same fields that mark_extract_journal_rolled_back_at writes.
   writeJson(info.journal, {
-    ...journal,
+    ...readExactJournal(info),
     format_version: 3,
     extract_phase: "rolled_back",
   });
+  return disconnectDriveAfterCrash(profile, info);
+}
+
+/**
+ * Between-launch fixture change: the drive with the folder of the job is not connected.
+ * The folder gets another name beside its place until `moveDestinationBack`.
+ */
+export function disconnectDriveAfterCrash(_profile, info) {
+  const destination = realPath(info.destination ?? path.dirname(info.output));
+  const { stage } = readJsonIfPresent(info.journal);
+  const stageName = pathBasename(stage);
+  const movedDestination = `${destination}${OUTPUT_FOLDER_AWAY_SUFFIX}`;
+  if (
+    !isInside(realPath(info.root), destination) ||
+    !samePath(path.dirname(realPath(stage)), destination) ||
+    fs.existsSync(movedDestination)
+  ) {
+    throw new Error(
+      `crash case ${info.id}: ${stage} is not in ${destination}, or that folder cannot be moved`,
+    );
+  }
   fs.renameSync(destination, movedDestination);
   return {
-    kind: "roll-back-and-move-destination-away",
+    kind: "drive-disconnected",
     destination,
     movedDestination,
     stage,
-    stageName: pathBasename(stage),
-    stageEntries: fs
-      .readdirSync(path.join(movedDestination, pathBasename(stage)))
-      .sort(),
+    stageName,
+    stageEntries: fs.readdirSync(path.join(movedDestination, stageName)).sort(),
     movedManifest: treeManifest(movedDestination),
     pendingRegistryPath: path.join(
       path.dirname(info.journal),
