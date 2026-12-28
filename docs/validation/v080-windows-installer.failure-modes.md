@@ -35,6 +35,12 @@ Windows settings (`UserChoice`) is stronger and is never touched.
   `OpenWithProgids`) are lost in an update or an uninstall.
 - I9. An installation that was cancelled at the question about the running app has
   already changed something.
+- I27. A type had another program before Zinnia. Since the installation, a program that
+  is installed for all users has taken it. The uninstall gives it to the first one.
+- I28. The program that had the type before Zinnia has been removed. The uninstall
+  still gives the type to it, and the file opens with nothing.
+- I29. An update by hand runs the uninstaller of a version that has these hooks, too.
+  It gives types away, and the new installer does not take them back.
 
 ## Uninstall
 
@@ -56,6 +62,8 @@ Windows settings (`UserChoice`) is stronger and is never touched.
   Explorer still uses the menu DLL.
 - I26. A silent installation waits for a click at the message about a link in place
   of the menu folder.
+- I30. PowerShell or the package service stays blocked. The menu can then never be
+  removed, so the user can never uninstall Zinnia.
 
 ## Menu of Windows 11
 
@@ -68,6 +76,15 @@ Windows settings (`UserChoice`) is stronger and is never touched.
   ones, after an update from 0.5.x.
 - I23. The classic entries and the menu of Windows 11 are both there, so every
   entry appears twice.
+
+## Known limits
+
+- The user cancels an update by hand after the old version was uninstalled. The next
+  installation counts as a first one and takes every type.
+- A menu DLL that Explorer uses is moved to the folder for temporary files. When that
+  folder is on another drive, the DLL stays where it is.
+- Another app made with Tauri can use the same class names, such as `zip`. The app that
+  is installed or removed last then changes the entries of the other one.
 
 ## The test itself
 

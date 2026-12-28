@@ -8,6 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { windowsPackageVersionFromSemver } from "../../scripts/sync-version-helpers.js";
 import {
   BUTTON_CANCEL,
+  BUTTON_NO,
+  BUTTON_YES,
   CLASSES,
   cleanComputer,
   clickThrough,
@@ -50,7 +52,9 @@ const UNINSTALLER = path.join(INSTALL_DIR, "uninstall.exe");
 const APP = path.join(INSTALL_DIR, "zinnia.exe");
 const SILENT = ["/S"];
 /** Keeps the uninstaller in its folder, where it can report an exit code. */
-const SILENT_IN_PLACE = ["/S", `_?=${INSTALL_DIR}`];
+const IN_PLACE = `_?=${INSTALL_DIR}`;
+/** The exit code of a run that stopped on its own. */
+const STOPPED = 2;
 /** The arguments that the updater of the app uses. */
 const UPDATE = ["/P", "/R", "/UPDATE", "/ARGS"];
 const POWERSHELL_7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
@@ -59,6 +63,7 @@ const TYPES = "7z zip tar gz bz2 xz rar tgz tbz2 txz zst tzst".split(" ");
 const ALL_OWN = Object.fromEntries(TYPES.map((type) => [type, type]));
 const OTHER = "ZinniaTest.Other";
 const MACHINE = "ZinniaTest.Machine";
+const REMOVED = "ZinniaTest.Removed";
 const GONE = "ZinniaTest.Gone";
 
 const MENU_FILES = [
@@ -199,12 +204,19 @@ const giveTo = (type, name) => setValue(helper, typeKey(type), "", name);
 const freeType = (type, root = CLASSES) =>
   helper.ask({ do: "removeValue", path: `${root}\\.${type}`, name: "" });
 
-/** Answers the question about the running app with Cancel. */
-const cancelWhenRunning = (choice) =>
+/** Answers one question. Any other one ends the test. */
+const answer = (question, button, choice) =>
   clickThrough(helper, {
     choice,
-    question: (text) => (/is running/i.test(text) ? BUTTON_CANCEL : undefined),
+    question: (text) => (question.test(text) ? button : undefined),
   });
+const APP_RUNS = /is running/i;
+const MENU_STAYS = /Windows 11 menu/i;
+const wasAsked = (question, windows) =>
+  assert.ok(
+    windows.some((text) => question.test(text)),
+    `the question did not come: ${windows.join("\n")}`,
+  );
 
 function report(name, details) {
   const log = path.join(INSTALL_DIR, "zinnia-context-menu-register.log");
@@ -266,8 +278,11 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
   ]) {
     test(`${title} leaves each type with its program`, async () => {
       await addClass(CLASSES, OTHER);
-      // 7z had another program before Zinnia. The other values are not Zinnia's.
+      await addClass(CLASSES, REMOVED);
+      // These had other programs before Zinnia. The other values are not Zinnia's.
       await giveTo("7z", OTHER);
+      await giveTo("xz", OTHER);
+      await giveTo("tar", REMOVED);
       await setValue(helper, typeKey("zip"), "Content Type", "application/zip");
       await setValue(helper, `${typeKey("zip")}\\OpenWithProgids`, OTHER, "");
       const start = await readRegistry(helper);
@@ -275,18 +290,26 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
       assertInstalled(await readRegistry(helper), OLD);
 
       // Since then another program took zip, one for all users took gz, the
-      // program that took rar is gone again, and nothing opens zst.
+      // programs that had tar and took rar are gone, and nothing opens zst.
       await giveTo("zip", OTHER);
       await freeType("gz");
       await addClass(MACHINE_CLASSES, MACHINE);
       await setValue(helper, `${MACHINE_CLASSES}\\.gz`, "", MACHINE);
       await giveTo("rar", GONE);
+      await helper.ask({ do: "removeKey", path: `${CLASSES}\\${REMOVED}` });
       await freeType("zst");
       await freeType("zst", MACHINE_CLASSES);
 
       const wanted = { ...ALL_OWN, zip: OTHER, gz: null };
       const runs = [];
-      for (const round of ["first", "second"]) {
+      for (const round of [
+        "from the old version",
+        "again",
+        "from the new one",
+      ]) {
+        // The installer now takes itself for a newer version than the installed one.
+        if (round === "from the new one")
+          await setValue(helper, UNINSTALL_KEY, "DisplayVersion", OLD.version);
         const { code, windows, ms } = await update();
         const registry = await readRegistry(helper);
         runs.push({ round, code, windows, ms, defaults: defaultsIn(registry) });
@@ -298,15 +321,22 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
       }
       assertInstalled(await readRegistry(helper), NEW);
 
+      // Last, a program for all users takes xz.
+      await freeType("xz");
+      await setValue(helper, `${MACHINE_CLASSES}\\.xz`, "", MACHINE);
       const removal = await uninstall();
       const end = await readRegistry(helper);
       report(name, { runs, removal, left: registryChanges(start, end) });
-      await assertRemoved([
-        ...registryChanges(clean, start),
-        `  ${typeKey("zip")} "@": undefined -> ${OTHER}`,
-        `+ ${typeKey("rar")}`,
-        `  ${typeKey("rar")} "@": undefined -> ${GONE}`,
-      ]);
+      // xz stays with the last program. Nothing goes back to a program that is gone.
+      const kept = structuredClone(start);
+      kept[typeKey("zip")]["@"] = OTHER;
+      const gone = Object.keys(kept).filter(
+        (key) =>
+          [typeKey("xz"), typeKey("tar")].includes(key) ||
+          key.startsWith(`${CLASSES}\\${REMOVED}`),
+      );
+      for (const key of gone) delete kept[key];
+      await assertRemoved(registryChanges(clean, kept));
     });
   }
 
@@ -339,7 +369,7 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
     await startApp();
     const earlier = await installedState();
     const { code, windows } = await install(NEW, [], {
-      onDialog: cancelWhenRunning("Do not uninstall"),
+      onDialog: answer(APP_RUNS, BUTTON_CANCEL, "Do not uninstall"),
     });
     const now = await installedState();
     report("cancelled-installation", {
@@ -347,6 +377,7 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
       windows,
       changes: registryChanges(earlier.registry, now.registry),
     });
+    wasAsked(APP_RUNS, windows);
     assertUnchanged(earlier, now);
     assert.notEqual(code, 0);
     assert.equal((await processes(helper, ["zinnia"])).length, 1);
@@ -365,11 +396,12 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
     await installWithMenu(NEW);
     await startApp();
     const earlier = await installedState();
-    const { code, windows } = await uninstall([`_?=${INSTALL_DIR}`], {
-      onDialog: cancelWhenRunning(),
+    const { code, windows } = await uninstall([IN_PLACE], {
+      onDialog: answer(APP_RUNS, BUTTON_CANCEL),
     });
     const now = await installedState();
     report("cancelled-uninstall", { code, windows, packages: now.packages });
+    wasAsked(APP_RUNS, windows);
     assertUnchanged(earlier, now);
     assert.notEqual(code, 0);
     assert.equal((await processes(helper, ["zinnia"])).length, 1);
@@ -387,17 +419,36 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
     }
   };
 
-  test("an uninstall that cannot remove the menu stops and keeps everything", async () => {
+  test("an uninstall that cannot remove the menu keeps everything unless the user goes on", async () => {
     await installWithMenu(NEW);
     await blockPowerShell();
     const earlier = await installedState();
-    const { code, ms } = await uninstall(SILENT_IN_PLACE);
-    const now = await installedState();
+    const attempts = {};
+    const states = {};
+    for (const [name, args, button] of [
+      ["silent", ["/S", IN_PLACE]],
+      ["no", [IN_PLACE], BUTTON_NO],
+      ["yes", [], BUTTON_YES],
+    ]) {
+      const onDialog = button && answer(MENU_STAYS, button);
+      const limitMs = 60_000;
+      attempts[name] = await uninstall(args, { onDialog, limitMs }).catch(
+        (error) => ({ error: error.message }),
+      );
+      states[name] = await installedState();
+    }
     await allowPowerShell();
-    report("menu-cannot-be-removed", { code, ms, packages: now.packages });
-    assert.notEqual(code, 0);
-    assertUnchanged(earlier, now);
-    await uninstall();
+    const { files, packages: left } = states.yes;
+    report("menu-cannot-be-removed", { attempts, files, packages: left });
+    for (const name of ["silent", "no"]) {
+      assert.equal(attempts[name].code, STOPPED, attempts[name].error);
+      assertUnchanged(earlier, states[name]);
+    }
+    wasAsked(MENU_STAYS, attempts.no.windows);
+    wasAsked(MENU_STAYS, attempts.yes.windows ?? []);
+    assert.deepEqual(files, []);
+    assert.deepEqual(left, earlier.packages);
+    await helper.ask({ do: "removePackages" });
     await assertRemoved();
   });
 
@@ -479,7 +530,7 @@ describe("Windows installer", { timeout: 60 * 60_000 }, () => {
     fs.unlinkSync(link);
     fs.rmSync(target, { recursive: true });
     report("linked-menu-folder", { code, ms, written });
-    assert.notEqual(code, 0);
+    assert.equal(code, STOPPED);
     assert.deepEqual(written, []);
     assert.equal(fs.existsSync(APP), false);
   });

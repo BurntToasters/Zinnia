@@ -317,20 +317,25 @@ FunctionEnd
 
 !macro ZINNIA_SAVE_FOREIGN_DEFAULT EXT ID
   ; Tauri writes "<class>_backup" over the default next. When another program has
-  ; become the default since the installation, that value has to be its class.
-  ReadRegStr $R0 HKCU "Software\Classes\${EXT}" ""
+  ; become the default since the installation, that value has to be its class, or
+  ; empty when it is the default for all users.
+  ReadRegStr $R0 HKCR "${EXT}" ""
   ${If} $R0 != ""
   ${AndIf} $R0 S!= "${ID}"
+    ReadRegStr $R0 HKCU "Software\Classes\${EXT}" ""
     WriteRegStr HKCU "Software\Classes\${EXT}" "${ID}_backup" $R0
   ${EndIf}
 !macroend
 
 !macro ZINNIA_CLEAN_OWN_DEFAULT EXT ID
   ; Tauri has made the backup the default again. Without a backup an empty default
-  ; is left. The class of another program is never deleted.
+  ; is left. A class without keys belongs to a program that is gone, and would keep
+  ; Windows from opening the file.
   ReadRegStr $R0 HKCU "Software\Classes\${EXT}" ""
+  EnumRegKey $R1 HKCR "$R0" 0
   ${If} $R0 == ""
   ${OrIf} $R0 S== "${ID}"
+  ${OrIf} $R1 == ""
     DeleteRegValue HKCU "Software\Classes\${EXT}" ""
   ${EndIf}
   DeleteRegValue HKCU "Software\Classes\${EXT}" "${ID}_backup"
@@ -398,17 +403,17 @@ FunctionEnd
   ; An update goes on in any case. Its new version registers the menu again.
   ${If} $UpdateMode <> 1
     ${If} $R5 = 1
-      ; Without its files, a registered menu would show entries that do nothing.
-      MessageBox MB_ICONSTOP|MB_OK "Zinnia could not be removed from the Windows 11 menu, so it was not uninstalled.$\r$\n$\r$\nRestart Windows and uninstall Zinnia again." /SD IDOK
+      ; Without its files, a registered menu shows entries that do nothing.
+      MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "Zinnia could not be removed from the Windows 11 menu. This often works after a restart of Windows.$\r$\n$\r$\nUninstall Zinnia anyway? Its entries then stay in the menu, but do nothing." /SD IDNO IDYES zinnia_uninstall_without_menu
       Abort
+      zinnia_uninstall_without_menu:
     ${EndIf}
     !insertmacro ZINNIA_EACH_TYPE ZINNIA_SAVE_FOREIGN_DEFAULT
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; PREUNINSTALL already unregistered packages (or aborted). Clean payloads and
-  ; classic verbs now that no AppX identity still points at $INSTDIR.
+  ; PREUNINSTALL has removed the menu packages, or the user goes on without that.
   !insertmacro ZINNIA_CLEAN_SHELL_PAYLOADS "" zinnia_uninstall_shell_cleanup
   Delete "$INSTDIR\zinnia-context-menu-register.log"
   !insertmacro ZINNIA_UNREGISTER_COMPRESS_VERBS

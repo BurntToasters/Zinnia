@@ -34,6 +34,7 @@ const WATCHED = [
   "HKCU\\Software\\Zinnia",
   "HKCU\\Software\\rosie",
   `${MACHINE_CLASSES}\\.gz`,
+  `${MACHINE_CLASSES}\\.xz`,
   `${MACHINE_CLASSES}\\.zst`,
   `${MACHINE_CLASSES}\\ZinniaTest.Machine`,
   SCRIPT_POLICY,
@@ -189,6 +190,8 @@ function textOf(dialog) {
 const BUTTON_NEXT = 1;
 export const BUTTON_CANCEL = 2;
 const BUTTON_BACK = 3;
+export const BUTTON_YES = 6;
+export const BUTTON_NO = 7;
 
 /** The window of the installer has an inner page or at least a Back button. The rest are questions. */
 function isPage(dialog) {
