@@ -66,14 +66,14 @@ of items that were published. The frontend maps each known kind to plain words i
 `src/utils.ts` and ignores kinds it does not know, so a new kind needs no wire
 change.
 
-| Kind                     | Sent when                                                                    |
-| ------------------------ | ---------------------------------------------------------------------------- |
-| `unsafe-links-skipped`   | Extraction skipped links that point outside the extract folder               |
-| `linked-folders-skipped` | Compress left out Windows junctions inside an input folder                   |
-| `inputs-skipped`         | Compress left out items it could not read; the archive is marked incomplete  |
-| `existing-skipped`       | Skip left existing items in place                                            |
+| Kind                     | Sent when                                                                   |
+| ------------------------ | --------------------------------------------------------------------------- |
+| `unsafe-links-skipped`   | Extraction skipped links that point outside the extract folder              |
+| `linked-folders-skipped` | Compress left out Windows junctions inside an input folder                  |
+| `inputs-skipped`         | Compress left out items it could not read; the archive is marked incomplete |
+| `existing-skipped`       | Skip left existing items in place                                           |
 | `existing-replaced`      | Replace moved existing files aside and published the new copies             |
-| `replaced-backup-kept`   | An old copy from Replace could not be deleted after the commit               |
+| `replaced-backup-kept`   | An old copy from Replace could not be deleted after the commit              |
 
 ### Window glass and Basic chrome
 
@@ -111,28 +111,28 @@ communicate via direct calls and a few custom DOM events.
 
 ### Module layout
 
-| Path                   | Responsibility                                                                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `archive/`             | 7z arg building, ops, browse UI; selective extract in `selective-run.ts`, `selective-tree-ui.ts`, `browse-selective-helpers.ts` |
-| `basic/`               | Basic workspace UI, Basic↔Power sync, recent archives, progress chrome                                                          |
-| `ui/`                  | Shared Power/Basic chrome: hooks, logging, workspace mode, status/progress, inputs                                              |
-| `power-events/`        | Main-window DOM wiring split by concern (`session`, `settings`, `presets`, …); `power-events.ts` re-exports `wireEvents`        |
-| `extract-window/`      | Extract progress window logic; `extract-window.ts` is the thin entry                                                            |
-| `main.ts`              | Thin entry; boot orchestration lives in `app-init.ts`                                                                           |
-| `power-helpers.ts`     | Shared Power helpers (password toggles, editable-target, reset-for-first-run)                                                   |
-| `power-shortcuts.ts`   | Keyboard shortcuts modal                                                                                                        |
-| `power-logs.ts`        | Diagnostics log export / open / clear                                                                                           |
-| `selective-extract.ts` | Pure tree/selection model for the picker                                                                                        |
-| `os-integration.ts`    | Settings → OS Integration tab                                                                                                   |
-| `notifications.ts`     | System notifications. `notify` asks for permission first; `notifyIfGranted` sends only when permission already exists (new in 0.7.0) |
-| `app-menu.ts`          | Runs the native menu actions (Settings, Open Archive…, Shortcuts, Licenses, Support, Check for updates) with the same modal guards as the keys |
-| `files.ts`             | File and folder pickers, including `openArchiveFromPicker` for Open Archive…                                                    |
-| `incoming-paths.ts`    | Paths from the OS (Finder, Explorer, command line). Fills the inputs, or starts one batch when every path is an archive in one folder |
-| `extract-policy.ts`    | The "If a file already exists" choice (Keep both, Skip, Replace) and the one overwrite switch each choice sends to 7-Zip        |
-| `extract-destination.ts` | Destination checks and the confirmations for existing folders, single batches and Replace                                     |
-| `shortcuts.ts`         | Shortcut list. `Mod` is shown as Cmd on macOS and Ctrl elsewhere                                                                |
-| `power-events/keyboard.ts` | Global keys, including Cmd+O on macOS and Ctrl+O elsewhere                                                                 |
-| `styles/`              | `main-mid.css` and `basic-chrome.css` are `@import` aggregators over split part files                                           |
+| Path                       | Responsibility                                                                                                                                 |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `archive/`                 | 7z arg building, ops, browse UI; selective extract in `selective-run.ts`, `selective-tree-ui.ts`, `browse-selective-helpers.ts`                |
+| `basic/`                   | Basic workspace UI, Basic↔Power sync, recent archives, progress chrome                                                                         |
+| `ui/`                      | Shared Power/Basic chrome: hooks, logging, workspace mode, status/progress, inputs                                                             |
+| `power-events/`            | Main-window DOM wiring split by concern (`session`, `settings`, `presets`, …); `power-events.ts` re-exports `wireEvents`                       |
+| `extract-window/`          | Extract progress window logic; `extract-window.ts` is the thin entry                                                                           |
+| `main.ts`                  | Thin entry; boot orchestration lives in `app-init.ts`                                                                                          |
+| `power-helpers.ts`         | Shared Power helpers (password toggles, editable-target, reset-for-first-run)                                                                  |
+| `power-shortcuts.ts`       | Keyboard shortcuts modal                                                                                                                       |
+| `power-logs.ts`            | Diagnostics log export / open / clear                                                                                                          |
+| `selective-extract.ts`     | Pure tree/selection model for the picker                                                                                                       |
+| `os-integration.ts`        | Settings → OS Integration tab                                                                                                                  |
+| `notifications.ts`         | System notifications. `notify` asks for permission first; `notifyIfGranted` sends only when permission already exists (new in 0.7.0)           |
+| `app-menu.ts`              | Runs the native menu actions (Settings, Open Archive…, Shortcuts, Licenses, Support, Check for updates) with the same modal guards as the keys |
+| `files.ts`                 | File and folder pickers, including `openArchiveFromPicker` for Open Archive…                                                                   |
+| `incoming-paths.ts`        | Paths from the OS (Finder, Explorer, command line). Fills the inputs, or starts one batch when every path is an archive in one folder          |
+| `extract-policy.ts`        | The "If a file already exists" choice (Keep both, Skip, Replace) and the one overwrite switch each choice sends to 7-Zip                       |
+| `extract-destination.ts`   | Destination checks and the confirmations for existing folders, single batches and Replace                                                      |
+| `shortcuts.ts`             | Shortcut list. `Mod` is shown as Cmd on macOS and Ctrl elsewhere                                                                               |
+| `power-events/keyboard.ts` | Global keys, including Cmd+O on macOS and Ctrl+O elsewhere                                                                                     |
+| `styles/`                  | `main-mid.css` and `basic-chrome.css` are `@import` aggregators over split part files                                                          |
 
 ### Backend layout
 
@@ -152,13 +152,14 @@ OS in extract mode are started as batches; each archive goes to its own folder.
 
 Within `process/`, large modules are split at stable seams (behavior unchanged):
 
-| Root file / dir       | Submodules                                               |
-| --------------------- | -------------------------------------------------------- |
-| `commands.rs`         | `commands/{argv,run,spawn}.rs`                           |
-| `commit/mod.rs`       | `{publish,archive_promote,staged_tree,extract_merge}.rs` |
-| `journal.rs`          | `journal/{identity,cleanup_journal,pending}.rs`          |
-| `archive_snapshot.rs` | `archive_snapshot/{copy,identity,motw,volumes}.rs`       |
-| `staging.rs`          | `staging/{slt,plan}.rs`                                  |
+| Root file / dir           | Submodules                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------- |
+| `commands.rs`             | `commands/{argv,run,spawn}.rs`                                                |
+| `commit/mod.rs`           | `{publish,archive_promote,staged_tree,extract_merge}.rs`                      |
+| `commit/extract_merge.rs` | `extract_merge/{identity_log,move_plan,publish_records,replaced,rollback}.rs` |
+| `journal.rs`              | `journal/{identity,cleanup_journal,pending}.rs`                               |
+| `archive_snapshot.rs`     | `archive_snapshot/{copy,identity,motw,volumes}.rs`                            |
+| `staging.rs`              | `staging/{slt,plan}.rs`                                                       |
 
 Compress input preflight (`compress_preflight.rs`) runs inside the backend; there is no
 `probe_compress_inputs` IPC command.

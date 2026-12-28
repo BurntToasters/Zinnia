@@ -15,6 +15,7 @@ export const STRUCTURAL_SOURCE_PATHS = [
   "src-tauri/src/process/commit/mod.rs",
   "src-tauri/src/process/commit/publish.rs",
   "src-tauri/src/process/commit/extract_merge.rs",
+  "src-tauri/src/process/commit/extract_merge/publish_records.rs",
   "src-tauri/src/process/commit/staged_tree.rs",
   "src-tauri/src/process/quota.rs",
   "src-tauri/src/process/commands/run.rs",
@@ -171,6 +172,10 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
     root,
     "src-tauri/src/process/commit/extract_merge.rs",
   );
+  const publishRecords = productionSource(
+    root,
+    "src-tauri/src/process/commit/extract_merge/publish_records.rs",
+  );
   const stagedTree = productionSource(
     root,
     "src-tauri/src/process/commit/staged_tree.rs",
@@ -256,7 +261,7 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
     /fn\s+publish_file_no_replace_with_created\s*[<(]/,
   );
   const targetLocalPublish = sectionAfter(
-    extractMerge,
+    publishRecords,
     /fn\s+publish_target_local_copy\s*[<(]/,
   );
   const mergeBranch = sectionAfter(
