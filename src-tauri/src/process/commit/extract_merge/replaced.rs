@@ -5,9 +5,9 @@ use super::rollback::{recovery_object_state, RecoveryObjectState};
 use crate::process::commit::assert_safe_extract_target_ancestors;
 use crate::process::commit::publish::{rename_file_no_replace, rename_file_no_replace_typed};
 use crate::process::journal::{
-    ensure_path_entry_identity, file_identities_match, path_entry_identity,
-    remove_regular_file_if_matches, sync_directory, FileIdentity, MoveRecord,
-    RecoveryOperationError, ReplacedFile,
+    checked_state, ensure_path_entry_identity, file_identities_match, path_entry_identity,
+    remove_checked_regular_file, sync_directory, FileIdentity, MoveRecord, RecoveryOperationError,
+    ReplacedFile,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -39,7 +39,8 @@ pub(super) fn move_replaced_target_aside(record: &MoveRecord) -> Result<(), Stri
         )
     })?;
     // No sync here. The parent folders are synced once before the commit point.
-    if matches!(backup_is_old_object(replaced), Ok(true)) {
+    // Its content is read again only before it is deleted or put back.
+    if matches!(backup_is_moved_object(replaced), Ok(true)) {
         return Ok(());
     }
     // The name was swapped between the check and the rename. Put the foreign
@@ -164,31 +165,38 @@ pub(super) fn replaced_backup_lacks_fingerprint(
     }
 }
 
-/// True when the backup is the old object. An empty old file is matched by its
-/// kind and length, because a rename on exFAT changes its inode. A link is
-/// matched by its entry identity. Any other old file must match the recorded
-/// identity, and when it does, its content fingerprint decides: a same-inode
-/// rewrite is reported rather than deleted. A legacy nonempty record without a
-/// fingerprint is reported the same way; unproven content is never silently
-/// deleted.
-pub(crate) fn backup_is_old_object(replaced: &ReplacedFile) -> Result<bool, String> {
+/// True when the object that was moved aside is at the backup name. An empty old
+/// file is matched by its kind and length, because a rename on exFAT changes its
+/// inode. Everything else is matched by its identity. No content is read.
+fn backup_is_moved_object(replaced: &ReplacedFile) -> Result<bool, String> {
     let metadata = match std::fs::symlink_metadata(&replaced.backup) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
-    if crate::path_safety::is_link_or_reparse(&metadata) {
-        return path_has_identity(&replaced.backup, &replaced.identity);
+    if !crate::path_safety::is_link_or_reparse(&metadata) {
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        if replaced.empty {
+            return Ok(metadata.len() == 0);
+        }
     }
-    if !metadata.is_file() {
-        return Ok(false);
-    }
-    if replaced.empty {
-        return Ok(metadata.len() == 0);
-    }
-    if !path_has_identity(&replaced.backup, &replaced.identity)? {
+    path_has_identity(&replaced.backup, &replaced.identity)
+}
+
+/// True when the backup is the old object with its old content. A same-inode
+/// rewrite is reported rather than deleted. So is a legacy nonempty record
+/// without a fingerprint; unproven content is never silently deleted.
+pub(crate) fn backup_is_old_object(replaced: &ReplacedFile) -> Result<bool, String> {
+    if !backup_is_moved_object(replaced)? {
         // A different object at the generated name is not ours to touch.
         return Ok(false);
+    }
+    let metadata =
+        std::fs::symlink_metadata(&replaced.backup).map_err(|error| error.to_string())?;
+    if replaced.empty || crate::path_safety::is_link_or_reparse(&metadata) {
+        return Ok(true);
     }
     if replaced.identity.fingerprint().is_none() {
         return Err(format!(
@@ -307,6 +315,9 @@ pub(super) fn remove_committed_backups(
 /// Deletes one backup while it is still the old object. Returns whether it was
 /// removed.
 pub(super) fn remove_one_backup(replaced: &ReplacedFile) -> Result<bool, String> {
+    let checked = std::fs::symlink_metadata(&replaced.backup)
+        .map(|metadata| checked_state(&metadata))
+        .ok();
     if !backup_is_old_object(replaced)? {
         return Ok(false);
     }
@@ -323,7 +334,7 @@ pub(super) fn remove_one_backup(replaced: &ReplacedFile) -> Result<bool, String>
             ensure_path_entry_identity(&replaced.backup, &replaced.identity)?;
             std::fs::remove_file(&replaced.backup).map_err(|error| error.to_string())?;
         } else {
-            remove_regular_file_if_matches(&replaced.backup, &replaced.identity)?;
+            remove_checked_regular_file(&replaced.backup, &replaced.identity, checked)?;
         }
     }
     // The backup is already gone, so a sidecar that stays is only reported.

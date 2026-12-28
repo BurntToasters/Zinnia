@@ -758,6 +758,34 @@ pub(crate) fn remove_regular_file_if_matches(
     }
 }
 
+/// Size and modification time of an object when its content was read. While both
+/// stay the same, the content does not have to be read again.
+pub(crate) type CheckedState = (u64, Option<std::time::SystemTime>);
+
+pub(crate) fn checked_state(metadata: &std::fs::Metadata) -> CheckedState {
+    (metadata.len(), metadata.modified().ok())
+}
+
+/// Removes a file whose content was just compared. `checked` is its state from
+/// before that comparison.
+pub(crate) fn remove_checked_regular_file(
+    path: &std::path::Path,
+    expected: &FileIdentity,
+    checked: Option<CheckedState>,
+) -> Result<(), String> {
+    let removed = crate::fs_secure::quarantine_regular_file_if(path, |file| {
+        let identity = file_identity(file).map_err(std::io::Error::other)?;
+        Ok(file_identities_match(&identity, expected)
+            && Some(checked_state(&file.metadata()?)) == checked)
+    })
+    .map_err(|error| error.to_string())?;
+    if removed {
+        Ok(())
+    } else {
+        Err(format!("Cleanup file disappeared: {}", path.display()))
+    }
+}
+
 pub(crate) fn remove_recovery_regular_file_if_matches(
     path: &std::path::Path,
     expected: &FileIdentity,

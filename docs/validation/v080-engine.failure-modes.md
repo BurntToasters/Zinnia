@@ -1,0 +1,101 @@
+# 0.8.0 engine failure inventory
+
+Failure cases recorded before the tests and code of the 0.8.0 engine work. Each
+group names the E2E suite that covers it. A case without a test is marked as a
+gap.
+
+## Finished files that are only in memory
+
+Suite: `written-to-disk` (virtual disks on Windows and macOS; the disk is read
+below the file system right after the result is shown).
+
+On Windows, a file can only be flushed through a handle that may write to it.
+Zinnia opens finished files for reading, so every flush is refused, and the
+refusal is ignored. A power cut in the next seconds can leave a file of the right
+size with no content.
+
+W1. An archive is updated or replaced. The new archive is still in memory when
+the old one is deleted. After a power cut both are gone.
+W2. Replace: the old file is deleted while the new one is still in memory.
+W3. A new folder is reported as finished while its files are still in memory. The
+user deletes the archive.
+W4. The renames are still in memory when the recovery journal, which can be on
+another drive, says that the job is committed. Recovery then deletes the old file
+although the new one never reached its name. Gap: the disk is not cut off between
+the two writes.
+W5. A file from the archive is read-only, so it cannot be opened for writing. It
+must be flushed, and it must stay read-only.
+W6. Another program holds a file open and does not allow writing. The job must not
+fail because of the flush.
+W7. The file system has no cheap flush (FAT32, exFAT, network shares). Each file
+needs a full flush there.
+W8. A real write error during a flush is ignored. It must fail the job, and the old
+files must stay. Gap: no virtual disk here returns such an error on request.
+W9. Every file waits for the drive on its own, so an archive with 10,000 small
+files takes minutes longer.
+W10. The flush changes the modification time of a file.
+
+## Files that appear in a folder that was just published
+
+Suite: `published-folder-touched`.
+
+After a new folder has its final name, Zinnia reads every byte in it again and
+compares it with the first check. For a large archive this takes seconds, and the
+folder is already visible.
+
+T1. Finder writes `.DS_Store` into the folder during that second check. The
+extraction is complete, but it ends with an error, and the recovery journal
+blocks the next job.
+T2. The user or a sync program adds, opens or edits a file in the folder at that
+moment. Same result.
+T3. The same for a new subfolder that is published into an existing folder. There
+the finished subfolder is moved back.
+T4. The second check is dropped, and a folder that was swapped for another one
+between the check and the rename is accepted. The object at the final name must
+still be the one that was checked.
+T8. A staged file changes between its check and its rename, and is published anyway.
+Its size and its modification time are compared right before the rename. Covered by
+the Rust test `batch_source_change_after_journal_is_refused`.
+T5. A file system gives the object a new ID when it is renamed (FAT32 on Windows).
+There the content must be compared, or every job on such a drive fails. Covered
+by `fat-drives`.
+T6. Recovery loses the content record it needs to tell a finished file from a file
+that the user edited. The journal must keep it. Covered by the crash cases in
+`e2e/recovery-plan.json`.
+T7. Replace reads every old file four times: to record it, after it was moved
+aside, before it is deleted, and once more while it is deleted. The second and the
+third check go. An old file that another program changed after it was recorded must
+still not be deleted. Covered by the Rust tests of the batch merge.
+
+## Extracting into folders that already exist
+
+Suite: `nested-merge`.
+
+A file that goes into an existing subfolder is copied there and then renamed.
+Every copy is logged on its own.
+
+M1. Extracting a tree of 10,000 files over an older version of itself takes
+minutes after 7-Zip is done, while the window stands at 100%.
+M2. A large file is written twice. The disk needs room for it twice, and the job
+fails at the very end, although the files would fit.
+M3. The copy runs out of space in the middle. Everything is rolled back, but the
+user only learns this after the long wait. Room for the copies must be checked
+before the first file is moved.
+M4. A rename keeps the permissions of the folder where the file was unpacked. The
+subfolder may pass on other ones: an inheritable access list, a shared group with
+the setgid bit, or an encrypted or compressed folder on Windows. The result must be
+the same as if the file had been created there.
+M5. The subfolder is a mount point or a link to another drive. A rename cannot
+cross drives.
+M6. A rename into a subfolder is not flushed, because today only the main folder
+and the folders of replaced files are.
+M7. The app stops between two of these renames. Recovery must put back every file,
+in every subfolder, also for Replace.
+M8. 0.7.x reads a journal that 0.8.0 left behind. It may refuse to finish it, but it
+must not delete anything.
+M9. A subfolder has permissions that do not allow Zinnia to create files. The job
+must fail before the first file is moved. Covered by `stable-readonly-dirs`.
+M10. A file of the user appears at a target name after the check. It must not be
+overwritten. Covered by the Rust tests of the batch merge.
+M11. Permissions cannot be read (network shares, unknown file systems). The file is
+copied as today.

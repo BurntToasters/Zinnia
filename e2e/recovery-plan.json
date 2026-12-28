@@ -313,7 +313,8 @@
     "./specs/timestamps-option.spec.js",
     "./specs/basic-compressed-tar.spec.js",
     "./specs/update-channel-check.spec.js",
-    "./specs/fat-drives.spec.js"
+    "./specs/fat-drives.spec.js",
+    "./specs/published-folder-touched.spec.js"
   ],
-  "suiteCount": 134
+  "suiteCount": 135
 }

@@ -16,8 +16,9 @@ use self::publish_records::{
 use self::replaced::{remove_committed_backups, sync_replaced_parents};
 use self::rollback::rollback_move_records_impl;
 use super::super::journal::{
-    ensure_path_identity, file_identities_match, path_identity_with_fingerprint, sync_directory,
-    unregister_plan_stages, unregister_plan_stages_strict, FileIdentity, JournalWriteFailure,
+    ensure_path_identity, file_identities_match, path_entry_identity,
+    path_identity_with_fingerprint, sync_directory, unregister_plan_stages,
+    unregister_plan_stages_strict, FileIdentity, JournalWriteFailure,
 };
 use super::super::staging::{assert_real_directory, path_entry_exists};
 use super::super::CleanupPlan;
@@ -223,18 +224,11 @@ where
                     .to_string(),
             ));
         }
-        // `validate_and_sync_staged_tree` completed after 7-Zip exited, and
-        // this first fingerprint is immediately followed by no-write rename.
-        // Post-rename fingerprint below remains authoritative. A second full
-        // pre-rename tree hash only reread every extracted byte.
+        // The content was checked after 7-Zip exited. From this rename on, the
+        // folder is visible and may be used, so only its identity is compared.
         rename_file_no_replace(staged, destination)?;
-        let verification_error = match path_identity_with_fingerprint(destination) {
-            Ok(actual)
-                if file_identities_match(&actual, expected_stage_identity)
-                    && actual.fingerprint() == publish_identity.fingerprint() =>
-            {
-                None
-            }
+        let verification_error = match path_entry_identity(destination) {
+            Ok(actual) if file_identities_match(&actual, expected_stage_identity) => None,
             Ok(_) => Some("published stage identity changed".to_string()),
             Err(error) => Some(error),
         };
@@ -341,7 +335,7 @@ where
             continue;
         }
         let end = direct_batch_end(&plan, index);
-        if let Err(error) = journal_direct_batch(
+        let checked = match journal_direct_batch(
             recorder,
             &mut identity_log,
             staged,
@@ -349,18 +343,19 @@ where
             &mut plan,
             index..end,
         ) {
-            if error.is_visible_but_unconfirmed() {
-                return Err(error);
+            Ok(checked) => checked,
+            Err(error) if error.is_visible_but_unconfirmed() => return Err(error),
+            Err(error) => {
+                return Err(rollback_after_publish_error(
+                    staged,
+                    destination,
+                    &plan,
+                    error.into_message(),
+                )
+                .into())
             }
-            return Err(rollback_after_publish_error(
-                staged,
-                destination,
-                &plan,
-                error.into_message(),
-            )
-            .into());
-        }
-        for batch_index in index..end {
+        };
+        for (batch_index, checked) in (index..end).zip(&checked) {
             let published = publish_direct_record(
                 recorder,
                 &mut identity_log,
@@ -368,6 +363,7 @@ where
                 destination,
                 &mut plan,
                 batch_index,
+                checked,
             )
             .and_then(|()| {
                 recorder

@@ -12,8 +12,9 @@ use crate::process::commit::publish::{
 };
 use crate::process::commit::{assert_safe_extract_target_ancestors, CommitError};
 use crate::process::journal::{
-    file_identities_match, path_identity, path_identity_with_fingerprint, sync_directory,
-    FileIdentity, JournalWriteFailure, MoveRecord, MOVE_IDENTITY_BATCH_RECORDS,
+    checked_state, file_identities_match, path_entry_identity, path_identity,
+    path_identity_with_fingerprint, sync_directory, CheckedState, FileIdentity,
+    JournalWriteFailure, MoveRecord, MOVE_IDENTITY_BATCH_RECORDS,
 };
 use crate::process::staging::path_entry_exists;
 
@@ -219,7 +220,7 @@ pub(super) fn preflight_direct_publish(
     staged: &std::path::Path,
     destination: &std::path::Path,
     record: &MoveRecord,
-) -> Result<(), String> {
+) -> Result<CheckedState, String> {
     preflight_publish_target(staged, destination, record)?;
     let metadata = std::fs::symlink_metadata(&record.source).map_err(|e| e.to_string())?;
     if !crate::path_safety::is_link_or_reparse(&metadata)
@@ -231,7 +232,7 @@ pub(super) fn preflight_direct_publish(
             record.source.display()
         ));
     }
-    Ok(())
+    Ok(checked_state(&metadata))
 }
 
 pub(super) fn direct_batch_end(plan: &[MoveRecord], start: usize) -> usize {
@@ -245,6 +246,8 @@ pub(super) fn direct_batch_end(plan: &[MoveRecord], start: usize) -> usize {
     end
 }
 
+/// Checks and logs a batch of objects. Returns the state each one had, for the
+/// comparison right before its rename.
 pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     recorder: &mut R,
     identity_log: &mut MoveIdentityLogWriter,
@@ -252,11 +255,12 @@ pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     destination: &std::path::Path,
     plan: &mut [MoveRecord],
     range: std::ops::Range<usize>,
-) -> Result<(), CommitError> {
+) -> Result<Vec<CheckedState>, CommitError> {
     let mut records = Vec::with_capacity(range.len());
     let mut identities = Vec::with_capacity(range.len());
+    let mut states = Vec::with_capacity(range.len());
     for index in range.clone() {
-        preflight_direct_publish(staged, destination, &plan[index])?;
+        states.push(preflight_direct_publish(staged, destination, &plan[index])?);
         let expected = path_identity_with_fingerprint(&plan[index].source)?;
         records.push(MoveIdentityLogRecord {
             index,
@@ -273,7 +277,7 @@ pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     for (index, identity) in range.zip(identities) {
         plan[index].publish_identity = Some(identity);
     }
-    Ok(())
+    Ok(states)
 }
 
 pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
@@ -283,10 +287,16 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
     destination: &std::path::Path,
     plan: &mut [MoveRecord],
     index: usize,
+    checked: &CheckedState,
 ) -> Result<(), CommitError> {
-    preflight_direct_publish(staged, destination, &plan[index])?;
     let source = plan[index].source.clone();
     let target = plan[index].target.clone();
+    if preflight_direct_publish(staged, destination, &plan[index])? != *checked {
+        return Err(CommitError::rollback_safe(format!(
+            "Extracted file changed before it was published: {}",
+            source.display()
+        )));
+    }
     let expected = plan[index]
         .publish_identity
         .clone()
@@ -298,14 +308,16 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
         crate::process::e2e_crash::crash_point("after-backup-rename");
     }
     rename_file_no_replace(&source, &target)?;
-    let actual = path_identity_with_fingerprint(&target)?;
-    if actual.fingerprint() != expected.fingerprint() {
-        return Err(CommitError::rollback_safe(format!(
-            "Extraction link changed during commit: {}",
-            target.display()
-        )));
-    }
-    if !file_identities_match(&actual, &expected) {
+    // The object may be used from here on, so its content is read again only
+    // when the file system gave it a new ID. FAT does that for moved files.
+    if !file_identities_match(&path_entry_identity(&target)?, &expected) {
+        let actual = path_identity_with_fingerprint(&target)?;
+        if actual.fingerprint() != expected.fingerprint() {
+            return Err(CommitError::rollback_safe(format!(
+                "Extraction link changed during commit: {}",
+                target.display()
+            )));
+        }
         record_publish_identity(recorder, identity_log, plan, index, &actual)?;
     }
     // Direct directory renames preserve the private staging mode;

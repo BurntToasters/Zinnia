@@ -325,8 +325,8 @@ fn batch_source_change_after_journal_is_refused() {
     let fixture = flat_fixture("zinnia-batch-source-race", 3);
     let staged = fixture.staged.clone();
     let destination = fixture.destination.clone();
-    let rewritten_target = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let rewritten_for_hook = rewritten_target.clone();
+    let changed_target = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let target_for_hook = changed_target.clone();
     let hook: Hook = Box::new(move |event| {
         if let MergeBatchEvent::Journaled { .. } = event {
             let plan = read_plan(&staged);
@@ -335,26 +335,24 @@ fn batch_source_change_after_journal_is_refused() {
             let mut changed = vec![b'X'; original.len() - 1];
             changed.push(b'\n');
             std::fs::write(&first.source, &changed).map_err(|error| error.to_string())?;
-            *rewritten_for_hook.lock().expect("target lock") =
-                Some((first.target.clone(), changed));
+            *target_for_hook.lock().expect("target lock") = Some(first.target.clone());
         }
         Ok(())
     });
     let mut recorder = BatchRecorder::new(&fixture, hook);
     let error = run_merge(&fixture, &mut recorder).expect_err("changed source");
     assert!(
-        error.contains("Extraction link changed during commit"),
+        error.contains("Extracted file changed before it was published"),
         "{error}"
     );
-    let (target, changed) = rewritten_target
+    let target = changed_target
         .lock()
         .expect("target lock")
         .clone()
         .expect("hook ran");
-    assert_eq!(
-        std::fs::read(&target).expect("preserved target"),
-        changed,
-        "a changed published object must be preserved"
+    assert!(
+        !target.exists(),
+        "a changed staged file must not be published"
     );
     assert!(destination.join("keep.txt").is_file());
     fixture.remove();
