@@ -5,6 +5,7 @@ import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   cancelInputModal,
+  clickPowerMode,
   confirmInputModal,
   dismissToasts,
   domValue,
@@ -25,6 +26,7 @@ import {
 } from "../helpers/ui-driver.js";
 import {
   basicState,
+  chooseExtractFolder,
   openBasicView,
   waitForBasicResult,
 } from "../helpers/basic.js";
@@ -73,9 +75,14 @@ async function openPicker() {
 const click = (id) =>
   browser.execute((name) => document.getElementById(name).click(), id);
 
-/** Sets the folder in the Extract view of Basic, as the user can before. */
-async function chooseFolder(folder) {
-  await setInputValue("#basic-extract-path", folder);
+async function setPowerOptions(options) {
+  await switchToPowerWorkspace();
+  await clickPowerMode("extract");
+  await setInputValue("#extract-extra-args", options["extract-extra-args"]);
+  await setSelectValue(
+    "#extract-existing-policy",
+    options["extract-existing-policy"],
+  );
 }
 
 /** What the user sees of a job in Basic. */
@@ -120,7 +127,7 @@ describe("extracting some files in Basic", function () {
   it("puts them into the folder that was chosen in Basic", async () => {
     writeArchive();
     await openInBrowse("Basic", ARCHIVE);
-    await chooseFolder(OUTPUT);
+    await chooseExtractFolder(OUTPUT);
     await openPicker();
     const offered = await domValue("#selective-dest");
     await toggleSelectiveMember("z.txt");
@@ -211,17 +218,12 @@ describe("extracting some files in Basic", function () {
       "extract-extra-args": "-xr!a.txt",
       "extract-existing-policy": "skip",
     };
-    await switchToPowerWorkspace();
-    await setInputValue("#extract-extra-args", power["extract-extra-args"]);
-    await setSelectValue(
-      "#extract-existing-policy",
-      power["extract-existing-policy"],
-    );
+    await setPowerOptions(power);
     try {
       const old = { "docs/a.txt": "an old file\n" };
       writeFiles(OUTPUT, old);
       await openInBrowse("Basic", ARCHIVE);
-      await chooseFolder(OUTPUT);
+      await chooseExtractFolder(OUTPUT);
       await openPicker();
       await toggleSelectiveMember("docs");
       await click("selective-confirm");
@@ -244,16 +246,17 @@ describe("extracting some files in Basic", function () {
       ]);
       assert.deepEqual(after, power);
     } finally {
-      await switchToPowerWorkspace();
-      await setInputValue("#extract-extra-args", "");
-      await setSelectValue("#extract-existing-policy", "keep-both");
+      await setPowerOptions({
+        "extract-extra-args": "",
+        "extract-existing-policy": "keep-both",
+      });
     }
   });
 
   it("shows its progress and can be cancelled", async () => {
     const archive = writeSlowArchive(ROOT);
     await openInBrowse("Basic", archive);
-    await chooseFolder(OUTPUT);
+    await chooseExtractFolder(OUTPUT);
     await openPicker();
     await toggleSelectiveMember("slow.txt");
     await click("selective-confirm");
@@ -286,7 +289,7 @@ describe("extracting some files in Basic", function () {
     writeArchive();
     fs.mkdirSync(OUTPUT);
     await openInBrowse("Basic", ARCHIVE);
-    await chooseFolder(OUTPUT);
+    await chooseExtractFolder(OUTPUT);
     await openFolder("docs");
     const results = {};
     const note = async (name) => {
@@ -351,7 +354,7 @@ describe("extracting some files in Basic", function () {
     writeArchive();
     writeFiles(ROOT, { "a file": "x" });
     await openInBrowse("Basic", ARCHIVE);
-    await chooseFolder(path.join(ROOT, "a file"));
+    await chooseExtractFolder(path.join(ROOT, "a file"));
     await openPicker();
     await toggleSelectiveMember("z.txt");
     await click("selective-confirm");
@@ -377,7 +380,7 @@ describe("extracting some files in Basic", function () {
     await startIncomingPaths([ARCHIVE], "");
     await confirmInputModal("secret", 30_000);
     await waitForArchiveIdle();
-    await chooseFolder(OUTPUT);
+    await chooseExtractFolder(OUTPUT);
     await openPicker();
     await toggleSelectiveMember("z.txt");
     await click("selective-confirm");

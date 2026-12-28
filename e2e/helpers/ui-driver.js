@@ -256,8 +256,9 @@ async function openFoldedSection(selector) {
 
 async function changeBasicPath(selector, value) {
   const button = await $(CHANGE_BUTTONS[selector]);
-  // Messages of earlier jobs may lie over it, so it is pressed by a script.
-  await button.waitForDisplayed({ timeout: 10_000 });
+  // Messages of earlier jobs may lie over it, so it is pressed by a script. Its page
+  // fades in, which never ends in a window in the background.
+  await button.waitForDisplayed({ timeout: 10_000, opacityProperty: false });
   await button.waitForEnabled({ timeout: 10_000 });
   await queueDialogResult(value);
   await browser.execute((target) => {
@@ -521,7 +522,7 @@ async function waitForSingleInputNamed(archive) {
   );
 }
 
-async function clickPowerMode(mode) {
+export async function clickPowerMode(mode) {
   await browser.execute((nextMode) => {
     const btn = document.querySelector(`[data-mode-btn="${nextMode}"]`);
     if (!btn) throw new Error(`missing mode button ${nextMode}`);

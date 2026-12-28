@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { browser } from "@wdio/globals";
-import { sendOpenRequest } from "./ui-driver.js";
+import { sendOpenRequest, setInputValue } from "./ui-driver.js";
 
 // Reads and drives the Basic workspace.
 
@@ -36,6 +36,13 @@ export async function openBasicView(name) {
     timeout: 10_000,
     timeoutMsg: `the ${name} view did not open`,
   });
+}
+
+/** Goes from Browse to Extract, where the folder is chosen, and back. */
+export async function chooseExtractFolder(folder) {
+  await openBasicView("extract");
+  await setInputValue("#basic-extract-path", folder);
+  await openBasicView("browse");
 }
 
 /** Drops files on the window. Returns what it shows once nothing changes any more. */

@@ -9,6 +9,7 @@ import {
   queueE2eConfirmResult,
   queueE2eDialogResult,
   readE2eConfirmTitles,
+  resetE2eQuestions,
 } from "./e2e-dialog";
 import { offerE2eUpdate, takeE2eUpdateTargets } from "./e2e-update-check";
 import { installWdioGuestPluginIfEnabled } from "./e2e-wdio-plugin";
@@ -56,6 +57,7 @@ declare global {
 
 export async function installE2eHookIfEnabled(): Promise<void> {
   if (import.meta.env.VITE_ZINNIA_E2E !== "1" || !isE2eFrontend()) return;
+  resetE2eQuestions();
   await installWdioGuestPluginIfEnabled();
   const { runArchiveBenchmarkOperation } =
     await import("./e2e-archive-benchmark");

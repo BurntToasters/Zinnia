@@ -5,6 +5,7 @@ import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   cancelInputModal,
+  clickPowerMode,
   confirmInputModal,
   confirmSelectiveExtract,
   dismissToasts,
@@ -22,7 +23,11 @@ import {
   waitForInputListCleared,
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
-import { dropFiles, openBasicView } from "../helpers/basic.js";
+import {
+  chooseExtractFolder,
+  dropFiles,
+  openBasicView,
+} from "../helpers/basic.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
@@ -87,10 +92,7 @@ async function finish() {
 async function openInPower(archive, mode) {
   await switchToPowerWorkspace();
   await waitForArchiveIdle();
-  await browser.execute(
-    (name) => document.querySelector(`[data-mode-btn="${name}"]`).click(),
-    mode,
-  );
+  await clickPowerMode(mode);
   await browser.execute(() => document.getElementById("clear-inputs").click());
   await waitForInputListCleared();
   await startIncomingPaths([archive], mode === "extract" ? mode : "");
@@ -120,7 +122,7 @@ async function openInBasic() {
   await switchToBasicWorkspace();
   await openBasicView("home");
   await dropFiles([ARCHIVE]);
-  await setInputValue("#basic-extract-path", OUTPUT);
+  await chooseExtractFolder(OUTPUT);
 }
 
 async function record(name, details = {}) {
@@ -220,13 +222,17 @@ describe("the password of an archive", function () {
     assert.deepEqual(wrong, []);
   });
 
-  it("is not asked for when it was typed into its field in Basic", async () => {
+  // Only Power has a field for it.
+  it("is not asked for in Basic when it was typed in Power", async () => {
     writeArchive(ARCHIVE, "one", Object.keys(FILES));
     await openInBasic();
+    await switchToPowerWorkspace();
+    await clickPowerMode("extract");
+    await setInputValue("#extract-password", "one");
+    await switchToBasicWorkspace();
     await openBasicView("extract");
-    await setInputValue("#basic-extract-password", "one");
     await run("basic-run-extract");
-    const { prompts, wrong } = await record("typed-in-basic");
+    const { prompts, wrong } = await record("typed-in-power");
     assert.deepEqual(prompts, []);
     assert.deepEqual(wrong, []);
   });

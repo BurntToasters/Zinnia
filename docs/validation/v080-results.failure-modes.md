@@ -89,7 +89,7 @@ K5. One file in the archive has another password. The known one is tried again a
 without a question.
 K6. Files were added, so the archive is another file now. Its new list asks for the
 password again, or the added files are not encrypted.
-K7. The password was typed into its field in the Extract view of Basic. A prompt asks for
+K7. The password was typed in Power, which has a field for it. A prompt in Basic asks for
 it anyway.
 
 ## Status and messages

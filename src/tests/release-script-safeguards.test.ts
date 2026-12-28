@@ -862,7 +862,8 @@ describe("release script safeguards", () => {
     } finally {
       fs.rmSync(temporaryDirectory, { recursive: true, force: true });
     }
-  });
+    // The first start of lipo takes more than 5 s on a new computer.
+  }, 60_000);
 
   it("requires --all before updating 7-Zip checksums", () => {
     const result = spawnSync(

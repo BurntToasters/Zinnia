@@ -46,10 +46,17 @@ export function readE2eConfirmTitles(): string[] {
   return [...recordedConfirmTitles];
 }
 
+const QUESTIONS_KEY = "zinnia-e2e-questions";
+
 /**
  * E2E builds answer some questions by themselves. A test can ask for the real one,
  * also in a window without a test hook.
  */
 export function showsE2eQuestions(): boolean {
-  return localStorage.getItem("zinnia-e2e-questions") === "show";
+  return localStorage.getItem(QUESTIONS_KEY) === "show";
+}
+
+/** The storage outlives the app, so a stopped test run would change the next one. */
+export function resetE2eQuestions(): void {
+  localStorage.removeItem(QUESTIONS_KEY);
 }
