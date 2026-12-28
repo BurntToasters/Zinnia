@@ -67,9 +67,9 @@ jobs:
   quality-gate:
     if: ${{ !inputs.suites }}
     runs-on: ubuntu-latest
-    # test:all includes the E2E runner, whose wrapper limit is about 151 minutes
-    # on Linux (scripts/test-e2e.js e2eWrapperTimeoutMs), plus setup and checks.
-    timeout-minutes: 210
+    # Longer than the limit of the E2E run in it (scripts/test-e2e.js
+    # e2eWrapperTimeoutMs), which grows with the number of suites.
+    timeout-minutes: 280
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -447,9 +447,8 @@ jobs:
         # ARM entries run the same unpackaged GUI E2E as x64, not only a smoke build.
         os: [windows-latest, macos-26, ubuntu-24.04-arm, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    # Includes the unpackaged GUI E2E, whose wrapper limit is about 131 minutes
-    # on Windows (scripts/test-e2e.js e2eWrapperTimeoutMs), plus cargo checks.
-    timeout-minutes: 180
+    # Longer than the limit of the E2E run, as in quality-gate.
+    timeout-minutes: 280
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

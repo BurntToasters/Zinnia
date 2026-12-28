@@ -370,17 +370,17 @@ function positiveTimeout(value, fallback) {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/** Limit for the whole run. Windows on ARM needed 45 seconds for a suite on average. */
 export function e2eWrapperTimeoutMs(
   env = process.env,
   platform = process.platform,
 ) {
   const suiteTimeoutFallback =
     platform === "win32" ? 20 * 60 * 1000 : 15 * 60 * 1000;
-  // The factors only size the limit for the whole run. 122 suites took up to
-  // 103 minutes on Linux, and there are more by now.
   return (
-    2 * positiveTimeout(env.ZINNIA_E2E_BUILD_TIMEOUT_MS, E2E_BUILD_TIMEOUT_MS) +
-    4 * positiveTimeout(env.ZINNIA_E2E_SUITE_TIMEOUT_MS, suiteTimeoutFallback) +
+    positiveTimeout(env.ZINNIA_E2E_BUILD_TIMEOUT_MS, E2E_BUILD_TIMEOUT_MS) +
+    positiveTimeout(env.ZINNIA_E2E_SUITE_TIMEOUT_MS, suiteTimeoutFallback) +
+    loadRecoveryPlan().suiteCount * 45_000 +
     60_000
   );
 }
@@ -749,6 +749,19 @@ function needsXvfb() {
   );
 }
 
+/**
+ * The program and its arguments that run `command` under its own session bus. Nothing can be
+ * started through that bus, so a request to the desktop portal fails at once. Without a
+ * desktop, the portal of the machine does not answer, and the window library asks it six
+ * times for 5 seconds while the app starts.
+ */
+export function withoutDesktopServices([program, ...args]) {
+  if (!which("dbus-run-session")) return [program, args];
+  const config = path.join(REPO_ROOT, "e2e", "helpers", "session-bus.conf");
+  const session = [`--config-file=${config}`, "--", program, ...args];
+  return ["dbus-run-session", session];
+}
+
 async function reexecUnderXvfb() {
   if (process.env.ZINNIA_E2E_XVFB === "1") return false;
   if (!needsXvfb()) return false;
@@ -757,28 +770,24 @@ async function reexecUnderXvfb() {
       "Linux E2E needs a display. Install xvfb with `sudo apt install -y xvfb` (also in npm run setup:deb), or set DISPLAY.",
     );
   }
-  await runBoundedCommand(
+  const [program, args] = withoutDesktopServices([
     "xvfb-run",
-    [
-      "-a",
-      process.execPath,
-      fileURLToPath(import.meta.url),
-      ...process.argv.slice(2),
-    ],
-    {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        ZINNIA_E2E_XVFB: "1",
-        // GTK asks the session bus for accessibility and portal services. With
-        // no desktop to answer, an app start can wait for the 25 second D-Bus
-        // timeout.
-        NO_AT_BRIDGE: "1",
-        GTK_USE_PORTAL: "0",
-      },
-      timeoutMs: e2eWrapperTimeoutMs(),
+    "-a",
+    process.execPath,
+    fileURLToPath(import.meta.url),
+    ...process.argv.slice(2),
+  ]);
+  await runBoundedCommand(program, args, {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      ZINNIA_E2E_XVFB: "1",
+      // GTK asks for accessibility and portal services too.
+      NO_AT_BRIDGE: "1",
+      GTK_USE_PORTAL: "0",
     },
-  );
+    timeoutMs: e2eWrapperTimeoutMs(),
+  });
   return true;
 }
 

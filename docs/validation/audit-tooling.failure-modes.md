@@ -82,16 +82,15 @@ change is outside this worker's allowed edits, so it is deferred.
 ## C-48: CI timeout-minutes
 
 18. `quality-gate` runs `npm run test:all`, which includes E2E, and `rust-check`
-    runs `npm run test:e2e`. `scripts/test-e2e.js` `e2eWrapperTimeoutMs` gives
-    `2 * build + 2 * suite + 60s`: 121 minutes on Linux and macOS, 131 on Windows
-    with the defaults. A limit below that cancels a healthy run, so these jobs use
-    180 minutes.
+    runs `npm run test:e2e`. `scripts/test-e2e.js` `e2eWrapperTimeoutMs` gives the
+    limit for the whole run, which grows with the number of suites. A job limit
+    below that cancels a healthy run. A test in
+    `scripts/e2e-runner-reliability.test.mjs` compares them.
 19. Jobs without a limit: `commit-message-policy`, `quality-gate`, `rust-check`,
     `updater-manifest`, `security-audit`, `ci-gate` in `ci.yml`, and
     `evaluate-release-policy` in `release-policy.yml`. Jobs that already have a
     limit are left unchanged.
-20. Limits above the hosted maximum (360) are rejected or silently capped. Every
-    value added here is at most 180.
+20. Limits above the hosted maximum (360) are rejected or silently capped.
 21. `timeout-minutes` must sit at job level. Placed under `steps:` or a matrix
     entry, GitHub ignores it and the job keeps the default 360.
 22. A YAML indentation error breaks every workflow in the file. Each edited file

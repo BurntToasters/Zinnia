@@ -6,6 +6,7 @@ Failure cases considered before the process-capture changes:
 - A build input changes during compilation or between final validation and stamp writing, yet the newly built binary is marked fresh.
 - A hung command, nonzero archive build, successful command with a detached child, or WebDriver close failure leaves a resistant descendant alive.
 - `test:all` stops `test:e2e` before its own timeout and bounded process cleanup can finish.
+- The plan gets more suites, and the limit for the whole run, or the one of a CI job, ends a healthy run on a slow computer.
 - Windows tree cleanup trusts taskkill success while descendants survive, cannot stop an active leader after an empty process snapshot, or allows PID reuse to target an unrelated process.
 - Windows process identity capture finishes after a short-lived leader exits, and cleanup incorrectly turns an otherwise successful command into an intermittent failure.
 - A Windows identity query never captures a still-running timed-out leader, so cleanup waits indefinitely instead of respecting its deadline.
@@ -138,6 +139,16 @@ Result:
 - A failed run with a failed suite is written as `passed` or `partial`, or an existing `result.json` field is renamed, removed, or changes meaning.
 - A harness error after some failures drops the failed names collected so far.
 - CI sets the variable on a step other than the unpackaged GUI E2E step or the quality-gate step that runs E2E, or a longer keep-going run outlives the step or job timeout.
+
+## Session bus of a Linux run without a desktop
+
+On GitHub's Linux runner every suite waited 32 seconds before it began, and only 2 in a container without a portal. The window library `tao` asks the desktop portal for the light or dark theme six times while the app starts, and waits up to 5 seconds for each answer. The runner has a portal but no desktop, so it never answers. A run that makes its own display therefore gets its own session bus without any services. Failure cases considered before that:
+
+- A service of the machine is still started through the new bus, and the app waits as before. A request to the portal has to fail at once.
+- The run has a display, and its bus is taken away from it although a desktop is there to answer.
+- `dbus-run-session` is not installed, and the run does not start at all. It has to go on with the bus that it has.
+- The exit code of the run is lost, so a failed run looks like a good one.
+- The bus outlives the run.
 
 ## E2E output buffer (`scripts/test-all.js`)
 

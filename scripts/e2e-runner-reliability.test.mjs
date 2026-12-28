@@ -17,6 +17,7 @@ import test from "node:test";
 import * as e2eRunner from "./test-e2e.js";
 import * as archiveBenchmark from "../e2e/helpers/archive-benchmark.js";
 import * as testAll from "./test-all.js";
+import { loadRecoveryPlan } from "../e2e/helpers/recovery-harness.js";
 import { startWindowsFencedCommand } from "../e2e/helpers/windows-fenced-launcher.js";
 
 // Failure scenarios and regressions covered here: scripts/e2e-runner-failure-modes.md.
@@ -116,6 +117,29 @@ test("test:all outer timeout leaves time for E2E cleanup", () => {
     assert.ok(
       aggregateTimeout > innerTimeout + 10_000,
       `${platform} aggregate timeout must allow bounded child cleanup`,
+    );
+  }
+});
+
+test("the limit for the whole run follows the number of suites, and CI waits longer", () => {
+  const { suiteCount } = loadRecoveryPlan();
+  const platforms = ["linux", "win32", "darwin"];
+  const limits = platforms.map((name) =>
+    e2eRunner.e2eWrapperTimeoutMs({}, name),
+  );
+  // Windows on ARM needed 45 seconds for a suite on average.
+  assert.ok(Math.min(...limits) > suiteCount * 45_000);
+
+  const workflow = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  for (const job of ["quality-gate", "rust-check"]) {
+    const start = workflow.indexOf(`\n  ${job}:\n`);
+    const minutes = /timeout-minutes: (\d+)/.exec(workflow.slice(start))[1];
+    assert.ok(
+      minutes * 60_000 > Math.max(...limits),
+      `${job} ends before the E2E run that it contains`,
     );
   }
 });
@@ -2275,6 +2299,42 @@ async function driveRecoveryScenarios({
     cleaned,
   };
 }
+
+test(
+  "a run without a desktop has a bus on which no service hangs",
+  { skip: process.platform !== "linux" },
+  () => {
+    const run = (...command) => {
+      const [program, args] = e2eRunner.withoutDesktopServices(command);
+      return spawnSync(program, args, { encoding: "utf8", timeout: 60_000 });
+    };
+    const startedAt = Date.now();
+    const portal = run(
+      "dbus-send",
+      "--session",
+      "--print-reply",
+      "--reply-timeout=20000",
+      "--dest=org.freedesktop.portal.Desktop",
+      "/org/freedesktop/portal/desktop",
+      "org.freedesktop.DBus.Peer.Ping",
+    );
+    assert.match(portal.stderr, /ServiceUnknown/);
+    assert.ok(
+      Date.now() - startedAt < 5_000,
+      "the request did not fail at once",
+    );
+
+    const { status, stdout } = run(
+      "sh",
+      "-c",
+      'echo "$DBUS_SESSION_BUS_ADDRESS"; exit 7',
+    );
+    assert.equal(status, 7);
+    const socket = /path=([^,]+)/.exec(stdout)?.[1];
+    assert.ok(socket, `no bus address in: ${stdout}`);
+    assert.equal(existsSync(socket), false, "the bus is still there");
+  },
+);
 
 test("keep-going mode is on only for the exact value 1", () => {
   assert.equal(typeof e2eRunner.e2eKeepGoingEnabled, "function");
