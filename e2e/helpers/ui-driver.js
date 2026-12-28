@@ -256,7 +256,9 @@ async function openFoldedSection(selector) {
 
 async function changeBasicPath(selector, value) {
   const button = await $(CHANGE_BUTTONS[selector]);
-  await button.waitForClickable({ timeout: 10_000 });
+  // Messages of earlier jobs may lie over it, so it is pressed by a script.
+  await button.waitForDisplayed({ timeout: 10_000 });
+  await button.waitForEnabled({ timeout: 10_000 });
   await queueDialogResult(value);
   await browser.execute((target) => {
     document.querySelector(target).click();
