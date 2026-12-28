@@ -412,7 +412,8 @@ know yet were never moved, but the start cannot tell and blocks every job
 (`extract-mid-batch-stage-deleted`).
 
 The next ones were found by stopping the app before each single file operation of 15 kinds
-of jobs, and by a review.
+of jobs (`npm run test:crash-everywhere`, see
+[its own document](crash-everywhere.failure-modes.md)), and by a review.
 
 S14. Zinnia stops right after it made a hidden folder and before it noted it. No later start
 knows the empty folder, and it stays for good (`extract-before-stage-record`,

@@ -507,11 +507,13 @@ export function writeE2eStamp({
   );
 }
 
+/** With `onlyApp`, the tests and the environment of the build do not matter. */
 export function isE2eBinaryFresh({
   root = REPO_ROOT,
   binary = e2eBinaryPath(root),
   stamp = e2eStampPath(root),
   env = process.env,
+  onlyApp = false,
 } = {}) {
   if (!fs.existsSync(binary) || !fs.existsSync(stamp)) return false;
   try {
@@ -519,10 +521,11 @@ export function isE2eBinaryFresh({
     return (
       proof.version === E2E_STAMP_VERSION &&
       proof.binarySha256 === fileSha256(binary) &&
-      proof.sourceSha256 === e2eSourceSha256(root) &&
       proof.buildInputSha256 ===
         e2eBuildInputSha256(e2eBuildInputSnapshot(root)) &&
-      proof.buildEnvironmentSha256 === e2eBuildEnvironmentSha256(env) &&
+      (onlyApp ||
+        (proof.sourceSha256 === e2eSourceSha256(root) &&
+          proof.buildEnvironmentSha256 === e2eBuildEnvironmentSha256(env))) &&
       JSON.stringify(proof.externalBinaries) ===
         JSON.stringify(e2eExternalBinaryHashes(root))
     );

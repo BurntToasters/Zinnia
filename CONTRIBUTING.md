@@ -129,6 +129,10 @@ the publish/verify ordering. Follow `docs/RELEASE-STABLE.md`.
   `ZINNIA_E2E_ONLY`); filtered runs write `status: "partial"` and are not CI
   proof. On macOS, local runs use background mode (the app never takes focus);
   `ZINNIA_E2E_FOREGROUND=1` restores the foreground window.
+- After a change to the engine (`process/commit`, `process/recovery`, `process/journal`,
+  `process/staging` or `fs_secure`), run `npm run test:crash-everywhere` on a Mac. It
+  ends the app before every file operation of a job and checks the next start. See
+  [the failure modes](docs/validation/crash-everywhere.failure-modes.md).
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map.
 
 ### Windows GUI E2E

@@ -1262,6 +1262,13 @@ test("E2E stamp follows source and binary content", () => {
       e2eRunner.isE2eBinaryFresh({ root, binary, stamp, env: envB }),
       false,
     );
+
+    const app = { root, binary, stamp, env: envB, onlyApp: true };
+    mkdirSync(join(root, "e2e"));
+    writeFileSync(join(root, "e2e", "new.spec.js"), "// a new test\n");
+    assert.equal(e2eRunner.isE2eBinaryFresh(app), true);
+    writeFileSync(source, "export const version = 3;\n");
+    assert.equal(e2eRunner.isE2eBinaryFresh(app), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

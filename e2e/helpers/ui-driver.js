@@ -18,10 +18,11 @@ export async function waitForAppShell() {
   await $("#app").waitForExist({ timeout: 30_000 });
   await browser.waitUntil(
     () =>
+      // Both elements can still be missing while the page loads.
       browser.execute(
         () =>
-          document.getElementById("version-label").textContent !== "" ||
-          !document.getElementById("setup-wizard-overlay").hidden,
+          Boolean(document.getElementById("version-label")?.textContent) ||
+          document.getElementById("setup-wizard-overlay")?.hidden === false,
       ),
     { timeout: 30_000, timeoutMsg: "Zinnia did not finish its start" },
   );
