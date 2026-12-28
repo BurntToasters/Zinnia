@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 
-use super::super::archive_snapshot::assert_archive_identity_unchanged;
+use super::super::archive_snapshot::{assert_archive_identity_unchanged, ARCHIVE_LOST_MESSAGE};
 use super::super::commit::validate_staged_tree;
 use super::super::commit::{
     commit_cleanup, commit_failure_should_scrub_staging, rename_file_no_replace, rollback_cleanup,
@@ -172,6 +172,15 @@ fn output_folder_lost(plan: &CleanupPlan) -> bool {
         (None, None) => None,
     };
     stage.is_some_and(stage_folder_unreachable)
+}
+
+/// True when the folder with the private copy of the archive disappeared. The copy
+/// is on the drive of the archive, or in the app cache if there was no room.
+fn archive_folder_lost(plan: &CleanupPlan) -> bool {
+    plan.staged_input_archive
+        .as_ref()
+        .and_then(|archive| archive.parent())
+        .is_some_and(stage_folder_unreachable)
 }
 
 /// Browse and test read a mismatched archive as its content type. A compound
@@ -864,6 +873,11 @@ pub(crate) fn finalize_preparation_error(
     journal_guard: Option<&mut CleanupJournalGuard>,
     error: impl Into<String>,
 ) -> String {
+    let error = if archive_folder_lost(cleanup_plan) {
+        ARCHIVE_LOST_MESSAGE.to_string()
+    } else {
+        error.into()
+    };
     release_snapshot_handles_for_plan(cleanup_plan);
     let owning_app = journal_guard
         .as_deref()
@@ -1535,7 +1549,12 @@ pub(super) async fn run_7z_inner(
     {
         Ok(Ok(plan)) => plan,
         Ok(Err(error)) => {
-            let (message, recovery_required) = error.into_parts();
+            let (mut message, recovery_required) = error.into_parts();
+            let archive_gone = args.first().map(String::as_str) == Some("x")
+                && archive_path_from_args(&args).is_some_and(|archive| !archive.exists());
+            if archive_gone || message.contains(ARCHIVE_LOST_MESSAGE) {
+                message = ARCHIVE_LOST_MESSAGE.to_string();
+            }
             if recovery_required {
                 return Err(release_with_files_left(&state, &message));
             }
@@ -2298,6 +2317,8 @@ pub(super) async fn run_7z_inner(
     if !commit_ok || output_lost {
         let reason = if output_lost {
             Some(OUTPUT_FOLDER_LOST_MESSAGE)
+        } else if !cancelled_by_user && archive_folder_lost(&finalize_plan) {
+            Some(ARCHIVE_LOST_MESSAGE)
         } else if create_nothing_readable && !was_cancelled {
             Some(NOTHING_READABLE_MESSAGE)
         } else {
@@ -2690,6 +2711,9 @@ pub(super) async fn run_7z_inner(
         if let Some((archive_path, initial_identity)) = non_mutating_archive_proof {
             let final_identity = super::super::archive_snapshot::archive_identity_token(&archive_path)
             .map_err(|error| {
+                if !archive_path.exists() {
+                    return ARCHIVE_LOST_MESSAGE.to_string();
+                }
                 format!(
                     "Could not prove archive identity after listing/test; operation was not accepted: {error}"
                 )

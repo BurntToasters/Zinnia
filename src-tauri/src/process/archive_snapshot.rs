@@ -15,6 +15,9 @@ pub(crate) use motw::{copy_windows_zone_identifier, copy_windows_zone_identifier
 pub(crate) use volumes::archive_compression_input_family;
 pub(crate) use volumes::archive_input_family;
 pub(crate) use volumes::assert_archive_identity_unchanged;
+
+pub(crate) const ARCHIVE_LOST_MESSAGE: &str = "The archive can no longer be read. It may have been moved or deleted, or its drive was disconnected.";
+
 #[cfg(windows)]
 type WindowsSnapshotHandle = (std::path::PathBuf, std::sync::Arc<std::fs::File>);
 

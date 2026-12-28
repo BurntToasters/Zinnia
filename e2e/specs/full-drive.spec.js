@@ -180,7 +180,10 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
       const log = (await activityLogText()).trim().split("\n").slice(-8);
       const after = treeManifest(work);
       const failed = {
-        namesTheReason: messages.some((line) => /space/i.test(line)),
+        namesTheReason:
+          messages.some((line) =>
+            /not enough (?:free|disk) space/i.test(line),
+          ) && !messages.some((line) => /reserve|headroom/i.test(line)),
         unchanged: JSON.stringify(after) === JSON.stringify(before),
       };
       const worked =

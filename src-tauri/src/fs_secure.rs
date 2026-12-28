@@ -671,6 +671,29 @@ pub(crate) fn is_out_of_space(error: &io::Error) -> bool {
     )
 }
 
+/// True when the drive of an open file no longer answers, as after it was unplugged.
+pub(crate) fn is_drive_lost(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    const LOST: [i32; 3] = [libc::EIO, libc::ENXIO, libc::ENODEV];
+    #[cfg(windows)]
+    const LOST: [i32; 8] = {
+        use windows_sys::Win32::Foundation as system;
+        [
+            system::ERROR_NOT_READY as i32,
+            system::ERROR_DEV_NOT_EXIST as i32,
+            system::ERROR_NETNAME_DELETED as i32,
+            system::ERROR_NO_SUCH_DEVICE as i32,
+            system::ERROR_FILE_INVALID as i32,
+            system::ERROR_IO_DEVICE as i32,
+            system::ERROR_DEVICE_NOT_CONNECTED as i32,
+            system::ERROR_DEVICE_REMOVED as i32,
+        ]
+    };
+    error
+        .raw_os_error()
+        .is_some_and(|code| LOST.contains(&code))
+}
+
 /// How far a flush goes. Only Windows tells the two apart.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Flush {

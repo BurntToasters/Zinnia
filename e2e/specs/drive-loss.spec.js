@@ -10,10 +10,12 @@ import {
 } from "../../scripts/archive-fixtures.js";
 import {
   activityLogText,
+  applyIncomingPaths,
   bannerState,
   dismissToasts,
   startPowerCompress,
   startPowerExtract,
+  switchToPowerWorkspace,
   toastTexts,
   waitForArchiveIdle,
   waitForE2eHook,
@@ -51,6 +53,7 @@ const LARGE_ARCHIVE = path.join(CASE?.root ?? "", "large.7z");
 // The size that a .gz states is not trusted, so its output is measured.
 const MEASURED_ARCHIVE = path.join(CASE?.root ?? "", "measured.gz");
 const FOLDER_LOST = /destination folder is no longer available/;
+const ARCHIVE_LOST = /archive can no longer be read/;
 
 let device = null;
 
@@ -90,7 +93,7 @@ function disconnectDrive() {
 }
 
 /** Takes the drive away while the app is held, with 7-Zip at work or done. */
-async function loseDrive(sevenZipWorks) {
+async function loseDrive(sevenZipWorks, keepsFiles = true) {
   const heldAt = await waitForPauseMarker(CASE.marker, CASE.point);
   if (!sevenZipWorks) {
     await browser.waitUntil(() => sevenZipProcesses().length === 0, {
@@ -100,7 +103,7 @@ async function loseDrive(sevenZipWorks) {
     });
   }
   const stages = findLeftovers(FOLDER);
-  assert.notDeepEqual(stages, [], "the job keeps nothing on the drive");
+  assert.equal(stages.length > 0, keepsFiles, "files of the job on the drive");
   assert.equal(
     sevenZipProcesses().length > 0,
     sevenZipWorks,
@@ -149,6 +152,13 @@ async function waitForFailedJob() {
     `the failed job was reported as a success: ${JSON.stringify(toasts)}`,
   );
   return toasts;
+}
+
+/** The user must learn what is gone, without a code or a text of the system. */
+function assertNames(reason, messages) {
+  const text = messages.join("\n");
+  assert.match(text, reason);
+  assert.doesNotMatch(text, /\bcode \d|os error|errno|snapshot/i);
 }
 
 async function assertNextJobWorks(name) {
@@ -227,6 +237,7 @@ describe("losing a drive during a job", function () {
     await startPowerExtract(source, destination);
     const { stages, copied } = await loseDriveDuringCopy();
     const messages = await waitForFailedJob();
+    assertNames(ARCHIVE_LOST, messages);
     assert.equal(
       fs.existsSync(CASE.marker),
       false,
@@ -248,14 +259,34 @@ describe("losing a drive during a job", function () {
     });
   });
 
+  it("fails a test of an archive on the drive", async () => {
+    const source = path.join(FOLDER, path.basename(SLOW_ARCHIVE));
+    fs.copyFileSync(SLOW_ARCHIVE, source);
+    await switchToPowerWorkspace();
+    await browser.execute(() => {
+      document.querySelector('[data-mode-btn="extract"]').click();
+      document.getElementById("clear-inputs").click();
+    });
+    await applyIncomingPaths([source], "extract");
+    await browser.execute(() =>
+      document.getElementById("quick-extract-test-then-extract").click(),
+    );
+    await loseDrive(true, false);
+    const messages = await waitForFailedJob();
+    assertNames(ARCHIVE_LOST, messages);
+    await assertNextJobWorks("test");
+    writeEvidence(EVIDENCE_DIR, "drive-loss-test", {
+      scenario: "drive-loss-test",
+      messages,
+      nextJobWorked: true,
+    });
+  });
+
   it("names the lost drive when the size check finds it first", async () => {
     await startPowerExtract(MEASURED_ARCHIVE, path.join(FOLDER, "out"));
     await loseDrive(false);
     const messages = await waitForFailedJob();
-    assert.ok(
-      messages.some((line) => FOLDER_LOST.test(line)),
-      `the message does not name the drive: ${JSON.stringify(messages)}`,
-    );
+    assertNames(FOLDER_LOST, messages);
     await assertNextJobWorks("measured");
     writeEvidence(EVIDENCE_DIR, "drive-loss-measured", {
       scenario: "drive-loss-measured",
@@ -274,6 +305,7 @@ describe("losing a drive during a job", function () {
       await startPowerExtract(archive, path.join(FOLDER, "out"));
       const stages = await loseDrive(sevenZipWorks);
       const messages = await waitForFailedJob();
+      assertNames(FOLDER_LOST, messages);
       await assertNextJobWorks(name);
       const registered = registeredStages();
       for (const stage of stages) {
@@ -300,6 +332,7 @@ describe("losing a drive during a job", function () {
       );
       const stages = await loseDrive(sevenZipWorks);
       const messages = await waitForFailedJob();
+      assertNames(FOLDER_LOST, messages);
       await assertNextJobWorks(name);
       writeEvidence(EVIDENCE_DIR, `drive-loss-${name}`, {
         scenario: `drive-loss-${name}`,
@@ -332,6 +365,7 @@ describe("losing a drive during a job", function () {
         published,
         `the message does not match the result: ${JSON.stringify(messages)}`,
       );
+      if (!published) assertNames(ARCHIVE_LOST, messages);
       await assertNextJobWorks(name);
       writeEvidence(EVIDENCE_DIR, `drive-loss-${name}`, {
         scenario: `drive-loss-${name}`,

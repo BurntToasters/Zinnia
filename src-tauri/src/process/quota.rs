@@ -299,8 +299,9 @@ pub(crate) async fn monitor_extract_quota_with_manifest(
         let low_space_reason = match free_space {
             Ok(Ok(Some(bytes))) if bytes <= min_free_bytes.saturating_add(headroom) => {
                 Some(format!(
-                    "Extraction stopped near its free-space reserve ({} plus transient headroom).",
-                    readable_size(min_free_bytes)
+                    "Not enough free space: only {} is left on the drive, and Zinnia leaves {} free. Nothing was saved. Free up space or choose another place.",
+                    readable_size(bytes),
+                    readable_size(min_free_bytes.saturating_add(headroom))
                 ))
             }
             Ok(Err(error)) => Some(format!("Extraction disk-space check failed: {error}")),

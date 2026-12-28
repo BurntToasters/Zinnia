@@ -367,6 +367,9 @@ fn copy_failure(
     required: u64,
     destination: &std::path::Path,
 ) -> SnapshotCopyError {
+    if crate::fs_secure::is_drive_lost(&error) {
+        return SnapshotCopyError::Other(super::ARCHIVE_LOST_MESSAGE.to_string());
+    }
     // Out-of-space write errors take the no-room path. Other write errors are final.
     if !is_out_of_space(&error) {
         return SnapshotCopyError::Other(error.to_string());

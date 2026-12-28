@@ -54,7 +54,7 @@ const NOTE_SHA = crypto.createHash("sha256").update(NOTE_TEXT).digest("hex");
 const LINK_MESSAGE =
   "This archive contains links and cannot be extracted into the top folder of a drive. Choose a folder on the drive.";
 const FAILURE_LINE =
-  /Operation failed|Permission denied|Could not create staging|Could not promote staged extraction safely|Another archive operation|contains links|not enough free space/i;
+  /Operation failed|Permission denied|Could not create staging|Could not save the extracted files|Another archive operation|contains links|not enough free space/i;
 const TEST_OWNED_ENTRIES = new Set([
   "bundle.tar.gz",
   "note.txt.gz",

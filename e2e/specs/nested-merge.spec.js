@@ -289,7 +289,11 @@ describe("extraction into existing folders", function () {
         moved,
         ...state,
       });
-      assert.match(messages.join("\n"), /Not enough free space/);
+      // The reason comes first, not the step of Zinnia that found it.
+      assert.match(
+        messages.join("\n"),
+        /^Operation failed: Not enough free space/,
+      );
       assert.deepEqual(moved, [], "something was moved before the refusal");
       assert.deepEqual(state, CLEAN);
 

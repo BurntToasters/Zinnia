@@ -708,7 +708,11 @@ fn commit_cleanup_at_with_approval(
             &mut recorder,
             || super::super::journal::mark_extract_journal_committed_at(journal_path, plan),
         )
-        .map_err(|error| error.with_context("Could not promote staged extraction safely"))?;
+        .map_err(|error| match error.to_string() {
+            // This one is a complete sentence for the user.
+            message if message.starts_with("Not enough free space") => error,
+            _ => error.with_context("Could not save the extracted files"),
+        })?;
         publish_strategy = Some(outcome.strategy);
         if outcome.skips.count > 0 {
             existing_skipped = Some(RunNotice::existing_skipped(
