@@ -4,7 +4,6 @@ import { browser } from "@wdio/globals";
 import { randomBytesFile } from "../../scripts/archive-fixtures.js";
 import {
   dismissToasts,
-  openBrowseArchive,
   queueDialogResult,
   startPowerCompress,
   startPowerExtract,
@@ -14,9 +13,9 @@ import {
 import { sha256File, treeManifest } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 import {
+  browseWhileHeld,
   describeOnSmallDrives,
   DRIVE_MEGABYTES,
-  forgetPause,
   hasOnlyAdded,
   makeArchive,
   MEGABYTE,
@@ -70,9 +69,8 @@ describeOnSmallDrives(
       const archive = path.join(work(), "old.7z");
       fs.copyFileSync(OLD_ARCHIVE, archive);
       const before = treeManifest(work());
-      await openBrowseArchive(archive, "old.txt");
+      await browseWhileHeld(archive, "old.txt", "run-spawned");
       await dismissToasts();
-      forgetPause();
       await queueDialogResult([TOO_LARGE]);
       await browser.execute(() => {
         document.getElementById("browse-add-files").click();

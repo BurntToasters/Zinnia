@@ -12,8 +12,8 @@
 //! the named point (several are separated by commas), it writes the name to
 //! `ZINNIA_E2E_PAUSE_MARKER` (atomically, when set) and sleeps for
 //! `ZINNIA_E2E_PAUSE_MS` milliseconds (default 4000, capped at 30000) so a test
-//! can open a race window deterministically. `pause_thread_point` does the same in
-//! code that is not async.
+//! can open a race window deterministically. The pause ends early when the test
+//! removes the marker. `pause_thread_point` does the same in code that is not async.
 
 /// Write the point name to the marker file named by `variable`, when it is set.
 #[cfg(feature = "e2e")]
@@ -54,18 +54,36 @@ fn begin_pause(name: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(millis))
 }
 
+#[cfg(feature = "e2e")]
+const PAUSE_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Whether the test has removed the marker, which ends the pause.
+#[cfg(feature = "e2e")]
+fn is_released() -> bool {
+    std::env::var_os("ZINNIA_E2E_PAUSE_MARKER")
+        .is_some_and(|marker| !std::path::Path::new(&marker).exists())
+}
+
 /// Sleep if `ZINNIA_E2E_PAUSE_AT` names this pause point.
 #[cfg(feature = "e2e")]
 pub(crate) async fn pause_point(name: &str) {
-    if let Some(pause) = begin_pause(name) {
-        tokio::time::sleep(pause).await;
+    let Some(pause) = begin_pause(name) else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < pause && !is_released() {
+        tokio::time::sleep(PAUSE_STEP).await;
     }
 }
 
 /// `pause_point` for code that runs on a thread of its own.
 #[cfg(feature = "e2e")]
 pub(crate) fn pause_thread_point(name: &str) {
-    if let Some(pause) = begin_pause(name) {
-        std::thread::sleep(pause);
+    let Some(pause) = begin_pause(name) else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < pause && !is_released() {
+        std::thread::sleep(PAUSE_STEP);
     }
 }

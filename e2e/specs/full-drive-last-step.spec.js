@@ -9,7 +9,6 @@ import {
 } from "../../scripts/archive-fixtures.js";
 import {
   dismissToasts,
-  openBrowseArchive,
   queueDialogResult,
   startPowerCompress,
   startPowerExtract,
@@ -20,8 +19,9 @@ import {
 import { sha256File, treeManifest } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 import {
+  browseWhileHeld,
   describeOnSmallDrives,
-  forgetPause,
+  endPause,
   hasOnlyAdded,
   makeArchive,
   MEGABYTE,
@@ -90,9 +90,8 @@ describeOnSmallDrives(
       const archive = path.join(work(), "old.7z");
       fs.copyFileSync(OLD_ARCHIVE, archive);
       const before = treeManifest(work());
-      await openBrowseArchive(archive, "old.txt");
+      await browseWhileHeld(archive, "old.txt", "before-promote");
       await dismissToasts();
-      forgetPause();
       await queueDialogResult([LARGE]);
       await browser.execute(() => {
         document.getElementById("browse-add-files").click();
@@ -114,7 +113,7 @@ describeOnSmallDrives(
       const before = treeManifest(work());
       await startPowerExtract(TREE, path.join(work(), "new"));
       await waitForPauseMarker(MARKER, "before-promote");
-      forgetPause();
+      endPause();
       await fillWhileHeld("before-commit");
       await assertAllOrNothing("moved-folder", before, {
         isComplete,

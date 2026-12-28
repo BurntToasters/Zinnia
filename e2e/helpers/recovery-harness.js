@@ -1932,12 +1932,15 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  // These two end each pause when the drive is full. That can take some seconds.
   "full-drive": {
     point: "run-spawned",
+    pauseMs: 30_000,
     source: (profile) => profile.copies["hello.7z"],
   },
   "full-drive-last-step": {
     point: "before-promote,before-commit",
+    pauseMs: 30_000,
     source: (profile) => profile.copies["hello.7z"],
   },
   "cleanup-retry": {

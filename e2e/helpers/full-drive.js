@@ -6,6 +6,7 @@ import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
   activityLogText,
   dismissToasts,
+  openBrowseArchive,
   startPowerExtract,
   toastTexts,
   waitForArchiveIdle,
@@ -108,8 +109,29 @@ const PLACES = {
   },
 };
 
-/** Forgets the last pause, so that the next one can be waited for. */
-export const forgetPause = () => fs.rmSync(CASE.marker, { force: true });
+/** Lets the app go on if it is held. The next pause can be waited for then. */
+export const endPause = () => fs.rmSync(CASE.marker, { force: true });
+
+/** Opens an archive in Browse. The app is held at `point` in that job too. */
+export async function browseWhileHeld(archive, name, point) {
+  await Promise.all([
+    openBrowseArchive(archive, name),
+    waitForPauseMarker(CASE.marker, point).then(endPause),
+  ]);
+}
+
+/** Waits for the message at the end of a job. The app is not held any more. */
+async function waitForResult(name) {
+  await browser.waitUntil(
+    async () => {
+      endPause();
+      return (await toastTexts()).length > 0;
+    },
+    { timeout: 120_000, timeoutMsg: `${name} showed no result` },
+  );
+  await waitForArchiveIdle();
+  return toastTexts();
+}
 
 /**
  * Describes the same cases on each kind of small drive. `define` gets the folder for
@@ -142,7 +164,7 @@ export function describeOnSmallDrives(suite, title, define) {
 
       beforeEach(async () => {
         await waitForArchiveIdle();
-        forgetPause();
+        endPause();
         removeFolder(filler);
         removeFolder(work);
         fs.mkdirSync(work);
@@ -167,6 +189,7 @@ export function describeOnSmallDrives(suite, title, define) {
           Date.now() - heldAt < CASE.pauseMs,
           "the app went on before the drive was full, so this proves nothing",
         );
+        endPause();
       }
 
       /**
@@ -180,12 +203,7 @@ export function describeOnSmallDrives(suite, title, define) {
         before,
         { isComplete = () => false, mustWork = false } = {},
       ) {
-        await browser.waitUntil(async () => (await toastTexts()).length > 0, {
-          timeout: 120_000,
-          timeoutMsg: `${name}: the job showed no result`,
-        });
-        await waitForArchiveIdle();
-        const messages = await toastTexts();
+        const messages = await waitForResult(name);
         const log = (await activityLogText()).trim().split("\n").slice(-8);
         const after = treeManifest(work);
         const failed = {
@@ -206,15 +224,9 @@ export function describeOnSmallDrives(suite, title, define) {
 
         removeFolder(filler);
         await dismissToasts();
-        forgetPause();
         const next = path.join(work, "next");
         await startPowerExtract(CASE.archive, next);
-        await browser.waitUntil(async () => (await toastTexts()).length > 0, {
-          timeout: 60_000,
-          timeoutMsg: `${name}: the next job showed no result`,
-        });
-        await waitForArchiveIdle();
-        const nextMessages = await toastTexts();
+        const nextMessages = await waitForResult(`${name}: the next job`);
         const files = { [CASE.payloadFile]: PAYLOAD };
         result.nextJobWorked = wrongFiles(next, files).length === 0;
         writeEvidence(EVIDENCE_DIR, `${prefix}-${name}`, {
