@@ -161,7 +161,8 @@ minimized (Windows).
 W2. Zinnia is running. Starting it again does nothing (Windows, Linux).
 W3. The restore changes a maximized window to a smaller one.
 W4. A second start while only a quick extract window is open closes that window,
-or Zinnia exits when the extraction ends although its main window is open.
+or Zinnia exits when the extraction ends although its main window is open. The main
+window that was opened again must also take files.
 W5. A background E2E run takes the focus. Gap: read in code only.
 W6. A Finder request without usable paths opens the main window on macOS. Gap:
 read in code only.

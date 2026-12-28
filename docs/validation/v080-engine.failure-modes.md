@@ -167,7 +167,8 @@ nothing is left and then fails, which is right. Nothing hidden may stay, and the
 archive must stay as it was. This worked before, because 7-Zip deletes its own partial
 archive.
 V2. Another program fills the drive while Zinnia unpacks. The job fails, and the hidden
-`.zinnia-extract-` folder stays.
+`.zinnia-extract-` folder stays. A job that has already unpacked everything may still
+work, because moving the files needs no room. Then the result must be complete.
 V3. The records of Zinnia are on the same drive, as on most Macs. None of them can be
 written, and the job must still clean up.
 V4. A copy into an existing folder does not fit. The partial `.zinnia-publish-` file

@@ -622,7 +622,8 @@ function runWindowsPowerShell(command, env = process.env, timeoutMs = 5_000) {
   });
 }
 
-export async function readWindowsProcessTable(timeoutMs = 5_000) {
+// The first listing on a cold machine takes many times longer than the next ones.
+export async function readWindowsProcessTable(timeoutMs = 20_000) {
   const command = [
     "$ErrorActionPreference = 'Stop'",
     "Add-Type -AssemblyName System.Management",

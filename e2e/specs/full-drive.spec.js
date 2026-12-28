@@ -24,6 +24,7 @@ import {
   findLeftovers,
   readJsonIfPresent,
   sevenZipProcesses,
+  sha256File,
   treeManifest,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
@@ -76,6 +77,18 @@ function makeArchive(archive, folder) {
   });
 }
 
+/** Whether everything is as before, with one new file of the given content. */
+function hasOnlyAdded(sha256, before, after) {
+  const old = new Set(before.map((entry) => JSON.stringify(entry)));
+  const added = after.filter((entry) => !old.has(JSON.stringify(entry)));
+  const files = added.filter((entry) => entry.kind !== "dir");
+  return (
+    after.length - added.length === before.length &&
+    files.length === 1 &&
+    files[0].sha256 === sha256
+  );
+}
+
 const PLACES = {
   "a drive for the result": {},
   // Most Macs have a single drive, so Zinnia cannot write its records either.
@@ -85,11 +98,15 @@ const PLACES = {
   },
 };
 
+let largeFileHash = "";
+
 before(async () => {
   const source = path.join(ROOT, "source");
   removeFolder(source);
   fs.mkdirSync(path.join(source, "sub"), { recursive: true });
-  randomBytesFile(path.join(source, "sub", "large.bin"), 20 * MEGABYTE);
+  const largeFile = path.join(source, "sub", "large.bin");
+  randomBytesFile(largeFile, 20 * MEGABYTE);
+  largeFileHash = sha256File(largeFile);
   makeArchive(TREE, source);
   removeFolder(source);
   writeFiles(source, OLD_FILES);
@@ -149,10 +166,11 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
     }
 
     /**
-     * Waits for the end of a job that cannot work. It must name the reason,
-     * leave the work folder as it was, and let the next job work.
+     * Waits for the end of a job. It must name the reason and leave the work
+     * folder as it was, and the next job must work. With `mayWork`, a complete
+     * result is right too: moving files that are unpacked needs no room.
      */
-    async function assertCleanFailure(name, before) {
+    async function assertAllOrNothing(name, before, { mayWork = false } = {}) {
       await browser.waitUntil(async () => (await toastTexts()).length > 0, {
         timeout: 120_000,
         timeoutMsg: `${name}: the job showed no result`,
@@ -160,11 +178,17 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
       await waitForArchiveIdle();
       const messages = await toastTexts();
       const log = (await activityLogText()).trim().split("\n").slice(-8);
-      const result = {
+      const after = treeManifest(work);
+      const failed = {
         namesTheReason: messages.some((line) => /space/i.test(line)),
+        unchanged: JSON.stringify(after) === JSON.stringify(before),
+      };
+      const worked =
+        mayWork &&
+        messages.includes("Extraction complete.") &&
+        hasOnlyAdded(largeFileHash, before, after);
+      const result = {
         leftovers: findLeftovers(drive.root),
-        unchanged:
-          JSON.stringify(treeManifest(work)) === JSON.stringify(before),
         journal: readJsonIfPresent(JOURNAL),
       };
       const free = freeMegabytes(work);
@@ -188,12 +212,15 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
         log,
         freeMegabytes: free,
         nextMessages,
+        worked,
+        ...failed,
         ...result,
       });
+      if (!worked) {
+        assert.deepEqual(failed, { namesTheReason: true, unchanged: true });
+      }
       assert.deepEqual(result, {
-        namesTheReason: true,
         leftovers: [],
-        unchanged: true,
         journal: null,
         nextJobWorked: true,
       });
@@ -205,7 +232,7 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
         format: "7z",
         level: "0",
       });
-      await assertCleanFailure("create", before);
+      await assertAllOrNothing("create", before);
     });
 
     it("keeps an archive when a new file does not fit into it", async () => {
@@ -219,14 +246,14 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
       await browser.execute(() => {
         document.getElementById("browse-add-files").click();
       });
-      await assertCleanFailure("update", before);
+      await assertAllOrNothing("update", before);
     });
 
     it("removes a new folder when another program fills the drive", async () => {
       const before = treeManifest(work);
       await startPowerExtract(TREE, path.join(work, "new"));
       await fillWhileHeld();
-      await assertCleanFailure("new-folder", before);
+      await assertAllOrNothing("new-folder", before, { mayWork: true });
     });
 
     it("keeps a folder when another program fills the drive", async () => {
@@ -235,7 +262,7 @@ for (const [place, { root, onlyMac }] of Object.entries(PLACES)) {
       const before = treeManifest(work);
       await startPowerExtract(TREE, folder);
       await fillWhileHeld();
-      await assertCleanFailure("existing-folder", before);
+      await assertAllOrNothing("existing-folder", before, { mayWork: true });
     });
   });
 }
