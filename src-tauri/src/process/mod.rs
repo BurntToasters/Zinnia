@@ -8,7 +8,7 @@ mod commands;
 mod commit;
 mod compress_preflight;
 #[cfg(feature = "e2e")]
-mod e2e_crash;
+pub(crate) mod e2e_crash;
 mod journal;
 mod quota;
 mod recovery;
@@ -16,6 +16,8 @@ mod staging;
 
 #[cfg(windows)]
 pub(crate) use commit::rename_file_no_replace;
+#[cfg(windows)]
+pub(crate) use journal::drive_of;
 pub(crate) use journal::{file_identities_match, file_identity, FileIdentity};
 
 #[cfg(test)]

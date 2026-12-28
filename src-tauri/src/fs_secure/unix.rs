@@ -141,6 +141,22 @@ pub(crate) fn open_unix_path(path: &Path, flags: rustix::fs::OFlags) -> io::Resu
     Ok(std::fs::File::from(fd))
 }
 
+/// Opens the folder of an entry without following a link. Returns it with the entry's name.
+pub(crate) fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
+    use rustix::fs::OFlags;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let name = unix_component(name)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok((open_unix_path(parent, flags)?, name))
+}
+
 /// Atomically rename one component to another across two held directories with
 /// no-replace semantics: Linux `RENAME_NOREPLACE`, macOS `RENAME_EXCL`.
 #[cfg(unix)]
@@ -509,6 +525,24 @@ pub(crate) fn remove_directory_contents_relative(directory: &std::fs::File) -> i
     Ok(())
 }
 
+/// Deletes the content of an opened folder, then its entry `name` in `parent` if that is
+/// still the same folder.
+pub(crate) fn remove_opened_directory(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+    opened: std::fs::File,
+) -> io::Result<()> {
+    remove_directory_contents_relative(&opened)?;
+    if !same_unix_object(&stat_named_entry(parent, name)?, &stat_open_file(&opened)?) {
+        return Err(io::Error::other(
+            "Quarantined directory name changed during cleanup; replacement was preserved.",
+        ));
+    }
+    drop(opened);
+    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
 /// Raise the soft open-file limit to `min(hard limit, 4096)` when it is lower.
 /// It is never lowered. Deep cleanup keeps one descriptor per folder level, and
 /// the macOS default soft limit of 256 is too small for deep trees. A failure is
@@ -676,13 +710,13 @@ pub(crate) fn copy_macos_quarantine_xattr(
     Err(error)
 }
 
-/// True when the current user cannot add entries to `path`. Only the OS refusal
-/// counts. Any other error is left for the merge to report. Effective IDs are
-/// checked, so a setuid or setgid caller gets its own answer. Android has no
-/// effective-ID flag, so it falls back to the real IDs.
+/// True when the current user cannot add entries to `path`, or cannot read it, which its
+/// flush needs. Only the OS refusal counts. Any other error is left for the merge to
+/// report. Effective IDs are checked, so a setuid or setgid caller gets its own answer.
+/// Android has no effective-ID flag, so it falls back to the real IDs.
 pub(crate) fn folder_refuses_new_entries(path: &Path) -> bool {
     use rustix::fs::Access;
-    let wanted = Access::WRITE_OK | Access::EXEC_OK;
+    let wanted = Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK;
     #[cfg(not(target_os = "android"))]
     let result = rustix::fs::accessat(rustix::fs::CWD, path, wanted, rustix::fs::AtFlags::EACCESS);
     #[cfg(target_os = "android")]

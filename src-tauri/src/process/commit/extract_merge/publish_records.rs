@@ -97,6 +97,8 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
             copy_file_no_replace_with_created(&source, &publish_temp, |_, identity, phase| {
                 match phase {
                     CopyJournalPhase::Created => {
+                        #[cfg(feature = "e2e")]
+                        crate::process::e2e_crash::crash_point("after-copy-created");
                         match record_publish_identity(recorder, identity_log, plan, index, identity)
                         {
                             Ok(()) => Ok(()),
@@ -134,6 +136,8 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
         crate::fs_secure::apply_parent_directory_mode(&publish_temp)
             .map_err(|error| error.to_string())?;
         let identity = path_identity(&publish_temp)?;
+        #[cfg(feature = "e2e")]
+        crate::process::e2e_crash::crash_point("after-copy-created");
         let journal_result =
             record_publish_identity(recorder, identity_log, plan, index, &identity);
         if let Err(failure) = journal_result {
@@ -269,6 +273,8 @@ pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     let log_identity = identity_log
         .append_batch(&records)
         .map_err(JournalWriteFailure::not_published)?;
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("after-log-written");
     recorder.record_move_identity_log(&log_identity)?;
     recorder.observe_batch(MergeBatchEvent::Journaled { len: records.len() })?;
     for (index, identity) in range.zip(identities) {

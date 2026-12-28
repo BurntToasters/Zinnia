@@ -4,7 +4,7 @@ use tauri::Manager;
 
 use super::identity::{
     ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match, file_identity,
-    identity_with_file_content, remove_directory_if_matches,
+    identities_share_volume, identity_with_file_content, remove_own_directory_if_matches,
     remove_recovery_regular_file_if_matches, FileIdentity, ObjectFingerprint,
 };
 use super::{
@@ -227,9 +227,9 @@ pub(crate) fn effective_move_identity_log_identity(
     let mut file = crate::path_safety::open_regular_file_nofollow(&path)?;
     let before_identity = file_identity(&file)?;
     let before = file.metadata().map_err(|error| error.to_string())?;
-    if !file_identities_match(&before_identity, expected)
-        || before.len() <= *expected_len
-        || before.len() > MAX_MOVE_IDENTITY_LOG_BYTES
+    let is_same_file = file_identities_match(&before_identity, expected)
+        || (*expected_len == 0 && identities_share_volume(&before_identity, expected));
+    if !is_same_file || before.len() <= *expected_len || before.len() > MAX_MOVE_IDENTITY_LOG_BYTES
     {
         return unchanged;
     }
@@ -476,7 +476,7 @@ pub(crate) fn cleanup_transaction_artifacts(
         }
     }
     if present.stage_present {
-        remove_directory_if_matches(
+        remove_own_directory_if_matches(
             stage,
             stage_identity
                 .ok_or_else(|| "validated transaction stage identity missing".to_string())?,

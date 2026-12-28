@@ -62,8 +62,9 @@ count-and-skip), mount point (record and skip), anything else (refuse).
    recorded. Covered by the same test.
 3. Any other tag (cloud placeholder `0x9000001A`, app execution link
    `0x8000001B`, an unknown value) is refused with today's message. Covered by
-   the same test. No E2E case: the suite does not build a cloud placeholder or app
-   execution link (see Uncertain).
+   the same test. No E2E case: the suite does not build an app execution link (see
+   Uncertain). Suite `cloud-folder` showed later that Windows hides the cloud tag
+   from Zinnia, so files of a cloud drive do not get here.
 4. An unreadable tag (`FindFirstFileW` fails, so there is no tag) is refused,
    never recorded or treated as a symlink. Covered by the same test, `None`.
 
@@ -225,5 +226,5 @@ Spec: `e2e/specs/stable-windows-junction.spec.js`.
   The Windows E2E cases verify this.
 - On Windows, the stored top-level name is expected to be the input's last path
   component, even for an input with a trailing separator. Verified by E-win-power.
-- The cloud placeholder and app execution link cases are not built by the suite.
-  The pure tag test covers their decision; a real Windows check is still open.
+- The app execution link case is not built by the suite. The pure tag test covers
+  its decision; a real Windows check is still open.

@@ -3,7 +3,11 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { browser } from "@wdio/globals";
-import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
+import {
+  randomBytesFile,
+  requireHostSidecar,
+  run7z,
+} from "../../scripts/archive-fixtures.js";
 import {
   activityLogText,
   dismissToasts,
@@ -31,7 +35,7 @@ import { openInOtherProgram } from "../helpers/open-file.js";
 // Another program has a file open that Zinnia must rename, like a virus scanner
 // that looks at every new file. Only Windows refuses that. The other systems run
 // the same steps as a control.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (H1 to H8).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (H1 to H11).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -39,6 +43,8 @@ const JOURNAL = process.env.ZINNIA_E2E_JOURNAL;
 const PAYLOAD = process.env.ZINNIA_E2E_PAYLOAD;
 const COMPRESSED_TAR = path.resolve("zips/hello.tar.gz");
 const WINDOWS = process.platform === "win32";
+/** Elsewhere nothing waits, and the message is gone before the file is closed. */
+const itOnWindows = WINDOWS ? it : it.skip;
 const ROOT = CASE?.root ?? "";
 const WORK = path.join(ROOT, "work");
 const FILE = CASE?.payloadFile ?? "";
@@ -46,15 +52,24 @@ const FILES = { [FILE]: PAYLOAD };
 const OLD_FILES = { [FILE]: "old\n", "kept.txt": "mine\n" };
 /** How long the file stays open after Zinnia needs it. */
 const HOLD_MS = 1_500;
+/** Zinnia waits this long to save the new files, and then for all that it moves. */
+const FLUSH_WAIT_MS = 5_000;
+const MOVE_WAIT_MS = 10_000;
 /** A user must not wait longer than this for a result. */
 const LIMIT_MS = 30_000;
 const IN_USE = /in use by another app/i;
 
-let closeFile = null;
+let closeFiles = [];
 
 async function endHold() {
-  await closeFile?.();
-  closeFile = null;
+  for (const close of closeFiles.splice(0)) await close();
+}
+
+/** The files that a user sees. */
+function visibleFiles(folder) {
+  return JSON.stringify(
+    treeManifest(folder).filter((entry) => !entry.path.includes(".zinnia")),
+  );
 }
 
 /** The file in the hidden folder of the job. */
@@ -66,16 +81,16 @@ function newFile(folder, prefix, name) {
   return path.join(folder, stage, name);
 }
 
-/** The TAR in the hidden folder beside a compressed TAR. */
-async function unpackedTar(folder) {
+/** Waits for a file whose path in `folder` has `.zinnia-` in it and this end. */
+async function hiddenFile(folder, end) {
   const find = () =>
     fs
       .readdirSync(folder, { recursive: true })
-      .find((entry) => entry.includes(".zinnia-") && entry.endsWith(".tar"));
+      .find((entry) => entry.includes(".zinnia-") && entry.endsWith(end));
   await browser.waitUntil(() => find() !== undefined, {
     timeout: 10_000,
     interval: 50,
-    timeoutMsg: "no TAR was unpacked",
+    timeoutMsg: `there was no hidden ${end}`,
   });
   return path.join(folder, find());
 }
@@ -84,11 +99,11 @@ async function unpackedTar(folder) {
  * Opens a file while the app is held right after 7-Zip has started. Returns when
  * the app goes on.
  */
-async function openWhileHeld(findFile, point = "run-spawned") {
+async function openWhileHeld(findFile, { point = "run-spawned", share } = {}) {
   const heldAt = await waitForPauseMarker(CASE.marker, point);
   const file = await findFile();
   await waitForFile(file);
-  closeFile = await openInOtherProgram(file);
+  closeFiles.push(await openInOtherProgram(file, { share }));
   assert.ok(
     Date.now() - heldAt < CASE.pauseMs,
     "the app went on before the file was open, so this proves nothing",
@@ -107,9 +122,9 @@ async function waitForToast(what) {
   return { messages: await toastTexts(), endedAt };
 }
 
-/** Closes the file a moment after the app needs it, and waits for the result. */
-async function closeLate(goesOnAt) {
-  await delay(Math.max(goesOnAt + HOLD_MS - Date.now(), 0));
+/** Closes the file some time after the app needs it, and waits for the result. */
+async function closeLate(goesOnAt, holdMs = HOLD_MS) {
+  await delay(Math.max(goesOnAt + holdMs - Date.now(), 0));
   const beforeClosing = await toastTexts();
   await endHold();
   const { messages, endedAt } = await waitForToast("the job");
@@ -183,6 +198,17 @@ describe("a file that another program has open", function () {
       await assertWaited("new-folder", folder, FILES, result);
     });
 
+    // The job also waits for the file to save it. That time is not for the move.
+    itOnWindows("is extracted after eleven seconds", async () => {
+      const folder = path.join(WORK, "new");
+      await startPowerExtract(CASE.archive, folder);
+      const goesOnAt = await openWhileHeld(() =>
+        newFile(WORK, ".zinnia-extract-", FILE),
+      );
+      const result = await closeLate(goesOnAt, MOVE_WAIT_MS + 1_000);
+      await assertWaited("eleven-seconds", folder, FILES, result);
+    });
+
     it("is extracted into an existing folder", async () => {
       const folder = path.join(WORK, "existing");
       const kept = { "kept.txt": "mine\n" };
@@ -227,10 +253,9 @@ describe("a file that another program has open", function () {
       const folder = path.join(WORK, "new");
       fs.copyFileSync(COMPRESSED_TAR, archive);
       await startPowerExtract(archive, folder);
-      const goesOnAt = await openWhileHeld(
-        () => unpackedTar(WORK),
-        "compound-tar-spawned",
-      );
+      const goesOnAt = await openWhileHeld(() => hiddenFile(WORK, ".tar"), {
+        point: "compound-tar-spawned",
+      });
       const result = await closeLate(goesOnAt);
       await assertWaited("compressed-tar", folder, FILES, result);
     });
@@ -243,10 +268,9 @@ describe("a file that another program has open", function () {
         () => null,
         (error) => error.message,
       );
-      const goesOnAt = await openWhileHeld(
-        () => unpackedTar(WORK),
-        "compound-tar-spawned",
-      );
+      const goesOnAt = await openWhileHeld(() => hiddenFile(WORK, ".tar"), {
+        point: "compound-tar-spawned",
+      });
       await delay(Math.max(goesOnAt + HOLD_MS - Date.now(), 0));
       await endHold();
       const problem = await opened;
@@ -302,12 +326,54 @@ describe("a file that another program has open", function () {
       await assertRefused("stays-open-new", WORK, before, goesOnAt);
     });
 
+    // The new volume 3 cannot even be copied, so the old archive must go back. Another
+    // program looks at its volume 2, which was moved aside.
+    itOnWindows("stops a split archive", async () => {
+      const archive = path.join(WORK, "parts.7z");
+      const volume = (number) => `parts.7z.00${number}`;
+      const input = path.join(WORK, "three volumes.bin");
+      randomBytesFile(path.join(WORK, "two volumes.bin"), 1.5 * 1024 * 1024);
+      run7z(
+        requireHostSidecar(),
+        ["a", "-mx0", "-v1m", archive, "two volumes.bin"],
+        { cwd: WORK },
+      );
+      randomBytesFile(input, 2.5 * 1024 * 1024);
+      const before = visibleFiles(WORK);
+      await queueConfirmResult(true);
+      await startPowerCompress(input, archive, {
+        format: "7z",
+        level: "0",
+        splitSize: "custom",
+        splitCustom: "1m",
+      });
+      const goesOnAt = await openWhileHeld(
+        () => newFile(WORK, ".zinnia-archive-", volume(3)),
+        { share: "None" },
+      );
+      await delay(Math.max(goesOnAt - Date.now(), 0));
+      const moved = await hiddenFile(WORK, ".backup-1");
+      const closeSecond = await openInOtherProgram(moved);
+      const closesAt = goesOnAt + FLUSH_WAIT_MS + MOVE_WAIT_MS + 2_000;
+      assert.ok(Date.now() < closesAt - 2_000, "volume 2 was opened too late");
+      await delay(Math.max(closesAt - Date.now(), 0));
+      const beforeClosing = await toastTexts();
+      await closeSecond();
+      const { messages } = await waitForToast("the job");
+      const unchanged = visibleFiles(WORK) === before;
+      const details = { beforeClosing, messages, unchanged };
+      await record("split-archive", details);
+      assert.ok(unchanged, messages.join("\n"));
+      assert.deepEqual(beforeClosing, [], "volume 2 was in nobody's way");
+      const text = messages.join("\n");
+      assert.match(text, IN_USE);
+      assert.ok(text.includes(volume(3)), `no file name in: ${text}`);
+    });
+
     it("stops a Replace", async () => {
       const folder = path.join(WORK, "existing");
       await startReplace(folder);
-      const before = JSON.stringify(
-        treeManifest(folder).filter((entry) => !entry.path.includes(".zinnia")),
-      );
+      const before = visibleFiles(folder);
       const goesOnAt = await openWhileHeld(() => path.join(folder, FILE));
       await assertRefused("stays-open-replace", folder, before, goesOnAt);
     });

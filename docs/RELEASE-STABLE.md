@@ -289,12 +289,13 @@ build host. Record the OS version, the Zinnia build and the result for each
 item with the release sign-off. Each item lists what to do and the pass
 condition.
 
-1. **A-05 OneDrive Known Folder Move (Windows 11).** Enable Known Folder Move
-   for Desktop and Documents. Compress files from Desktop and Documents, and
-   extract into both folders. Repeat with the files set to "Always keep on
-   this device" and then to online-only. Repeat from the Explorer right-click
-   menu. Pass: every operation completes, and the files keep their on-device
-   or online-only state. If compress or extract rejects a placeholder as a
+1. **A-05 OneDrive Known Folder Move (Windows 11).** The E2E suite
+   `cloud-folder` covers files of a cloud drive that are on this device. Files
+   that are only online and the Explorer right-click menu need this check.
+   Enable Known Folder Move for Desktop and Documents, and set some files there
+   to online-only. Compress them, and extract into both folders. Repeat from
+   the right-click menu. Pass: every operation completes, and files that it did
+   not need stay online-only. If compress or extract rejects a placeholder as a
    reparse point, allow the cloud reparse tags explicitly instead of all
    reparse tags, then rerun this item.
 2. **A-03 list-file quoting (Windows).** Compress and extract names with a

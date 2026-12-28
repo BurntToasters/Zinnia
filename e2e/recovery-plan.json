@@ -291,6 +291,162 @@
       "output": "absent",
       "userFilesAfterCrash": ["out/archive.7z"],
       "expect": "rolled-back"
+    },
+    {
+      "id": "extract-fat-log-written",
+      "operation": "extract",
+      "point": "after-log-written",
+      "destination": "preexisting",
+      "fileSystem": "FAT32",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-folder-deleted",
+      "operation": "extract",
+      "point": "later-batch",
+      "destination": "preexisting",
+      "entries": 400,
+      "nestedFolders": 3,
+      "folderAfterCrash": {
+        "path": "out/folder-1",
+        "change": "delete"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-nested-folder-linked",
+      "operation": "extract",
+      "point": "later-batch",
+      "destination": "preexisting",
+      "entries": 400,
+      "nestedFolders": 3,
+      "folderAfterCrash": {
+        "path": "out/folder-1",
+        "change": "link"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-mid-batch-stage-deleted",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "deleteStageAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-nested-replace-folder-moved",
+      "operation": "extract",
+      "point": "later-batch",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 400,
+      "nestedFolders": 3,
+      "folderAfterCrash": {
+        "path": "out/folder-1",
+        "change": "move"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-nested-copy-replace-folder-moved",
+      "operation": "extract",
+      "point": "before-commit",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "folderAfterCrash": {
+        "path": "out/folder-1",
+        "change": "move"
+      },
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-nested-replace-after-commit-folder-deleted",
+      "operation": "extract",
+      "point": "after-commit",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 20,
+      "nestedFolders": 2,
+      "folderAfterCrash": {
+        "path": "out/folder-1",
+        "change": "delete"
+      },
+      "expect": "committed"
+    },
+    {
+      "id": "extract-during-stage-delete",
+      "operation": "extract",
+      "point": "during-stage-delete",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "expect": "committed"
+    },
+    {
+      "id": "extract-during-input-delete",
+      "operation": "extract",
+      "point": "during-input-delete",
+      "destination": "preexisting",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-copy-unlogged-file",
+      "operation": "extract",
+      "point": "after-copy-created",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-nested-copy-unlogged-folder",
+      "operation": "extract",
+      "point": "after-copy-created",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "newFolders": true,
+      "specialFolders": true,
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-during-old-archive-check",
+      "operation": "create",
+      "point": "during-old-archive-check",
+      "output": "existing",
+      "expect": "committed"
+    },
+    {
+      "id": "create-old-archive-moved-user-archive",
+      "operation": "create",
+      "point": "after-old-archive-moved",
+      "output": "existing",
+      "userArchiveAfterCrash": "out/archive.7z",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-mid-promotion-user-archive",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "userArchiveAfterCrash": "out/archive.7z",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-split-user-volume",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "userArchiveAfterCrash": "out/archive.7z.002",
+      "expect": "acknowledgeable-kept"
     }
   ],
   "scenarioSpecs": [
@@ -371,6 +527,7 @@
     "./specs/cleanup-retry.spec.js",
     "./specs/held-files.spec.js",
     "./specs/written-to-disk.spec.js",
+    "./specs/cloud-folder.spec.js",
     "./specs/unreadable-settings.spec.js",
     "./specs/open-queue.spec.js",
     "./specs/quick-extract-results.spec.js",
@@ -381,5 +538,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 160
+  "suiteCount": 191
 }

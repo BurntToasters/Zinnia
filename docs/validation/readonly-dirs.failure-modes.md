@@ -64,6 +64,10 @@ inventory rests on:
    folder"; the outcome is recorded as `success` or `refused`.
 2. A partial merge (some archive files published into the user's 0555 folder,
    or the user's folder chmod-ed) is a failure. The case checks for it.
+3. The user can write into the folder but not read it (mode 0300, a drop box). Files
+   can be added, but Zinnia cannot open the folder to save it to the drive, so the job
+   fails after the files were moved. It must be refused before that, as in 1. Covered by
+   the E2E case "folder that cannot be read" (added for 0.8.0).
 
 ## F4: forced failure and rollback
 

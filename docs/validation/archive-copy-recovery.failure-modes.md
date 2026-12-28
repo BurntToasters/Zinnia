@@ -99,8 +99,10 @@ Files in scope: `src-tauri/src/process/commit/archive_promote.rs`,
 5. F5: Missing published identity in a legacy/torn journal is currently tested
    with `extract_stage_identity: None`, so the test fails on the missing stage
    identity before reaching the published-identity check. Expected: supply the
-   real stage identity and assert "published identity was not recorded"; retain
-   one deliberate missing-stage-identity test. Tests:
+   real stage identity; retain one deliberate missing-stage-identity test. Since
+   0.8.0 a file without a recorded identity counts as one that the user added:
+   nothing is undone, every file stays, and the user can accept (S9 to S11 in
+   `v080-engine.failure-modes.md`). Tests:
    `archive_journal_rollback_preserves_published_volume_without_identity` and
    the backup-identity negative tests:
    `archive_journal_rollback_preserves_legacy_backup_without_identity`,

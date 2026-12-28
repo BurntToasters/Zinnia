@@ -519,6 +519,38 @@ async function assertNextExtractionWorks() {
   return extracted;
 }
 
+/** Runs one more job of the same kind to a new place and returns its file. */
+async function runNextJob() {
+  if (CASE.operation === "extract") return assertNextExtractionWorks();
+  await startPowerCompress(CASE.input, CASE.afterOperation);
+  await waitForFile(CASE.afterOperation);
+  await waitForArchiveIdle();
+  run7z(requireHostSidecar(), ["t", "--", CASE.afterOperation]);
+  return CASE.afterOperation;
+}
+
+/**
+ * Checks that everything of the user is as expected (see `changeFolderAfterCrash`
+ * and `replaceArchiveAfterCrash`), and that nobody touched what had to stay.
+ */
+function assertKept(when) {
+  const expected = readJsonIfPresent(CASE.preManifestFile);
+  const current = treeManifest(CASE.root);
+  assertInputsUnchanged(expected, current);
+  assert.deepEqual(
+    visibleDestination(current),
+    visibleDestination(expected),
+    `${when}: the destination is not as it should be`,
+  );
+  for (const folder of CASE.fixtureChange.unchanged) {
+    assert.deepEqual(
+      subtree(current, folder),
+      subtree(expected, folder),
+      `${when}: ${folder} was changed`,
+    );
+  }
+}
+
 function assertDestinationState(preManifest, currentManifest) {
   if (CASE.operation === "extract") {
     if (CASE.expect === "committed") {
@@ -529,7 +561,9 @@ function assertDestinationState(preManifest, currentManifest) {
         sha256Text(CASE.payloadText),
         "committed extraction has wrong hello.txt contents",
       );
+      const gone = CASE.folderAfterCrash?.path;
       for (const [name, content] of Object.entries(CASE.entries ?? {})) {
+        if (gone && `out/${name}`.startsWith(`${gone}/`)) continue;
         assert.equal(
           fileEntry(currentManifest, `out/${name}`)?.sha256,
           sha256Text(content),
@@ -1214,6 +1248,31 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
       });
       return;
     }
+    if (CASE.expect === "acknowledgeable-kept") {
+      const { mentions } = CASE.fixtureChange;
+      const banner = await bannerState();
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.recovery`, {
+        scenario: CASE.id,
+        phase: "kept",
+        operation: CASE.operation,
+        crashPoint: CASE.point,
+        startupRecovery: status.value,
+        banner,
+        fixtureChange: CASE.fixtureChange,
+        tree: treeManifest(CASE.root),
+      });
+      assert.equal(status.value?.canAcknowledge, true, "Accept is not offered");
+      assert.equal(banner.acknowledgeVisible, true, "Accept is not shown");
+      const { message, details = [] } = status.value;
+      const text = [message, ...details].join("\n");
+      assert.deepEqual(
+        mentions.filter((name) => !text.includes(name)),
+        [],
+        "the start does not name everything that it left alone",
+      );
+      assertKept("after the start");
+      return;
+    }
     if (CASE.expect === "acknowledgeable-output-missing") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");
@@ -1374,6 +1433,21 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
 
   it("completes a new operation on the recovered state", async () => {
     await waitForArchiveIdle();
+    if (CASE.expect === "acknowledgeable-kept") {
+      const banner = await acceptRecovery();
+      assertKept("after Accept");
+      const output = await runNextJob();
+      assertKept("after the next job");
+      writeEvidence(EVIDENCE_DIR, `${CASE.id}.after`, {
+        scenario: CASE.id,
+        phase: "accepted-kept",
+        operation: CASE.operation,
+        banner: banner.text,
+        nextJobOutput: output,
+        nextJobSha256: sha256File(output),
+      });
+      return;
+    }
     if (CASE.expect === "acknowledgeable-output-missing") {
       const fixture = CASE.fixtureChange;
       assert.ok(fixture, "the case needs its verified fixture change");

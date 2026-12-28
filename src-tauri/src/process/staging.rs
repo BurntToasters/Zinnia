@@ -289,7 +289,7 @@ pub(super) fn cleanup_owned_stage(
     // source before direct rollback so an aborted preparation cannot retain a
     // write/delete lock for the lifetime of the process.
     super::release_snapshot_handles(stage);
-    match super::journal::remove_directory_if_matches(stage, identity) {
+    match super::journal::remove_own_directory_if_matches(stage, identity) {
         // The pending record stays, so a later start removes the stage.
         Err(_) if super::journal::stage_folder_unreachable(stage) => return Ok(()),
         removed => removed?,
@@ -333,7 +333,7 @@ fn create_stage_dir_under(
                 if let Some(cache_dir) = cache_dir {
                     if let Err(error) = register_pending_stage(cache_dir, &candidate, &identity) {
                         drop(directory);
-                        return match super::journal::remove_directory_if_matches(
+                        return match super::journal::remove_own_directory_if_matches(
                             &candidate, &identity,
                         ) {
                             Ok(()) => Err(PreparationPlanError::clean(format!(

@@ -86,9 +86,10 @@ operations:
   managed convert temp directory. Archive inputs may be filesystem symlinks;
   Zinnia canonicalizes them to a regular-file target before snapshotting.
   Windows junctions inside a compress tree are left out and counted, and the
-  result says how many linked folders were skipped. Cloud placeholders and other
-  reparse points that are not symbolic links still fail closed. ZIP, 7z, and TAR
-  link trees are covered by real bundled-sidecar round-trip tests.
+  result says how many linked folders were skipped. Other reparse points that
+  are not symbolic links still fail closed. Windows hides the marker of a cloud
+  drive such as OneDrive from Zinnia, so its files count as ordinary files. ZIP,
+  7z, and TAR link trees are covered by real bundled-sidecar round-trip tests.
 - Caller-supplied `-sns` (NTFS alternate streams) and `-sni` (NT security
   descriptors) remain blocked: packing ADS / ACLs is a known hiding and
   privilege footgun. Windows extraction injects `-sns-` to explicitly disable
@@ -162,17 +163,21 @@ operations:
   uncommitted run fails or stops, startup
   recovery rolls back what it can before the next operation. A record whose
   published target changed, whose staged and published copies are both missing,
-  or whose replaced original backup is missing is kept and reported as a
-  conflict instead of being rolled back. A verified replaced original is
+  whose folder was moved, deleted or replaced by a link, or whose replaced
+  original backup is missing is kept and reported as a conflict instead of being
+  rolled back. Recovery never follows such a link. A verified replaced original is
   restored; when the published target changed, the original stays under its
   hidden name and both paths are named. The publish identity is recorded before a
-  name becomes visible. When it is missing, the staged file is still present and
-  no publish temporary or backup exists, Zinnia never wrote that name: a file
-  there belongs to the user, stays as it is and does not block recovery. The same
-  holds for an archive name without a recorded identity, unless an original waits
-  in a backup for it. A backup whose identity changed, a missing identity in any
-  other state, malformed plans, unsafe paths and real I/O errors remain
-  hard failures. The banner names examples, and per-conflict details are logged.
+  name becomes visible. When it is missing, no backup exists, and the staged file
+  is still present or the whole stage is gone, Zinnia never wrote that name: a file
+  there belongs to the user, stays as it is and does not block recovery. A publish
+  temporary gets its content only after its identity is recorded, so without an
+  identity only an empty one is removed. An interrupted archive job is undone as a
+  whole or not at all: when a file with one of its names was changed or added since
+  then, every file stays as it is, and the user is told where the archive from
+  before is. A backup whose identity changed, a missing identity in any other
+  state, malformed plans, unsafe paths and real I/O errors remain hard failures.
+  The banner names examples, and per-conflict details are logged.
   Accepting clears the recovery marker only and never changes files. If a
   format 2 journal's destination is unreachable, the user is told to reconnect
   the drive and reopen Zinnia before accepting, because originals may be waiting

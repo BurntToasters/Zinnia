@@ -158,16 +158,20 @@ export function readJsonIfPresent(file) {
 
 /**
  * Name and content of the members of an archive with many entries. With
- * `nestedFolders`, all but the first are spread over that many folders.
+ * `nestedFolders`, all but the first are spread over that many folders, and with
+ * `newFolders` they are in a folder in there that the destination does not have.
  */
 function manyEntries(testCase, manifest) {
-  const { entries: count, nestedFolders = 0 } = testCase;
+  const { entries: count, nestedFolders = 0, newFolders = false } = testCase;
   if (!Number.isInteger(count) || count < 2) {
     throw new Error(`entries must be an integer of at least 2, got ${count}`);
   }
   const files = { [manifest.payloadFile]: manifest.payloadText };
   for (let index = 1; index < count; index += 1) {
-    const folder = nestedFolders ? `folder-${index % nestedFolders}/` : "";
+    const inner = newFolders ? "new/" : "";
+    const folder = nestedFolders
+      ? `folder-${index % nestedFolders}/${inner}`
+      : "";
     const name = `entry-${String(index).padStart(4, "0")}.txt`;
     files[`${folder}${name}`] = `entry ${index}\n`;
   }
@@ -205,12 +209,18 @@ function makeFolderSpecial(folder) {
   }
 }
 
+/** Content for `volumes` archive volumes of 1 MB. */
+function writeVolumeContent(file, volumes) {
+  fs.writeFileSync(file, crypto.randomBytes((volumes - 0.5) * 1024 * 1024));
+}
+
 /**
- * Lay out one crash case under the profile work dir. Returns the caseInfo the
- * crash and recovery specs receive through ZINNIA_E2E_CASE. The pre-state
- * manifest is written beside the case root, outside it, so it is not scanned.
+ * Lay out one crash case under the profile work dir, or on `drive` when the case
+ * asks for a file system. Returns the caseInfo the crash and recovery specs
+ * receive through ZINNIA_E2E_CASE. The pre-state manifest is written beside the
+ * case root, outside it, so it is not scanned.
  */
-export function prepareCrashCase(profile, testCase) {
+export function prepareCrashCase(profile, testCase, drive = null) {
   if (testCase.entries !== undefined && testCase.operation !== "extract") {
     throw new Error(
       `crash case ${testCase.id}: entries applies only to extract`,
@@ -270,10 +280,17 @@ export function prepareCrashCase(profile, testCase) {
       `crash case ${testCase.id}: orphanSweepRestart needs corruptJournalAfterCrash or rollBackAndMoveDestinationAwayAfterCrash`,
     );
   }
-  const root = path.join(profile.work, "cases", testCase.id);
+  const root = path.join(
+    drive?.root ?? path.join(profile.work, "cases"),
+    testCase.id,
+  );
   fs.mkdirSync(root, { recursive: true });
   const info = {
     id: testCase.id,
+    fileSystem: drive ? testCase.fileSystem : null,
+    folderAfterCrash: testCase.folderAfterCrash ?? null,
+    userArchiveAfterCrash: testCase.userArchiveAfterCrash ?? null,
+    split: testCase.split === true,
     operation: testCase.operation,
     point: testCase.point,
     expect: testCase.expect,
@@ -339,7 +356,8 @@ export function prepareCrashCase(profile, testCase) {
     const inputDir = path.join(root, "in");
     fs.mkdirSync(inputDir, { recursive: true });
     info.input = path.join(inputDir, "hello.txt");
-    fs.writeFileSync(info.input, profile.manifest.payloadText);
+    if (info.split) writeVolumeContent(info.input, 2);
+    else fs.writeFileSync(info.input, profile.manifest.payloadText);
     const outDir = path.join(root, "out");
     fs.mkdirSync(outDir, { recursive: true });
     info.output = path.join(outDir, "archive.7z");
@@ -347,13 +365,15 @@ export function prepareCrashCase(profile, testCase) {
     if (testCase.output === "existing") {
       const oldDir = path.join(root, "old");
       fs.mkdirSync(oldDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(oldDir, "old.txt"),
-        "previous archive contents\n",
+      const oldFile = path.join(oldDir, "old.txt");
+      if (info.split) writeVolumeContent(oldFile, 2);
+      else fs.writeFileSync(oldFile, "previous archive contents\n");
+      const volumes = info.split ? ["-v1m"] : [];
+      run7z(
+        requireHostSidecar(),
+        ["a", "-t7z", ...volumes, info.output, "--", "old.txt"],
+        { cwd: oldDir },
       );
-      run7z(requireHostSidecar(), ["a", "-t7z", info.output, "--", "old.txt"], {
-        cwd: oldDir,
-      });
     }
     info.afterOperation = path.join(root, "after.7z");
   }
@@ -497,6 +517,121 @@ export function writeUserFilesAfterCrash(info, names) {
   ].sort(compareManifestPaths);
   writeJson(info.preManifestFile, merged);
   return { userFiles: written };
+}
+
+/** Makes the entries of `folders` as they are now the expected state. */
+function expectFoldersAsTheyAre(info, folders) {
+  const isIn = ({ path: name }) =>
+    folders.some((folder) => name === folder || name.startsWith(`${folder}/`));
+  const expected = [
+    ...readJsonIfPresent(info.preManifestFile).filter((entry) => !isIn(entry)),
+    ...treeManifest(info.root).filter(isIn),
+  ].sort(compareManifestPaths);
+  writeJson(info.preManifestFile, expected);
+}
+
+const MOVED_FOLDER = "moved-folder";
+
+/**
+ * Inter-launch fixture change: the user deletes a folder that the stopped job was
+ * filling, moves it out of the destination, or moves it and leaves a link to it.
+ * `mentions` are the names that the next start must report: each published file,
+ * and the hidden name of the file that it replaced.
+ */
+export function changeFolderAfterCrash(_profile, info) {
+  const { path: relative, change } = info.folderAfterCrash;
+  const root = realPath(info.root);
+  const folder = path.join(root, relative);
+  if (!isInside(root, folder) || !fs.lstatSync(folder).isDirectory()) {
+    throw new Error(`crash case ${info.id}: ${relative} is no folder in it`);
+  }
+  const { stage } = readJsonIfPresent(info.journal);
+  const published = readJsonIfPresent(`${stage}.move-plan.json`).filter(
+    ({ source, target, publish_temp: copy }) =>
+      samePath(realPath(path.dirname(target)), folder) &&
+      (copy != null || !fs.existsSync(source)),
+  );
+  if (published.length === 0) {
+    throw new Error(
+      `crash case ${info.id}: the job published nothing in ${relative}`,
+    );
+  }
+  const mentions = published.flatMap(({ target, replaced }) =>
+    [target, replaced?.backup].filter(Boolean).map(pathBasename),
+  );
+  if (change === "delete") {
+    fs.rmSync(folder, { recursive: true });
+  } else {
+    const moved = path.join(root, MOVED_FOLDER);
+    fs.renameSync(folder, moved);
+    if (change === "link") fs.symlinkSync(moved, folder, "junction");
+  }
+  const unchanged = change === "delete" ? [] : [MOVED_FOLDER];
+  expectFoldersAsTheyAre(info, [relative, ...unchanged]);
+  return { kind: `folder-${change}`, folder: relative, mentions, unchanged };
+}
+
+/**
+ * Inter-launch fixture change: the user deletes the hidden folder of a stopped merge,
+ * with every file that was not moved yet. `mentions` are those in the identity log: the
+ * next start cannot tell whether they were moved and are lost.
+ */
+export function deleteStageAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const folder = realPath(stage);
+  if (
+    !isInside(realPath(info.root), folder) ||
+    !EXTRACT_STAGE_NAME.test(pathBasename(folder))
+  ) {
+    throw new Error(`crash case ${info.id}: ${stage} is not its stage`);
+  }
+  const logged = readLoggedIndexes(info, `${stage}.move-identities.jsonl`);
+  const waiting = readJsonIfPresent(`${stage}.move-plan.json`)
+    .map(({ source, target }, index) => ({ source, target, index }))
+    .filter(({ source }) => fs.existsSync(source));
+  const mentions = waiting
+    .filter(({ index }) => logged.has(index))
+    .map(({ target }) => pathBasename(target));
+  if (mentions.length === 0 || mentions.length === waiting.length) {
+    throw new Error(
+      `crash case ${info.id}: it needs waiting files in and outside the identity log`,
+    );
+  }
+  fs.rmSync(folder, { recursive: true });
+  return { kind: "stage-deleted", mentions, unchanged: [] };
+}
+
+/**
+ * Inter-launch fixture change: the user puts a file in the place of an archive or
+ * of one of its volumes, whatever is there. The old archive must still be beside it.
+ */
+export function replaceArchiveAfterCrash(_profile, info) {
+  const relative = info.userArchiveAfterCrash;
+  const file = path.join(realPath(info.root), relative);
+  const { stage } = readJsonIfPresent(info.journal);
+  const hashOf = (volume) => sha256File(path.join(path.dirname(file), volume));
+  const kept = fs
+    .readdirSync(path.dirname(file))
+    .filter((name) => name.startsWith(`${pathBasename(stage)}.backup-`))
+    .sort();
+  const before = readJsonIfPresent(info.preManifestFile)
+    .filter(({ path: name }) => name.startsWith("out/"))
+    .map(({ sha256 }) => sha256);
+  if (kept.length === 0 || String(kept.map(hashOf)) !== String(before)) {
+    throw new Error(
+      `crash case ${info.id}: the old archive is not beside the new one`,
+    );
+  }
+  const existed = fs.existsSync(file);
+  fs.writeFileSync(file, `written by the user after the crash: ${relative}\n`);
+  expectFoldersAsTheyAre(info, ["out"]);
+  return {
+    kind: "user-archive",
+    file: relative,
+    existed,
+    mentions: [pathBasename(file), kept[0]],
+    unchanged: ["out"],
+  };
 }
 
 const EXTRACT_STAGE_NAME = /^\.zinnia-extract-[0-9a-f]{32}$/;

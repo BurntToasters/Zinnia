@@ -2,8 +2,8 @@
 
 use super::move_plan::{load_persisted_move_plan, validate_move_record};
 use super::rollback::{recovery_object_state, RecoveryObjectState};
-use crate::process::commit::assert_safe_extract_target_ancestors;
 use crate::process::commit::publish::{rename_file_no_replace, rename_file_no_replace_typed};
+use crate::process::commit::target_folder_is_gone;
 use crate::process::journal::{
     checked_state, ensure_path_entry_identity, file_identities_match, path_entry_identity,
     remove_checked_regular_file, sync_directory, FileIdentity, MoveRecord, RecoveryOperationError,
@@ -235,8 +235,8 @@ pub(super) fn is_replaced_backup_name(path: &std::path::Path) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A backup must sit in the target's own folder under a generated name, and no
-/// link may lie on the way to it. Every other path check still applies.
+/// A backup must sit in the target's own folder under a generated name. The callers
+/// check that folder.
 pub(super) fn validate_replaced_paths(
     destination: &std::path::Path,
     record: &MoveRecord,
@@ -268,7 +268,7 @@ pub(super) fn validate_replaced_paths(
             return Err("Refusing unsafe old name for a replaced extraction file.".to_string());
         }
     }
-    assert_safe_extract_target_ancestors(destination, backup)
+    Ok(())
 }
 
 /// The name as the volume compares it: case-folded where names fold.
@@ -293,10 +293,16 @@ pub(super) fn remove_committed_backups(
     let mut removed_any = false;
     for record in plan.iter().filter(|record| record.replaced.is_some()) {
         validate_move_record(staged, destination, record)?;
-        assert_safe_extract_target_ancestors(destination, &record.target)?;
         let Some(replaced) = &record.replaced else {
             continue;
         };
+        if target_folder_is_gone(destination, &record.target)? {
+            eprintln!(
+                "The folder of a replaced file is gone: {}",
+                replaced.backup.display()
+            );
+            continue;
+        }
         match remove_one_backup(replaced) {
             Ok(true) => removed_any = true,
             Ok(false) => {}

@@ -9,13 +9,18 @@ pub(crate) const TO_PUBLISH: u64 = 10_000;
 pub(crate) const TO_PUT_BACK: u64 = 5_000;
 /// Short, because the next job tries again.
 pub(crate) const TO_CLEAN_UP: u64 = 1_000;
+/// To open finished files for their flush. A job goes on without it, so it does not take
+/// time that is needed to move the same files.
+const TO_FLUSH: u64 = 5_000;
 
 /// Only one job changes files at a time.
 static WAIT_LEFT: AtomicU64 = AtomicU64::new(TO_PUT_BACK);
+static WAIT_LEFT_TO_FLUSH: AtomicU64 = AtomicU64::new(TO_FLUSH);
 
 /// Starts a step of a job with its own time.
 pub(crate) fn begin_step(limit: u64) {
     WAIT_LEFT.store(limit, Ordering::Relaxed);
+    WAIT_LEFT_TO_FLUSH.store(TO_FLUSH, Ordering::Relaxed);
 }
 
 /// A part of a step with its own time. When it ends, the step has the time back that it
@@ -43,7 +48,7 @@ pub(crate) use {retry as retry_own_file, std::fs::rename as replace_once_free};
 
 #[cfg(windows)]
 pub(crate) use on_windows::{
-    is_open_elsewhere, rename_once_free, replace_once_free, retry, retry_own_file,
+    is_open_elsewhere, rename_once_free, replace_once_free, retry, retry_own_file, retry_to_flush,
 };
 
 #[cfg(windows)]
@@ -112,6 +117,11 @@ mod on_windows {
             |error| is_open_elsewhere(error) || has_code(error, &[ERROR_DIR_NOT_EMPTY]),
             action,
         )
+    }
+
+    /// The same to open a finished file or its folder for the flush.
+    pub(crate) fn retry_to_flush<T>(action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        retry_while(&super::WAIT_LEFT_TO_FLUSH, is_open_elsewhere, action)
     }
 
     /// The same for one file of Zinnia itself. It does not take time from a job.

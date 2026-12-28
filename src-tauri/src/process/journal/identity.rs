@@ -129,6 +129,42 @@ pub(crate) fn file_identities_match(actual: &FileIdentity, expected: &FileIdenti
     }
 }
 
+/// Whether both objects are on the same volume. FAT and exFAT give a file another ID when it
+/// gets its first content, so for such a file only the volume can be compared.
+pub(crate) fn identities_share_volume(actual: &FileIdentity, expected: &FileIdentity) -> bool {
+    match (actual, expected) {
+        (
+            FileIdentity::Unix {
+                device: actual_device,
+                ..
+            },
+            FileIdentity::Unix {
+                device: expected_device,
+                ..
+            },
+        ) => actual_device == expected_device,
+        (
+            FileIdentity::Windows {
+                volume_serial_number: actual_volume,
+                volume_serial_number_64: actual_volume_64,
+                ..
+            },
+            FileIdentity::Windows {
+                volume_serial_number: expected_volume,
+                volume_serial_number_64: expected_volume_64,
+                ..
+            },
+        ) => {
+            actual_volume == expected_volume
+                && match (actual_volume_64, expected_volume_64) {
+                    (Some(actual), Some(expected)) => actual == expected,
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn path_identity(path: &std::path::Path) -> Result<FileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if crate::path_safety::is_link_or_reparse(&metadata)
@@ -375,28 +411,49 @@ pub(crate) fn read_bounded_nofollow_bytes_if_matches(
 /// shape. Otherwise return `expected` unchanged so the caller's strict check
 /// fails closed. The suffix remains bounded by the move-plan checks applied
 #[cfg(windows)]
+fn file_information(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C struct of integers and
+    // FILETIME fields, so the all-zero bit pattern is valid. It is only read after
+    // GetFileInformationByHandle reports success, and that call overwrites it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle belongs to `file`, which the caller keeps open and
+    // which this call only borrows. `&mut info` is a valid, exclusive out-pointer
+    // to a struct of the type the API writes.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Serial number of the drive of an open file or folder, and whether it has FAT or exFAT.
+/// This also works for a folder of a cloud drive, which looks like a link.
+#[cfg(windows)]
+pub(crate) fn drive_of(file: &std::fs::File) -> std::io::Result<(u32, bool)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let serial_number = file_information(file)?.dwVolumeSerialNumber;
+    let is_fat = is_fat_volume(file.as_raw_handle(), serial_number);
+    Ok((serial_number, is_fat))
+}
+
+#[cfg(windows)]
 fn file_identity_for_entry(
     file: &std::fs::File,
     allow_symlink_reparse: bool,
 ) -> Result<FileIdentity, String> {
     use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
     };
-    let handle = file.as_raw_handle() as HANDLE;
-    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C struct of integers and
-    // FILETIME fields, so the all-zero bit pattern is valid. It is only read after
-    // GetFileInformationByHandle reports success, and that call overwrites it.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `handle` is the raw handle of `file`, which the caller keeps open and
-    // which this call only borrows. `&mut info` is a valid, exclusive out-pointer
-    // to a struct of the type the API writes.
-    let success = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    if success == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
+    let handle = file.as_raw_handle();
+    let info = file_information(file).map_err(|error| error.to_string())?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !allow_symlink_reparse {
         return Err("Refusing a file identity for a link or reparse point.".to_string());
     }
@@ -589,6 +646,15 @@ fn hash_regular_file(path: &std::path::Path) -> Result<ObjectFingerprint, String
     })
 }
 
+/// The entries of a folder, always in the same order.
+fn sorted_entries(directory: &std::path::Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    let mut entries = std::fs::read_dir(directory)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| format!("Could not fingerprint {}: {error}", directory.display()))?;
+    entries.sort_by_key(|entry| os_value_bytes(entry.file_name().as_os_str()));
+    Ok(entries)
+}
+
 fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String> {
     let root_metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if root_metadata.is_file() && !crate::path_safety::is_link_or_reparse(&root_metadata) {
@@ -605,6 +671,7 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
     }
 
     let mut pending = vec![path.to_path_buf()];
+    let mut listed = Vec::<(std::path::PathBuf, Vec<std::ffi::OsString>)>::new();
     let mut records = Vec::<(Vec<u8>, ObjectFingerprint)>::new();
     let mut observed = Vec::<(
         std::path::PathBuf,
@@ -613,11 +680,9 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
         Option<std::time::SystemTime>,
     )>::new();
     while let Some(directory) = pending.pop() {
-        let mut entries = std::fs::read_dir(&directory)
-            .map_err(|error| format!("Could not fingerprint {}: {error}", directory.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        entries.sort_by_key(|entry| os_value_bytes(entry.file_name().as_os_str()));
+        let entries = sorted_entries(&directory)?;
+        let names = entries.iter().map(|entry| entry.file_name()).collect();
+        listed.push((directory, names));
         for entry in entries {
             let entry_path = entry.path();
             let relative = entry_path
@@ -658,6 +723,17 @@ fn path_fingerprint(path: &std::path::Path) -> Result<ObjectFingerprint, String>
             return Err(format!(
                 "Path changed while it was being fingerprinted: {}",
                 entry_path.display()
+            ));
+        }
+    }
+    // The same for added and removed entries. Not every file system changes the time of the
+    // folder for them.
+    for (directory, names) in listed {
+        let entries = sorted_entries(&directory)?;
+        if !entries.iter().map(|entry| entry.file_name()).eq(names) {
+            return Err(format!(
+                "Path changed while it was being fingerprinted: {}",
+                directory.display()
             ));
         }
     }
@@ -803,57 +879,31 @@ pub(crate) fn ensure_path_entry_identity(
     }
 }
 
-fn quarantined_regular_file_matches(
-    file: &mut std::fs::File,
-    identity: &FileIdentity,
-    expected: &FileIdentity,
-) -> Result<bool, String> {
-    use sha2::Digest as _;
-    use std::io::{Read as _, Seek as _};
-
-    if !file_identities_match(identity, expected) {
-        return Ok(false);
+/// Stops the app while it reads the old archive of an update for the last time.
+#[cfg(feature = "e2e")]
+fn crash_at_old_archive(path: &std::path::Path) {
+    if path.to_string_lossy().ends_with(".backup-0") {
+        crate::process::e2e_crash::crash_point("during-old-archive-check");
     }
-    let before_identity = file_identity(file)?;
-    let Some(expected_fingerprint) = expected.fingerprint() else {
-        return Ok(true);
-    };
-    let ObjectFingerprint::File {
-        len: expected_len,
-        sha256: expected_sha256,
-    } = expected_fingerprint
-    else {
-        return Ok(false);
-    };
-    let before = file.metadata().map_err(|error| error.to_string())?;
-    if before.len() != *expected_len {
-        return Ok(false);
-    }
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let after_identity = file_identity(file)?;
-    let after = file.metadata().map_err(|error| error.to_string())?;
-    Ok(file_identities_match(&before_identity, &after_identity)
-        && before.len() == after.len()
-        && before.modified().ok() == after.modified().ok()
-        && hasher.finalize().as_slice() == expected_sha256)
 }
 
+/// Removes a file that is still the recorded one. Its content is compared under its own name:
+/// that can take long, and the next start must find the file when Zinnia stops meanwhile.
 pub(crate) fn remove_regular_file_if_matches(
     path: &std::path::Path,
     expected: &FileIdentity,
 ) -> Result<(), String> {
+    let mut checked = None;
+    if expected.fingerprint().is_some() {
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        checked = Some(checked_state(&metadata));
+        #[cfg(feature = "e2e")]
+        crash_at_old_archive(path);
+        ensure_recovery_path_unchanged(path, expected)?;
+    }
     let removed = crate::fs_secure::quarantine_regular_file_if(path, |file, identity| {
-        quarantined_regular_file_matches(file, identity, expected).map_err(std::io::Error::other)
+        Ok(file_identities_match(identity, expected)
+            && (checked.is_none() || checked == Some(checked_state(&file.metadata()?))))
     })
     .map_err(|error| error.to_string())?;
     if removed {
@@ -897,20 +947,71 @@ pub(crate) fn remove_recovery_regular_file_if_matches(
     remove_regular_file_if_matches(path, expected)
 }
 
+/// Removes a folder that the user can see. It disappears at once.
 pub(crate) fn remove_directory_if_matches(
     path: &std::path::Path,
     expected: &FileIdentity,
 ) -> Result<(), String> {
     let removed = crate::fs_secure::quarantine_directory_if(path, |identity| {
         Ok(file_identities_match(identity, expected))
-    })
-    .map_err(|error| error.to_string())?;
-    if removed {
+    });
+    directory_was_removed(removed, path)
+}
+
+/// Removes a folder of Zinnia's own, such as a stage. See `remove_own_directory_if`.
+pub(crate) fn remove_own_directory_if_matches(
+    path: &std::path::Path,
+    expected: &FileIdentity,
+) -> Result<(), String> {
+    let removed = crate::fs_secure::remove_own_directory_if(path, |identity| {
+        file_identities_match(identity, expected)
+    });
+    directory_was_removed(removed, path)
+}
+
+fn directory_was_removed(
+    removed: std::io::Result<bool>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    if removed.map_err(|error| error.to_string())? {
         Ok(())
     } else {
         Err(format!(
             "Cleanup directory disappeared or changed identity and was preserved: {}",
             path.display()
         ))
+    }
+}
+
+#[cfg(test)]
+mod folder_comparison_tests {
+    use super::path_identity_with_fingerprint;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn a_file_added_while_a_folder_is_compared_is_noticed() {
+        let token = crate::process::staging::random_token().expect("random name");
+        let folder = std::env::temp_dir().join(format!("zinnia-compare-{token}"));
+        std::fs::create_dir(&folder).expect("create the folder");
+        std::fs::write(folder.join("large.bin"), vec![7; 32 * 1024 * 1024]).expect("large file");
+        let is_done = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for count in 0.. {
+                    std::fs::File::create(folder.join(format!("saved-{count}"))).expect("save");
+                    if is_done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let result = path_identity_with_fingerprint(&folder);
+            is_done.store(true, Ordering::Relaxed);
+            result
+        });
+        std::fs::remove_dir_all(&folder).expect("remove the folder");
+        let error = result.expect_err("a file was added during the comparison");
+        assert!(error.contains("changed while"), "{error}");
     }
 }

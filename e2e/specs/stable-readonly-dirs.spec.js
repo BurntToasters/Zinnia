@@ -433,6 +433,41 @@ describeUnlessWindows("stable read-only folders", function () {
     });
   }
 
+  // To save a folder to the drive, Zinnia must open it for reading.
+  it("refuses to add files to the user's own folder that cannot be read", async () => {
+    const work = prepareCase("unreadable-user", "pkg.zip");
+    seedUserFolder(work.dest);
+    const userFolder = path.join(work.dest, "pkg", "ro");
+    const before = treeManifest(work.dest);
+    fs.chmodSync(userFolder, 0o300);
+    const failures = await extractInPower(
+      work.archive,
+      work.dest,
+      path.join(work.dest, LAST_PAYLOAD),
+      { confirmExisting: true },
+    );
+    const modeAfter = modeOf(userFolder);
+    fs.chmodSync(userFolder, 0o555);
+    const after = treeManifest(work.dest);
+    const leftovers = findLeftovers(work.caseDir);
+    writeEvidence(EVIDENCE_DIR, "readonly-dirs-unreadable-user-folder", {
+      scenario: "readonly-dirs-unreadable-user-folder",
+      platform: process.platform,
+      failureLines: failures.slice(-4),
+      modeAfter,
+      destinationTree: after,
+      leftovers,
+    });
+    assert.deepEqual(after, before, "the destination was changed");
+    assert.deepEqual(leftovers, []);
+    assert.equal(modeAfter, "300");
+    assert.ok(
+      failures.some((line) => REFUSAL.test(line)),
+      `no clean refusal was shown: ${JSON.stringify(failures.slice(-4))}`,
+    );
+    await assertRecoveryIsClean();
+  });
+
   for (const format of FORMATS.filter((entry) => entry.damaged)) {
     it(`fails a damaged ${format.id} with 0555 folders, publishes nothing and leaves no stage`, async () => {
       const work = prepareCase(`${format.id}-damaged`, format.damaged);

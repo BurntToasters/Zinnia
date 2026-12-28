@@ -75,6 +75,7 @@ async function connectWindowsDrive({ image, fileSystem, megabytes, label }) {
   return {
     root: `${letter}:\\`,
     remove,
+    save: () => powershell(`Write-VolumeCache -DriveLetter ${letter}`),
     device: `\\\\.\\PhysicalDrive${disk}`,
   };
 }
@@ -91,6 +92,7 @@ function attachOnMac(image, root, ...options) {
   return {
     root,
     remove: () => run("hdiutil", "detach", "-force", device),
+    save: () => run("sync"),
     device: device.replace("/dev/", "/dev/r"),
   };
 }
@@ -173,9 +175,10 @@ export async function connectDiskCopy(image) {
 
 /**
  * Connects an empty virtual disk that is stored in `folder`. Returns its root,
- * how to remove it and how to copy it (see `copyDisk`), or `null` where that is
- * not possible. On CI it must be possible, so nobody mistakes a skipped suite for
- * a tested one. On macOS, the disk can appear at a folder of your choice (`root`).
+ * how to remove it, how to save what was written to it so far and how to copy it
+ * (see `copyDisk`), or `null` where that is not possible. On CI it must be possible,
+ * so nobody mistakes a skipped suite for a tested one. On macOS, the disk can appear
+ * at a folder of your choice (`root`).
  */
 export async function connectVirtualDrive({
   folder,

@@ -29,7 +29,7 @@ import {
 
 // What a power cut leaves right after Zinnia has reported success. The test
 // copies the raw disk at that moment and connects the copy.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (W1 to W10).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (W1 to W12).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -38,7 +38,9 @@ const WINDOWS = process.platform === "win32";
 const MEGABYTE = 1024 * 1024;
 const DRIVE_MEGABYTES = 250;
 // USB sticks have FAT32 or exFAT. There, Windows flushes a folder in another way.
-const FILE_SYSTEMS = WINDOWS ? ["NTFS", "FAT32", "exFAT"] : ["APFS"];
+const FILE_SYSTEMS = [WINDOWS ? "NTFS" : "APFS", "FAT32", "exFAT"];
+// Not the root of the drive, because Windows treats that folder in its own way too.
+const HOME = "documents";
 const READ_ONLY = "small/read-only.txt";
 const ADDED = path.join(ROOT, "added.bin");
 const UNSAVED = "unsaved/file.txt";
@@ -107,6 +109,8 @@ describe("a power cut right after a job", function () {
           megabytes: DRIVE_MEGABYTES,
         });
         if (!drive) this.skip();
+        fs.mkdirSync(path.join(drive.root, HOME));
+        drive.save();
       });
 
       afterEach(async () => {
@@ -150,7 +154,7 @@ describe("a power cut right after a job", function () {
       }
 
       function assertComplete(name, messages) {
-        const folder = path.join(copy.root, "work");
+        const folder = path.join(copy.root, HOME, "work");
         const wrong = wrongFiles(folder, FILES);
         const file = path.join(folder, READ_ONLY);
         const stat = fs.existsSync(file) ? fs.statSync(file) : null;
@@ -159,29 +163,32 @@ describe("a power cut right after a job", function () {
           readOnly: stat !== null && (stat.mode & 0o222) === 0,
           modified: stat?.mtime.toISOString(),
         };
-        const names = fs.existsSync(folder) ? fs.readdirSync(folder) : [];
         report(name, {
           messages,
-          names,
+          names: fs.readdirSync(path.join(copy.root, HOME), {
+            recursive: true,
+          }),
           examples: wrong.slice(0, 5),
           ...result,
         });
         assert.deepEqual(result, {
           wrongFiles: 0,
-          readOnly: true,
+          // macOS stores no permissions on FAT32 and exFAT.
+          readOnly: WINDOWS || fileSystem === "APFS",
           modified: MODIFIED.toISOString(),
         });
       }
 
       it("keeps a new folder", async () => {
-        await startPowerExtract(archive, path.join(drive.root, "work"));
+        await startPowerExtract(archive, path.join(drive.root, HOME, "work"));
         const messages = await cutPower();
         assertComplete("new-folder", messages);
       });
 
       it("keeps the new files of a Replace", async () => {
-        const folder = path.join(drive.root, "work");
+        const folder = path.join(drive.root, HOME, "work");
         writeFiles(folder, OLD_FILES);
+        drive.save();
         await setSelectValue("#extract-existing-policy", "replace");
         await queueConfirmResult(true);
         await startPowerExtract(archive, folder);
@@ -190,8 +197,9 @@ describe("a power cut right after a job", function () {
       });
 
       it("keeps an archive that got a new file", async () => {
-        const updated = path.join(drive.root, "archive.7z");
+        const updated = path.join(drive.root, HOME, "archive.7z");
         fs.copyFileSync(oldArchive, updated);
+        drive.save();
         await openBrowseArchive(updated, "old.txt");
         await dismissToasts();
         await queueDialogResult([ADDED]);
@@ -199,7 +207,7 @@ describe("a power cut right after a job", function () {
           document.getElementById("browse-add-files").click();
         });
         const messages = await cutPower();
-        const saved = path.join(copy.root, "archive.7z");
+        const saved = path.join(copy.root, HOME, "archive.7z");
         const target = path.join(ROOT, fileSystem, "from-the-copy");
         let problem = null;
         try {
@@ -212,7 +220,7 @@ describe("a power cut right after a job", function () {
           problem === null &&
           wrongFiles(target, { "old.txt": "old\n" }).length === 0 &&
           fs.readFileSync(added).equals(fs.readFileSync(ADDED));
-        const names = fs.readdirSync(copy.root);
+        const names = fs.readdirSync(path.join(copy.root, HOME));
         report("archive-update", { messages, names, problem, complete });
         assert.equal(complete, true, `the archive is lost: ${problem}`);
       });

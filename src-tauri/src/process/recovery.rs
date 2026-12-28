@@ -5,14 +5,16 @@ use super::commit::{
     rollback_persisted_move_plan_recovery_missing_stage,
 };
 use super::journal::{
-    check_journal_format_supported, cleanup_journal_path, clear_acknowledged_cleanup_journal_at,
-    clear_cleanup_journal_at, ensure_path_identity, ensure_recovery_path_unchanged,
-    file_identities_match, is_safe_stage_dir_name, move_plan_path, read_bounded_nofollow_bytes,
-    remove_recovery_regular_file_if_matches, stage_folder_unreachable, ArchiveJournalPhase,
+    check_journal_format_supported, checked_state, cleanup_journal_path,
+    clear_acknowledged_cleanup_journal_at, clear_cleanup_journal_at, ensure_path_identity,
+    ensure_recovery_path_unchanged, file_identities_match, is_safe_stage_dir_name, move_plan_path,
+    path_identity, path_identity_with_fingerprint, read_bounded_nofollow_bytes,
+    remove_checked_regular_file, stage_folder_unreachable, ArchiveJournalPhase, CheckedState,
     CleanupJournal, ExtractJournalPhase, FileIdentity,
     RecoveryAcknowledgmentBasis as AcknowledgmentBasis, RecoveryFailure, RecoveryKind,
-    RecoveryOperationError, MAX_RECOVERY_JOURNAL_BYTES,
+    MAX_RECOVERY_JOURNAL_BYTES,
 };
+use super::staging::path_entry_exists;
 use crate::fs_secure::in_use;
 
 static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -448,7 +450,7 @@ pub(crate) fn retract_scrub_archive_journal_at(path: &std::path::Path) -> Result
         return Ok(());
     };
     if journal.archive && !archive_journal_is_committed(&journal) {
-        rollback_archive_journal(&journal).map_err(RecoveryOperationError::into_message)?;
+        rollback_archive_journal(&journal).map_err(|failure| failure.message)?;
     }
     Ok(())
 }
@@ -498,9 +500,66 @@ fn assert_archive_family_belongs_to_destination(journal: &CleanupJournal) -> Res
     Ok(())
 }
 
-pub(crate) fn rollback_archive_journal(
+/// The state of an archive file that is still what Zinnia published, from before its content
+/// was compared. `None` for everything else.
+fn published_archive_state(
+    path: &std::path::Path,
+    identity: &FileIdentity,
+) -> Result<Option<CheckedState>, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if crate::path_safety::is_link_or_reparse(&metadata)
+        || !metadata.is_file()
+        || !file_identities_match(&path_identity(path)?, identity)
+    {
+        return Ok(None);
+    }
+    let actual = path_identity_with_fingerprint(path)?;
+    let is_unchanged = actual.fingerprint() == identity.fingerprint();
+    Ok(is_unchanged.then(|| checked_state(&metadata)))
+}
+
+/// The answer when the user has changed or added a file of the archive since the crash.
+/// Putting back only a part would mix two archives, so everything stays as it is.
+fn changed_archive_failure(
     journal: &CleanupJournal,
-) -> Result<(), RecoveryOperationError> {
+    changed: &[&std::path::Path],
+    backup_presence: &[bool],
+) -> RecoveryFailure {
+    let old: Vec<String> = (0..backup_presence.len())
+        .filter(|index| backup_presence[*index])
+        .map(|index| archive_backup_path(&journal.stage, index))
+        .map(|path| path.display().to_string())
+        .collect();
+    let old_archive = match old.as_slice() {
+        [] => String::new(),
+        [only] => format!(" The archive from before is {only}."),
+        [first, ..] => format!(
+            " The archive from before is in {} files, the first is {first}.",
+            old.len()
+        ),
+    };
+    let changed: Vec<String> = changed
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let mut details = vec![format!(
+        "Recovery conflict: changed or added since the interrupted archive job: {}",
+        changed.join(", ")
+    )];
+    if !old.is_empty() {
+        details.push(format!(
+            "Recovery conflict: the archive from before is kept as: {}",
+            old.join(", ")
+        ));
+    }
+    RecoveryFailure::acknowledgeable(format!(
+        "The interrupted archive job was not undone, because {} was changed or added since then. All files were left as they are.{old_archive} Accept to keep it this way and continue.",
+        changed[0]
+    ))
+    .with_details(details)
+}
+
+pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), RecoveryFailure> {
     let stage_identity = journal.extract_stage_identity.as_ref().ok_or_else(|| {
         "Refusing archive rollback because the journal has no stage identity.".to_string()
     })?;
@@ -515,61 +574,61 @@ pub(crate) fn rollback_archive_journal(
         journal.move_identity_log_identity.as_ref(),
         &journal.previous_archive_identities,
     )?;
-    // Validate every recovery backup and every other sibling before deleting
-    // any partially published output.
     let backup_presence = validated.archive_backups_present;
 
-    // The new family is recorded before the first output becomes visible. An empty
-    // list therefore means nothing was published, and an archive at the
-    // destination belongs to the user.
+    // Every file is checked before the first one is deleted or put back. The new family
+    // is recorded before its first file becomes visible, so with an empty list nothing was
+    // published.
+    let mut published = Vec::new();
+    let mut changed = Vec::new();
     for (index, current) in journal.next_archive_family.iter().enumerate() {
         let prior_index = journal
             .previous_archive_family
             .iter()
             .position(|target| target == current);
-        // Only delete a destination when we can restore a backup, or when it is a
-        // newly published volume (not in previous family) during an incomplete promote.
-        let should_remove = match prior_index {
-            Some(index) => backup_presence[index],
-            None => true,
-        };
-        if should_remove {
-            let current_exists = match std::fs::symlink_metadata(current) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            if !current_exists {
-                // Publication may not have started yet, even though its staged
-                // identity was pre-recorded. A missing target is safe to skip so
-                // the old backup can be restored below.
-                continue;
-            }
-
-            // Never delete a present path unless the journal recorded the exact
-            // file identity before publication. A blank entry means this name was
-            // not published, so a file there is not Zinnia's and stays. When an
-            // original still waits in a backup for the same name, fail closed: the
-            // backup cannot go back while another file holds its name.
-            let Some(Some(identity)) = journal.next_archive_identities.get(index) else {
-                if prior_index.is_none() {
-                    continue;
-                }
-                return Err(format!(
-                    "Refusing to roll back archive output {} because its published identity was not recorded.",
-                    current.display()
-                )
-                .into());
-            };
-            if identity.fingerprint().is_none() {
-                return Err(format!(
-                    "Refusing to roll back archive output {} because its published identity is missing a content fingerprint; the archive and recovery journal were preserved.",
-                    current.display()
-                )
-                .into());
-            }
-            remove_recovery_regular_file_if_matches(current, identity)?;
+        // Without a backup, the old archive still has this name.
+        if prior_index.is_some_and(|prior| !backup_presence[prior]) || !path_entry_exists(current)?
+        {
+            continue;
         }
+        let Some(Some(identity)) = journal.next_archive_identities.get(index) else {
+            // Not published, so this file is not Zinnia's. It matters only when it has
+            // the name of an old file that has to go back.
+            if prior_index.is_some() {
+                changed.push(current.as_path());
+            }
+            continue;
+        };
+        if identity.fingerprint().is_none() {
+            return Err(format!(
+                "Refusing to roll back archive output {} because its published identity is missing a content fingerprint; the archive and recovery journal were preserved.",
+                current.display()
+            )
+            .into());
+        }
+        match published_archive_state(current, identity)? {
+            Some(state) => published.push((current, identity, state)),
+            None => changed.push(current.as_path()),
+        }
+    }
+    for (index, target) in journal.previous_archive_family.iter().enumerate() {
+        if backup_presence[index]
+            && !journal.next_archive_family.contains(target)
+            && path_entry_exists(target)?
+        {
+            changed.push(target.as_path());
+        }
+    }
+    if !changed.is_empty() {
+        return Err(changed_archive_failure(journal, &changed, &backup_presence));
+    }
+
+    let removed_any = !published.is_empty();
+    for (path, identity, state) in published {
+        remove_checked_regular_file(path, identity, Some(state))?;
+    }
+    if let Some(folder) = journal.destination.parent().filter(|_| removed_any) {
+        super::journal::sync_directory(folder)?;
     }
     for (index, target) in journal.previous_archive_family.iter().enumerate() {
         let backup = archive_backup_path(&journal.stage, index);

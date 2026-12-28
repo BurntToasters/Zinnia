@@ -91,7 +91,10 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
         // The Replace confirmation is a native dialog; the E2E queue answers it.
         await queueConfirmResult(true);
       }
-      await startPowerCompress(CASE.input, CASE.output);
+      const volumes = CASE.split
+        ? { splitSize: "custom", splitCustom: "1m" }
+        : {};
+      await startPowerCompress(CASE.input, CASE.output, volumes);
     }
 
     // The crash point writes its marker and aborts. Poll the filesystem only:
@@ -148,6 +151,7 @@ describe(`crash injection ${CASE?.id ?? "(missing case)"}`, () => {
       phase: "crash",
       operation: CASE.operation,
       crashPoint: CASE.point,
+      fileSystem: CASE.fileSystem,
       marker: markerPoint,
       appExited: true,
       deleteEmptyStageAfterCrash: CASE.deleteEmptyStageAfterCrash === true,

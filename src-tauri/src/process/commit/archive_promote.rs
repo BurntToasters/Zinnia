@@ -203,6 +203,8 @@ where
         sync_directory(parent)?;
     }
     sync_directory(stage_dir)?;
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("after-old-archive-moved");
 
     let mut promoted = Vec::new();
     let mut publish_strategy: Option<PublishStrategy> = None;
@@ -342,6 +344,7 @@ where
             // Never retract a visible commit marker or restore its backups.
             return Err(error);
         }
+        in_use::begin_step(in_use::TO_PUT_BACK);
         let mut recovery_errors = Vec::new();
         for (target, source, identity) in promoted.into_iter().rev() {
             let retract = (|| {

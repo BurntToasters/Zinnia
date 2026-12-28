@@ -32,7 +32,7 @@ pub fn is_link_or_reparse(meta: &Metadata) -> bool {
     }
 }
 
-/// Junctions, mount points, and cloud placeholders. NTFS symlinks return false.
+/// Junctions, mount points and other reparse points. NTFS symlinks return false.
 ///
 /// Rust's `FileType::is_symlink()` is also true for name-surrogate junctions.
 /// Production code reads the tag itself (see `windows_reparse_tag`), so this
@@ -99,7 +99,8 @@ pub(crate) fn try_create_directory_junction(link: &Path, target: &Path) -> Resul
     }
 }
 
-/// Reject symlinks and Windows reparse points (junctions, cloud placeholders, etc.).
+/// Reject symlinks and Windows reparse points such as junctions. The files of a cloud
+/// drive pass, because Windows hides their marker from this process.
 pub fn reject_link_or_reparse(path: &Path, meta: &Metadata) -> Result<(), String> {
     if is_link_or_reparse(meta) {
         return Err(format!(
@@ -449,7 +450,7 @@ pub fn assert_real_file(path: &Path) -> Result<(), String> {
 
 /// Open a regular file without following the final path component (Unix `O_NOFOLLOW`).
 /// On Windows, opens with `FILE_FLAG_OPEN_REPARSE_POINT` and rejects reparse tags
-/// on the opened handle so junctions/cloud placeholders cannot be followed.
+/// on the opened handle so junctions cannot be followed.
 pub fn open_regular_file_nofollow(path: &Path) -> Result<std::fs::File, String> {
     #[cfg(unix)]
     {

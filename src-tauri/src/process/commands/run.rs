@@ -440,7 +440,7 @@ fn settle_archive_scrub_failure_at(
             if let Err(retract_error) = rollback_archive_journal(&journal) {
                 return Err(format!(
                     "{error}; also failed to retract partial archive outputs: {}",
-                    retract_error.into_message()
+                    retract_error.message
                 ));
             }
             match clear_cleanup_journal_at(journal_path) {
@@ -599,7 +599,8 @@ where
         }
         plan.staged_extract = Some((old_stage.clone(), destination));
         plan.stage_identities[old_identity_index] = (old_stage.clone(), old_identity.clone());
-        let removed = super::super::journal::remove_directory_if_matches(&new_stage, &new_identity);
+        let removed =
+            super::super::journal::remove_own_directory_if_matches(&new_stage, &new_identity);
         return match removed {
             Ok(()) => {
                 if let Some(cache_dir) = &plan.cache_dir {
@@ -622,7 +623,7 @@ where
         };
     }
     if let Err(cleanup_error) =
-        super::super::journal::remove_directory_if_matches(&old_stage, &old_identity)
+        super::super::journal::remove_own_directory_if_matches(&old_stage, &old_identity)
     {
         // The journal already names the relocated stage. The old empty sibling
         // remains registered in the pending-stage registry, so both ownership

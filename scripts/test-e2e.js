@@ -29,6 +29,8 @@ import {
 import {
   CRASH_SPEC,
   RECOVERY_SPEC,
+  changeFolderAfterCrash,
+  deleteStageAfterCrash,
   collectEvidence,
   corruptVerifiedJournalAfterCrash,
   crashCaseHasOrphanSweepRestart,
@@ -46,10 +48,12 @@ import {
   prepareNewerJournal,
   prepareOlderJournal,
   removeVerifiedEmptyExtractStage,
+  replaceArchiveAfterCrash,
   writeUserFilesAfterCrash,
   renameVerifiedStageToMissingDestination,
   rollBackVerifiedJournalAndMoveDestinationAway,
 } from "../e2e/helpers/recovery-harness.js";
+import { connectVirtualDrive } from "../e2e/helpers/virtual-drive.js";
 export { reserveE2eWebdriverPort };
 
 import { usesWindowsCmdShell } from "./npm-safe-update.mjs";
@@ -1230,6 +1234,9 @@ export async function runRecoveryScenarios({
       "moveStageAsideAndInstallChangedDestination",
       moveStageAsideAndInstallDestination,
     ],
+    ["folderAfterCrash", changeFolderAfterCrash],
+    ["deleteStageAfterCrash", deleteStageAfterCrash],
+    ["userArchiveAfterCrash", replaceArchiveAfterCrash],
     ["moveOutputFolderAwayAfterCrash", moveOutputFolderAway],
     ["corruptJournalAfterCrash", corruptJournal],
     [
@@ -1310,13 +1317,21 @@ export async function runRecoveryScenarios({
       const retries = [];
       for (let attempt = 1; ; attempt += 1) {
         const profile = createProfile();
+        let drive = null;
         let phase = null;
         const logName =
           attempt === 1
             ? `recovery-${testCase.id}-crash.log`
             : `recovery-${testCase.id}-crash-attempt${attempt}.log`;
         try {
-          const info = prepareCrash(profile, testCase);
+          if (testCase.fileSystem) {
+            drive = await connectVirtualDrive({
+              folder: path.join(profile.work, "drive"),
+              fileSystem: testCase.fileSystem,
+              megabytes: 512,
+            });
+          }
+          const info = prepareCrash(profile, testCase, drive);
           const caseEnv = { ZINNIA_E2E_CASE: JSON.stringify(info) };
           if (runCrash) {
             phase = "crash";
@@ -1449,6 +1464,12 @@ export async function runRecoveryScenarios({
           }
           retries.push({ attempt, log: path.basename(error.logFile) });
         } finally {
+          try {
+            drive?.remove();
+          } catch (error) {
+            // The result of the case counts, not whether Windows gives the drive back.
+            console.warn(`Virtual drive of ${testCase.id}: ${error.message}`);
+          }
           cleanupProfile(profile.profileDir);
         }
       }

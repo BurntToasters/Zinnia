@@ -35,6 +35,10 @@ files must stay. Gap: no virtual disk here returns such an error on request.
 W9. Every file waits for the drive on its own, so an archive with 10,000 small
 files takes minutes longer.
 W10. The flush changes the modification time of a file.
+W11. FAT32 and exFAT on Windows: the flush of a folder does something only for the root
+folder of the drive. For a job in any other folder, the renames stay in memory. After a
+power cut the files still have their hidden names, and the archive is gone.
+W12. The same drives on a Mac. The suite ran only on APFS there.
 
 ## Files that appear in a folder that was just published
 
@@ -207,6 +211,28 @@ Known limit: when the drive gets full after the first files were moved, they go 
 the hidden folder stays until there is room for the saved state of the recovery. A few
 kilobytes are enough. The message says so, and the next job deletes the folder.
 
+## Folders of a cloud drive
+
+Suite: `cloud-folder` (Windows). OneDrive and other cloud drives mark every file and
+folder that they know, and Windows shows this marker in the same way as a link. On many
+PCs, Desktop and Documents are such folders. The suite makes one with the same system
+interface (Cloud Files API).
+
+C1. The user extracts into a new folder in such a folder. Zinnia takes the marker for a
+link and refuses.
+C2. The same with an existing folder that the user chose, or with a folder in it that the
+archive has too.
+C3. The job is complete, but the folder above it cannot be saved to the drive, because
+asking for its drive fails. Everything is undone.
+C4. Replace: the old file has the marker.
+C5. An archive in such a folder cannot be opened, or cannot get new files.
+C6. Files and folders with the marker cannot be compressed.
+C7. A real link or junction is accepted too, because the check got weaker. The suites
+`stable-windows-junction` and `stable-lenient-links` must still pass.
+
+Gap: a file that is only online needs a running cloud program, which this suite does not
+have.
+
 ## Another program has a file open
 
 Suite: `held-files`. Only Windows refuses to rename or delete an open file. The other
@@ -233,6 +259,10 @@ H8. A job has used up its waiting time. The next one cannot wait at all. Opening
 testing a compressed TAR is such a job too, although it changes no files of the user.
 H9. Zinnia deletes its copy of the archive right before it moves the new files. The short
 waiting time of that cleanup then also counts for the files of the user.
+H10. The flush of a finished file waits for the other program too. That uses up the time,
+and the move that needs the same file fails at once.
+H11. One volume of a split archive stays open, so the volumes before it must go back.
+Another program has one of those open for a moment, and no time is left to wait for it.
 
 ## A cleanup that does not work at once
 
@@ -266,3 +296,73 @@ R9. Each file fails for the same reason, and the message repeats it for each fil
 says that something is left but not where.
 R10. Something blocks the files for good. The user waits for each result and before each
 later job, although nothing depends on the cleanup.
+
+## Many jobs in a row
+
+Suite: `many-jobs`. It runs jobs of every kind for a minute and cancels most of them at a
+random moment. The moments come from a fixed number, so a run can be repeated.
+
+M1. Cancel comes at a moment that no other suite tries, for example between two files that
+are moved. Half of the new files are there, or an old file is gone.
+M2. A cancelled job leaves a hidden folder, the recovery journal or a running 7-Zip.
+M3. The next job is refused because of that.
+M4. The app says "Cancelled" although the job is complete, or the reverse.
+M5. Every job leaves an open file or some memory, and the app gets slower over the day.
+M6. A failure comes once and never again. The evidence has the number, the job and the
+moment of Cancel.
+
+## The start after a crash
+
+Suite: crash cases in `e2e/recovery-plan.json`, named below. Zinnia stops at a set
+point, the user may change files, and the next start must put everything back or say
+what it left alone. A start that fails without Accept blocks every later job for good.
+
+S1. FAT32 and exFAT: Zinnia stops after it wrote the first lines of its identity log
+and before the journal knows about them. On such a drive an empty file gets a new ID
+with its first content. The next start takes the log for a foreign file and blocks
+every job (`extract-fat-log-written`).
+S2. The user deletes a folder that the stopped job was filling. The start fails with
+"No such file or directory", names no path and blocks every job. It must put the rest
+back and say what is missing (`extract-nested-folder-deleted`).
+S3. The user moves such a folder away. After a Replace it holds new files under the old
+names, and the old files under hidden names. The start must name those, and it must not
+change the folder (`extract-nested-replace-folder-moved`). Copied files keep their
+staged source, so they look as if they had never been published
+(`extract-nested-copy-replace-folder-moved`).
+S4. The user moves the folder to another place and leaves a link to it. Nothing behind
+the link may be changed (`extract-nested-folder-linked`).
+S5. The same after the job was complete. Only the old files were left to delete, and now
+they are gone. The start must finish without a message
+(`extract-nested-replace-after-commit-folder-deleted`).
+S6. Zinnia gives its own hidden folder a second name before it deletes it. When it stops
+in between, no later start knows that name, and the folder stays for good. The copy of
+an archive in it can be large (`extract-during-stage-delete`,
+`extract-during-input-delete`).
+S7. The same with the old archive of an update. All of it is read again under the second
+name before it is deleted (`create-during-old-archive-check`).
+S8. Zinnia stops right after it created the file or folder for a copy, before the log
+knows about it. The start finds a hidden entry that it cannot prove to be its own, and
+blocks every job (`extract-nested-copy-unlogged-file`,
+`extract-nested-copy-unlogged-folder`).
+S9. An update stopped when the old archive was already moved aside, and the user puts
+another copy in its place. The start fails with "File exists", does not say where the
+old archive is, and blocks every job (`create-old-archive-moved-user-archive`).
+S10. The new archive was already in place, and the user changed it. The same block
+(`create-mid-promotion-user-archive`).
+S11. The user changed one volume of a split archive. Putting back only the others would
+leave a set that no program can open (`create-split-user-volume`).
+S12. The start compares a new folder with what the job wrote, to move it back and delete
+it. The user saves a file in it at that moment, the comparison does not notice, and the
+file is deleted with the folder. Isolated test:
+`a_file_added_while_a_folder_is_compared_is_noticed`.
+S13. The user deletes the hidden folder of the stopped job. Files that the log does not
+know yet were never moved, but the start cannot tell and blocks every job
+(`extract-mid-batch-stage-deleted`).
+
+Known limits:
+
+- A new folder is in place, but a following step fails, such as its permissions or a
+  flush. The files are complete, the job is reported as failed, and the next start
+  offers Accept.
+- The old files of a complete Replace could not be deleted at two starts. Zinnia then
+  gives up on them, also when they can be deleted later.

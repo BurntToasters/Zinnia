@@ -1874,7 +1874,7 @@ fn archive_snapshot_preserves_mark_of_the_web_stream() {
     assert_eq!(copied_zone, zone_contents);
     let stage = staged.path.parent().expect("snapshot stage");
     super::release_snapshot_handles(stage);
-    super::journal::remove_directory_if_matches(stage, &staged.stage_identity)
+    super::journal::remove_own_directory_if_matches(stage, &staged.stage_identity)
         .expect("remove snapshot stage");
     assert!(
         !stage.exists(),
@@ -6212,6 +6212,20 @@ fn archive_journal_rollback_continues_after_unpublished_volume_identity() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The user can accept the state of an archive that is not the published one any more. The
+/// message says where both archives are.
+fn assert_offers_to_keep_both(
+    failure: &super::journal::RecoveryFailure,
+    current: &std::path::Path,
+    old: &std::path::Path,
+) {
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    for path in [current, old] {
+        let path = path.display().to_string();
+        assert!(failure.message.contains(&path), "{}", failure.message);
+    }
+}
+
 #[test]
 fn archive_journal_rollback_preserves_published_volume_without_identity() {
     // A legacy or torn journal with no identity cannot prove that the present
@@ -6245,12 +6259,7 @@ fn archive_journal_rollback_preserves_published_volume_without_identity() {
     };
     let error = rollback_archive_journal(&journal)
         .expect_err("unrecorded published identity must be preserved");
-    assert!(
-        error
-            .to_string()
-            .contains("published identity was not recorded"),
-        "unexpected error: {error}"
-    );
+    assert_offers_to_keep_both(&error, &destination, &backup);
     assert_eq!(std::fs::read(&destination).unwrap(), b"new-unrecorded");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6343,10 +6352,7 @@ fn archive_journal_rollback_preserves_a_replacement_output() {
         archive_phase: Some(ArchiveJournalPhase::InProgress),
     };
     let error = rollback_archive_journal(&journal).expect_err("user replacement must be preserved");
-    assert!(
-        error.to_string().contains("preserved") || error.to_string().contains("identity"),
-        "unexpected error: {error}"
-    );
+    assert_offers_to_keep_both(&error, &destination, &backup);
     assert_eq!(std::fs::read(&destination).unwrap(), b"user replacement");
     assert_eq!(
         std::fs::read(archive_backup_path(&stage, 0)).unwrap(),
@@ -6390,10 +6396,7 @@ fn archive_journal_rollback_preserves_an_output_modified_in_place() {
     };
 
     let error = rollback_archive_journal(&journal).expect_err("modified output must be preserved");
-    assert!(
-        error.to_string().contains("preserved") || error.to_string().contains("identity"),
-        "unexpected error: {error}"
-    );
+    assert_offers_to_keep_both(&error, &destination, &backup);
     assert_eq!(std::fs::read(&destination).unwrap(), b"user edit");
     assert_eq!(std::fs::read(&backup).unwrap(), b"old");
     let _ = std::fs::remove_dir_all(root);
@@ -6645,10 +6648,7 @@ fn archive_copy_fallback_crash_preserves_edited_same_inode_output() {
 
     let error =
         rollback_archive_journal(&journal).expect_err("same-inode edited output must be preserved");
-    assert!(
-        error.to_string().contains("did not match"),
-        "unexpected error: {error}"
-    );
+    assert_offers_to_keep_both(&error, &destination, &backup);
     assert_eq!(
         std::fs::read(&destination).expect("edited output"),
         vec![b'B'; 32]

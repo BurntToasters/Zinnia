@@ -3,8 +3,10 @@
 //! them as they are.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
@@ -15,14 +17,14 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SUPPORTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ADD_FILE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, SYNCHRONIZE,
+    GetVolumePathNameW, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::SystemServices::FLUSH_FLAGS_NO_SYNC;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{in_use, Flush};
-use crate::process::{file_identity, FileIdentity};
+use crate::process::drive_of;
 
 /// Flushes a finished file.
 pub(crate) fn flush_file(path: &Path, flush: Flush) -> io::Result<()> {
@@ -50,23 +52,51 @@ pub(crate) fn flush_file(path: &Path, flush: Flush) -> io::Result<()> {
 
 /// Flushes several folders and then, once, each drive that has one of them.
 pub(crate) fn flush_folders(folders: &[PathBuf]) -> Result<(), String> {
-    let mut last_on_drive = HashMap::new();
-    for folder in folders {
-        let folder = open_folder(folder, 0).map_err(|error| error.to_string())?;
-        let Some(folder) = folder else { continue };
-        run(&folder, Flush::HandOver).map_err(|error| error.to_string())?;
-        if let FileIdentity::Windows {
-            volume_serial_number,
-            ..
-        } = file_identity(&folder)?
-        {
-            last_on_drive.insert(volume_serial_number, folder);
+    let flush = || {
+        let mut last_on_drive = HashMap::new();
+        for path in folders {
+            let Some(folder) = open_folder(path, 0)? else {
+                continue;
+            };
+            flush_folder(path, &folder, Flush::HandOver)?;
+            let (serial_number, _) = drive_of(&folder)?;
+            last_on_drive.insert(serial_number, (path, folder));
+        }
+        last_on_drive
+            .values()
+            .try_for_each(|(path, folder)| flush_folder(path, folder, Flush::Save))
+    };
+    flush().map_err(|error: io::Error| error.to_string())
+}
+
+/// Flushes an open folder. FAT and exFAT save the entries of all folders with the root folder
+/// of the drive, and ignore the flush of any other folder.
+pub(crate) fn flush_folder(path: &Path, folder: &File, flush: Flush) -> io::Result<()> {
+    run(folder, flush)?;
+    if flush == Flush::Save && drive_of(folder)?.1 {
+        if let Some(root) = open_folder(&root_folder(path)?, 0)? {
+            run(&root, Flush::Save)?;
         }
     }
-    last_on_drive
-        .values()
-        .try_for_each(|folder| run(folder, Flush::Save))
-        .map_err(|error| error.to_string())
+    Ok(())
+}
+
+/// The root folder of the drive that `path` is on.
+fn root_folder(path: &Path) -> io::Result<PathBuf> {
+    const SHORTEST_BUFFER: usize = 260;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = vec![0u16; path.len().max(SHORTEST_BUFFER)];
+    // SAFETY: `path` ends with NUL, `root` is a live buffer, and its length is passed in UTF-16
+    // units.
+    let found =
+        unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } != 0;
+    if !found {
+        return Err(io::Error::last_os_error());
+    }
+    let length = root.iter().position(|unit| *unit == 0);
+    root.truncate(length.unwrap_or(root.len()));
+    Ok(OsString::from_wide(&root).into())
 }
 
 /// Opens a folder to flush it. None when that is not allowed.
@@ -79,7 +109,7 @@ pub(crate) fn open_folder(path: &Path, extra_flags: u32) -> io::Result<Option<Fi
 }
 
 fn open_to_flush(path: &Path, access: u32, flags: u32) -> io::Result<File> {
-    in_use::retry(|| {
+    in_use::retry_to_flush(|| {
         OpenOptions::new()
             .access_mode(access | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
             .custom_flags(flags)
@@ -102,7 +132,7 @@ fn unless_refused(opened: io::Result<File>) -> io::Result<Option<File>> {
 }
 
 /// Flushes an open file or folder. Only an error of the drive itself is returned.
-pub(crate) fn run(file: &File, flush: Flush) -> io::Result<()> {
+fn run(file: &File, flush: Flush) -> io::Result<()> {
     if flush == Flush::HandOver {
         match hand_over(file) {
             Err(error) if is_unsupported(&error) => {}

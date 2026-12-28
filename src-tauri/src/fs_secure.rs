@@ -263,20 +263,9 @@ where
 {
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, OFlags};
+        use rustix::fs::AtFlags;
 
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let original_os = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-        let original = unix::unix_component(original_os)?;
-        let directory = unix::open_unix_path(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        )?;
+        let (directory, original) = unix::open_parent(path)?;
         let source = match unix::open_regular_relative(&directory, &original) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -440,20 +429,7 @@ where
 {
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, OFlags};
-
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let original_os = path
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-        let original = unix::unix_component(original_os)?;
-        let directory = unix::open_unix_path(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        )?;
+        let (directory, original) = unix::open_parent(path)?;
         let source = match unix::open_directory_relative(&directory, &original) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -487,16 +463,7 @@ where
             );
         }
         drop(source);
-        unix::remove_directory_contents_relative(&quarantined)?;
-        let named_stat = unix::stat_named_entry(&directory, current)?;
-        let opened_stat = unix::stat_open_file(&quarantined)?;
-        if !unix::same_unix_object(&named_stat, &opened_stat) {
-            return Err(io::Error::other(
-                "Quarantined directory name changed during cleanup; replacement was preserved.",
-            ));
-        }
-        drop(quarantined);
-        rustix::fs::unlinkat(&directory, current, AtFlags::REMOVEDIR)?;
+        unix::remove_opened_directory(&directory, current, quarantined)?;
         // The removed directory's own xattrs may have left `._` sidecars beside
         // either name; they are cleanup-only metadata, never a fatal entry. Beside
         // the original name, only a sidecar that the system made is removed.
@@ -569,6 +536,46 @@ where
     }
 }
 
+/// Deletes a folder that only Zinnia uses, such as a stage. It keeps its name until it is
+/// empty, so the next start finds the rest when Zinnia stops meanwhile. Only what is in the
+/// opened folder is deleted, whatever gets its name in between.
+pub(crate) fn remove_own_directory_if<F>(path: &Path, verify: F) -> io::Result<bool>
+where
+    F: FnOnce(&FileIdentity) -> bool,
+{
+    #[cfg(unix)]
+    let (parent, name) = unix::open_parent(path)?;
+    #[cfg(unix)]
+    let opened = unix::open_directory_relative(&parent, &name);
+    #[cfg(windows)]
+    let opened = in_use::retry(|| windows::open_directory_for_quarantine(path));
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !verify(&crate::process::file_identity(&opened).map_err(io::Error::other)?) {
+        return Err(io::Error::other(
+            "Cleanup directory did not match its recorded identity and was preserved.",
+        ));
+    }
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_while_deleting(path);
+
+    #[cfg(unix)]
+    {
+        unix::remove_opened_directory(&parent, &name, opened)?;
+        unix::remove_system_sidecar(&parent, &name);
+        sync_file_best_effort(&parent).map_err(io::Error::other)?;
+    }
+    #[cfg(windows)]
+    {
+        windows::remove_directory_contents_relative(&opened)?;
+        in_use::retry(|| windows::mark_handle_deleted(&opened))?;
+    }
+    Ok(true)
+}
+
 /// Remove the exact regular object opened immediately before quarantine. A
 /// replacement inserted after that open is moved aside, detected, and restored
 /// (or left under its quarantine name if restoration collides). Unix then
@@ -616,7 +623,8 @@ pub fn sync_directory(path: &Path) -> Result<(), String> {
                 ));
             }
         };
-        windows_flush::run(&directory, Flush::Save).map_err(|error| error.to_string())
+        windows_flush::flush_folder(path, &directory, Flush::Save)
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(unix)]
@@ -757,7 +765,9 @@ pub(crate) fn sync_directory_nofollow(path: &Path, flush: Flush) -> Result<(), S
             return Err(format!("Expected a real directory: {}", path.display()));
         }
         directory
-            .map_or(Ok(()), |directory| windows_flush::run(&directory, flush))
+            .map_or(Ok(()), |directory| {
+                windows_flush::flush_folder(path, &directory, flush)
+            })
             .map_err(|error| error.to_string())
     }
 

@@ -568,6 +568,8 @@ where
             )),
         });
     }
+    #[cfg(feature = "e2e")]
+    crate::process::e2e_crash::crash_point("before-commit");
     if let Err(failure) = mark_committed() {
         let error = CommitError::from_journal_write(failure);
         if error.is_visible_but_unconfirmed() {

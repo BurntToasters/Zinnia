@@ -2538,7 +2538,8 @@ fn replaced_path_through_a_link_is_refused() {
             },
         }),
     };
-    assert!(validate_move_record(&staged, &destination, &record).is_err());
+    assert!(preflight_publish_target(&staged, &destination, &record).is_err());
+    assert!(rollback_move_records(&staged, &destination, &[record]).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -37,6 +37,31 @@ pub(crate) fn crash_point(name: &str) {
     std::process::abort();
 }
 
+/// Stops the app while it deletes one of its own folders that has content. One entry is
+/// gone already.
+#[cfg(feature = "e2e")]
+pub(crate) fn crash_while_deleting(folder: &std::path::Path) {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let point = if name.starts_with(".zinnia-extract-") {
+        "during-stage-delete"
+    } else if name.starts_with(".zinnia-input-") {
+        "during-input-delete"
+    } else {
+        return;
+    };
+    if std::env::var("ZINNIA_E2E_CRASH_AT").as_deref() != Ok(point) {
+        return;
+    }
+    if let Some(Ok(first)) = std::fs::read_dir(folder)
+        .ok()
+        .and_then(|mut all| all.next())
+    {
+        let _ =
+            std::fs::remove_file(first.path()).or_else(|_| std::fs::remove_dir_all(first.path()));
+        crash_point(point);
+    }
+}
+
 /// Writes the marker and returns the length of the pause, if `ZINNIA_E2E_PAUSE_AT`
 /// names this point.
 #[cfg(feature = "e2e")]

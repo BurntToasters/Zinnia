@@ -49,8 +49,8 @@ pub(crate) use staged_tree::{refuse_members_below_removed_links, scrub_skipped_l
 pub(crate) use crate::fs_secure::sync_file_best_effort;
 
 use super::journal::{
-    file_identities_match, file_identity, path_entry_identity, unregister_plan_stages_strict,
-    FileIdentity,
+    file_identities_match, file_identity, identities_share_volume, path_entry_identity,
+    unregister_plan_stages_strict, FileIdentity,
 };
 use super::staging::{assert_real_directory, path_entry_exists};
 use super::{ArchiveDestinationSnapshot, CleanupPlan};
@@ -79,44 +79,10 @@ fn refresh_identity_after_first_write(
         return Ok(Some(actual));
     }
     let len = held.metadata().map_err(|error| error.to_string())?.len();
-    if previous_len == 0 && len > 0 && same_identity_device(&actual, previous) {
+    if previous_len == 0 && len > 0 && identities_share_volume(&actual, previous) {
         Ok(Some(actual))
     } else {
         Ok(None)
-    }
-}
-
-fn same_identity_device(actual: &FileIdentity, previous: &FileIdentity) -> bool {
-    match (actual, previous) {
-        (
-            FileIdentity::Unix {
-                device: actual_device,
-                ..
-            },
-            FileIdentity::Unix {
-                device: previous_device,
-                ..
-            },
-        ) => actual_device == previous_device,
-        (
-            FileIdentity::Windows {
-                volume_serial_number: actual_volume,
-                volume_serial_number_64: actual_volume_64,
-                ..
-            },
-            FileIdentity::Windows {
-                volume_serial_number: previous_volume,
-                volume_serial_number_64: previous_volume_64,
-                ..
-            },
-        ) => {
-            actual_volume == previous_volume
-                && match (actual_volume_64, previous_volume_64) {
-                    (Some(actual), Some(previous)) => actual == previous,
-                    _ => true,
-                }
-        }
-        _ => false,
     }
 }
 
@@ -202,45 +168,69 @@ pub(crate) fn archive_backup_path(stage_dir: &std::path::Path, index: usize) -> 
     stage_dir.with_file_name(format!("{name}.backup-{index}"))
 }
 
+/// The folders between the destination and a target in it, from the top.
+fn target_ancestors(
+    destination: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let escaped = || {
+        format!(
+            "Extraction target escaped destination: {}",
+            target.display()
+        )
+    };
+    if !crate::path_safety::path_is_under_or_equal(destination, target) {
+        return Err(escaped());
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(Vec::new());
+    };
+    let relative = parent.strip_prefix(destination).map_err(|_| escaped())?;
+    let mut folders = Vec::new();
+    let mut cursor = destination.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(_) = component else {
+            return Err(escaped());
+        };
+        cursor.push(component);
+        folders.push(cursor.clone());
+    }
+    Ok(folders)
+}
+
 pub(crate) fn assert_safe_extract_target_ancestors(
     destination: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<(), String> {
     assert_real_directory(destination)?;
-    if !crate::path_safety::path_is_under_or_equal(destination, target) {
-        return Err(format!(
-            "Extraction target escaped destination: {}",
-            target.display()
-        ));
-    }
-    let Some(parent) = target.parent() else {
-        return Ok(());
-    };
-    if parent == destination {
-        return Ok(());
-    }
-    let relative = parent.strip_prefix(destination).map_err(|_| {
-        format!(
-            "Extraction target escaped destination: {}",
-            target.display()
-        )
-    })?;
-    let mut cursor = destination.to_path_buf();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(_) => {
-                cursor.push(component);
-                assert_real_directory(&cursor)?;
-            }
-            _ => {
-                return Err(format!(
-                    "Extraction target escaped destination: {}",
-                    target.display()
-                ));
-            }
-        }
+    for folder in target_ancestors(destination, target)? {
+        assert_real_directory(&folder)?;
     }
     Ok(())
+}
+
+/// Whether the folder of a target is no longer there, for a start after a crash. The user
+/// can have moved or deleted it, or put a link in its place that must not be followed.
+pub(crate) fn target_folder_is_gone(
+    destination: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<bool, String> {
+    assert_real_directory(destination)?;
+    for folder in target_ancestors(destination, target)? {
+        let Err(error) = assert_real_directory(&folder) else {
+            continue;
+        };
+        return match std::fs::symlink_metadata(&folder) {
+            Ok(metadata)
+                if crate::path_safety::is_link_or_reparse(&metadata) || !metadata.is_dir() =>
+            {
+                Ok(true)
+            }
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            _ => Err(error),
+        };
+    }
+    Ok(false)
 }
 
 pub(crate) fn archive_family(base: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
