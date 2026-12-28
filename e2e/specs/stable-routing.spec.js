@@ -39,8 +39,9 @@ const BUSY_TOAST_FRAGMENTS = [
   "Another archive operation is already running",
   "runtime check failed",
 ];
-/** Big enough that testing it with BZip2 keeps the backend busy for seconds. */
-const BUSY_BYTES = 256 * 1024 * 1024;
+/** PPMd uses one thread, so this keeps the backend of a fast machine busy for seconds too. */
+const BUSY_METHOD = "-m0=PPMd";
+const BUSY_BYTES = 16 * 1024 * 1024;
 
 function writeTextFile(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -99,12 +100,13 @@ function writeRandomFile(file, bytes) {
   }
 }
 
-/** A BZip2 7z of random data: `7z t` on it holds the backend for seconds. */
+/** Testing this archive holds the backend for seconds. */
 function buildBusyArchive(scenario) {
   const src = path.join(scenario, "busy-src");
   fs.mkdirSync(src, { recursive: true });
   writeRandomFile(path.join(src, "busy.bin"), BUSY_BYTES);
   const archive = buildArchive(path.join(scenario, "busy.7z"), src, [
+    BUSY_METHOD,
     "busy.bin",
   ]);
   fs.rmSync(src, { recursive: true, force: true });
