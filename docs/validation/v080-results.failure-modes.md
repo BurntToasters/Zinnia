@@ -23,6 +23,8 @@ C7. The user needs a while to type the password. This time counts as work, so th
 left is far too long.
 C8. Before 7-Zip unpacks, Zinnia checks the password and the content. No percentage is
 shown yet, but this time counts as unpacking, so the time left starts far too long.
+C9. A screen reader says only "Finished". What was left out, or that files are left, is on
+the screen but is not read out.
 
 ## Several archives in Basic
 
@@ -38,6 +40,12 @@ B5. The user needs a while to type a password in the middle of the batch. The ti
 counts this as work.
 B6. The user starts at once. The check of the archives ends during the job and draws the
 list again, and its Remove buttons stay locked after the job.
+B7. Browse shows the first of several archives and names no others, but Extract all takes all
+of them.
+B8. The user has chosen a folder and then takes an archive out of the list. The files go to
+another folder.
+B9. The user has chosen a folder for one list and then opens other archives. Their files go to
+the folder of the old list.
 
 ## Dropping files on Compress in Basic
 
@@ -56,6 +64,10 @@ A8. A recent archive is chosen while Compress is open. It must be opened, not ad
 A9. The files come from Add files instead of a drop. The list is drawn while it is locked,
 and its Remove buttons stay locked.
 A10. The list is longer than its area, and the added files are out of sight.
+A11. The user has chosen where to save the archive. A file is added or taken out, and the
+archive is saved somewhere else.
+A12. The list is cleared for a new archive. The password of the last one stays in its field,
+and the next archive gets it without a word.
 
 ## Settings of Power after a job in Basic
 
@@ -91,6 +103,10 @@ K6. Files were added, so the archive is another file now. Its new list asks for 
 password again, or the added files are not encrypted.
 K7. The password was typed in Power, which has a field for it. A prompt in Basic asks for
 it anyway.
+K8. A password was typed, but the job did not start. It is then used for the next archive, and
+the user reads that it is wrong although they have not typed one for this archive.
+K9. The user has looked at another mode before they add files. Zinnia has forgotten that the
+archive is encrypted: it asks for a known password again, or adds the files unencrypted.
 
 ## Status and messages
 

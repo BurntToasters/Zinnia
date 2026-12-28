@@ -13,6 +13,7 @@ import { getBasicHooks, triggerIconRefresh } from "./hooks";
 import { devLog } from "./log";
 import {
   type ContextPersistOptions,
+  getWorkspaceMode,
   queuePersistWorkingContext,
 } from "./workspace";
 
@@ -194,6 +195,24 @@ export function clearBrowsePasswordFields(): void {
   resetPasswordFieldControl("browse-password", "toggle-browse-password");
 }
 
+/**
+ * Clears the password for Extract when it was typed for other archives. Basic asks for the
+ * password of the first archive and shows no field for it.
+ */
+function clearPasswordOfOtherArchives(previous: string[]): void {
+  if (previous.length === 0) return;
+  const isForTheseArchives =
+    getWorkspaceMode() === "basic"
+      ? previous[0] === state.inputs[0]
+      : previous.some((path) => state.inputs.includes(path));
+  if (isForTheseArchives) return;
+  resetPasswordFieldControl("extract-password", "toggle-extract-password");
+  resetPasswordFieldControl(
+    "basic-extract-password",
+    "basic-toggle-extract-password",
+  );
+}
+
 export function setBrowsePasswordFieldVisible(
   visible: boolean | BrowsePasswordPresentation,
 ) {
@@ -305,6 +324,9 @@ export function renderInputs() {
   if (signatureChanged) {
     clearBrowsePickerSessionState();
     clearBrowsePasswordFields();
+    clearPasswordOfOtherArchives(
+      JSON.parse(state.lastInputsSignature) as string[],
+    );
     forgetUnlistedPasswords();
     notifyBrowseListingInvalidate();
     state.lastInputsSignature = signature;

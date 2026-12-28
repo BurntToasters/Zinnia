@@ -158,6 +158,11 @@
   flex-wrap: wrap;
 }
 
+/* All three buttons fit into one row, also with the wide fonts of some Linux systems. */
+.basic-browse-actions .basic-btn {
+  padding: 0 14px;
+}
+
 .basic-browse-summary.is-loading {
   color: var(--text);
 }

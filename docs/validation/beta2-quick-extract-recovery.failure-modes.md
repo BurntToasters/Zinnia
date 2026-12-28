@@ -139,7 +139,7 @@ path and it was checked by reading the code.
 44. A percent that jumps past several steps announces each step. Mitigation: only the
     highest crossed step is announced. REVIEW.
 45. Announcement text drifts from the main window's wording ("Started", "N% done",
-    "Finished", "Failed", "Cancelled"). Coverage: E2E-4 (the recorded texts are checked
+    "Done", "Failed", "Cancelled"). Coverage: E2E-4 (the recorded texts are checked
     against that set).
 
 ## Live theme

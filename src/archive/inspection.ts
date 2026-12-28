@@ -378,6 +378,7 @@ export async function browseArchive(
     return info;
   } catch (err) {
     if (state.cancelRequested) {
+      clearBrowseListing();
       setStatus("Cancelled", 2000);
       log("Operation cancelled by user");
       return null;

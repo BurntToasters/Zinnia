@@ -45,8 +45,11 @@ export async function chooseExtractFolder(folder) {
   await openBasicView("browse");
 }
 
-/** Drops files on the window. Returns what it shows once nothing changes any more. */
-export async function dropFiles(paths) {
+/**
+ * Drops files on the window. Returns what it shows once nothing changes any more
+ * and `isReady` accepts it. Many files need a check that shows nothing for a while.
+ */
+export async function dropFiles(paths, isReady = () => true) {
   const request = sendOpenRequest({ dropped: paths });
   let shown;
   let changedAt = 0;
@@ -55,7 +58,7 @@ export async function dropFiles(paths) {
       const state = await basicState();
       const isSame = JSON.stringify(state) === JSON.stringify(shown);
       shown = state;
-      if (!isSame || state.busy || fs.existsSync(request)) {
+      if (!isSame || state.busy || fs.existsSync(request) || !isReady(state)) {
         changedAt = Date.now();
       }
       return Date.now() - changedAt > 500;

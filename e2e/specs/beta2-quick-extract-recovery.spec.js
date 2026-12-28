@@ -33,7 +33,7 @@ const ANNOUNCEMENT_TEXTS = new Set([
   "50% done",
   "75% done",
   "100% done",
-  "Finished",
+  "Done",
   "Failed",
   "Cancelled",
 ]);
@@ -435,7 +435,7 @@ describe("Zinnia beta 2 quick-extract recovery", function () {
       );
     }
     assert.equal(announcements[0], "Started");
-    assert.equal(announcements.at(-1), "Finished");
+    assert.equal(announcements.at(-1), "Done");
 
     const region = await browser.execute(() => {
       const status = document.getElementById("extract-status");

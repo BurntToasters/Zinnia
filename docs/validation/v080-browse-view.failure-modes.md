@@ -16,8 +16,8 @@ F2. The archive was packed from inside a folder, so every path starts with `./`.
 shows one folder named `.`, or nothing.
 F3. A path occurs twice, or a file and a folder have the same path. One of them is missing
 from the list.
-F4. The paths use `\`. In an archive from Windows this separates folders. In an archive from
-macOS or Linux it can be part of a name.
+F4. The paths use `\`. Only Windows separates folders with it. Elsewhere it is part of a name,
+and an extraction creates one file with this name. The view shows a folder that nobody gets.
 F5. A path is too deep or too long for folders. Browse fails, although the flat list could
 show it.
 F6. A path starts with `/` or contains `..` or `//`. The list shows a row without a name, or
@@ -34,6 +34,8 @@ N3. The path of a deep folder does not fit. It pushes the table or the buttons o
 window.
 N4. Another archive is opened. The folder or the search of the last one stays.
 N5. Files were added. The view shows the old content, or the user cannot see the new files.
+N10. Files were added, and Cancel stops the reading of the new list. The old list stays, as if
+nothing had been added.
 N6. The user goes to the other workspace and is in another folder there.
 N7. With the keyboard alone, a folder cannot be opened, the focus is lost after each step, or
 hundreds of folders come before the buttons.
@@ -85,7 +87,7 @@ E8. The password is known or typed, and a prompt asks for it anyway.
 
 ## Size of the window
 
-W1. In the smallest window (360 x 400), the table is too small to use, or a button cannot be
-reached.
+W1. In the smallest window (360 x 400, on Windows with its invisible border), the table is too
+small to use, or a button cannot be reached.
 W2. The window of Basic has a fixed size. With a password field, its page does not fit and gets a
 second scrollbar next to the one of the list.

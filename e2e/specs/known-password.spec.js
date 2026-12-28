@@ -11,7 +11,9 @@ import {
   dismissToasts,
   isInputModalOpen,
   openSelectiveExtractPicker,
+  queueConfirmResult,
   queueDialogResult,
+  sendOpenRequest,
   setInputValue,
   startIncomingPaths,
   switchToBasicWorkspace,
@@ -32,7 +34,7 @@ import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // A password that opened an archive is not asked for again.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K7).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K9).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "known-password");
@@ -66,19 +68,23 @@ function watchPrompts() {
 const promptTexts = () => browser.execute(() => window.e2ePrompts.texts);
 
 /** Clicks a button and answers the prompts in order. A prompt too many is closed. */
-async function run(button, passwords = []) {
+async function run(button, passwords) {
   await dismissToasts();
   await browser.execute((id) => document.getElementById(id).click(), button);
-  for (const password of passwords) await confirmInputModal(password, 30_000);
-  await finish();
+  await finish(passwords);
 }
 
-/** Waits until nothing runs for a moment. A prompt too many is closed. */
-async function finish() {
+/** Answers the prompts until nothing runs for a moment. */
+async function finish(passwords = []) {
+  const answers = [...passwords];
   let idleSince = 0;
   await browser.waitUntil(
     async () => {
-      if (await isInputModalOpen()) await cancelInputModal();
+      if (await isInputModalOpen()) {
+        const answer = answers.shift();
+        if (answer === undefined) await cancelInputModal();
+        else await confirmInputModal(answer);
+      }
       const isBusy = await browser.execute(
         () => document.getElementById("workspace-mode-power").disabled,
       );
@@ -105,24 +111,34 @@ async function browseInPower(password) {
   await finish();
 }
 
-async function extractSelected(name, passwords = []) {
+async function extractSelected(name, passwords, button) {
   await dismissToasts();
-  await openSelectiveExtractPicker();
+  await openSelectiveExtractPicker(button);
   await browser.execute(() =>
     document.getElementById("selective-clear").click(),
   );
   await toggleSelectiveMember(name);
   await confirmSelectiveExtract(OUTPUT);
-  for (const password of passwords) await confirmInputModal(password, 30_000);
-  await finish();
+  await finish(passwords);
 }
 
 /** Opens the archive in Basic and sets where its files go. */
-async function openInBasic() {
+async function openInBasic(folder = OUTPUT) {
   await switchToBasicWorkspace();
   await openBasicView("home");
   await dropFiles([ARCHIVE]);
-  await chooseExtractFolder(OUTPUT);
+  await chooseExtractFolder(folder);
+}
+
+/** Adds a file with Add files of Power. Returns which members are encrypted. */
+async function addFile(passwords) {
+  const added = path.join(ROOT, "added.txt");
+  fs.writeFileSync(added, "added\n");
+  await queueDialogResult([added]);
+  await run("browse-add-files", passwords);
+  const sidecar = requireHostSidecar();
+  const { stdout } = run7z(sidecar, ["l", "-slt", "-pone", ARCHIVE]);
+  return [...stdout.matchAll(/^Encrypted = (.)/gm)].map((match) => match[1]);
 }
 
 async function record(name, details = {}) {
@@ -190,27 +206,43 @@ describe("the password of an archive", function () {
 
   it("is known when files are added", async () => {
     writeArchive(ARCHIVE, "one", Object.keys(FILES), ["-mhe=on"]);
-    const added = path.join(ROOT, "added.txt");
-    fs.writeFileSync(added, "added\n");
     await browseInPower("one");
-    await queueDialogResult([added]);
-    await run("browse-add-files");
+    const encrypted = await addFile();
     const listed = await browser.execute(() =>
       document.getElementById("browse-tbody").textContent.trim(),
     );
-    const { prompts, toasts } = await record("files-added", { listed });
+    const { prompts, toasts } = await record("files-added", {
+      listed,
+      encrypted,
+    });
     assert.deepEqual(prompts, [ASKED]);
     assert.match(toasts.join(" "), /Added 1 file to the archive/);
     assert.match(listed, /added\.txt/);
+    assert.deepEqual(encrypted, ["+", "+", "+"]);
 
-    const sidecar = requireHostSidecar();
-    run7z(sidecar, ["x", "-pone", ARCHIVE, `-o${OUTPUT}`, "-y"]);
+    run7z(requireHostSidecar(), ["x", "-pone", ARCHIVE, `-o${OUTPUT}`, "-y"]);
     const expected = { ...FILES, "added.txt": "added\n" };
     assert.deepEqual(wrongFiles(OUTPUT, expected), []);
-    const { stdout } = run7z(sidecar, ["l", "-slt", "-pone", ARCHIVE]);
-    assert.doesNotMatch(stdout, /^Encrypted = -/m);
-    assert.equal(stdout.match(/^Encrypted = \+/gm)?.length, 3);
   });
+
+  // Another mode drops what Zinnia has read about the archive.
+  for (const [names, options] of [
+    ["hidden", ["-mhe=on"]],
+    ["readable", []],
+  ]) {
+    it(`is used for added files after a look at Extract, with ${names} names`, async () => {
+      writeArchive(ARCHIVE, "one", Object.keys(FILES), options);
+      await openInPower(ARCHIVE, "browse");
+      await finish(["one"]);
+      await clickPowerMode("extract");
+      await clickPowerMode("browse");
+      // Readable names are listed without a password, so it is not known yet.
+      const encrypted = await addFile(names === "readable" ? ["one"] : []);
+      const { prompts } = await record(`other-mode-${names}`, { encrypted });
+      assert.deepEqual(encrypted, ["+", "+", "+"]);
+      assert.deepEqual(prompts, [ASKED]);
+    });
+  }
 
   it("is known after a test in Basic", async () => {
     writeArchive(ARCHIVE, "one", Object.keys(FILES));
@@ -236,6 +268,43 @@ describe("the password of an archive", function () {
     assert.deepEqual(prompts, []);
     assert.deepEqual(wrong, []);
   });
+
+  // Basic shows no field for it, so nobody can see that it is still there.
+  for (const [part, extract] of [
+    ["all files", () => run("basic-browse-extract-all")],
+    [
+      "chosen files",
+      () => extractSelected("a.txt", [], "basic-browse-selective"),
+    ],
+  ]) {
+    it(`is not used for ${part} of the next archive`, async () => {
+      const next = path.join(ROOT, "next.7z");
+      const taken = path.join(ROOT, "taken");
+      writeFiles(taken, { "mine.txt": "mine\n" });
+      writeArchive(ARCHIVE, "one", Object.keys(FILES));
+      writeArchive(next, "two", Object.keys(FILES), ["-mhe=on"]);
+      await openInBasic(taken);
+      // The folder exists, and the user does not want to use it.
+      await queueConfirmResult(false);
+      await run("basic-browse-extract-all", ["one"]);
+      const started = fs.readdirSync(taken);
+
+      await openBasicView("home");
+      sendOpenRequest({ dropped: [next] });
+      await browser.waitUntil(isInputModalOpen, {
+        timeout: 30_000,
+        timeoutMsg: "the next archive did not ask for its password",
+      });
+      await finish(["two"]);
+      await chooseExtractFolder(OUTPUT);
+      await extract();
+      const name = part.replace(" ", "-");
+      const { prompts, wrong } = await record(`next-${name}`, { started });
+      assert.deepEqual(started, ["mine.txt"]);
+      assert.deepEqual(prompts, [ASKED, ASKED]);
+      assert.deepEqual(wrong, part === "all files" ? [] : ["b.txt"]);
+    });
+  }
 
   it("is asked for again when the file is another one", async () => {
     writeArchive(ARCHIVE, "one", Object.keys(FILES), ["-mhe=on"]);

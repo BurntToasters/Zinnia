@@ -54,6 +54,14 @@ import { closeSelectiveExtractModal } from "./browse-ui";
 import { confirmWithE2eQueue } from "../e2e-dialog";
 import { getBasicHooks } from "../ui/hooks";
 
+/** Some systems take the focus from a button that is disabled, as Extract is during a run. */
+function returnFocusToPicker(): void {
+  const overlay = document.getElementById("selective-overlay");
+  if (!overlay || overlay.hidden) return;
+  if (overlay.contains(document.activeElement)) return;
+  document.getElementById("selective-confirm")?.focus();
+}
+
 export async function runSelectiveExtractFromModal(): Promise<void> {
   if (state.running) return;
   setCompletionNotices([]);
@@ -299,5 +307,6 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
     if (sevenZipStarted) clearPasswordFields();
     resetReplacePolicyAfterExtraction();
     setRunning(false);
+    returnFocusToPicker();
   }
 }

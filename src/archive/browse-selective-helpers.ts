@@ -1,7 +1,7 @@
 import { state, cacheSelection } from "../state";
 import type { ArchiveInfo } from "../browse-model";
 import {
-  detectWindowsMemberPaths,
+  hasWindowsMemberPaths,
   resolveSelectiveExtractMemberPaths,
 } from "../selective-extract";
 
@@ -30,7 +30,7 @@ export function getCurrentArchiveSelectionPaths(
   return resolveSelectiveExtractMemberPaths(
     selectedEntries,
     info.entries,
-    detectWindowsMemberPaths(info.entries),
+    hasWindowsMemberPaths(),
   );
 }
 

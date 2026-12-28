@@ -11,6 +11,7 @@ import {
   clickBasicRecentArchive,
   confirmDialogTitles,
   dismissToasts,
+  domValue,
   openBasicRecentsMenu,
   queueConfirmResult,
   queueDialogResult,
@@ -33,7 +34,7 @@ import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // Files that are dropped while Compress is open in Basic are added to its list.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A10).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A12).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-drop");
@@ -47,13 +48,20 @@ function record(name, details) {
   writeEvidence(EVIDENCE_DIR, scenario, { scenario, ...details });
 }
 
-async function compressTo(archive) {
-  await setInputValue("#basic-output-path", archive);
+async function compress() {
   await browser.execute(() =>
     document.getElementById("basic-run-compress").click(),
   );
   return waitForBasicResult();
 }
+
+async function compressTo(archive) {
+  await setInputValue("#basic-output-path", archive);
+  return compress();
+}
+
+const clearList = () =>
+  browser.execute(() => document.getElementById("basic-clear-inputs").click());
 
 function membersOf(archive) {
   const listing = run7z(requireHostSidecar(), ["l", "-slt", archive]);
@@ -77,9 +85,7 @@ describe("files that are dropped on Basic", function () {
       fs.copyFileSync(process.env.ZINNIA_E2E_HELLO_7Z, path.join(ROOT, name));
     }
     await openBasicView("compress");
-    await browser.execute(() =>
-      document.getElementById("basic-clear-inputs").click(),
-    );
+    await clearList();
   });
 
   it("are added to the list of Compress", async () => {
@@ -92,6 +98,44 @@ describe("files that are dropped on Basic", function () {
     assert.deepEqual([first.view, first.files], ["compress", ["a.txt"]]);
     assert.deepEqual(second.files, ["a.txt", "b.txt"]);
     assert.deepEqual(members, ["a.txt", "b.txt"]);
+  });
+
+  it("do not change the place that was chosen for the archive", async () => {
+    const place = () => domValue("#basic-output-path");
+    const chosen = path.join(ROOT, "chosen", "mine.7z");
+    fs.mkdirSync(path.dirname(chosen));
+    await dropFiles(inRoot("a.txt", "b.txt"));
+    await setInputValue("#basic-output-path", chosen);
+    await dropFiles(inRoot("c.txt"));
+    const afterDrop = await place();
+    await browser.execute(() =>
+      document
+        .querySelector("#basic-input-list .basic-file-item__remove")
+        .click(),
+    );
+    const afterRemove = await place();
+    const result = await compress();
+    const members = fs.existsSync(chosen) ? membersOf(chosen) : null;
+    await clearList();
+    await dropFiles(inRoot("d.txt"));
+    const forNewList = await place();
+    record("place", { afterDrop, afterRemove, result, members, forNewList });
+    assert.deepEqual([afterDrop, afterRemove], [chosen, chosen]);
+    assert.deepEqual(members, ["b.txt", "c.txt"]);
+    assert.equal(forNewList, path.join(ROOT, "d.txt.7z"));
+  });
+
+  it("do not get the password of a list that was cleared", async () => {
+    const archive = path.join(ROOT, "open.7z");
+    await dropFiles(inRoot("a.txt"));
+    await setInputValue("#basic-password", "secret");
+    await clearList();
+    await dropFiles(inRoot("b.txt"));
+    await compressTo(archive);
+    const { stdout } = run7z(requireHostSidecar(), ["l", "-slt", archive]);
+    const encrypted = /^Encrypted = (.)/m.exec(stdout)[1];
+    record("password", { encrypted });
+    assert.equal(encrypted, "-");
   });
 
   it("are added without a question when an archive is among them", async () => {
@@ -133,8 +177,9 @@ describe("files that are dropped on Basic", function () {
     const many = Array.from({ length: LIMIT + 2 }, (_, i) => `many/${i}.txt`);
     writeFiles(ROOT, Object.fromEntries(many.map((name) => [name, ""])));
     const files = inRoot(...many);
-    await dropFiles(files.slice(0, LIMIT - 1));
-    const full = await dropFiles(files.slice(LIMIT - 1));
+    const hasFiles = (count) => (state) => state.files.length >= count;
+    await dropFiles(files.slice(0, LIMIT - 1), hasFiles(LIMIT - 1));
+    const full = await dropFiles(files.slice(LIMIT - 1), hasFiles(LIMIT));
     const toasts = await toastTexts();
     const count = full.files.length;
     const isLastInSight = await browser.execute(() => {

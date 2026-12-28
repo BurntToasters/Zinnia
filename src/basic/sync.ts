@@ -6,6 +6,7 @@ import {
   setMode,
   renderInputs,
   clearBrowsePasswordFields,
+  resetPasswordFieldControl,
   setBrowsePasswordFieldVisible,
   triggerIconRefresh,
 } from "../ui";
@@ -33,9 +34,9 @@ export { basename } from "../path-display";
 export type BasicView = "home" | "compress" | "extract" | "browse";
 
 let currentBasicView: BasicView = "home";
-let compressInputsKey: string | null = null;
+let compressInputs: string[] = [];
 let autoOutputPath: string | null = null;
-let extractInputsKey: string | null = null;
+let extractInputs: string[] = [];
 let autoExtractDestination: string | null = null;
 
 type DestinationRowIds = {
@@ -450,9 +451,11 @@ function setBasicArchiveCard(
 
 function showFirstArchive(view: "extract" | "browse"): void {
   const archive = state.inputs[0];
+  const count = state.inputs.length;
   if (archive) {
     const type = extension(archive).replace(".", "").toUpperCase();
-    setBasicArchiveCard(view, basename(archive), `${type} archive`);
+    const meta = count > 1 ? `First of ${count} archives` : `${type} archive`;
+    setBasicArchiveCard(view, basename(archive), meta);
   } else {
     setBasicArchiveCard(
       view,
@@ -487,6 +490,12 @@ export function updateBasicExtractInfo(): void {
 
 export function updateBasicBrowseInfo(): void {
   showFirstArchive("browse");
+  const extractAll = document.getElementById("basic-browse-extract-all");
+  const count = state.inputs.length;
+  if (extractAll) {
+    extractAll.textContent =
+      count > 1 ? `Extract all ${count} archives` : "Extract all";
+  }
 }
 
 /** Keep the visible archive card in step with inputs replaced in place. */
@@ -561,8 +570,13 @@ export function renderBasicInputs(): void {
   triggerIconRefresh();
 }
 
-function inputsKey(): string {
-  return JSON.stringify(state.inputs);
+/**
+ * Whether the list was replaced or cleared. A place that the user has chosen stays while
+ * the list is only edited.
+ */
+function isOtherList(previous: string[]): boolean {
+  if (previous.length === 0 && state.inputs.length === 0) return false;
+  return !previous.some((path) => state.inputs.includes(path));
 }
 
 function isExplicitPath(value: string, autoValue: string | null): boolean {
@@ -573,8 +587,10 @@ export function setAutoOutputPath(path: string | null): void {
   autoOutputPath = path;
 }
 
-/** Forgets the name and the place of the last archive, so the next list gets its own. */
+/** Forgets the name, place and password of the last archive, so the next list gets its own. */
 export function resetBasicOutput(): void {
+  resetPasswordFieldControl("basic-password", "basic-toggle-password");
+  resetPasswordFieldControl("password", "toggle-password");
   resetOutputPath();
   setAutoOutputPath(null);
   for (const id of ["basic-archive-name", "basic-output-path"]) {
@@ -600,13 +616,9 @@ export function syncBasicOutputAutofill(): void {
     "basic-format",
   ) as HTMLSelectElement | null;
   if (basicOutputPath && basicFormat && !state.running) {
-    const key = inputsKey();
-    const inputsChanged = key !== compressInputsKey;
-    compressInputsKey = key;
-    if (
-      inputsChanged ||
-      !isExplicitPath(basicOutputPath.value, autoOutputPath)
-    ) {
+    const isOther = isOtherList(compressInputs);
+    compressInputs = [...state.inputs];
+    if (isOther || !isExplicitPath(basicOutputPath.value, autoOutputPath)) {
       const next =
         resolveOutputArchiveAutofill(
           "",
@@ -627,11 +639,10 @@ function syncBasicExtractDestination(): void {
     "basic-extract-path",
   ) as HTMLInputElement | null;
   if (basicExtractPath && !state.running) {
-    const key = inputsKey();
-    const inputsChanged = key !== extractInputsKey;
-    extractInputsKey = key;
+    const isOther = isOtherList(extractInputs);
+    extractInputs = [...state.inputs];
     if (
-      inputsChanged ||
+      isOther ||
       !isExplicitPath(basicExtractPath.value, autoExtractDestination)
     ) {
       const next =
@@ -644,8 +655,8 @@ function syncBasicExtractDestination(): void {
       // A run copies the Basic destination into Power, which keeps it. Once
       // the derived value goes away here it must go there too, or it reads as
       // a destination the user typed and stops the next OS auto-start. A copied
-      // custom destination is moved the same way when the inputs change, but a
-      // Power value that differs from Basic was typed there and stays.
+      // custom destination is moved the same way when other archives are opened, but
+      // a Power value that differs from Basic was typed there and stays.
       const previousBasicDestination = basicExtractPath.value;
       const powerExtractPath = document.getElementById(
         "extract-path",
@@ -654,7 +665,7 @@ function syncBasicExtractDestination(): void {
         powerExtractPath &&
         ((autoExtractDestination &&
           powerExtractPath.value === autoExtractDestination) ||
-          (inputsChanged &&
+          (isOther &&
             previousBasicDestination !== "" &&
             powerExtractPath.value === previousBasicDestination))
       ) {

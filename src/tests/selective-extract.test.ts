@@ -5,7 +5,6 @@ import {
   buildEntryTree,
   computeNodeCheckState,
   clearPathSelection,
-  detectWindowsMemberPaths,
   filterBrowseEntriesByQuery,
   isPathWithinFolder,
   normalizeSelectiveSearchQuery,
@@ -194,32 +193,7 @@ describe("selectEntries", () => {
   });
 });
 
-describe("detectWindowsMemberPaths", () => {
-  it("prefers backslash listings over host OS assumptions", () => {
-    expect(
-      detectWindowsMemberPaths([
-        {
-          path: "docs\\readme.md",
-          size: 1,
-          packedSize: 1,
-          modified: "",
-          isFolder: false,
-        },
-        {
-          path: "docs\\guide\\install.md",
-          size: 1,
-          packedSize: 1,
-          modified: "",
-          isFolder: false,
-        },
-      ]),
-    ).toBe(true);
-  });
-
-  it("keeps forward-slash archives on POSIX semantics", () => {
-    expect(detectWindowsMemberPaths(SAMPLE_ENTRIES)).toBe(false);
-  });
-
+describe("buildEntryTree on Windows", () => {
   it("builds a Windows-style tree from backslash member paths", () => {
     const tree = buildEntryTree(
       [

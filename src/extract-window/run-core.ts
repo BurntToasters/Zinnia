@@ -311,9 +311,7 @@ export async function runExtractWindow(): Promise<void> {
     const statusEl = $("extract-status");
     statusEl.textContent = status;
     statusEl.classList.add("extract-status--result");
-    announceExtract(
-      asError ? "Failed" : asCancelled ? "Cancelled" : "Finished",
-    );
+    announceExtract(status);
     const h1 = document.querySelector<HTMLHeadingElement>("h1");
     if (h1) {
       h1.textContent = asError

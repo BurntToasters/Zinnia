@@ -116,18 +116,11 @@ export function selectEntries(
 }
 
 /**
- * Infer member-path separator style from the listing, not the host OS.
- * Windows-built archives usually use `\`; POSIX archives use `/`. A lone
- * literal `\` in a name is rare; majority wins when both appear.
+ * Whether `\` separates folders in the listing. 7-Zip uses it only on Windows. Elsewhere it
+ * is part of a name, and an extraction creates one file with that name.
  */
-export function detectWindowsMemberPaths(entries: BrowseEntry[]): boolean {
-  let backslashPaths = 0;
-  let forwardPaths = 0;
-  for (const entry of entries) {
-    if (entry.path.includes("\\")) backslashPaths += 1;
-    if (entry.path.includes("/")) forwardPaths += 1;
-  }
-  return backslashPaths > forwardPaths;
+export function hasWindowsMemberPaths(): boolean {
+  return /Windows/i.test(navigator.userAgent);
 }
 
 export interface TreeNode {

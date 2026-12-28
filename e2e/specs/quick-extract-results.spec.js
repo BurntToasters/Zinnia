@@ -25,7 +25,7 @@ import {
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // What the quick extract window shows after a run, and what the user can do next.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C7).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C9).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -119,16 +119,21 @@ describe("the result of a quick extract", function () {
     await openQuickExtract(archive);
     const done = await waitForHeading("Extraction complete");
     const hidden = await hiddenParts();
+    const readOut = await browser.execute(
+      () => document.getElementById("extract-announcer").textContent,
+    );
     writeEvidence(EVIDENCE_DIR, "quick-extract-results-long", {
       scenario: "quick-extract-results-long",
       done,
       hidden,
+      readOut,
     });
     assert.equal(
       done.status,
       `Extracted. Skipped 5 links that point outside the archive: ${LINKS.slice(0, 3).join(", ")} and 2 more.`,
     );
     assert.deepEqual(hidden, []);
+    assert.equal(readOut, done.status);
   });
 
   it("offers another folder when the user does not want the existing one", async () => {

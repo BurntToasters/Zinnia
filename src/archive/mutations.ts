@@ -246,7 +246,8 @@ export async function addFilesToArchive(): Promise<void> {
       undefined,
       true,
     );
-    if (!validation?.identity) {
+    const identity = validation?.identity;
+    if (!identity) {
       throw new Error("Could not capture a stable archive identity.");
     }
     const outputSelectionToken = (await inspectArchiveOutputSelection(archive))
@@ -279,8 +280,7 @@ export async function addFilesToArchive(): Promise<void> {
     // password when none is known.
     if (!passwordCarry.value && cached?.encrypted) {
       const password =
-        knownPassword(archive, validation.identity) ||
-        (await promptAddFilesPassword());
+        knownPassword(archive, identity) || (await promptAddFilesPassword());
       if (password === null) {
         setStatus("Cancelled", 2000);
         return;
@@ -303,6 +303,7 @@ export async function addFilesToArchive(): Promise<void> {
         "Add files",
         outputSelectionToken,
         passwordCarry,
+        { knownPassword: knownPassword(archive, identity) },
       );
     });
     if (state.cancelRequested && result.code !== 0) {

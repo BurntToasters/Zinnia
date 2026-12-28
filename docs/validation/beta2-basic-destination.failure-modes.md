@@ -82,9 +82,12 @@ B5. A change of inputs in Power is not reflected when Basic is entered again.
 The input key recorded at the last derive is compared on entry. Covered: E2E-2
 (Power round trip re-derives the Basic path).
 
-B6. An explicit Change choice survives a change of inputs. It must be
-discarded. Covered: E2E-3 (after a new file set, the row shows the derived
-path again).
+B6. An explicit Change choice survives a new list of inputs. It must be
+discarded when the list was replaced or cleared. Covered: E2E-3 (after a new file
+set, the row shows the derived path again). Since 0.8.0 it stays while the list is
+only edited, because this is still the same job. Covered: `basic-batch` ("keep the
+chosen folder until other archives are opened") and `basic-drop` ("do not change
+the place that was chosen for the archive").
 
 B7. An explicit Change choice is lost on a Power round trip with the same
 inputs. Covered: E2E-3 (round trip keeps the chosen path).
@@ -187,5 +190,4 @@ archive card": after a typed Basic Extract destination, a replacement archive
 must keep that typed destination. The owner rule re-derives on any change of
 inputs unless the choice was made for the same inputs, so the typed value is
 discarded. The assertion `domValue("#basic-extract-path") === typed` after the
-second replacement fails under this fix. The spec is not in this worker's
-ownership list, so it is left unchanged and must be updated by its owner.
+second replacement fails under this fix. The test now expects the derived path.

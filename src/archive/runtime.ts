@@ -364,6 +364,8 @@ type PasswordRetryOptions = {
   allowSkip?: boolean;
   /** Batch callers only. Names the archive in the prompt label. */
   batch?: boolean;
+  /** Opened this archive before. It is tried once before the user is asked. */
+  knownPassword?: string;
   /**
    * Batch callers only. The password already in args was carried over from an
    * earlier archive, not typed by the user for this archive.
@@ -488,11 +490,28 @@ export async function runWithPasswordRetry(
     retryForMissingPassword,
     options.replaceConsent,
   );
-  while (
+  const needsPassword = () =>
     retryForMissingPassword &&
     result.code > 1 &&
-    isPasswordRequiredResult(result)
+    isPasswordRequiredResult(result);
+  if (
+    options.knownPassword &&
+    !passwordSent &&
+    needsPassword() &&
+    !state.cancelRequested &&
+    !state.batchCancelled
   ) {
+    if (passwordCarry) passwordCarry.value = options.knownPassword;
+    result = await invokeRunForPasswordRetry(
+      withPassword(args, options.knownPassword),
+      expectedArchiveIdentity,
+      true,
+      options.replaceConsent,
+      true,
+    );
+    passwordSent = true;
+  }
+  while (needsPassword()) {
     if (state.cancelRequested || state.batchCancelled) {
       return result;
     }

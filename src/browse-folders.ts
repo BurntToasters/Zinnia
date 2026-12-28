@@ -1,6 +1,6 @@
 import type { BrowseEntry } from "./browse-model";
 import {
-  detectWindowsMemberPaths,
+  hasWindowsMemberPaths,
   normalizeSelectiveSearchQuery,
 } from "./selective-extract";
 
@@ -28,8 +28,6 @@ export interface BrowseIndex {
   root: BrowseFolder;
   fileCount: number;
   folderCount: number;
-  /** True if `\` separates folders in this archive. */
-  hasWindowsPaths: boolean;
 }
 
 export type BrowseColumn = "name" | "size" | "packed" | "modified";
@@ -63,8 +61,7 @@ function newFolder(name: string, parent: BrowseFolder | null): BrowseFolder {
  * added. A file and a folder with the same path are both kept, and so are two files.
  */
 export function indexFolders(entries: BrowseEntry[]): BrowseIndex {
-  const hasWindowsPaths = detectWindowsMemberPaths(entries);
-  const separator = hasWindowsPaths ? /[\\/]/ : "/";
+  const separator = hasWindowsMemberPaths() ? /[\\/]/ : "/";
   const root = newFolder("", null);
   let fileCount = 0;
   let folderCount = 0;
@@ -108,7 +105,7 @@ export function indexFolders(entries: BrowseEntry[]): BrowseIndex {
       above.packedSize += packedSize;
     }
   }
-  return { root, fileCount, folderCount, hasWindowsPaths };
+  return { root, fileCount, folderCount };
 }
 
 /** The folders from the archive itself down to this one. */
@@ -158,7 +155,7 @@ function hasPath(item: BrowseItem, parts: string[]): boolean {
 /** Finds files and folders by name, or by path if the query has a separator. */
 export function findItems(index: BrowseIndex, query: string): BrowseItem[] {
   const text = normalizeSelectiveSearchQuery(query);
-  const parts = text.split(index.hasWindowsPaths ? /[\\/]/ : "/");
+  const parts = text.split(hasWindowsMemberPaths() ? /[\\/]/ : "/");
   const matches = (item: BrowseItem) =>
     comparable(item.name).includes(text) ||
     (parts.length > 1 && hasPath(item, parts));

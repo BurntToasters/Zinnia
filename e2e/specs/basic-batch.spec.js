@@ -5,6 +5,7 @@ import { browser } from "@wdio/globals";
 import {
   clickBasicRunExtract,
   confirmInputModal,
+  domValue,
   isInputModalOpen,
   sendOpenRequest,
   setInputValue,
@@ -27,7 +28,7 @@ import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder } from "../helpers/files.js";
 
 // Several archives in Basic: the list before the run, and the progress during it.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (B1 to B6).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (B1 to B9).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-batch");
@@ -43,6 +44,16 @@ function makeCopies(archive, name, count) {
     fs.copyFileSync(archive, copy);
     return copy;
   });
+}
+
+/** Takes an archive out of the list of Extract, with the button in its row. */
+function takeOut(row) {
+  return browser.execute((index) => {
+    const buttons = document.querySelectorAll(
+      "#basic-extract .basic-file-item__remove",
+    );
+    buttons[index].click();
+  }, row);
 }
 
 /** Notes what the progress shows, each time that it changes. */
@@ -109,14 +120,7 @@ describe("several archives in Basic", function () {
     assert.deepEqual(dropped.files, ["part-1.7z", "part-2.7z", "part-3.7z"]);
     assert.equal(dropped.card, "3 archives");
 
-    const removeSecond = () =>
-      browser.execute(() => {
-        const rows = document.querySelectorAll(
-          "#basic-extract .basic-file-item__remove",
-        );
-        rows[1].click();
-      });
-    await removeSecond();
+    await takeOut(1);
     const two = await basicState();
     assert.deepEqual(two.files, ["part-1.7z", "part-3.7z"]);
     await setInputValue("#basic-extract-path", OUTPUT);
@@ -127,7 +131,7 @@ describe("several archives in Basic", function () {
     await browser.execute(() =>
       document.getElementById("basic-extract-completion-close").click(),
     );
-    await removeSecond();
+    await takeOut(1);
     const one = await basicState();
     writeEvidence(EVIDENCE_DIR, "basic-batch-list", {
       scenario: "basic-batch-list",
@@ -141,6 +145,66 @@ describe("several archives in Basic", function () {
     assert.deepEqual(folders, ["part-1", "part-3"]);
     // One archive needs no list, because the card names it.
     assert.deepEqual([one.card, one.files], ["part-1.7z", []]);
+  });
+
+  it("keep the chosen folder until other archives are opened", async () => {
+    const archives = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "part", 5);
+    const folder = () => domValue("#basic-extract-path");
+    await dropFiles(archives.slice(0, 3));
+    await setInputValue("#basic-extract-path", OUTPUT);
+    await takeOut(0);
+    const afterEdit = await folder();
+    await clickBasicRunExtract();
+    const result = await waitForBasicResult();
+    const folders = fs.readdirSync(OUTPUT).sort();
+    await dropFiles(archives.slice(3));
+    const forOthers = await folder();
+    writeEvidence(EVIDENCE_DIR, "basic-batch-folder", {
+      scenario: "basic-batch-folder",
+      afterEdit,
+      result,
+      folders,
+      forOthers,
+    });
+    assert.equal(afterEdit, OUTPUT);
+    assert.deepEqual(folders, ["part-2", "part-3"]);
+    assert.equal(forOthers, ROOT);
+  });
+
+  it("are not hidden in Browse, which shows only the first one", async () => {
+    const archives = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "part", 3);
+    const browsePage = async () => {
+      await openBasicView("browse");
+      return browser.execute(() => {
+        const text = (id) => document.getElementById(id).textContent.trim();
+        return {
+          card: text("basic-browse-archive-name"),
+          about: text("basic-browse-archive-meta"),
+          extract: text("basic-browse-extract-all"),
+        };
+      });
+    };
+    await dropFiles(archives);
+    const three = await browsePage();
+    await openBasicView("extract");
+    await takeOut(2);
+    await takeOut(1);
+    const one = await browsePage();
+    writeEvidence(EVIDENCE_DIR, "basic-batch-browse", {
+      scenario: "basic-batch-browse",
+      three,
+      one,
+    });
+    assert.deepEqual(three, {
+      card: "part-1.7z",
+      about: "First of 3 archives",
+      extract: "Extract all 3 archives",
+    });
+    assert.deepEqual(one, {
+      card: "part-1.7z",
+      about: "7Z archive",
+      extract: "Extract all",
+    });
   });
 
   it("can still be taken out after a job that was started at once", async () => {

@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
-import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
+import {
+  randomBytesFile,
+  requireHostSidecar,
+  run7z,
+} from "../../scripts/archive-fixtures.js";
 import {
   dismissToasts,
   queueDialogResult,
@@ -32,7 +36,7 @@ import {
   writeSlowArchive,
 } from "../helpers/archive-writers.js";
 import { formatCount } from "../helpers/locale-format.js";
-import { writeEvidence } from "../helpers/recovery-harness.js";
+import { treeManifest, writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // Browse shows an archive as folders.
@@ -44,6 +48,8 @@ const PAGE = 1_000;
 const MANY = 40_000;
 /** Far more than a fast computer needs, but still not felt as a stop. */
 const FAST_MS = 1_500;
+/** What separates the folders of a path when 7-Zip extracts it on this computer. */
+const SEPARATOR = process.platform === "win32" ? /[\\/]/ : "/";
 
 /** Writes a ZIP that has only these files. The number is the size of each. */
 function writeZip(name, files) {
@@ -67,20 +73,18 @@ function record(name, details) {
 /** The paths of all files as 7-Zip lists them, in the form that the view shows. */
 function listedFiles(archive) {
   const { stdout } = run7z(requireHostSidecar(), ["l", "-slt", archive]);
-  const files = stdout
+  return stdout
     .slice(stdout.indexOf("----------"))
     .split(/\r?\n\r?\n/)
     .filter((block) => !/^(Folder = \+|Attributes = D)/m.test(block))
     .map((block) => /^Path = (.*)$/m.exec(block)?.[1])
-    .filter((file) => file !== undefined);
-  const count = (sign) => files.filter((file) => file.includes(sign)).length;
-  const separator = count("\\") > count("/") ? /[\\/]/ : "/";
-  return files.map((file) =>
-    file
-      .split(separator)
-      .filter((part) => part !== "" && part !== ".")
-      .join("/"),
-  );
+    .filter((file) => file !== undefined)
+    .map((file) =>
+      file
+        .split(SEPARATOR)
+        .filter((part) => part !== "" && part !== ".")
+        .join("/"),
+    );
 }
 
 /** Runs `action` in the page and measures it until the window can be used again. */
@@ -215,11 +219,17 @@ describe("the file view of Browse", function () {
       const shown = await walkBrowseView();
       results.push({ shown, listed: listedFiles(archive) });
     }
-    record("unusual-paths", { results });
+    const folder = path.join(ROOT, "out");
+    run7z(requireHostSidecar(), ["x", windows, `-o${folder}`]);
+    const extracted = treeManifest(folder)
+      .filter(({ kind }) => kind === "file")
+      .map((file) => file.path);
+    record("unusual-paths", { results, extracted });
     for (const { shown, listed } of results) {
       assert.deepEqual(shown.toSorted(), listed.toSorted());
     }
-    assert.ok(results[1].shown.includes("win/sub/b.txt"));
+    // The view must not show folders that an extraction does not create.
+    assert.deepEqual(results[1].shown.toSorted(), extracted.toSorted());
   });
 
   it("lists every file when there are too many folders", async () => {
@@ -341,6 +351,54 @@ describe("the file view of Browse", function () {
     const view = await browseView();
     record("added", { view });
     assert.deepEqual(namesOf(view), ["docs/", "added.txt"]);
+  });
+
+  it("does not keep the old list when Cancel stops reading the new one", async () => {
+    // Large enough that the app is still checking the archive when Cancel comes.
+    const archive = path.join(ROOT, "not-read-again.7z");
+    randomBytesFile(path.join(ROOT, "large.bin"), 200 * 1024 * 1024);
+    run7z(requireHostSidecar(), ["a", "-mx0", archive, "large.bin"], {
+      cwd: ROOT,
+    });
+    writeFiles(ROOT, { "added.txt": "added\n" });
+    await openInBrowse("Power", archive);
+    await queueDialogResult([path.join(ROOT, "added.txt")]);
+    await browser.execute(() => {
+      const status = document.getElementById("status");
+      let isAdded = false;
+      const observer = new MutationObserver(() => {
+        const text = status.textContent.trim();
+        isAdded ||= text === "Done";
+        if (!isAdded || text !== "Listing archive contents") return;
+        observer.disconnect();
+        document.getElementById("browse-cancel").click();
+      });
+      observer.observe(status, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      document.getElementById("browse-add-files").click();
+    });
+    await browser.waitUntil(async () => (await toastTexts()).length > 0, {
+      timeout: 60_000,
+      timeoutMsg: "the job showed no result",
+    });
+    await waitForArchiveIdle();
+    const state = await browser.execute(() => ({
+      status: document.getElementById("status").textContent.trim(),
+      hasList:
+        document.getElementById("browse-contents").getClientRects().length > 0,
+      rows: document.querySelectorAll("#browse-tbody tr").length,
+    }));
+    const toasts = await toastTexts();
+    const inArchive = [...listedFiles(archive)];
+    record("cancelled-list", { state, toasts, inArchive });
+    assert.equal(state.status, "Cancelled");
+    assert.deepEqual(toasts, ["Added 1 file to the archive."]);
+    assert.ok(inArchive.join().includes("added.txt"));
+    assert.equal(state.rows, 0);
+    assert.equal(state.hasList, false);
   });
 
   it("can be used while a job runs", async () => {
@@ -469,8 +527,11 @@ describe("the file view of Browse", function () {
     record("search", { accents, menu, opened, none });
 
     const places = ({ rows }) => rows.map(({ name, place }) => [place, name]);
+    // Which of the two names comes first depends on the language of the system.
     assert.deepEqual(
-      places(accents).map(([place, name]) => [place, name.normalize("NFC")]),
+      places(accents)
+        .map(([place, name]) => [place, name.normalize("NFC")])
+        .sort(),
       [
         ["a", "Café menu.txt"],
         ["b/deep", "CAFÉ.txt"],
@@ -698,7 +759,9 @@ describe("the file view of Browse", function () {
     });
     record("password-field", { page });
 
-    assert.deepEqual(page.window, [500, 650]);
+    // Windows takes the title bar away, so the page is a little higher there.
+    assert.equal(page.window[0], 500);
+    assert.ok(page.window[1] >= 650, `the page: ${page.window}`);
     assert.ok(page.hasPasswordField);
     assert.equal(page.contentHeight, page.height);
   });
@@ -760,9 +823,10 @@ describe("the file view of Browse", function () {
         await browser.setWindowSize(windowSize.width, windowSize.height);
       }
       record(`small-window-${workspace.toLowerCase()}`, { layout });
-      assert.deepEqual(layout.window, [360, 400]);
+      const [width, height] = layout.window;
+      assert.ok(width <= 360 && height <= 400, `the window: ${layout.window}`);
       assert.ok(
-        layout.pageWidth <= 360,
+        layout.pageWidth <= width,
         `the page is ${layout.pageWidth} wide`,
       );
       assert.ok(

@@ -5,7 +5,7 @@ import {
   buildEntryTree,
   computeNodeCheckState,
   computeNodeCheckStates,
-  detectWindowsMemberPaths,
+  hasWindowsMemberPaths,
   filterBrowseEntriesByQuery,
   toggleEntrySelection,
 } from "../selective-extract";
@@ -36,7 +36,7 @@ function modelFor(entries: BrowseEntry[]): ListingModel {
   if (listingModel?.entries !== entries) {
     listingModel = {
       entries,
-      windowsPaths: detectWindowsMemberPaths(entries),
+      windowsPaths: hasWindowsMemberPaths(),
       tree: null,
       filterQuery: null,
       filtered: entries,
