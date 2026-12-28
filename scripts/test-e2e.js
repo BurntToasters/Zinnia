@@ -1247,13 +1247,13 @@ export async function runRecoveryScenarios({
   fs.mkdirSync(evidenceDir, { recursive: true });
   const launchPhase =
     hooks.runPhase ??
-    (async (profile, spec, logName, envOverrides) => {
+    (async (profile, spec, logName, envOverrides, appArgs = []) => {
       const webdriver = await reserveE2eWebdriverPort();
       try {
         await runWdio(
           profile,
           spec,
-          [],
+          appArgs,
           reportDir,
           {
             ...envOverrides,
@@ -1271,8 +1271,8 @@ export async function runRecoveryScenarios({
         throw error;
       }
     });
-  const runPhase = async (profile, spec, logName, envOverrides) => {
-    await launchPhase(profile, spec, logName, envOverrides);
+  const runPhase = async (profile, spec, logName, envOverrides, appArgs) => {
+    await launchPhase(profile, spec, logName, envOverrides, appArgs);
     suites.push({
       spec,
       status: "passed",
@@ -1458,6 +1458,7 @@ export async function runRecoveryScenarios({
       const profile = createProfile();
       try {
         let envOverrides = {};
+        let appArgs = [];
         if (spec === "./specs/newer-journal.spec.js") {
           envOverrides = {
             ZINNIA_E2E_CASE: JSON.stringify(prepareNewerJournal(profile)),
@@ -1481,10 +1482,12 @@ export async function runRecoveryScenarios({
             ZINNIA_E2E_PAUSE_MARKER: info.marker,
             ZINNIA_E2E_PAUSE_MS: String(info.pauseMs),
           };
+          appArgs = info.appArgs;
         }
         const scenarioName = path.basename(spec, ".spec.js");
         try {
-          await runPhase(profile, spec, `${scenarioName}.log`, envOverrides);
+          const logName = `${scenarioName}.log`;
+          await runPhase(profile, spec, logName, envOverrides, appArgs);
         } catch (error) {
           if (
             !recordFailedSuite(error, spec, scenarioName, `${scenarioName}.log`)

@@ -1942,6 +1942,28 @@ const PAUSE_CASES = {
     pauseMs: 8_000,
     source: (profile) => profile.copies["hello.7z"],
   },
+  // Two batches of archives arrive while the app starts: one as arguments, and one
+  // from a second start.
+  "open-queue": {
+    point: "run-spawned",
+    pauseMs: 8_000,
+    source: (profile) => profile.copies["hello.7z"],
+    launch(profile, archive) {
+      const batch = (name) => {
+        const copies = [1, 2].map((number) =>
+          path.join(path.dirname(archive), `${name}-${number}.7z`),
+        );
+        for (const copy of copies) fs.copyFileSync(archive, copy);
+        return ["--extract", ...copies];
+      };
+      const request = { argv: ["zinnia", ...batch("second")] };
+      fs.writeFileSync(
+        path.join(profile.work, "e2e-open-extract.json"),
+        JSON.stringify(request),
+      );
+      return batch("first");
+    },
+  },
 };
 
 /** Whether a scenario spec needs a pause point in its launch environment. */
@@ -1980,6 +2002,7 @@ export function preparePauseCase(profile, caseId) {
     rerunDestination: path.join(root, "rerun-out"),
     payloadFile: profile.manifest.payloadFile,
     password: profile.manifest.password,
+    appArgs: testCase.launch?.(profile, archive) ?? [],
   };
 }
 

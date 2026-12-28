@@ -370,7 +370,8 @@
     "./specs/cleanup-retry.spec.js",
     "./specs/held-files.spec.js",
     "./specs/written-to-disk.spec.js",
-    "./specs/unreadable-settings.spec.js"
+    "./specs/unreadable-settings.spec.js",
+    "./specs/open-queue.spec.js"
   ],
-  "suiteCount": 151
+  "suiteCount": 152
 }
