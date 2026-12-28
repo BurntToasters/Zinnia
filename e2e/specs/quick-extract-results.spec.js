@@ -12,6 +12,7 @@ import {
   clickQuickExtract,
   closeQuickExtracts,
   hiddenParts,
+  switchToMain,
   waitForHeading,
   waitForQuickExtract,
 } from "../helpers/quick-extract.js";
@@ -25,7 +26,7 @@ import {
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // What the quick extract window shows after a run, and what the user can do next.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C9).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C10).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -39,6 +40,7 @@ const ARCHIVE = path.join(FOLDER, "hello.7z");
 const DESTINATION = path.join(FOLDER, "hello");
 const OTHER = path.join(FOLDER, "other");
 const EXISTING = { "mine.txt": "mine\n" };
+const ROUNDS = 10;
 const LINKS = [1, 2, 3, 4, 5].map(
   (number) => `a-link-with-a-name-that-needs-most-of-a-line-${number}`,
 );
@@ -259,5 +261,30 @@ describe("the result of a quick extract", function () {
       updates,
     });
     assert.deepEqual(wrongTimesLeft(updates), []);
+  });
+
+  it("opens the next archive in the moment when the window closes", async () => {
+    const rounds = [];
+    let label = null;
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const archive = path.join(FOLDER, `archive-${round}.7z`);
+      fs.copyFileSync(CASE.archive, archive);
+      await switchToMain();
+      label = await openQuickExtract(archive, label);
+      await waitForPauseMarker(CASE.marker, CASE.point);
+      fs.rmSync(CASE.marker);
+      await waitForHeading("Extraction complete");
+      const windows = await browser.tauri.listWindows();
+      rounds.push({ label, windows: windows.sort() });
+      assert.equal(readText(`archive-${round}`, CASE.payloadFile), PAYLOAD);
+    }
+    writeEvidence(EVIDENCE_DIR, "quick-extract-results-closing", {
+      scenario: "quick-extract-results-closing",
+      rounds,
+    });
+    assert.deepEqual(
+      rounds.map(({ windows }) => windows),
+      rounds.map((round) => [round.label, "main"]),
+    );
   });
 });

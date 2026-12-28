@@ -56,6 +56,7 @@ These notes cover everything since `v0.7.1`.
 - **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.
 - **Progress:** The time left no longer counts the time in which you type a password, and it is right for every archive of a batch.
 - **Quick extract:** A long result can be read to its end.
+- **Quick extract:** On a Mac, an archive always gets its window. Before, sometimes none appeared when you opened the archive in the moment in which another window closed.
 - **UI:** Files dropped while several archives start are no longer ignored.
 - **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added.
 

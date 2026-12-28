@@ -529,6 +529,8 @@ struct E2eOpenRequest {
     argv: Option<Vec<String>>,
     /// Files that the user drops on the main window.
     dropped: Option<Vec<String>>,
+    /// A window that closes in the same moment.
+    closes: Option<String>,
 }
 
 #[cfg(feature = "e2e")]
@@ -570,6 +572,10 @@ pub fn start_e2e_open_trigger(app: &tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Some(request) = next_request() {
+            let closing = request.closes.as_deref();
+            if let Some(window) = closing.and_then(|label| handle.get_webview_window(label)) {
+                let _ = window.destroy();
+            }
             let target = handle.clone();
             let _ = handle.run_on_main_thread(move || handle_e2e_open_request(&target, request));
         }

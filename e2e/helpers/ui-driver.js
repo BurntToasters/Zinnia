@@ -652,7 +652,8 @@ export async function waitForWindowMaximized(expected, timeoutMsg) {
 /**
  * Hands a request to the running app. `paths` opens a quick extract window, as a
  * file open from the system does. `argv` stands for a second start of Zinnia, and
- * `dropped` for files that the user drops on the main window.
+ * `dropped` for files that the user drops on the main window. `closes` is the name of
+ * a window that closes in the same moment.
  */
 export function sendOpenRequest(request) {
   const file = path.join(process.env.ZINNIA_E2E_WORK, "e2e-open-extract.json");
@@ -661,10 +662,13 @@ export function sendOpenRequest(request) {
   return file;
 }
 
-/** Opens a quick extract window for one archive and switches to it. */
-export async function openQuickExtract(archive) {
+/**
+ * Opens a quick extract window for one archive and switches to it. The window `closes`
+ * closes in the same moment.
+ */
+export async function openQuickExtract(archive, closes = null) {
   const before = new Set(await browser.tauri.listWindows());
-  const request = sendOpenRequest({ paths: [archive] });
+  const request = sendOpenRequest({ paths: [archive], closes });
   let label;
   let seen;
   await browser

@@ -108,6 +108,14 @@ resident (tray + idle timer; macOS Dock accessory policy) so the next file open
 is faster. Generation counters and main-thread re-checks prevent idle quit from
 racing a newly opened extract window.
 
+### Native windows on macOS
+
+Tauri tells macOS windows apart by the address of the native window, and the
+message that one was destroyed comes late. `launch/window_address.rs` keeps each
+native window until then, so a new window cannot get the address of an old one
+and be removed in its place. It can go when Tauri does the same itself
+(tauri-apps/tauri#16717).
+
 ### Quick-extract destination recovery
 
 After a failed quick extraction, `Choose another folder` opens the native folder

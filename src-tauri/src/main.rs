@@ -289,6 +289,11 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init());
 
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.plugin(launch::window_address::init());
+    }
+
     #[cfg(feature = "e2e")]
     {
         builder = builder

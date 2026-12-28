@@ -25,6 +25,11 @@ C8. Before 7-Zip unpacks, Zinnia checks the password and the content. No percent
 shown yet, but this time counts as unpacking, so the time left starts far too long.
 C9. A screen reader says only "Finished". What was left out, or that files are left, is on
 the screen but is not read out.
+C10. A window closes in the same moment as the next archive is opened. macOS tells windows
+apart by their address in memory, and the new one can get that of the old one. The late message
+that the old window is gone then removes the new one: nothing opens, and Zinnia still counts a
+window that nobody can see. Known in Tauri as #16717. Found by `cleanup-retry`, which failed in
+about one of 200 tries.
 
 ## Several archives in Basic
 
