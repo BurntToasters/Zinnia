@@ -740,6 +740,113 @@
       "fileSystem": "FAT32",
       "reconnectDriveAfterCrash": true,
       "expect": "rolled-back"
+    },
+    {
+      "id": "extract-staged-file-gone",
+      "operation": "extract",
+      "point": "mid-batch",
+      "destination": "preexisting",
+      "entries": 300,
+      "stagedFileDeletedAfterCrash": "moved",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-staged-copy-gone",
+      "operation": "extract",
+      "point": "mid-promotion",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "specialFolders": true,
+      "stagedFileDeletedAfterCrash": "copied",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "extract-hidden-old-file-changed",
+      "operation": "extract",
+      "point": "before-commit",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 3,
+      "hiddenFileChangedAfterCrash": "old-file",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-hidden-copy-changed",
+      "operation": "extract",
+      "point": "after-later-copy-created",
+      "destination": "preexisting",
+      "entries": 20,
+      "nestedFolders": 2,
+      "newFolders": true,
+      "specialFolders": true,
+      "hiddenFileChangedAfterCrash": "copy",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-replace-hidden-copy-changed",
+      "operation": "extract",
+      "point": "after-backup-rename",
+      "destination": "replace-all",
+      "policy": "replace",
+      "entries": 20,
+      "nestedFolders": 2,
+      "replaceOnlyInFolders": true,
+      "specialFolders": true,
+      "hiddenFileChangedAfterCrash": "copy",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-hidden-old-volume-changed",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "hiddenFileChangedAfterCrash": "old-volume",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-hidden-old-archive-renamed",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "hiddenArchiveAfterCrash": "renamed",
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "create-hidden-old-volume-copied",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "hiddenArchiveAfterCrash": "copied",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-old-volume-copied-back",
+      "operation": "create",
+      "point": "mid-promotion",
+      "output": "existing",
+      "split": true,
+      "hiddenArchiveAfterCrash": "copied-back",
+      "expect": "rolled-back"
+    },
+    {
+      "id": "create-committed-folder-put-back",
+      "operation": "create",
+      "point": "after-commit",
+      "output": "existing",
+      "hiddenFolderCopiedAfterCrash": true,
+      "expect": "acknowledgeable-kept"
+    },
+    {
+      "id": "extract-published-file-unreadable",
+      "operation": "extract",
+      "point": "before-commit",
+      "destination": "preexisting",
+      "entries": 3,
+      "publishedFileUnreadableAfterCrash": "out/entry-0001.txt",
+      "expect": "acknowledgeable-kept"
     }
   ],
   "scenarioSpecs": [
@@ -819,6 +926,7 @@
     "./specs/full-drive-last-step.spec.js",
     "./specs/cleanup-retry.spec.js",
     "./specs/held-files.spec.js",
+    "./specs/vanished-files.spec.js",
     "./specs/written-to-disk.spec.js",
     "./specs/cloud-folder.spec.js",
     "./specs/many-jobs.spec.js",
@@ -832,5 +940,5 @@
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js"
   ],
-  "suiteCount": 260
+  "suiteCount": 283
 }

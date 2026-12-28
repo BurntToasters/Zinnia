@@ -1004,7 +1004,7 @@ pub(crate) fn ensure_recovery_path_unchanged(
         || actual.fingerprint() != Some(expected_fingerprint)
     {
         return Err(format!(
-            "Recovery target changed after publication and was preserved: {}",
+            "{} was changed since Zinnia recorded it",
             path.display()
         ));
     }

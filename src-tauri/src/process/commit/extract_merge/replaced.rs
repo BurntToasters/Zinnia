@@ -3,7 +3,7 @@
 use super::move_plan::{load_persisted_move_plan, validate_move_record};
 use super::rollback::{first_errors, recovery_object_state, RecoveryObjectState};
 use crate::process::commit::publish::{rename_file_no_replace, rename_file_no_replace_typed};
-use crate::process::commit::target_folder_is_gone;
+use crate::process::commit::{target_drive_is_missing, target_folder_is_gone};
 use crate::process::journal::{
     checked_state, could_not_read, ensure_path_entry_identity, file_identities_match,
     move_plan_path, path_entry_identity, remove_checked_regular_file, FileIdentity, MoveRecord,
@@ -113,16 +113,11 @@ pub(super) fn restore_verified_backup(
         )));
     }
     rename_file_no_replace_typed(&replaced.backup, &restore_to).map_err(|error| {
-        let message = format!(
-            "Could not restore {} from {}: {error}",
+        error.with_context(format!(
+            "Could not restore {} from {}",
             restore_to.display(),
             replaced.backup.display()
-        );
-        if error.is_unsupported() {
-            RecoveryOperationError::unsupported(message)
-        } else {
-            RecoveryOperationError::hard(message)
-        }
+        ))
     })
 }
 
@@ -293,15 +288,25 @@ pub(super) fn remove_committed_backups(
         let Some(replaced) = &record.replaced else {
             continue;
         };
-        if target_folder_is_gone(destination, &record.target)? {
-            eprintln!(
+        let folder_is_gone = target_folder_is_gone(destination, &record.target)?;
+        let removed = if folder_is_gone {
+            Ok(false)
+        } else {
+            remove_one_backup(replaced)
+        };
+        match removed {
+            Ok(true) => removed_any = true,
+            Ok(false) if target_drive_is_missing(destination, record)? => {
+                let error = format!(
+                    "The drive of {} is not connected",
+                    replaced.backup.display()
+                );
+                kept.push((replaced.backup.clone(), error));
+            }
+            Ok(false) if folder_is_gone => eprintln!(
                 "The folder of a replaced file is gone: {}",
                 replaced.backup.display()
-            );
-            continue;
-        }
-        match remove_one_backup(replaced) {
-            Ok(true) => removed_any = true,
+            ),
             Ok(false) => {}
             Err(error) => kept.push((replaced.backup.clone(), error)),
         }

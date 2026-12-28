@@ -1,9 +1,9 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
-import { writeFiles } from "./files.js";
+import { makeFolderSpecial, makeUnreadable, writeFiles } from "./files.js";
 import { APP_ID, REPO_ROOT, windowsProfilePaths } from "./profile.js";
 
 export const RECOVERY_PLAN_PATH = path.join(
@@ -80,6 +80,16 @@ export function journalPathForProfile(profileDir, platform = process.platform) {
   return path.join(profileDir, "cache", APP_ID, JOURNAL_FILE_NAME);
 }
 
+/** The hash of a file, or a word for one that a crash case has made unreadable. */
+function sha256IfReadable(file) {
+  try {
+    return sha256File(file);
+  } catch (error) {
+    if (error.code === "EACCES" || error.code === "EPERM") return "unreadable";
+    throw error;
+  }
+}
+
 /**
  * Stable, sorted description of a tree: every entry's kind plus its size and
  * SHA-256 (files) or link target (symlinks). Returns null when the root is
@@ -113,7 +123,7 @@ export function treeManifest(root) {
           path: rel,
           kind: "file",
           size: stat.size,
-          sha256: sha256File(full),
+          sha256: sha256IfReadable(full),
         });
       } else {
         entries.push({ path: rel, kind: "other" });
@@ -216,21 +226,6 @@ function writeEntriesArchive(root, archive, files) {
   }
 }
 
-/**
- * Gives a folder something that it passes on to new files. Zinnia then copies
- * files into it, because a moved file would not get it.
- */
-function makeFolderSpecial(folder) {
-  if (process.platform !== "win32") {
-    fs.chmodSync(folder, 0o2755);
-    return;
-  }
-  const result = spawnSync("attrib", ["+I", folder], { encoding: "utf8" });
-  if (result.status !== 0) {
-    throw new Error(`attrib +I failed: ${result.error ?? result.stderr}`);
-  }
-}
-
 /** Content for `volumes` archive volumes of 1 MB. */
 function writeVolumeContent(file, volumes) {
   fs.writeFileSync(file, crypto.randomBytes((volumes - 0.5) * 1024 * 1024));
@@ -306,7 +301,9 @@ export function prepareCrashCase(profile, testCase, drive = null) {
     (testCase.outputFolderEmptiedAfterCrash !== undefined ||
       testCase.oldVolumeDeletedAfterCrash !== undefined ||
       testCase.oldArchiveDeletedAfterCrash !== undefined ||
-      testCase.oldArchiveDeletedAfterSecondCrash !== undefined) &&
+      testCase.oldArchiveDeletedAfterSecondCrash !== undefined ||
+      testCase.hiddenArchiveAfterCrash !== undefined ||
+      testCase.hiddenFolderCopiedAfterCrash !== undefined) &&
     testCase.output !== "existing"
   ) {
     throw new Error(`crash case ${testCase.id}: it needs an old archive`);
@@ -327,6 +324,11 @@ export function prepareCrashCase(profile, testCase, drive = null) {
     recordsDeletedAfterCrash: testCase.recordsDeletedAfterCrash ?? null,
     publishedFilesEditedAfterCrash:
       testCase.publishedFilesEditedAfterCrash ?? null,
+    publishedFileUnreadableAfterCrash:
+      testCase.publishedFileUnreadableAfterCrash ?? null,
+    stagedFileDeletedAfterCrash: testCase.stagedFileDeletedAfterCrash ?? null,
+    hiddenFileChangedAfterCrash: testCase.hiddenFileChangedAfterCrash ?? null,
+    hiddenArchiveAfterCrash: testCase.hiddenArchiveAfterCrash ?? null,
     split: testCase.split === true,
     operation: testCase.operation,
     point: testCase.point,
@@ -702,6 +704,140 @@ export function deleteOldVolumeAfterCrash(_profile, info) {
     kind: "old-volume-deleted",
     mentions: mentions.map(pathBasename),
     unchanged: ["out"],
+  };
+}
+
+/**
+ * Inter-launch fixture change: a virus scanner takes an unpacked file out of the hidden
+ * folder of a stopped merge. The identity log does not know this file yet. `moved` or
+ * `copied` tells how the job would have given it its final name.
+ */
+export function deleteStagedFileAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const logged = readLoggedIndexes(info, `${stage}.move-identities.jsonl`);
+  const isCopied = info.stagedFileDeletedAfterCrash === "copied";
+  const file = readJsonIfPresent(`${stage}.move-plan.json`).findLast(
+    ({ source, publish_temp: copy }, index) =>
+      !logged.has(index) &&
+      (copy != null) === isCopied &&
+      fs.existsSync(source),
+  );
+  if (!file) {
+    throw new Error(`crash case ${info.id}: no such file waits`);
+  }
+  fs.unlinkSync(file.source);
+  return { kind: "staged-file-deleted", target: file.target };
+}
+
+/**
+ * Inter-launch fixture change: another program changes a hidden file of a stopped job: the
+ * old file of a Replace, a volume of the old archive, or a copy that had no final name yet.
+ * Finder leaves a file in such a copy of a folder.
+ */
+export function changeHiddenFileAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const plan = readJsonIfPresent(`${stage}.move-plan.json`) ?? [];
+  const root = realPath(info.root);
+  const toRelative = (file) =>
+    path
+      .relative(
+        root,
+        path.join(realPath(path.dirname(file)), pathBasename(file)),
+      )
+      .split(path.sep)
+      .join("/");
+  let file;
+  let other = null;
+  if (info.hiddenFileChangedAfterCrash === "old-file") {
+    const record = plan.findLast(
+      ({ replaced }) => replaced && fs.existsSync(replaced.backup),
+    );
+    file = record.replaced.backup;
+    other = record.target;
+  } else if (info.hiddenFileChangedAfterCrash === "old-volume") {
+    file = `${stage}.backup-1`;
+    other = `${stage}.backup-0`;
+  } else {
+    file = plan.find(
+      ({ publish_temp: copy }) => copy && fs.existsSync(copy),
+    ).publish_temp;
+  }
+  const isFolder = fs.statSync(file).isDirectory();
+  fs.appendFileSync(
+    isFolder ? path.join(file, ".DS_Store") : file,
+    "changed by another program\n",
+  );
+  const named = other ? [file, other] : [file];
+  // A half changed set of volumes is no use, so nothing of an archive job may change.
+  const unchanged =
+    info.operation === "create" ? ["out"] : named.map(toRelative);
+  expectFoldersAsTheyAre(info, unchanged);
+  return {
+    kind: "hidden-file-changed",
+    mentions: named.map(pathBasename),
+    unchanged,
+  };
+}
+
+/**
+ * Inter-launch fixture change: the user has found the hidden old archive, and renames it,
+ * copies it, or copies it back to its place. `userFiles` are what belongs to the user now.
+ */
+export function takeHiddenArchiveAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const hidden = `${stage}.backup-0`;
+  const kind = `hidden-archive-${info.hiddenArchiveAfterCrash}`;
+  if (info.hiddenArchiveAfterCrash === "renamed") {
+    fs.renameSync(hidden, `${hidden}.7z`);
+    expectFoldersAsTheyAre(info, ["out"]);
+    return { kind, mentions: [pathBasename(hidden)], unchanged: ["out"] };
+  }
+  if (info.hiddenArchiveAfterCrash === "copied") {
+    const copy = `${hidden} copy`;
+    fs.copyFileSync(hidden, copy);
+    const userFiles = [`out/${pathBasename(copy)}`];
+    expectFoldersAsTheyAre(info, userFiles);
+    return { kind, userFiles };
+  }
+  const place = path.join(
+    info.root,
+    "out",
+    info.split ? "archive.7z.001" : "archive.7z",
+  );
+  fs.rmSync(place);
+  fs.copyFileSync(hidden, place);
+  fs.unlinkSync(hidden);
+  return { kind };
+}
+
+/**
+ * Inter-launch fixture change: somebody has put the hidden folder of a finished job back
+ * from a copy. It looks the same, but it is not the folder that Zinnia made.
+ */
+export function copyHiddenFolderAfterCrash(_profile, info) {
+  const { stage } = readJsonIfPresent(info.journal);
+  const original = path.join(info.root, "original-folder");
+  fs.renameSync(stage, original);
+  fs.cpSync(original, stage, { recursive: true });
+  fs.rmSync(original, { recursive: true });
+  expectFoldersAsTheyAre(info, ["out"]);
+  return {
+    kind: "hidden-folder-copied",
+    mentions: [pathBasename(stage), `${pathBasename(stage)}.backup-0`],
+    unchanged: ["out"],
+  };
+}
+
+/** Inter-launch fixture change: a file that the stopped job has moved cannot be read. */
+export function lockPublishedFileAfterCrash(_profile, info) {
+  const relative = info.publishedFileUnreadableAfterCrash;
+  const file = path.join(realPath(info.root), relative);
+  makeUnreadable(file);
+  expectFoldersAsTheyAre(info, [relative]);
+  return {
+    kind: "published-file-unreadable",
+    mentions: [pathBasename(file)],
+    unchanged: [relative],
   };
 }
 
@@ -2264,6 +2400,11 @@ const PAUSE_CASES = {
   },
   "quick-extract-results": {
     point: "run-spawned",
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  "vanished-files": {
+    point: "run-spawned,mid-promotion",
+    pauseMs: 8_000,
     source: (profile) => profile.copies["hello.7z"],
   },
   // The program that holds the file needs some seconds to start on Windows.

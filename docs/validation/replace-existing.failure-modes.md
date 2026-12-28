@@ -485,8 +485,8 @@ Failure inventory:
    handle (or directly) after the plan. Deletion must keep it and report it.
    An untouched backup in the same plan must still be deleted.
 2. R08-F2: A same-length rewrite exists when rollback restores the old file.
-   The changed backup must be kept, the published target untouched, and the
-   failure must stay hard rather than restoring the wrong bytes.
+   The changed backup must be kept and named, the published target untouched, and
+   the wrong bytes must not be restored.
 3. R08-F3: A legacy nonempty backup record has no fingerprint. The direct
    backup check, restore and committed cleanup must refuse to use it; the
    backup and any visible target are preserved. Beta 6: in startup recovery

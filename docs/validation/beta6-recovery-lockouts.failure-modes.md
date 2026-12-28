@@ -6,7 +6,7 @@ leave the app permanently refusing archive jobs without an Accept button.
 
 "Acknowledgeable" means `RecoveryFailure::acknowledgeable(..)`: the banner
 offers Accept, and Accept clears only the recovery journal and touches no file.
-Every other failure stays a hard, non-acknowledgeable error, as before.
+Since 0.8.0-beta.1 every failed undo offers it (S55 in `v080-engine.failure-modes.md`).
 
 Files: `src-tauri/src/process/recovery.rs`,
 `src-tauri/src/process/journal/cleanup_journal.rs`,
@@ -66,9 +66,9 @@ files would stay for good. With and without the stage, covered by
    Covered by `missing_stage_inprogress_plan_without_identity_is_deleted`.
 8. B6-F2c: Crash between recording the plan identity and recording the log
    identity. Covered by `inprogress_log_without_identity_is_deleted_with_its_stage`.
-9. B6-F2d: A log present with no plan file stays the documented hard failure.
-   Covered by the existing `uncommitted_log_without_plan_still_refuses_recovery`
-   and `missing_stage_uncommitted_log_without_plan_still_refuses`.
+9. B6-F2d: A log present with no plan file is never undone. The user is asked.
+   Covered by `uncommitted_log_without_plan_asks_the_user`
+   and `missing_stage_uncommitted_log_without_plan_asks_the_user`.
 10. B6-F2e: Committed journals are unaffected. The plan of a committed journal
     that lacks its identity must never be deleted, since publication already
     happened and the plan can name old files that are still hidden. Until 0.7.1

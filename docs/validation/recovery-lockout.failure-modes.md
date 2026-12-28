@@ -11,9 +11,11 @@ ever deleting or overwriting a file Zinnia cannot prove it owns.
 The rule this inventory checks: during startup crash recovery only, a record
 whose user-visible state can no longer be rolled back safely is kept as it is,
 counted, reported, and made acceptable through the existing Ambiguous banner.
-Anything that is not one of those proven conflicts stays a hard failure, so
-malformed plans, missing identities, unsafe paths, altered backups and real I/O
-errors still block the app exactly as before.
+Anything that is not one of those proven conflicts, such as a malformed plan, an
+unsafe path or an I/O error, is a hard failure: nothing is assumed about it.
+Since 0.8.0-beta.1 the start offers Accept for a hard failure of the undo too,
+because it could come again at each start (S55 in `v080-engine.failure-modes.md`).
+"Hard" and "non acknowledgeable" below describe the undo itself.
 
 Files: `src-tauri/src/process/commit/extract_merge.rs` (rollback classification),
 `src-tauri/src/process/commit/mod.rs` (export only),
@@ -60,12 +62,12 @@ warning), `src-tauri/src/process/tests.rs` (startup path), `src/app-init.ts`
    because the old name was occupied. Must keep T, keep O at B, and report both
    paths as conflict B. Covered by
    `recovery_changed_replaced_target_keeps_backup_and_names_both`.
-6. F6: A conflict is mixed with a hard error (malformed plan, missing identity,
-   unsafe path, altered backup, I/O failure). Must return a hard, non
-   acknowledgeable failure so the app does not blanket-accept the journal.
-   Covered by `recovery_hard_error_wins_over_a_conflict`.
-7. F7: B exists but is no longer O. Must keep B, keep T untouched, and fail hard.
-   Covered by `recovery_altered_backup_stays_a_hard_error` and
+6. F6: A conflict is mixed with a hard error (malformed plan, unsafe path, I/O
+   failure). Must return a hard failure, and its message must name the conflict
+   too. Covered by `recovery_hard_error_wins_over_a_conflict`.
+7. F7: B exists but is no longer O. Must keep B, keep T untouched, and report both
+   (S50 in `v080-engine.failure-modes.md`). A live rollback fails hard. Covered by
+   `recovery_altered_backup_is_a_conflict` and
    `recovery_refuses_a_backup_whose_identity_changed`.
 8. F8: A record that is not replaced and is not conflicted must still roll back
    on every start after another record was skipped. Must continue reverse-order
@@ -159,8 +161,8 @@ never recreate the stage at its stale creation-bound name.
 Rust path-based recovery tests in `process/tests.rs`:
 `rollback_checkpoint_survives_an_interrupted_cleanup`,
 `rollback_checkpoint_cleans_partial_sidecar_states`,
-`uncommitted_log_without_plan_still_refuses_recovery`,
-`missing_stage_uncommitted_log_without_plan_still_refuses`,
+`uncommitted_log_without_plan_asks_the_user`,
+`missing_stage_uncommitted_log_without_plan_asks_the_user`,
 `rollback_checkpoint_refuses_a_changed_journal`,
 `missing_stage_retracts_verified_direct_outputs`,
 `missing_stage_retracts_a_nested_direct_output`,
@@ -295,7 +297,7 @@ Rust real-journal checks in `process/tests.rs` and `process/recovery.rs`:
 `rollback_report_hard_error_dominates_and_preserves_details`,
 `rollback_report_unsupported_only_is_acknowledgeable`,
 `rollback_report_conflict_only_preserves_details`, and the real mixed journal
-control `mixed_hard_conflict_journal_stays_acknowledgeable_false`.
+control `mixed_failure_offers_accept_and_keeps_the_details`.
 
 Frontend checks in `src/tests/beta2-fe-boot-stop.test.ts` and
 `src/tests/main-bootstrap.test.ts` assert the button follows
@@ -365,11 +367,10 @@ running another failed mutation re-establishes matching evidence safely.
     `missing_stage_user_deleted_file_recovery_is_acknowledgeable` and
     `missing_stage_conflict_is_acknowledgeable_and_keeps_files`.
 15. F15: A target-local copy with the source still present ignored a changed
-    target, the normal copy case. Must report a changed target, keep it, and
-    still treat a changed publish temp as blocking even when the source is
-    gone. Covered by
+    target, the normal copy case. Must report a changed target and keep it. The
+    same for a changed publish temp, also when the source is gone. Covered by
     `recovery_target_local_changed_target_with_source_is_a_conflict` and
-    `recovery_target_local_changed_temp_without_source_is_hard`.
+    `recovery_target_local_changed_temp_without_source_is_a_conflict`.
 16. F16: A Replace record with source and published target both gone and a
     verified backup restored the original but returned success. Must restore the
     verified original and still report the missing record, as F1 says. Covered
@@ -381,11 +382,11 @@ running another failed mutation re-establishes matching evidence safely.
     publish identity. Covered by
     `recovery_empty_replace_restores_backup_when_target_is_new_empty`.
 18. F18: A missing publish identity was ignored for a present target in a
-    target-local record, and for a present target in a Replace record. Must be
-    blocking when an identity is needed to classify a present target, including
-    Replace, while unstarted records with no target still finish. Covered by
-    `recovery_target_local_missing_identity_with_present_target_is_hard` and
-    `recovery_replace_missing_identity_with_present_target_is_hard`.
+    target-local record, and for a present target in a Replace record. Without an
+    old file the target belongs to the user. With a hidden old file both must be
+    kept and named. Unstarted records with no target still finish. Covered by
+    `recovery_target_local_without_identity_keeps_a_present_target` and
+    `recovery_replace_missing_identity_with_present_target_is_a_conflict`.
 19. F19: Conflict paths are printed to stderr, which is not the app log. The
     banner must keep at most five example paths; per-conflict details (both
     paths) must travel in an optional recovery status field and be logged with
@@ -416,24 +417,24 @@ running another failed mutation re-establishes matching evidence safely.
     `recovery_conflict_message_counts_and_caps_examples` with 60 conflicts and
     by the E2E log check.
 24. F24: Hard mixed failures carried no details, so the mixed conflicts could
-    not be logged. Attach `with_details` to the hard-error path as well, without
-    putting conflict paths into the hard message. Covered by
+    not be logged. Attach `with_details` to the hard-error path as well. Covered by
     `recovery_hard_error_wins_over_a_conflict` and
-    `mixed_conflict_details_do_not_unlock_accept`.
+    `mixed_failure_offers_accept_and_keeps_the_details`.
 25. F25: A missing source and target with no publish identity was treated as a
     proven deleted publication for direct, target-local and Replace records.
-    Must stay a hard error. Keep an unstarted record (source present, target
-    absent) and an already-restored original working. Covered by
-    `recovery_direct_missing_pair_without_identity_is_hard`,
-    `recovery_target_local_missing_pair_without_identity_is_hard`,
-    `recovery_replace_missing_pair_without_identity_is_hard` and
+    It never had its final name, so there is nothing to undo, and a hidden old
+    file goes back (S48 in `v080-engine.failure-modes.md`). Keep an unstarted
+    record (source present, target absent) and an already-restored original
+    working. Covered by
+    `recovery_direct_missing_pair_without_identity_is_undone`,
+    `recovery_target_local_missing_pair_without_identity_is_undone`,
+    `recovery_replace_missing_pair_without_identity_restores_the_old_file` and
     `recovery_untouched_original_without_backup_is_not_a_conflict`.
 26. F26: A Replace record with a publish temp could return an acknowledgeable
-    conflict before checking that temp. Verify any present temp before any
-    acknowledgeable branch; a changed temp or a present temp without an identity
-    stays hard. Covered by
-    `recovery_replace_conflict_with_foreign_temp_is_hard` and
-    `recovery_replace_missing_pair_with_foreign_temp_is_hard`.
+    conflict before checking that temp. Check any present temp first. A changed
+    temp, or one with content but without an identity, is kept and named. Covered by
+    `recovery_replace_conflict_with_foreign_temp_names_both` and
+    `recovery_replace_missing_pair_with_foreign_temp_restores_the_old_file`.
 27. F27: The E2E fixture selected a published target from the plan and compared
     paths with backslash normalization on every platform. Use the trusted
     destination plus payload file name to form the exact target, verify it is a

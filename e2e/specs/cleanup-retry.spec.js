@@ -1,8 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
 import { browser } from "@wdio/globals";
 import {
   randomBytesFile,
@@ -32,16 +30,18 @@ import {
   writeEvidence,
 } from "../helpers/recovery-harness.js";
 import {
+  blockOnlyDeletion,
   createSplitArchive,
   makeUnreadable,
   removeFolder,
+  startProgramIn,
   writeFiles,
   wrongFiles,
 } from "../helpers/files.js";
 
 // A job ends while its own files cannot be deleted. That must not block Zinnia, and
 // the next job must finish the cleanup.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R10, S42).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (R1 to R11, S42).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -66,43 +66,16 @@ const NO_DELETION_BLOCK = process.platform === "linux";
 let unblock = null;
 let goesOnAt = 0;
 
-/** Windows keeps the folder that a program was started in. */
-async function startProgramIn(folder) {
-  const wait = "console.log('ready'); setTimeout(() => {}, 300_000)";
-  const program = spawn(process.execPath, ["-e", wait], {
-    cwd: folder,
-    stdio: ["ignore", "pipe", "ignore"],
-    windowsHide: true,
-  });
-  await once(program.stdout, "data");
-  unblock = async () => {
-    const ended = once(program, "exit");
-    program.kill();
-    await ended;
+function makeReadOnly(folders) {
+  for (const folder of folders) fs.chmodSync(folder, 0o555);
+  return () => {
+    for (const folder of folders) fs.chmodSync(folder, 0o755);
   };
 }
 
 /** Keeps a folder of Zinnia from being deleted, in a way that happens to users. */
-async function blockDeletion(stage) {
-  if (WINDOWS) await startProgramIn(stage);
-  else makeReadOnly([path.dirname(stage)]);
-}
-
-/** As above, but files can still be moved out of the folder. */
-async function blockOnlyDeletion(stage) {
-  if (WINDOWS) {
-    await startProgramIn(stage);
-    return;
-  }
-  execFileSync("chmod", ["+a", "everyone deny delete", stage]);
-  unblock = () => execFileSync("chmod", ["-N", stage]);
-}
-
-function makeReadOnly(folders) {
-  for (const folder of folders) fs.chmodSync(folder, 0o555);
-  unblock = () => {
-    for (const folder of folders) fs.chmodSync(folder, 0o755);
-  };
+function blockDeletion(stage) {
+  return WINDOWS ? startProgramIn(stage) : makeReadOnly([path.dirname(stage)]);
 }
 
 async function endBlock() {
@@ -115,7 +88,7 @@ async function blockWhileHeld(folder, name, block = blockDeletion) {
   const heldAt = await waitForPauseMarker(CASE.marker, CASE.point);
   const stage = fs.readdirSync(folder).find((entry) => entry.startsWith(name));
   assert.ok(stage, `no ${name} folder in ${fs.readdirSync(folder)}`);
-  await block(path.join(folder, stage));
+  unblock = await block(path.join(folder, stage));
   goesOnAt = heldAt + CASE.pauseMs;
   return heldAt;
 }
@@ -300,7 +273,7 @@ describe("a job whose files cannot be deleted at first", function () {
       () => targets.some((target) => fs.readdirSync(target).length > 1),
       { timeout: 60_000, interval: 5, timeoutMsg: "no file was moved" },
     );
-    makeReadOnly(targets);
+    unblock = makeReadOnly(targets);
     const messages = await waitForToast("the interrupted move");
     assert.match(messages.join("\n"), /permission/i, "the reason is missing");
     await assertRecovers("moving-files", before, messages, { blocked: true });

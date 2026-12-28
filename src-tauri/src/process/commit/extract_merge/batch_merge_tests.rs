@@ -17,6 +17,8 @@ struct BatchRecorder {
     /// What the journal answers when the owner of the plan is saved.
     plan_answer: Option<JournalWriteFailure>,
     fail_on_log_call: Option<usize>,
+    /// Runs when the log was recorded, with the number of that call.
+    after_log_call: Box<dyn FnMut(usize)>,
     hook: Hook,
 }
 
@@ -30,6 +32,7 @@ impl BatchRecorder {
             panic_on_log_call: None,
             plan_answer: None,
             fail_on_log_call: None,
+            after_log_call: Box::new(|_| ()),
             hook,
         }
     }
@@ -62,6 +65,7 @@ impl ExtractArtifactRecorder for BatchRecorder {
             return Err(JournalWriteFailure::not_published("injected: no space"));
         }
         self.log_identities.push(identity.clone());
+        (self.after_log_call)(self.log_identities.len());
         Ok(())
     }
 
@@ -1570,7 +1574,7 @@ fn recovery_removes_an_unpublished_copy_and_keeps_the_file_at_its_target() {
 }
 
 #[test]
-fn recovery_target_local_changed_temp_without_source_is_hard() {
+fn recovery_target_local_changed_temp_without_source_is_a_conflict() {
     let root = temp_root("zinnia-recovery-copy-changed-temp");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "4".repeat(32)));
@@ -1591,8 +1595,10 @@ fn recovery_target_local_changed_temp_without_source_is_hard() {
     }];
 
     let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a changed publish temp must stay a hard error");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
+        .expect_err("a changed publish temp is kept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&publish_temp.display().to_string()));
     assert_eq!(
         std::fs::read(&target).expect("published target kept"),
         b"owned copy\n"
@@ -1828,7 +1834,7 @@ fn recovery_empty_replace_restores_backup_when_target_is_new_empty() {
 }
 
 #[test]
-fn recovery_replace_missing_identity_with_present_target_is_hard() {
+fn recovery_replace_missing_identity_with_present_target_is_a_conflict() {
     let root = temp_root("zinnia-recovery-replace-missing-identity");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "e".repeat(31) + "3"));
@@ -1853,13 +1859,10 @@ fn recovery_replace_missing_identity_with_present_target_is_hard() {
     }];
 
     let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a present replaced target needs its publish identity");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("publish identity"),
-        "{}",
-        failure.message
-    );
+        .expect_err("nothing tells whose file has the name");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&backup.display().to_string()));
     assert_eq!(std::fs::read(&target).expect("target kept"), b"new bytes\n");
     assert_eq!(
         std::fs::read(&backup).expect("backup kept"),
@@ -1895,7 +1898,7 @@ fn recovery_target_local_without_identity_keeps_a_present_target() {
 }
 
 #[test]
-fn recovery_direct_missing_pair_without_identity_is_hard() {
+fn recovery_direct_missing_pair_without_identity_is_undone() {
     let root = temp_root("zinnia-recovery-direct-missing-identity");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "2".repeat(31) + "5"));
@@ -1909,20 +1912,14 @@ fn recovery_direct_missing_pair_without_identity_is_hard() {
         replaced: None,
     }];
 
-    let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a missing pair without an identity is not proven");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("publish identity"),
-        "{}",
-        failure.message
-    );
+    recovery_rollback_plan(&staged, &destination, &plan)
+        .expect("a file without an identity never had its final name");
     assert!(!destination.join("gone.txt").exists());
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn recovery_target_local_missing_pair_without_identity_is_hard() {
+fn recovery_target_local_missing_pair_without_identity_is_undone() {
     let root = temp_root("zinnia-recovery-copy-missing-identity-pair");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "3".repeat(31) + "6"));
@@ -1936,19 +1933,13 @@ fn recovery_target_local_missing_pair_without_identity_is_hard() {
         replaced: None,
     }];
 
-    let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a missing pair without an identity is not proven");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("publish identity"),
-        "{}",
-        failure.message
-    );
+    recovery_rollback_plan(&staged, &destination, &plan)
+        .expect("a file without an identity never had its final name");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn recovery_replace_missing_pair_without_identity_is_hard() {
+fn recovery_replace_missing_pair_without_identity_restores_the_old_file() {
     let root = temp_root("zinnia-recovery-replace-missing-identity-pair");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "5".repeat(31) + "7"));
@@ -1970,24 +1961,17 @@ fn recovery_replace_missing_pair_without_identity_is_hard() {
         }),
     }];
 
-    let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a missing pair without an identity is not proven");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("publish identity"),
-        "{}",
-        failure.message
-    );
+    recovery_rollback_plan(&staged, &destination, &plan).expect("the old file goes back");
     assert_eq!(
-        std::fs::read(&backup).expect("verified backup kept"),
+        std::fs::read(destination.join("gone.txt")).expect("old file"),
         OLD_TEXT.as_bytes()
     );
-    assert!(!destination.join("gone.txt").exists());
+    assert!(!backup.exists());
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn recovery_replace_conflict_with_foreign_temp_is_hard() {
+fn recovery_replace_conflict_with_foreign_temp_names_both() {
     let root = temp_root("zinnia-recovery-replace-foreign-temp");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "7".repeat(31) + "8"));
@@ -2015,9 +1999,13 @@ fn recovery_replace_conflict_with_foreign_temp_is_hard() {
         }),
     }];
 
-    let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("a foreign publish temp blocks the acknowledgeable branch");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
+    let failure =
+        recovery_rollback_plan(&staged, &destination, &plan).expect_err("both files were changed");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    for kept in [&target, &backup, &publish_temp] {
+        assert!(details.contains(&kept.display().to_string()), "{details}");
+    }
     assert_eq!(
         std::fs::read(&target).expect("edited target kept"),
         b"user edit\n"
@@ -2034,7 +2022,7 @@ fn recovery_replace_conflict_with_foreign_temp_is_hard() {
 }
 
 #[test]
-fn recovery_replace_missing_pair_with_foreign_temp_is_hard() {
+fn recovery_replace_missing_pair_with_foreign_temp_restores_the_old_file() {
     let root = temp_root("zinnia-recovery-replace-missing-foreign-temp");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "a".repeat(31) + "9"));
@@ -2059,17 +2047,15 @@ fn recovery_replace_missing_pair_with_foreign_temp_is_hard() {
     }];
 
     let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("an unverified publish temp blocks acknowledgment");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("publish identity"),
-        "{}",
-        failure.message
-    );
+        .expect_err("an unverified publish temp is kept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&publish_temp.display().to_string()));
     assert_eq!(
-        std::fs::read(&backup).expect("backup kept"),
+        std::fs::read(destination.join("gone.txt")).expect("old file"),
         OLD_TEXT.as_bytes()
     );
+    assert!(!backup.exists());
     assert_eq!(
         std::fs::read(&publish_temp).expect("foreign temp kept"),
         b"foreign temp\n"
@@ -2205,8 +2191,8 @@ fn recovery_hard_error_wins_over_a_conflict() {
         failure.message
     );
     assert!(
-        !failure.message.contains("(os error 45)"),
-        "conflict paths must stay out of the hard message: {}",
+        failure.message.contains("(os error 45)"),
+        "the message names what the user has to look at: {}",
         failure.message
     );
     assert!(
@@ -2246,11 +2232,6 @@ fn rollback_report_hard_error_dominates_and_preserves_details() {
         assert!(matches!(failure.kind, RecoveryKind::Error));
         assert!(!failure.can_acknowledge);
         assert!(failure.message.contains("hard refusal"));
-        assert!(
-            !failure.message.contains("(os error 45)"),
-            "a path must never be reclassified as an errno: {}",
-            failure.message
-        );
         assert_eq!(
             failure.details.len(),
             1,
@@ -2291,7 +2272,7 @@ fn rollback_report_conflict_only_preserves_details() {
 }
 
 #[test]
-fn recovery_altered_backup_stays_a_hard_error() {
+fn recovery_altered_backup_is_a_conflict() {
     let root = temp_root("zinnia-recovery-altered-backup");
     let destination = root.join("out");
     let staged = destination.join(format!(".zinnia-extract-{}", "1".repeat(32)));
@@ -2319,13 +2300,10 @@ fn recovery_altered_backup_stays_a_hard_error() {
     }];
 
     let failure = recovery_rollback_plan(&staged, &destination, &plan)
-        .expect_err("an altered backup must stay a hard error");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("no longer the old file"),
-        "{}",
-        failure.message
-    );
+        .expect_err("an altered backup is kept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&backup.display().to_string()));
     assert_eq!(
         std::fs::read(&backup).expect("altered backup kept"),
         b"not the old file\n"
@@ -2886,12 +2864,9 @@ fn rollback_keeps_a_same_length_rewritten_replaced_backup() {
     let failure =
         rollback_persisted_move_plan_recovery(&staged, &destination, Some(&plan_identity), None)
             .expect_err("the edited backup is not the old object");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("no longer the old file"),
-        "{}",
-        failure.message
-    );
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&backup.display().to_string()));
     assert_eq!(
         std::fs::read(&backup).unwrap(),
         b"new contents\n",
@@ -3085,8 +3060,8 @@ fn delete_persisted_replaced_backups_tries_every_backup() {
     )
     .expect_err("locked backups cannot be deleted");
     assert!(
-        error.matches(".zinnia-replaced-").count() >= 2,
-        "the error names every backup that was kept: {error}"
+        error.contains(".zinnia-replaced-") && error.ends_with("; and 1 more"),
+        "the error names a backup that was kept and counts the other: {error}"
     );
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&fixture.destination, std::fs::Permissions::from_mode(0o755))
@@ -3292,7 +3267,6 @@ fn recovery_unproven_backup_is_a_conflict_and_touches_nothing() {
             &fixture.staged,
             &fixture.destination,
             std::slice::from_ref(&record),
-            true,
             mode,
         );
         assert!(report.hard_errors.is_empty(), "{:?}", report.hard_errors);
@@ -3495,7 +3469,7 @@ fn recovery_user_edit_with_missing_temp_keeps_the_backup_conflict() {
 }
 
 #[test]
-fn recovery_user_edit_with_changed_publish_temp_stays_hard() {
+fn recovery_user_edit_with_changed_publish_temp_is_a_conflict() {
     let (fixture, mut record) = user_edit_replace_fixture("zinnia-recovery-user-edit-foreign");
     let temp = fixture
         .destination
@@ -3503,8 +3477,10 @@ fn recovery_user_edit_with_changed_publish_temp_stays_hard() {
     std::fs::write(&temp, "foreign bytes\n").expect("foreign temp");
     record.publish_temp = Some(temp.clone());
     let failure = recovery_rollback_plan(&fixture.staged, &fixture.destination, &[record])
-        .expect_err("a changed publish temp is refused");
-    assert!(!failure.can_acknowledge, "{}", failure.message);
+        .expect_err("a changed publish temp is kept");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let details = failure.details.join("\n");
+    assert!(details.contains(&temp.display().to_string()));
     assert_eq!(
         std::fs::read(&temp).expect("foreign temp kept"),
         b"foreign bytes\n"
@@ -3755,4 +3731,64 @@ fn replaced_old_name_must_fold_to_the_target_name() {
         assert_eq!(result.is_ok(), accepted, "old name {old:?}: {result:?}");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S58. A virus scanner takes a complete copy before it gets its final name, and the unpacked
+/// file too, or not yet.
+#[test]
+fn a_vanished_copy_is_undone_and_named() {
+    let mut wrong = Vec::new();
+    for with_unpacked_file in [true, false] {
+        let fixture = flat_fixture("zinnia-vanished-copy", 0);
+        let folder = fixture.destination.join("special");
+        std::fs::create_dir(&folder).expect("folder of the user");
+        make_folder_special(&folder);
+        std::fs::create_dir(fixture.staged.join("special")).expect("staged folder");
+        std::fs::write(fixture.staged.join("special/a.txt"), "new").expect("staged file");
+        let staged = fixture.staged.clone();
+        let mut recorder = BatchRecorder::new(&fixture, no_hook());
+        recorder.after_log_call = Box::new(move |call| {
+            // The empty log, the empty copy, and the complete copy.
+            if call == 3 {
+                let file = &read_plan(&staged)[0];
+                std::fs::remove_file(file.publish_temp.as_ref().expect("a copy")).expect("copy");
+                if with_unpacked_file {
+                    std::fs::remove_file(&file.source).expect("unpacked file");
+                }
+            }
+        });
+
+        let error = run_merge(&fixture, &mut recorder).expect_err("the copy is gone");
+
+        let is_named = error.contains("virus scanner") && error.contains("a.txt");
+        let left = entry_names(&folder);
+        if !is_named || error.contains("rollback") || !left.is_empty() {
+            wrong.push(format!(
+                "with unpacked file {with_unpacked_file}: {left:?} {error}"
+            ));
+        }
+        fixture.remove();
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// S62. The hidden folder goes away with its drive after the first batch.
+#[test]
+fn a_lost_hidden_folder_is_not_blamed_on_a_virus_scanner() {
+    let fixture = flat_fixture("zinnia-lost-stage", MOVE_IDENTITY_BATCH_RECORDS + 1);
+    let elsewhere = fixture.root.join("not connected");
+    let (staged, away) = (fixture.staged.clone(), elsewhere.clone());
+    let hook: Hook = Box::new(move |event| {
+        if matches!(event, MergeBatchEvent::Renamed { done, len } if done == len && len > 1) {
+            std::fs::rename(&staged, &away).expect("disconnect the drive");
+        }
+        Ok(())
+    });
+    let mut recorder = BatchRecorder::new(&fixture, hook);
+
+    let error = run_merge(&fixture, &mut recorder).expect_err("the hidden folder is gone");
+
+    assert!(elsewhere.exists(), "{error}");
+    assert!(!error.contains("virus scanner"), "{error}");
+    fixture.remove();
 }

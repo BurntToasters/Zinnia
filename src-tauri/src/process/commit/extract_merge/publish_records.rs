@@ -3,7 +3,7 @@
 use super::identity_log::{MoveIdentityLogRecord, MoveIdentityLogWriter};
 use super::move_plan::validate_move_record;
 use super::replaced::move_replaced_target_aside;
-use super::rollback::{remove_path_if_matches, rollback_move_records_impl};
+use super::rollback::{remove_path_if_matches, rollback_move_records};
 #[cfg(windows)]
 use crate::process::commit::publish::copy_windows_directory_metadata;
 use crate::process::commit::publish::{
@@ -12,7 +12,7 @@ use crate::process::commit::publish::{
 };
 use crate::process::commit::{assert_safe_extract_target_ancestors, CommitError};
 use crate::process::journal::{
-    checked_state, file_identities_match, path_entry_identity, path_identity,
+    checked_state, could_not_read, file_identities_match, path_entry_identity, path_identity,
     path_identity_with_fingerprint, sync_directory, CheckedState, FileIdentity,
     JournalWriteFailure, MoveRecord, MOVE_IDENTITY_BATCH_RECORDS,
 };
@@ -43,9 +43,46 @@ pub(super) trait ExtractArtifactRecorder {
     fn record_stage_complete(&mut self) -> Result<(), JournalWriteFailure> {
         Ok(())
     }
+    /// Called when everything is as it was before the job.
+    fn record_undone(&mut self) -> Result<(), JournalWriteFailure> {
+        Ok(())
+    }
     fn observe_batch(&mut self, _event: MergeBatchEvent) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// The text for an error of a step that needed `needed`, which is an unpacked file or its hidden
+/// copy. Only Zinnia uses those, so when it is gone, a virus scanner is the usual reason. When
+/// the whole hidden folder is gone, its drive is.
+fn name_missing_file(
+    staged: &std::path::Path,
+    source: &std::path::Path,
+    needed: &std::path::Path,
+    error: String,
+) -> String {
+    let is_gone = |path: &std::path::Path| matches!(path_entry_exists(path), Ok(false));
+    if !is_gone(needed) || is_gone(staged) {
+        return error;
+    }
+    format!(
+        "a virus scanner or another program has removed the unpacked file {}",
+        source.strip_prefix(staged).unwrap_or(source).display()
+    )
+}
+
+/// The same for the rename that gives a file its final name. A network drive can report an error
+/// although it has renamed the file.
+fn name_file_missing_at_rename(
+    staged: &std::path::Path,
+    record: &MoveRecord,
+    error: String,
+) -> String {
+    if !matches!(path_entry_exists(&record.target), Ok(false)) {
+        return error;
+    }
+    let needed = record.publish_temp.as_ref().unwrap_or(&record.source);
+    name_missing_file(staged, &record.source, needed, error)
 }
 
 /// Journal a publish identity in the append-only log and mirror it into the
@@ -73,15 +110,27 @@ pub(super) fn record_publish_identity<R: ExtractArtifactRecorder>(
     Ok(())
 }
 
+/// Stops the app while a copy is still empty and not logged. At the later point, files before it
+/// have their final names already.
+#[cfg(feature = "e2e")]
+fn crash_after_copy_created(index: usize) {
+    crate::process::e2e_crash::crash_point("after-copy-created");
+    if index > 0 {
+        crate::process::e2e_crash::crash_point("after-later-copy-created");
+    }
+}
+
 pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
     recorder: &mut R,
     identity_log: &mut MoveIdentityLogWriter,
+    staged: &std::path::Path,
     plan: &mut [MoveRecord],
     index: usize,
 ) -> Result<(), CommitError> {
     let source = plan[index].source.clone();
     let target = plan[index].target.clone();
-    let expected_source = path_identity_with_fingerprint(&source)?;
+    let name_missing_source = |error| name_missing_file(staged, &source, &source, error);
+    let expected_source = path_identity_with_fingerprint(&source).map_err(name_missing_source)?;
     let publish_temp = plan[index]
         .publish_temp
         .clone()
@@ -102,7 +151,7 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
                 match phase {
                     CopyJournalPhase::Created => {
                         #[cfg(feature = "e2e")]
-                        crate::process::e2e_crash::crash_point("after-copy-created");
+                        crash_after_copy_created(index);
                         match record_publish_identity(recorder, identity_log, plan, index, identity)
                         {
                             Ok(()) => Ok(()),
@@ -124,7 +173,7 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
                     // the hidden temp may already be recovery-owned.
                     return Err(CommitError::from_journal_write(failure).with_context(error));
                 }
-                Err(CommitError::rollback_safe(error))
+                Err(CommitError::rollback_safe(name_missing_source(error)))
             }
         }
     } else if metadata.is_dir() {
@@ -141,7 +190,7 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
             .map_err(|error| error.to_string())?;
         let identity = path_identity(&publish_temp)?;
         #[cfg(feature = "e2e")]
-        crate::process::e2e_crash::crash_point("after-copy-created");
+        crash_after_copy_created(index);
         let journal_result =
             record_publish_identity(recorder, identity_log, plan, index, &identity);
         if let Err(failure) = journal_result {
@@ -182,7 +231,8 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
         )))
     };
     copy_result?;
-    let published_snapshot = path_identity_with_fingerprint(&publish_temp)?;
+    let published_snapshot = path_identity_with_fingerprint(&publish_temp)
+        .map_err(|error| name_missing_file(staged, &source, &publish_temp, error))?;
     if published_snapshot.fingerprint() != expected_source.fingerprint() {
         return Err(CommitError::rollback_safe(format!(
             "Extraction publish copy changed during commit: {}",
@@ -200,7 +250,8 @@ pub(super) fn publish_target_local_copy<R: ExtractArtifactRecorder>(
 
     // Created under the final parent, so rename preserves inherited ACL/mode
     // and still refuses an existing destination.
-    rename_file_no_replace(&publish_temp, &target)?;
+    rename_file_no_replace(&publish_temp, &target)
+        .map_err(|error| name_file_missing_at_rename(staged, &plan[index], error))?;
     Ok(())
 }
 
@@ -227,7 +278,9 @@ pub(super) fn preflight_direct_publish(
     record: &MoveRecord,
 ) -> Result<CheckedState, String> {
     preflight_publish_target(staged, destination, record)?;
-    let metadata = std::fs::symlink_metadata(&record.source).map_err(|e| e.to_string())?;
+    let metadata = std::fs::symlink_metadata(&record.source)
+        .map_err(could_not_read(&record.source))
+        .map_err(|error| name_missing_file(staged, &record.source, &record.source, error))?;
     if !crate::path_safety::is_link_or_reparse(&metadata)
         && !metadata.is_file()
         && !metadata.is_dir()
@@ -251,28 +304,35 @@ pub(super) fn direct_batch_end(plan: &[MoveRecord], start: usize) -> usize {
     end
 }
 
-/// Checks and logs a batch of objects. Returns the state each one had, for the
-/// comparison right before its rename.
+/// What an object of the stage was when its batch was logged.
+pub(super) struct LoggedObject {
+    state: CheckedState,
+    identity: FileIdentity,
+}
+
+/// Checks and logs a batch of objects. The plan gets an identity only right before the object
+/// is moved, so that an undo leaves the others alone.
 pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     recorder: &mut R,
     identity_log: &mut MoveIdentityLogWriter,
     staged: &std::path::Path,
     destination: &std::path::Path,
-    plan: &mut [MoveRecord],
+    plan: &[MoveRecord],
     range: std::ops::Range<usize>,
-) -> Result<Vec<CheckedState>, CommitError> {
+) -> Result<Vec<LoggedObject>, CommitError> {
     let mut records = Vec::with_capacity(range.len());
-    let mut identities = Vec::with_capacity(range.len());
-    let mut states = Vec::with_capacity(range.len());
-    for index in range.clone() {
-        states.push(preflight_direct_publish(staged, destination, &plan[index])?);
-        let expected = path_identity_with_fingerprint(&plan[index].source)?;
+    let mut objects = Vec::with_capacity(range.len());
+    for index in range {
+        let state = preflight_direct_publish(staged, destination, &plan[index])?;
+        let source = &plan[index].source;
+        let identity = path_identity_with_fingerprint(source)
+            .map_err(|error| name_missing_file(staged, source, source, error))?;
         records.push(MoveIdentityLogRecord {
             index,
             publish_temp: None,
-            identity: expected.clone(),
+            identity: identity.clone(),
         });
-        identities.push(expected);
+        objects.push(LoggedObject { state, identity });
     }
     let log_identity = identity_log
         .append_batch(&records)
@@ -281,10 +341,7 @@ pub(super) fn journal_direct_batch<R: ExtractArtifactRecorder>(
     crate::process::e2e_crash::crash_point("after-log-written");
     recorder.record_move_identity_log(&log_identity)?;
     recorder.observe_batch(MergeBatchEvent::Journaled { len: records.len() })?;
-    for (index, identity) in range.zip(identities) {
-        plan[index].publish_identity = Some(identity);
-    }
-    Ok(states)
+    Ok(objects)
 }
 
 pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
@@ -294,34 +351,33 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
     destination: &std::path::Path,
     plan: &mut [MoveRecord],
     index: usize,
-    checked: &CheckedState,
+    logged: &LoggedObject,
 ) -> Result<(), CommitError> {
     let source = plan[index].source.clone();
     let target = plan[index].target.clone();
-    if preflight_direct_publish(staged, destination, &plan[index])? != *checked {
+    let expected = &logged.identity;
+    if preflight_direct_publish(staged, destination, &plan[index])? != logged.state {
         return Err(CommitError::rollback_safe(format!(
             "Extracted file changed before it was published: {}",
             source.display()
         )));
     }
-    let expected = plan[index]
-        .publish_identity
-        .clone()
-        .ok_or_else(|| "Extraction publish identity was not journaled.".to_string())?;
     if plan[index].replaced.is_some() {
         move_replaced_target_aside(&plan[index])?;
         recorder.observe_batch(MergeBatchEvent::BackedUp)?;
         #[cfg(feature = "e2e")]
         crate::process::e2e_crash::crash_point("after-backup-rename");
     }
-    rename_file_no_replace(&source, &target)?;
+    plan[index].publish_identity = Some(expected.clone());
+    rename_file_no_replace(&source, &target)
+        .map_err(|error| name_file_missing_at_rename(staged, &plan[index], error))?;
     #[cfg(feature = "e2e")]
-    if checked.0 == 0 && target.is_file() {
+    if logged.state.0 == 0 && target.is_file() {
         crate::process::e2e_crash::crash_point("after-empty-file-moved");
     }
     // The object may be used from here on, so its content is read again only
     // when the file system gave it a new ID. FAT does that for moved files.
-    if !file_identities_match(&path_entry_identity(&target)?, &expected) {
+    if !file_identities_match(&path_entry_identity(&target)?, expected) {
         let actual = path_identity_with_fingerprint(&target)?;
         if actual.fingerprint() != expected.fingerprint() {
             return Err(CommitError::rollback_safe(format!(
@@ -350,13 +406,29 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
     Ok(())
 }
 
-pub(super) fn rollback_after_publish_error(
+/// Undoes a merge of the running job, and notes that. Without the note the recovery would judge
+/// every file again, and ask about one that a virus scanner has taken in the meantime.
+pub(super) fn undo_merge<R: ExtractArtifactRecorder>(
+    recorder: &mut R,
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    plan: &[MoveRecord],
+) -> Result<(), String> {
+    rollback_move_records(staged, destination, plan)?;
+    if let Err(failure) = recorder.record_undone() {
+        eprintln!("Could not record that an extraction was undone: {failure}");
+    }
+    Ok(())
+}
+
+pub(super) fn rollback_after_publish_error<R: ExtractArtifactRecorder>(
+    recorder: &mut R,
     staged: &std::path::Path,
     destination: &std::path::Path,
     plan: &[MoveRecord],
     error: String,
 ) -> String {
-    match rollback_move_records_impl(staged, destination, plan, true) {
+    match undo_merge(recorder, staged, destination, plan) {
         Ok(()) => error,
         Err(rollback_error) => format!("{error}; rollback also failed: {rollback_error}"),
     }

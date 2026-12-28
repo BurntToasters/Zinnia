@@ -249,9 +249,10 @@ checker and update each copy it names.
   banner; finishing recovery on 0.6.2 or acknowledging the banner clears the
   marker.
 - Cleanup journal format 2 is written only by an extraction that uses Replace.
-  Format 1 is written by everything else. A reader refuses any journal whose
-  format is higher than it knows, so a journal from a newer Zinnia is never
-  guessed at.
+  Format 1 is written by everything else. Format 3 marks an extraction that was
+  undone, so that only its hidden files are left to delete. A reader refuses any
+  journal whose format is higher than it knows, so a journal from a newer Zinnia is
+  never guessed at.
 - Format-version 1 cleanup journals must carry explicit `archive_phase`,
   `extract_phase`, and (for extractions) `extract_stage_placement`. Recovery
   refuses journals that omit those fields instead of inferring legacy heuristics.

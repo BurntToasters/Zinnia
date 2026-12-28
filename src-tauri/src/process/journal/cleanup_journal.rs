@@ -13,7 +13,9 @@ use super::{
     MOVE_IDENTITY_BATCH_RECORDS,
 };
 use crate::fs_secure::in_use;
-use crate::process::commit::{archive_backup_path, archive_destination_for, archive_family};
+use crate::process::commit::{
+    archive_backup_index, archive_backup_path, archive_destination_for, archive_family,
+};
 use crate::process::staging::path_entry_exists;
 use crate::process::CleanupPlan;
 
@@ -427,26 +429,13 @@ pub(crate) fn validate_transaction_artifacts(
     let parent = stage
         .parent()
         .ok_or_else(|| "Transaction stage has no parent directory.".to_string())?;
-    let stage_name = stage
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "Transaction stage has an invalid name.".to_string())?;
-    let prefix = format!("{stage_name}.backup-");
     let mut archive_backups_present = vec![false; archive_backup_identities.len()];
     for entry in std::fs::read_dir(parent).map_err(could_not_read(parent))? {
         let entry = entry.map_err(could_not_read(parent))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(raw_index) = name.strip_prefix(&prefix) else {
+        let Some(index) = archive_backup_index(stage, &entry.file_name()) else {
             continue;
         };
-        let index = raw_index.parse::<usize>().map_err(|_| {
-            format!(
-                "Refusing unexpected archive backup artifact {}.",
-                entry.path().display()
-            )
-        })?;
-        if raw_index != index.to_string() || index >= archive_backup_identities.len() {
+        if index >= archive_backup_identities.len() {
             return Err(format!(
                 "Refusing unexpected archive backup index at {}.",
                 entry.path().display()
@@ -791,6 +780,7 @@ impl RecoveryOperationError {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn unsupported(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -800,6 +790,11 @@ impl RecoveryOperationError {
 
     pub(crate) fn is_unsupported(&self) -> bool {
         self.unsupported_operation
+    }
+
+    pub(crate) fn with_context(mut self, context: String) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
     }
 
     pub(crate) fn into_message(self) -> String {
@@ -1292,6 +1287,22 @@ pub(crate) fn mark_extract_stage_complete_at(
     })?;
     validate_extract_journal_update(&journal, plan)?;
     journal.extract_stage_complete = true;
+    let json = encode_cleanup_journal(&mut journal)?;
+    persist_journal(path, &json)
+}
+
+/// Records that a running job has put everything back, so that only its hidden files are left.
+pub(crate) fn mark_extract_job_undone_at(
+    path: &std::path::Path,
+    plan: &CleanupPlan,
+) -> Result<(), JournalWriteFailure> {
+    let mut journal = read_cleanup_journal_at(path)?.ok_or_else(|| {
+        JournalWriteFailure::not_published(
+            "Extraction recovery journal disappeared before the job was undone.",
+        )
+    })?;
+    validate_extract_journal_update(&journal, plan)?;
+    journal.extract_phase = Some(ExtractJournalPhase::RolledBack);
     let json = encode_cleanup_journal(&mut journal)?;
     persist_journal(path, &json)
 }

@@ -160,6 +160,21 @@ pub(crate) fn assert_archive_destination_unchanged(
     }
 }
 
+/// The number in the name of a hidden file of the archive from before. Every other name belongs
+/// to the user, also one like `.backup-0 copy`.
+pub(crate) fn archive_backup_index(
+    stage_dir: &std::path::Path,
+    name: &std::ffi::OsStr,
+) -> Option<usize> {
+    let stage_name = stage_dir.file_name()?.to_str()?;
+    let number = name
+        .to_str()?
+        .strip_prefix(stage_name)?
+        .strip_prefix(".backup-")?;
+    let index = number.parse::<usize>().ok()?;
+    (index.to_string() == number).then_some(index)
+}
+
 pub(crate) fn archive_backup_path(stage_dir: &std::path::Path, index: usize) -> std::path::PathBuf {
     let name = stage_dir
         .file_name()
@@ -228,6 +243,30 @@ pub(crate) fn target_folder_is_gone(
         }
     }
     Ok(false)
+}
+
+/// Whether the target of a record was on a drive that is not connected now. What is left of its
+/// folders ends where that drive appears.
+pub(crate) fn target_drive_is_missing(
+    destination: &std::path::Path,
+    record: &super::journal::MoveRecord,
+) -> Result<bool, String> {
+    let old_file = record.replaced.as_ref().map(|replaced| &replaced.identity);
+    let Some(identity) = old_file.or(record.publish_identity.as_ref()) else {
+        return Ok(false);
+    };
+    if super::staging::path_entry_exists(&record.target)? {
+        return Ok(false);
+    }
+    let mut folders = vec![destination.to_path_buf()];
+    folders.extend(target_ancestors(destination, &record.target)?);
+    let is_folder = |path: &&std::path::PathBuf| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && !crate::path_safety::is_link_or_reparse(&metadata)
+        })
+    };
+    let last = folders.iter().rev().find(is_folder);
+    Ok(last.is_some_and(|folder| super::journal::is_place_of_missing_drive(folder, identity)))
 }
 
 pub(crate) fn archive_family(base: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {

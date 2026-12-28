@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use super::super::commit::{delete_persisted_replaced_backups, remove_unpublished_copies};
 use super::super::journal::{
     check_journal_format_supported, cleanup_transaction_artifacts, clear_cleanup_journal_at,
-    ensure_path_identity, files_beside_stage, leave_settled_job,
-    mark_extract_journal_rolled_back_at, move_identity_log_path, move_plan_path,
+    ensure_path_identity, file_identities_match, files_beside_stage, leave_settled_job,
+    mark_extract_journal_rolled_back_at, move_identity_log_path, move_plan_path, path_identity,
     recognize_drive_of_job, recorded_log_length, stage_folder_unreachable, CleanupJournal,
     ExtractJournalPhase, ExtractStagePlacement, RecoveryFailure,
 };
@@ -16,8 +16,8 @@ use super::super::staging::path_entry_exists;
 use super::{
     archive_journal_is_committed, checked_stage_identity, cleanup_committed_archive_journal,
     cleanup_extract_journal_artifacts, extract_journal_is_committed,
-    extract_journal_is_rolled_back, recorded_old_archive_files, remember_files_left,
-    replaces_files,
+    extract_journal_is_rolled_back, hidden_originals, recorded_old_archive_files,
+    remember_files_left, replaces_files,
 };
 
 /// Whether nothing has to be put back or taken back. Where the folder cannot be read, the
@@ -101,6 +101,9 @@ pub(super) fn finish_settled_job(
         Err("the folder is not available".to_string())
     };
     if let Err(error) = deleted {
+        if let Some(failure) = replaced_folder_failure(journal) {
+            return Err(failure);
+        }
         eprintln!(
             "Files of the job in {} are deleted later: {error}",
             journal.stage.display()
@@ -114,6 +117,21 @@ pub(super) fn finish_settled_job(
         }
     }
     clear_cleanup_journal_at(journal_path).map_err(RecoveryFailure::from)
+}
+
+/// The answer when the hidden folder is not the one that Zinnia made, for example because
+/// somebody has put it back from a copy. No later start would delete it either.
+fn replaced_folder_failure(journal: &CleanupJournal) -> Option<RecoveryFailure> {
+    let recorded = journal.extract_stage_identity.as_ref()?;
+    let is_another =
+        path_identity(&journal.stage).is_ok_and(|folder| !file_identities_match(&folder, recorded));
+    is_another.then(|| {
+        RecoveryFailure::acknowledgeable(format!(
+            "Zinnia cannot clean up after an interrupted job, because its hidden folder {} was replaced by another one.{} Accept to leave this in place and continue. You can delete it afterwards.",
+            journal.stage.display(),
+            hidden_originals(journal).0
+        ))
+    })
 }
 
 /// Deletes the files of a job that `finish_settled_job` has noted for later.

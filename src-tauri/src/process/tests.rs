@@ -7008,7 +7008,7 @@ fn quarantine_cleanup_preserves_replacement_after_identity_validation() {
 
     let error = super::journal::remove_recovery_regular_file_if_matches(&path, &identity)
         .expect_err("replacement must fail closed after quarantine");
-    assert!(error.contains("preserved") || error.contains("identity"));
+    assert!(error.contains("changed"), "{error}");
     assert_eq!(
         std::fs::read(&path).expect("preserved replacement"),
         b"replacement"
@@ -12383,7 +12383,7 @@ mod rollback_checkpoint_tests {
     }
 
     #[test]
-    fn uncommitted_log_without_plan_still_refuses_recovery() {
+    fn uncommitted_log_without_plan_asks_the_user() {
         let root = temp_root("zinnia-log-without-plan");
         let destination = root.join("out");
         let stage = destination.join(format!(
@@ -12406,7 +12406,7 @@ mod rollback_checkpoint_tests {
 
         let failure = recover_journal_path_at(&journal_path)
             .expect_err("an uncommitted log without its plan must refuse");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure
                 .message
@@ -12421,7 +12421,7 @@ mod rollback_checkpoint_tests {
     }
 
     #[test]
-    fn missing_stage_uncommitted_log_without_plan_still_refuses() {
+    fn missing_stage_uncommitted_log_without_plan_asks_the_user() {
         let root = temp_root("zinnia-missing-stage-log-without-plan");
         let destination = root.join("out");
         let stage = destination.join(format!(
@@ -12445,7 +12445,7 @@ mod rollback_checkpoint_tests {
 
         let failure = recover_journal_path_at(&journal_path)
             .expect_err("a missing stage does not authenticate a lone log");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure
                 .message

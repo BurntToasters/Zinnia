@@ -1,5 +1,6 @@
 //! States after a crash that the E2E cases cannot make. Their failure modes are S22, S25 to
-//! S28, S31 to S33 and S38 to S47 in `docs/validation/v080-engine.failure-modes.md`.
+//! S28, S31 to S33, S38 to S47, S52, S54, S59 to S61 and S63 in
+//! `docs/validation/v080-engine.failure-modes.md`.
 
 use std::path::{Path, PathBuf};
 
@@ -342,11 +343,9 @@ fn a_half_restored_update_is_not_called_untouched() {
     let failure = job.recover().expect_err("the added volume must stay");
 
     assert!(failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("only partly undone"),
-        "{}",
-        failure.message
-    );
+    for part in ["only partly undone", "2 of 3 files"] {
+        assert!(failure.message.contains(part), "{}", failure.message);
+    }
     assert_eq!(job.content(), before);
 }
 
@@ -367,12 +366,33 @@ fn an_update_with_its_last_volume_back_is_not_called_untouched() {
     let failure = job.recover().expect_err("the added volume must stay");
 
     assert!(failure.can_acknowledge, "{}", failure.message);
-    assert!(
-        failure.message.contains("only partly undone"),
-        "{}",
-        failure.message
-    );
+    for part in ["only partly undone", "2 of 3 files"] {
+        assert!(failure.message.contains(part), "{}", failure.message);
+    }
     assert_eq!(job.content(), before);
+}
+
+/// S63. No new volume is in its place yet.
+#[test]
+fn a_wrong_number_of_moved_volumes_does_not_stop_the_start() {
+    let job = update("wrong-number", AS_IT_IS);
+    for number in 1..=3 {
+        std::fs::remove_file(volume(&job.folder, number)).expect("not published yet");
+    }
+    job.change_journal(|journal| journal.next_archive_identities.fill(None));
+    job.set_moved_old_files(Some(9));
+
+    job.recover()
+        .unwrap_or_else(|failure| panic!("{}", failure.message));
+
+    assert_eq!(
+        job.content(),
+        [
+            "archive.7z.001: old volume 1",
+            "archive.7z.002: old volume 2",
+            "archive.7z.003: old volume 3",
+        ]
+    );
 }
 
 /// S25. A batch has up to 256 records, which is more than 64 KB on Windows. A power cut can
@@ -1262,4 +1282,258 @@ fn an_empty_file_of_the_user_is_not_taken_for_an_unpublished_one() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// S52. An earlier start had put all old volumes back, and Zinnia stopped before it could note
+/// that. Another program does not let anybody read one of them now.
+#[cfg(unix)]
+#[test]
+fn an_old_volume_that_cannot_be_read_is_not_called_missing() {
+    if is_root() {
+        return;
+    }
+    let job = update("unreadable-volume", AS_IT_IS);
+    job.set_moved_old_files(Some(3));
+    for number in 1..=3 {
+        let hidden = archive_backup_path(&job.stage, number - 1);
+        std::fs::rename(hidden, volume(&job.folder, number)).expect("put back");
+    }
+    let unreadable = volume(&job.folder, 2);
+    set_mode(&unreadable, 0o000);
+    let result = job.recover();
+    set_mode(&unreadable, 0o644);
+
+    let failure = result.expect_err("one volume cannot be compared");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    assert!(!failure.message.contains("missing"), "{}", failure.message);
+    let name = unreadable.display().to_string();
+    assert!(failure.message.contains(&name), "{}", failure.message);
+
+    job.recover()
+        .unwrap_or_else(|failure| panic!("{}", failure.message));
+    assert_eq!(
+        job.content(),
+        [
+            "archive.7z.001: old volume 1",
+            "archive.7z.002: old volume 2",
+            "archive.7z.003: old volume 3",
+        ]
+    );
+}
+
+/// An extraction of one file into the folder `inner`, which is another drive, so the file is
+/// copied. It has its final name, or it is still hidden.
+fn copy_to_inner_drive(
+    phase: ExtractJournalPhase,
+    is_visible: bool,
+    replaces: bool,
+) -> Interrupted {
+    let on_inner_drive =
+        |path: &Path| ON_ANOTHER_DRIVE.of(path_identity_with_fingerprint(path).expect("identity"));
+    let job = Interrupted::new("inner", ".zinnia-extract-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let inner = job.folder.join("inner");
+    std::fs::create_dir(&inner).expect("inner drive");
+    std::fs::create_dir(job.stage.join("inner")).expect("staged folder");
+    let (source, target) = (job.stage.join("inner/a.txt"), inner.join("a.txt"));
+    let copy = inner.join(format!(".zinnia-publish-{}", "0".repeat(32)));
+    std::fs::write(&source, "new").expect("staged file");
+    std::fs::write(&copy, "new").expect("copy");
+    let backup = inner.join(format!(".zinnia-replaced-{}", "0".repeat(32)));
+    let replaced = replaces.then(|| {
+        std::fs::write(&backup, "old").expect("old file");
+        ReplacedFile {
+            identity: on_inner_drive(&backup),
+            backup,
+            empty: false,
+            old_name: None,
+        }
+    });
+    let identity = on_inner_drive(&copy);
+    let line = serde_json::json!({ "index": 0, "publish_temp": &copy, "identity": identity });
+    let log_path = move_identity_log_path(&job.stage);
+    std::fs::write(&log_path, format!("{line}\n")).expect("log");
+    if is_visible {
+        std::fs::rename(&copy, &target).expect("final name");
+    }
+    let plan = [MoveRecord {
+        source,
+        target,
+        publish_temp: Some(copy),
+        publish_identity: None,
+        replaced,
+    }];
+    let stage_identity = path_identity(&job.stage).expect("stage identity");
+    let mut journal = empty_journal(&job, job.folder.clone(), stage_identity);
+    if replaces {
+        journal.format_version = CLEANUP_JOURNAL_REPLACE_FORMAT_VERSION;
+    }
+    journal.extract_stage_placement = Some(ExtractStagePlacement::InsideDestination);
+    journal.move_plan_sidecar = true;
+    journal.move_plan_identity = Some(write_move_plan(&job.stage, &plan).expect("plan"));
+    journal.move_identity_log_identity =
+        Some(regular_file_identity_with_fingerprint(&log_path).expect("log identity"));
+    journal.extract_phase = Some(phase);
+    job.save_journal(&journal);
+    job
+}
+
+/// S54. The drive at `inner` is not connected at the first start. Its empty folder is there.
+#[test]
+fn files_on_a_missing_inner_drive_are_not_forgotten() {
+    use ExtractJournalPhase::{Committed, InProgress};
+
+    let mut wrong = Vec::new();
+    for (what, phase, is_visible, replaces) in [
+        ("complete Replace", Committed, true, true),
+        ("new file of a Replace", InProgress, true, true),
+        ("hidden copy of a Replace", InProgress, false, true),
+        ("new file", InProgress, true, false),
+        ("hidden copy", InProgress, false, false),
+    ] {
+        let job = copy_to_inner_drive(phase, is_visible, replaces);
+        let before = job.content();
+        let (inner, elsewhere) = (job.folder.join("inner"), job.root.join("not connected"));
+        std::fs::rename(&inner, &elsewhere).expect("disconnect the drive");
+        std::fs::create_dir(&inner).expect("folder where the drive appears");
+        let first = job.recover();
+        std::fs::remove_dir(&inner).expect("folder where the drive appears");
+        std::fs::rename(&elsewhere, &inner).expect("connect the drive");
+
+        // Only a job that still has to be undone needs an answer.
+        let is_told = match &first {
+            Ok(()) => phase == Committed,
+            Err(failure) => {
+                let hidden_name = if replaces { ".zinnia-replaced-" } else { "" };
+                let text = format!("{} {:?}", failure.message, failure.details);
+                phase == InProgress
+                    && failure.can_acknowledge
+                    && text.contains("a.txt")
+                    && text.contains(hidden_name)
+            }
+        };
+        let is_kept = first.is_ok() || job.content() == before;
+        // The numbers of a file on the other drive are not the real ones in this test.
+        let is_noted = job.journal_path().exists() || pending_stages_path(&job.cache()).exists();
+        if !(is_told && is_kept && is_noted) {
+            wrong.push(format!("{what}: {is_told} {is_kept} {is_noted} {first:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A copied file that has its final name or is still hidden. Its unpacked file is gone, and
+/// nothing can be put back into the hidden folder, as with a folder on another drive.
+#[cfg(unix)]
+fn copy_without_unpacked_file(is_visible: bool, has_old_file: bool) -> Interrupted {
+    let job = extraction(
+        "lonely-copy",
+        AS_IT_IS,
+        Published::Copied,
+        &["a.txt"],
+        |stage, folder| {
+            std::fs::write(stage.join("a.txt"), "new").expect("new file");
+            if has_old_file {
+                std::fs::write(folder.join("a.txt"), "old").expect("old file");
+            }
+        },
+    );
+    if !is_visible {
+        let hidden = format!(".zinnia-publish-{}", "0".repeat(32));
+        std::fs::rename(job.folder.join("a.txt"), job.folder.join(hidden)).expect("hidden copy");
+    }
+    std::fs::remove_file(job.stage.join("a.txt")).expect("taken by the virus scanner");
+    set_mode(&job.stage, 0o555);
+    job
+}
+
+/// S59, for a start and for a job that undoes itself.
+#[cfg(unix)]
+#[test]
+fn a_copy_is_taken_back_without_its_unpacked_file() {
+    if is_root() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for is_visible in [true, false] {
+        for has_old_file in [true, false] {
+            for is_start in [true, false] {
+                let job = copy_without_unpacked_file(is_visible, has_old_file);
+                let result = if is_start {
+                    job.recover().map_err(|failure| failure.message)
+                } else {
+                    rollback_move_records(&job.stage, &job.folder, &plan_of(&job))
+                };
+                let mut left = job.content();
+                left.retain(|line| !line.starts_with(".zinnia-extract-"));
+                let expected: &[&str] = if has_old_file { &["a.txt: old"] } else { &[] };
+                if result.is_err() || left != expected {
+                    wrong.push(format!(
+                        "visible {is_visible}, old file {has_old_file}, start {is_start}: {left:?} {result:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// S60. A complete Replace on a drive that has numbered its files anew.
+#[test]
+fn the_question_about_another_hidden_folder_names_the_old_files() {
+    let job = replaced_file("other-folder", WITH_ANOTHER_FILE_NUMBER);
+    job.change_journal(|journal| journal.extract_phase = Some(ExtractJournalPhase::Committed));
+    let before = job.content();
+
+    let failure = job
+        .recover()
+        .expect_err("the hidden folder is not the recorded one");
+
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let stage = job.stage.display().to_string();
+    for part in [stage.as_str(), ".zinnia-replaced-"] {
+        assert!(failure.message.contains(part), "{}", failure.message);
+    }
+    assert_eq!(job.content(), before);
+}
+
+/// S61. The first volume is back when the second one cannot follow. The next start completes it.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_old_volume_that_cannot_go_back_is_named() {
+    let job = update("locked-volume", AS_IT_IS);
+    job.set_moved_old_files(Some(3));
+    let locked = archive_backup_path(&job.stage, 1);
+    let set_flag = |flag: &str| {
+        let status = std::process::Command::new("chflags")
+            .arg(flag)
+            .arg(&locked)
+            .status();
+        assert!(status.expect("chflags").success());
+    };
+    set_flag("uchg");
+    let result = job.recover();
+    set_flag("nouchg");
+
+    let failure = result.expect_err("the second volume cannot go back");
+    assert!(failure.can_acknowledge, "{}", failure.message);
+    let target = volume(&job.folder, 2).display().to_string();
+    let hidden = locked.display().to_string();
+    for part in [&target, &hidden, "only partly undone", "2 of 3 files"] {
+        assert!(
+            failure.message.contains(part),
+            "{part}: {}",
+            failure.message
+        );
+    }
+
+    job.recover()
+        .unwrap_or_else(|failure| panic!("{}", failure.message));
+    assert_eq!(
+        job.content(),
+        [
+            "archive.7z.001: old volume 1",
+            "archive.7z.002: old volume 2",
+            "archive.7z.003: old volume 3",
+        ]
+    );
 }

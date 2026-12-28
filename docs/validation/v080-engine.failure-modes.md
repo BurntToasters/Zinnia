@@ -348,6 +348,8 @@ R9. Each file fails for the same reason, and the message repeats it for each fil
 says that something is left but not where.
 R10. Something blocks the files for good. The user waits for each result and before each
 later job, although nothing depends on the cleanup.
+R11. A job fails and its cleanup too, each for its own reason. The message gives the reason of the
+cleanup for that of the job: "in use by another app" for a file without permission.
 
 ## Many jobs in a row
 
@@ -528,6 +530,62 @@ S47. A clean-up for a later start gets a wrong record: one that names old files 
 their place, or one of a job that is still undecided. It must never delete an old archive or a replaced
 file that is not proven to be unused.
 
+Found by the fourth review.
+
+S48. A virus scanner or the user takes an unpacked file out of the hidden folder before the log knows
+it: one of a later batch, or one that is still to be copied. Nothing gets its final name before the log
+knows it, so there is nothing to undo for this file. But the job cannot undo itself, and the start
+blocks every job (`extract-staged-file-gone`, `extract-staged-copy-gone`, `vanished-files`).
+S49. The same with a file that the log knows already, while the job runs, also with one that has its
+final name already. The job undoes everything, but the recovery after it finds the file neither here nor
+there, and refuses every job until the user has answered at the next start. The message of the job names
+no file and no reason (`vanished-files`).
+S50. The hidden old file of a Replace or a hidden old volume was changed, for example by a program that
+still had it open. The start blocks every job (`extract-hidden-old-file-changed`,
+`create-hidden-old-volume-changed`). The same with a hidden copy, for example when Finder puts a
+`.DS_Store` into it (`extract-hidden-copy-changed`). Nothing of it is used, and the message names it.
+S51. A message has named the hidden old archive, and the user renames or copies it to open it. The start
+blocks every job because of the new name (`create-hidden-old-archive-renamed`). A copy belongs to the
+user and changes nothing (`create-hidden-old-volume-copied`).
+S52. The user has copied a hidden old volume back to its place, or an earlier start has put it back and
+another program does not let Zinnia read it now. The start says that the volume is missing
+(`create-old-volume-copied-back`; isolated test:
+`an_old_volume_that_cannot_be_read_is_not_called_missing`).
+S53. A job is settled, but its hidden folder is not the recorded one: somebody has put it back from a
+copy, or the drive numbers its files anew each time it is connected, as with `sshfs`. The hidden files
+stay for good, and no text says so (`create-committed-folder-put-back`).
+S54. A folder inside the destination is the place of another drive, and that drive is not connected at
+the start. Hidden old files on it are forgotten, and new files on it are taken for undone. Isolated
+test: `files_on_a_missing_inner_drive_are_not_forgotten`.
+S55. A problem does not go away: a file can no longer be read, a permission is lost, or a sector is
+damaged. Each start fails without Accept, so every job is blocked for good
+(`extract-published-file-unreadable`). No failure of the undo may be without a way out. The text says
+that Zinnia tries again, and where hidden old files are.
+S56. A job fails in the middle of moving files and undoes everything, but its hidden folder or its
+copy of the archive cannot be deleted. The user is not told that something is left (`vanished-files`).
+S57. The same job leaves nothing, but its hidden folders stay in the list of folders to clean up until
+the next start (`vanished-files`).
+
+Found by the review of these changes.
+
+S58. A virus scanner takes a copied file twice, because both have the same content: the unpacked file,
+and the copy under its hidden or its final name. The job undoes everything but says that it could not,
+and every later job is refused until the user has answered (`vanished-files`). When the copy was still
+hidden, the message names no file and no reason. Isolated test: `a_vanished_copy_is_undone_and_named`.
+S59. The unpacked file of a copy vanishes, and the copy is on another drive. The undo wants to rename
+the copy back, which does not work between two drives. It fails at every start, and the old file of a
+Replace stays hidden. Isolated test: `a_copy_is_taken_back_without_its_unpacked_file`.
+S60. The question of S53 does not say where the hidden old files of a Replace are. Isolated test:
+`the_question_about_another_hidden_folder_names_the_old_files`.
+S61. An old volume cannot go back while others are back already. The message names no file, does not say
+that the job is half undone, and counts only the hidden volumes, so the archive seems to have fewer of
+them. Isolated tests: `an_old_volume_that_cannot_go_back_is_named` (macOS) and
+`a_half_restored_update_is_not_called_untouched`.
+S62. The drive goes away while files are moved to its root, and the folder where it appears stays. The
+message blames a virus scanner. Isolated test: `a_lost_hidden_folder_is_not_blamed_on_a_virus_scanner`.
+S63. The journal of an update names more moved volumes than the archive had, because it is damaged.
+Zinnia crashes at every start. Isolated test: `a_wrong_number_of_moved_volumes_does_not_stop_the_start`.
+
 A job is settled when it is complete, when it was undone, or when it had not given a file its final
 name. The start tries once to delete its files. What stays goes to the pending list together with the
 whole journal (`settled_job` in `pending-stages.json`), and each start tries again. Before that it
@@ -540,6 +598,15 @@ Known limits:
 - An old file of a complete Replace was changed after it was hidden, for example by a program that
   still had it open. It stays under its hidden name, and only the log names it. When a hidden volume
   of an updated archive was changed, all hidden files of that job stay.
-- Somebody changes a hidden `.zinnia-publish-` file or folder after a crash, or Finder adds a
-  `.DS_Store` to such a folder. The start refuses every job until it is deleted by hand. The
-  message names it.
+- A drive numbers its files anew each time it is connected, as with `sshfs`, and it was not connected
+  at the start. The hidden files of a settled job stay there, and only the log names them.
+- 0.7.x drops `settled_job` when it changes the list of hidden folders. The files of such a job then stay.
+- Some failures come before the undo and still offer no Accept: the journal cannot be read or its
+  folder cannot be saved, 7-Zip of the interrupted job cannot be stopped, or the journal contradicts
+  itself. Another start can help with the first three. Only damage or an edit causes the last one.
+- A folder inside the destination is on another drive, and that drive has another number after a
+  restart, which happens on Linux. The start then asks the user about files that nobody has changed.
+- Zinnia stops right after it has made an empty hidden folder in another place, and somebody puts a
+  file into that folder. It stays, and only the log names it.
+- A virus scanner takes an unpacked file away before the job makes its list of moves, or before a new
+  folder gets its name. The job does not notice that this file is missing.

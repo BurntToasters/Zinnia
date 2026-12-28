@@ -50,9 +50,10 @@ These notes cover everything since `v0.7.1`.
 - **Linux:** Jobs on FAT32 and exFAT drives no longer fail when the computer runs short of memory.
 - **Compress:** When Zinnia cannot replace a split archive because one of its files is in use, the old archive stays complete. Before, parts of it were hidden until the next job.
 - **Recovery:** Files that cannot be cleaned up after a job no longer block the next one. Before, you had to start Zinnia again.
-- **Recovery:** After a crash, a folder that you moved or deleted, or an archive that you changed, no longer blocks every later job. Your files stay as they are, and Zinnia names what it could not undo.
+- **Recovery:** After a crash, a folder that you moved or deleted, an archive that you changed or a file that cannot be read no longer blocks every later job. You can always choose to continue. Your files then stay as they are, and Zinnia names what it could not undo.
 - **Recovery:** A start after a crash cleans up hidden files that stayed before, and it asks you only when there is something to decide. A drive that has another number after a restart is recognized.
 - **Extract:** A full or unplugged drive gives a clear message and leaves no hidden files that keep it full.
+- **Extract:** When a virus scanner removes a file in the middle of a job, Zinnia undoes the job and names the file. Before, it also refused every later job.
 - **macOS:** A finished extraction no longer fails because Finder adds a `.DS_Store` at the same moment.
 - **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.
 - **Progress:** The time left no longer counts the time in which you type a password, and it is right for every archive of a batch.

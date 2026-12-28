@@ -163,14 +163,14 @@ operations:
   uncommitted run fails or stops, startup
   recovery rolls back what it can before the next operation. A record whose
   published target changed, whose staged and published copies are both missing,
-  whose folder was moved, deleted or replaced by a link, or whose replaced
-  original backup is missing is kept and reported as a conflict instead of being
-  rolled back. Recovery never follows such a link. A verified replaced original is
-  restored; when the published target changed, the original stays under its
-  hidden name and both paths are named. The publish identity is recorded before a
-  name becomes visible. When it is missing, no backup exists, and the staged file
-  is still present or the whole stage is gone, Zinnia never wrote that name: a file
-  there belongs to the user, stays as it is and does not block recovery. A publish
+  whose folder was moved, deleted or replaced by a link or whose drive is not
+  connected, or whose replaced original backup is missing or was changed is kept and
+  reported as a conflict instead of being rolled back. Recovery never follows such a
+  link. A verified replaced original is restored; when the published target changed,
+  the original stays under its hidden name and both paths are named. The publish
+  identity is recorded before a name becomes visible. When it is missing and no backup
+  exists, Zinnia never wrote that name: a file there belongs to the user, stays as it
+  is and does not block recovery. A publish
   temporary gets its content only after its identity is recorded, so without an
   identity only an empty one is removed. A visible file or folder gets a random
   `.zinnia-quarantine-<32 hex>` name right before it is deleted. When Zinnia stops in
@@ -179,8 +179,11 @@ operations:
   interrupted archive job is undone as a whole or not at all: when a file with one of
   its names was changed or added since then, or a file of the archive from before is
   missing, every file stays as it is, and the user is told where the archive from
-  before is. A backup whose identity changed, a missing identity in any other
-  state, malformed plans, unsafe paths and real I/O errors remain hard failures.
+  before is. Malformed plans, unsafe paths and real I/O errors stop the undo of the
+  files that they concern. They can come again at every start, so the user can accept
+  these states too, and the banner says where hidden originals are. Accept is not
+  offered when the undo did not begin: the journal cannot be read or contradicts
+  itself, its folder cannot be saved, or 7-Zip of the interrupted job cannot be stopped.
   The banner names examples, and per-conflict details are logged.
   Accepting clears the recovery marker only and never changes files. If a
   format 2 journal's destination is unreachable, the user is told to reconnect

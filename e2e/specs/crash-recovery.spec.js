@@ -1424,8 +1424,17 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
 
     const currentManifest = treeManifest(CASE.root);
     const preManifest = readJsonIfPresent(CASE.preManifestFile);
-    const leftovers = findLeftovers(CASE.root);
+    const userFiles = CASE.fixtureChange?.userFiles ?? [];
+    const leftovers = findLeftovers(CASE.root).filter(
+      (name) => !userFiles.includes(name),
+    );
     assert.deepEqual(leftovers, [], "recovery left stage or sidecar files");
+    for (const name of userFiles) {
+      const [before, now] = [preManifest, currentManifest].map((manifest) =>
+        fileEntry(manifest, name),
+      );
+      assert.deepEqual(now, before, `recovery changed ${name} of the user`);
+    }
     if (CASE.deleteEmptyStageAfterCrash) {
       assert.ok(CASE.fixtureChange, "the case needs its fixture change");
       assert.equal(
@@ -2023,7 +2032,7 @@ describe(`crash recovery ${CASE?.id ?? "(missing case)"}`, () => {
     await waitForArchiveIdle();
     assert.deepEqual(
       findLeftovers(CASE.root),
-      [],
+      CASE.fixtureChange?.userFiles ?? [],
       "new operation left stage files",
     );
     const producedFile =

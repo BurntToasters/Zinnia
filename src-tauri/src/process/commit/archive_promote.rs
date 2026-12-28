@@ -4,9 +4,9 @@
 use super::super::journal::path_identity;
 use super::super::journal::{
     ensure_path_identity, ensure_recovery_path_unchanged, file_identities_match, file_identity,
-    identity_with_file_content, identity_with_fingerprint_from, regular_file_identity,
-    regular_file_identity_with_fingerprint, remove_regular_file_if_matches, sync_directory,
-    FileIdentity,
+    files_beside_stage, identity_with_file_content, identity_with_fingerprint_from,
+    regular_file_identity, regular_file_identity_with_fingerprint, remove_regular_file_if_matches,
+    sync_directory, FileIdentity,
 };
 use super::super::staging::path_entry_exists;
 use super::super::{ArchiveDestinationSnapshot, CleanupPlan};
@@ -412,28 +412,7 @@ pub(crate) fn promote_archive_family(
 /// Fail closed: if the parent is missing, cannot be listed, or an entry cannot be
 /// read, assume backups may exist.
 pub(crate) fn archive_stage_has_recovery_backups(stage_dir: &std::path::Path) -> bool {
-    let Some(parent) = stage_dir.parent() else {
-        return true;
-    };
-    let Some(stage_name) = stage_dir.file_name().and_then(|name| name.to_str()) else {
-        return true;
-    };
-    let prefix = format!("{stage_name}.backup-");
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(_) => return true,
-    };
-    for entry in entries {
-        match entry {
-            Ok(entry) => {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    return true;
-                }
-            }
-            Err(_) => return true,
-        }
-    }
-    false
+    !matches!(files_beside_stage(stage_dir), Ok(false))
 }
 
 /// After a failed commit, only scrub staging when it cannot be needed for recovery.

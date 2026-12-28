@@ -12,9 +12,10 @@ use super::super::commit::{
 };
 use super::super::journal::{
     cleanup_journal_path, clear_cleanup_journal_at, file_identities_match, leave_stages_for_later,
-    mark_archive_journal_undone, mark_extract_journal_rolled_back_at, read_cleanup_journal_at,
-    stage_folder_unreachable, write_cleanup_journal_with_policy, ArchiveJournalPhase,
-    CleanupJournal, CleanupJournalGuard, ExtractJournalPhase,
+    mark_archive_journal_undone, mark_extract_journal_rolled_back_at, plan_stage_dirs,
+    read_cleanup_journal_at, stage_folder_unreachable, unregister_plan_stages,
+    write_cleanup_journal_with_policy, ArchiveJournalPhase, CleanupJournal, CleanupJournalGuard,
+    ExtractJournalPhase,
 };
 use super::super::quota::monitor_extract_quota_with_manifest;
 use super::super::recovery::{
@@ -23,9 +24,9 @@ use super::super::recovery::{
 };
 use super::super::staging::{
     assert_extract_archive_members_safe_with_summary, assert_update_encryption_policy,
-    create_publish_stage_dir_inside, operation_output_path, prepare_cleanup_plan_with_cancel,
-    rewrite_archive_output, rewrite_archive_update_output, rewrite_extract_archive,
-    rewrite_extract_output, PreparationPlanError,
+    create_publish_stage_dir_inside, operation_output_path, path_entry_exists,
+    prepare_cleanup_plan_with_cancel, rewrite_archive_output, rewrite_archive_update_output,
+    rewrite_extract_archive, rewrite_extract_output, PreparationPlanError,
 };
 use super::super::{
     ensure_idle_mut, lock_process, release_preparation_failure_best_effort,
@@ -2346,7 +2347,10 @@ pub(super) async fn run_7z_inner(
             (None, _) => Ok(Ok(())),
             (Some(reason), None) => Ok(Err(reason.to_string())),
             (Some(reason), Some(error)) => {
-                Ok(Err(with_files_left_note(&format!("{reason} {error}"))))
+                let reason = reason.trim_end_matches('.');
+                Ok(Err(with_files_left_note(&format!(
+                    "{reason}; staging cleanup also failed: {error}"
+                ))))
             }
         }
     } else {
@@ -2669,7 +2673,15 @@ pub(super) async fn run_7z_inner(
                             // for the outer clear.
                             journal_retained_slot
                                 .store(true, std::sync::atomic::Ordering::Release);
-                            return Ok(Err(error));
+                            let is_left = plan_stage_dirs(&finalize_plan)
+                                .iter()
+                                .any(|folder| !matches!(path_entry_exists(folder), Ok(false)));
+                            unregister_plan_stages(&finalize_plan);
+                            if !is_left {
+                                return Ok(Err(error));
+                            }
+                            remember_files_left();
+                            return Ok(Err(with_files_left_note(&error)));
                         }
                         // Keep stage for journal recovery (update backups / extract merge).
                         Err(format!("{error} Staging was kept for recovery."))

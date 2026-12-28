@@ -2,6 +2,7 @@
 
 use tauri::Manager;
 
+use crate::process::commit::archive_backup_index;
 use crate::process::staging::path_entry_exists;
 use crate::process::CleanupPlan;
 
@@ -409,8 +410,7 @@ pub(crate) fn plan_stage_dirs(plan: &CleanupPlan) -> Vec<std::path::PathBuf> {
 /// was unplugged, or is no folder any more. Nothing there can be removed now. The
 /// pending record then stays, so a later start removes the stage once the folder is back.
 ///
-/// The folder where a drive appears can also stay behind, as with an entry in `fstab`. It is
-/// empty then, and on another drive than the one in `identity`.
+/// The folder where a drive appears can also stay behind, as with an entry in `fstab`.
 pub(crate) fn stage_folder_unreachable(
     stage: &std::path::Path,
     identity: Option<&FileIdentity>,
@@ -420,11 +420,14 @@ pub(crate) fn stage_folder_unreachable(
     let Some(folder) = stage.parent().filter(is_folder) else {
         return true;
     };
-    let is_empty = || std::fs::read_dir(folder).is_ok_and(|mut files| files.next().is_none());
-    identity.is_some_and(|stage| {
-        path_identity(folder).is_ok_and(|folder| !identities_share_volume(&folder, stage))
-            && is_empty()
-    })
+    identity.is_some_and(|stage| is_place_of_missing_drive(folder, stage))
+}
+
+/// Whether `folder` is only the place where a drive appears that is not connected now: it is
+/// empty, and on another drive than `identity`, which is of something that was in it.
+pub(crate) fn is_place_of_missing_drive(folder: &std::path::Path, identity: &FileIdentity) -> bool {
+    path_identity(folder).is_ok_and(|folder| !identities_share_volume(&folder, identity))
+        && std::fs::read_dir(folder).is_ok_and(|mut files| files.next().is_none())
 }
 
 pub(crate) fn unregister_plan_stages_strict(plan: &CleanupPlan) -> Result<(), String> {
@@ -532,14 +535,9 @@ pub(crate) fn files_beside_stage(stage: &std::path::Path) -> Result<bool, String
     let parent = stage
         .parent()
         .ok_or_else(|| "Transaction stage has no parent directory.".to_string())?;
-    let stage_name = stage
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "Transaction stage has an invalid name.".to_string())?;
-    let prefix = format!("{stage_name}.backup-");
     for entry in std::fs::read_dir(parent).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if archive_backup_index(stage, &entry.file_name()).is_some() {
             return Ok(true);
         }
     }

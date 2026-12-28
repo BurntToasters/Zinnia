@@ -510,6 +510,7 @@ fn recorded_old_archive_files(journal: &CleanupJournal) -> usize {
     journal
         .previous_archive_moved
         .unwrap_or(if is_named { all } else { 0 })
+        .min(all)
 }
 
 fn moved_old_archive_files(journal: &CleanupJournal, backup_presence: &[bool]) -> usize {
@@ -521,21 +522,37 @@ fn moved_old_archive_files(journal: &CleanupJournal, backup_presence: &[bool]) -
 
 /// Files of the old archive that Zinnia moved aside and that are neither hidden nor back in
 /// their place. The new archive can then be the only complete one, so it must stay. Any other
-/// file can have the old name, so its content counts.
+/// file can have the old name, so its content counts, and the user can have copied it back.
 fn missing_old_archive_files(
     journal: &CleanupJournal,
     backup_presence: &[bool],
-) -> Vec<std::path::PathBuf> {
-    let is_back = |index: usize| {
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut missing = Vec::new();
+    for index in 0..moved_old_archive_files(journal, backup_presence) {
         let target = &journal.previous_archive_family[index];
-        journal.previous_archive_identities[index]
-            .as_ref()
-            .is_some_and(|old| ensure_recovery_path_unchanged(target, old).is_ok())
+        let old = journal.previous_archive_identities[index].as_ref();
+        if !backup_presence[index] && !has_recorded_content(target, old)? {
+            missing.push(archive_backup_path(&journal.stage, index));
+        }
+    }
+    Ok(missing)
+}
+
+fn has_recorded_content(
+    path: &std::path::Path,
+    recorded: Option<&FileIdentity>,
+) -> Result<bool, String> {
+    let Some(content) = recorded.and_then(FileIdentity::fingerprint) else {
+        return Ok(false);
     };
-    (0..moved_old_archive_files(journal, backup_presence))
-        .filter(|index| !backup_presence[*index] && !is_back(*index))
-        .map(|index| archive_backup_path(&journal.stage, index))
-        .collect()
+    if !path_entry_exists(path)? {
+        return Ok(false);
+    }
+    match identity_with_content(path) {
+        Ok(actual) => Ok(actual.fingerprint() == Some(content)),
+        Err(ContentError::Changed(_)) => Ok(false),
+        Err(ContentError::Failed(error)) => Err(error),
+    }
 }
 
 fn missing_old_archive_failure(
@@ -584,6 +601,55 @@ fn is_partly_undone(journal: &CleanupJournal, backup_presence: &[bool]) -> bool 
     new_one_was_deleted || old_one_is_back
 }
 
+/// `hidden` are the files of the old archive that are still hidden, out of `all`.
+fn old_archive_text(hidden: &[std::path::PathBuf], all: usize) -> String {
+    let count = hidden.len();
+    match hidden {
+        [] => String::new(),
+        [first, ..] if count < all => format!(
+            " {count} of {all} files of the archive from before are still hidden, the first is {}.",
+            first.display()
+        ),
+        [only] => format!(" The archive from before is {}.", only.display()),
+        [first, ..] => format!(
+            " The archive from before is in {count} files, the first is {}.",
+            first.display()
+        ),
+    }
+}
+
+/// Where originals of the user can still be hidden, for the text of a failure, and the files
+/// when they are known.
+fn hidden_originals(journal: &CleanupJournal) -> (String, Vec<std::path::PathBuf>) {
+    // An old file is moved aside only after its record, and an undone job has put all back.
+    let has_records = recorded_log_length(journal.move_identity_log_identity.as_ref()) > 0;
+    if replaces_files(journal) && has_records && !extract_journal_is_rolled_back(journal) {
+        let text = format!(
+            " Files that it replaced may still be hidden in {}, under names that start with .zinnia-replaced-.",
+            journal.destination.display()
+        );
+        return (text, Vec::new());
+    }
+    let all = journal.previous_archive_family.len();
+    let presence: Result<Vec<bool>, String> = (0..all)
+        .map(|index| path_entry_exists(&archive_backup_path(&journal.stage, index)))
+        .collect();
+    let Ok(presence) = presence else {
+        let hint = format!(" {}", archive_original_backup_hint(journal));
+        return (hint, Vec::new());
+    };
+    let files = old_archive_files(journal, &presence);
+    let state = if !files.is_empty()
+        && !archive_journal_is_committed(journal)
+        && is_partly_undone(journal, &presence)
+    {
+        " The job is only partly undone."
+    } else {
+        ""
+    };
+    (format!("{state}{}", old_archive_text(&files, all)), files)
+}
+
 /// The answer when the user has changed or added a file of the archive since the crash.
 /// Putting back only a part would mix two archives, so everything stays as it is.
 fn changed_archive_failure(
@@ -592,15 +658,7 @@ fn changed_archive_failure(
     backup_presence: &[bool],
 ) -> RecoveryFailure {
     let old = old_archive_files(journal, backup_presence);
-    let old_archive = match old.as_slice() {
-        [] => String::new(),
-        [only] => format!(" The archive from before is {}.", only.display()),
-        [first, ..] => format!(
-            " The archive from before is in {} files, the first is {}.",
-            old.len(),
-            first.display()
-        ),
-    };
+    let old_archive = old_archive_text(&old, backup_presence.len());
     let (undone, files) = if is_partly_undone(journal, backup_presence) {
         ("only partly undone", "")
     } else {
@@ -639,7 +697,7 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), R
         &journal.previous_archive_identities,
     )?;
     let backup_presence = validated.archive_backups_present;
-    let missing = missing_old_archive_files(journal, &backup_presence);
+    let missing = missing_old_archive_files(journal, &backup_presence)?;
     if !missing.is_empty() {
         return Err(missing_old_archive_failure(
             journal,
@@ -713,7 +771,13 @@ pub(crate) fn rollback_archive_journal(journal: &CleanupJournal) -> Result<(), R
         if !validate_archive_backup(journal, index, &backup)? {
             continue;
         }
-        super::commit::rename_file_no_replace_typed(&backup, target)?;
+        super::commit::rename_file_no_replace_typed(&backup, target).map_err(|error| {
+            error.with_context(format!(
+                "Could not restore {} from {}",
+                target.display(),
+                backup.display()
+            ))
+        })?;
         restored_any = true;
         let identity = archive_backup_identity(journal, index)?;
         ensure_recovery_path_unchanged(target, identity)?;
@@ -1173,6 +1237,27 @@ fn recover_journal_path(path: &std::path::Path) -> Result<(), RecoveryFailure> {
     }
 }
 
+/// A failure can come again at each start, for example because of a file that cannot be read any
+/// more. Accept changes no file, so the user can always choose it instead of being blocked.
+fn with_way_out(failure: RecoveryFailure, journal: &CleanupJournal) -> RecoveryFailure {
+    if failure.kind != RecoveryKind::Error {
+        return failure;
+    }
+    let mut details = failure.details;
+    let (originals, files) = hidden_originals(journal);
+    if !files.is_empty() {
+        details.push(format!(
+            "Recovery conflict: the archive from before is kept as: {}",
+            path_list(&files)
+        ));
+    }
+    RecoveryFailure::acknowledgeable(format!(
+        "{}.{originals} Start Zinnia again to repeat this, or Accept to keep everything as it is and continue.",
+        failure.message.trim_end_matches('.')
+    ))
+    .with_details(details)
+}
+
 /// Nothing deletes the hidden folder after Accept, so the user has to know about it. What an
 /// archive job has in there can be the only complete archive.
 fn name_hidden_folder(mut failure: RecoveryFailure, journal: &CleanupJournal) -> RecoveryFailure {
@@ -1218,7 +1303,8 @@ fn recover_loaded_journal(
     // Stop it before any rollback touches that stage.
     stop_recorded_child(journal)?;
     let _drive = recognize_drive_of_job(journal);
-    finish_or_undo_job(path, journal).map_err(|failure| name_hidden_folder(failure, journal))
+    finish_or_undo_job(path, journal)
+        .map_err(|failure| name_hidden_folder(with_way_out(failure, journal), journal))
 }
 
 /// The recorded identity of the hidden folder, when its name and its place are those of a job.
@@ -1472,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_conflict_details_do_not_unlock_accept() {
+    fn mixed_failure_offers_accept_and_keeps_the_details() {
         let root = temp_root("zinnia-recovery-mixed-details");
         let destination = root.join("out");
         let stage = destination.join(".zinnia-extract-0123456789abcdef0123456789abcdef");
@@ -1529,17 +1615,13 @@ mod tests {
         .expect("write the real journal");
 
         let failure = recover_missing_extract_stage_failure(&journal, &journal_path)
-            .expect_err("the unsafe record keeps the recovery hard");
-        assert!(!failure.can_acknowledge, "{}", failure.message);
+            .expect_err("the unsafe record is not undone");
+        let failure = with_way_out(failure, &journal);
+        assert!(failure.can_acknowledge, "{}", failure.message);
         assert!(
             failure
                 .message
                 .contains("unsafe extraction recovery move plan"),
-            "{}",
-            failure.message
-        );
-        assert!(
-            !failure.message.contains("(os error 45)"),
             "{}",
             failure.message
         );
@@ -1551,7 +1633,7 @@ mod tests {
             "the mixed conflict must still be logged: {:?}",
             failure.details
         );
-        assert!(matches!(failure.kind, RecoveryKind::Error));
+        assert!(journal_path.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -228,13 +228,19 @@ const RECOVERY_REFUSAL =
 export const FILES_LEFT_NOTE =
   "Some files of this job could not be cleaned up yet. Zinnia tries again before the next job.";
 
+/** Joins the error of a job and the one of its cleanup, which is not why the job failed. */
+const CLEANUP_ALSO_FAILED =
+  /; (?:also failed to (?:clean staging|clear recovery journal)|(?:staging|recovery journal) cleanup also failed): /;
+
 /** User-visible text for a rejected backend `invoke`; never raw 7-Zip output. */
 export function userFacingBackendError(detail: string): string {
   // It names the state and the way out, which a general hint would hide.
   if (detail.startsWith(RECOVERY_REFUSAL)) return detail;
   if (detail.endsWith(FILES_LEFT_NOTE)) {
-    const reason = detail.slice(0, -FILES_LEFT_NOTE.length).trimEnd();
-    return `${userFacingBackendError(reason)} ${FILES_LEFT_NOTE}`;
+    const errors = detail.slice(0, -FILES_LEFT_NOTE.length).trimEnd();
+    const [reason = errors] = errors.split(CLEANUP_ALSO_FAILED, 1);
+    const text = userFacingBackendError(reason);
+    return `${text}${/[.!?]$/.test(text) ? "" : "."} ${FILES_LEFT_NOTE}`;
   }
   const hint = describe7zError("", detail);
   if (hint) return hint;

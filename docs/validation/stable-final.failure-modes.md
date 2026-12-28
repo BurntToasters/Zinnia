@@ -32,9 +32,9 @@ Accept, and blocks every extract and compress job.
 R2. The same with Replace, where the user edits an original that the job had not
 moved aside yet.
 R3. The relaxed rule deletes or renames the user's file.
-R4. The relaxed rule hides a real loss: the staged source is missing, a publish
-temp is present, or a backup exists without a publish identity. These must stay
-hard errors.
+R4. The relaxed rule hides a real loss: a publish temp with content is present,
+or a backup exists without a publish identity while something has the final name.
+The message must name both files.
 R5. Records after the unreached one are not rolled back, so files that Zinnia
 did publish stay in the destination.
 R6. The stage or the journal is left behind after a recovery that succeeded.
@@ -46,7 +46,7 @@ the same name before the next start. Recovery refuses and blocks every job.
 C2. The archive name appears during the run, the promotion refuses to overwrite
 it, and the cleanup then fails on the same file.
 C3. The relaxed rule leaves a half-published archive in place while its original
-is still waiting in a backup. That case must stay a hard error.
+is still waiting in a backup. The message must name the backup.
 C4. The relaxed rule deletes the user's archive.
 
 ## AppleDouble sidecars
@@ -156,7 +156,7 @@ G6. The stage moves inside the destination before the refusal runs.
 | H6, H7           | `e2e/wdio.conf.js` runs in every suite, so the full E2E run covers it.                                                                                      |
 | R1, R3, R5, R6   | Crash case `extract-mid-batch-user-file`.                                                                                                                   |
 | R2               | Crash case `extract-replace-mid-batch-user-edit`.                                                                                                           |
-| R4               | Existing Rust tests `recovery_replace_missing_identity_with_present_target_is_hard` and `recovery_direct_missing_pair_without_identity_is_hard`, unchanged. |
+| R4               | Rust tests `recovery_replace_missing_identity_with_present_target_is_a_conflict` and `recovery_replace_missing_pair_with_foreign_temp_restores_the_old_file`. |
 | C1, C4           | Crash cases `create-after-journal-user-archive` and `create-before-promote-user-archive`.                                                                   |
 | C3               | Existing Rust test `archive_journal_rollback_preserves_published_volume_without_identity`, unchanged.                                                       |
 | S1               | Crash case `extract-mid-promotion-user-sidecar`.                                                                                                            |
@@ -173,5 +173,5 @@ G6. The stage moves inside the destination before the refusal runs.
 
 C2 is covered by the same rule as C1: the destination check runs before an
 identity is recorded. A file that appears after that check and before the
-publish still stops recovery with a hard error, because the recorded identity
-does not match. That is the safe result.
+publish still stops the recovery, because the recorded identity does not match.
+The user is asked, and every file stays.

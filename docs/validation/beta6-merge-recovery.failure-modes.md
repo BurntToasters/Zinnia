@@ -72,8 +72,8 @@ No other source file is touched.
    kind and the examples are not explained. The count text is checked by the
    same recovery test (the message contains "kept because the replaced original
    has no content fingerprint").
-7. F2.7: A fingerprinted backup with a changed identity must still be a hard
-   error, not a conflict. Covered by the existing `recovery_altered_backup_stays_a_hard_error`
+7. F2.7: A fingerprinted backup with a changed identity is another conflict, and
+   a hard error of a live rollback. Covered by `recovery_altered_backup_is_a_conflict`
    and `recovery_refuses_a_backup_whose_identity_changed`.
 8. F2.8: A missing unproven backup (no file at B) must not take the new branch.
    Covered by the existing `recovery_missing_replaced_backup_keeps_new_file`.
@@ -91,16 +91,16 @@ No other source file is touched.
 3. F3.3: The publish temp is planned but missing. This is not the verified case,
    so today's missing-backup conflict must stay. Covered by
    `recovery_user_edit_with_missing_temp_keeps_the_backup_conflict`.
-4. F3.4: The publish temp is present but changed. The existing verification
-   refuses it first, so the result stays a hard error. Covered by
-   `recovery_user_edit_with_changed_publish_temp_stays_hard`.
+4. F3.4: The publish temp is present but changed. It is kept and named, and so is
+   the user's file. Covered by
+   `recovery_user_edit_with_changed_publish_temp_is_a_conflict`.
 5. F3.5: The staged source is missing. The new object may have been published
    from the staged copy, so the missing-backup conflict must stay. Covered by
    `recovery_user_edit_without_source_keeps_the_backup_conflict`.
 6. F3.6: A verified temp must never be removed unless the new branch is taken.
    The existing branch that removes it when the target is missing is unchanged
-   and covered by `recovery_replace_missing_pair_with_foreign_temp_is_hard`
-   and the existing missing-stage tests.
+   and covered by the missing-stage tests. A temp that is not verified stays:
+   `recovery_replace_missing_pair_with_foreign_temp_restores_the_old_file`.
 
 ## Fix 4: missing published object wording
 

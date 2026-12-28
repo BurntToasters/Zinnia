@@ -12,16 +12,16 @@ use self::move_plan::{
 };
 use self::publish_records::{
     direct_batch_end, journal_direct_batch, preflight_publish_target, publish_direct_record,
-    publish_target_local_copy, rollback_after_publish_error, ExtractArtifactRecorder,
+    publish_target_local_copy, rollback_after_publish_error, undo_merge, ExtractArtifactRecorder,
     MergeBatchEvent,
 };
 use self::replaced::{remove_committed_backups, target_folders};
-use self::rollback::{first_errors, rollback_move_records_impl};
+use self::rollback::first_errors;
 use super::super::journal::{
     ensure_path_identity, file_identities_match, leave_stages_for_later, move_plan_path,
     path_entry_identity, path_identity_with_fingerprint, remove_regular_file_if_matches,
-    sync_directory, unregister_plan_stages, unregister_plan_stages_strict, FileIdentity,
-    JournalWriteFailure, KnownEntry, MoveRecord,
+    unregister_plan_stages, unregister_plan_stages_strict, FileIdentity, JournalWriteFailure,
+    KnownEntry, MoveRecord,
 };
 use super::super::staging::{assert_real_directory, path_entry_exists};
 use super::super::CleanupPlan;
@@ -440,13 +440,14 @@ where
             let published = preflight_publish_target(staged, destination, &plan[index])
                 .map_err(CommitError::rollback_safe)
                 .and_then(|()| {
-                    publish_target_local_copy(recorder, &mut identity_log, &mut plan, index)
+                    publish_target_local_copy(recorder, &mut identity_log, staged, &mut plan, index)
                 });
             if let Err(error) = published {
                 if error.is_visible_but_unconfirmed() {
                     return Err(error);
                 }
                 return Err(rollback_after_publish_error(
+                    recorder,
                     staged,
                     destination,
                     &plan,
@@ -457,20 +458,21 @@ where
             #[cfg(feature = "e2e")]
             if index == 0 {
                 crate::process::e2e_crash::crash_point("mid-promotion");
+                crate::process::e2e_crash::pause_thread_point("mid-promotion");
             }
             index += 1;
             continue;
         }
         let end = direct_batch_end(&plan, index);
-        let checked = match journal_direct_batch(
+        let logged = match journal_direct_batch(
             recorder,
             &mut identity_log,
             staged,
             destination,
-            &mut plan,
+            &plan,
             index..end,
         ) {
-            Ok(checked) => checked,
+            Ok(logged) => logged,
             Err(error) if error.is_visible_but_unconfirmed() => return Err(error),
             Err(error) if !*moving => {
                 return Err(discard_move_records(
@@ -482,6 +484,7 @@ where
             }
             Err(error) => {
                 return Err(rollback_after_publish_error(
+                    recorder,
                     staged,
                     destination,
                     &plan,
@@ -491,7 +494,7 @@ where
             }
         };
         *moving = true;
-        for (batch_index, checked) in (index..end).zip(&checked) {
+        for (batch_index, logged) in (index..end).zip(&logged) {
             let published = publish_direct_record(
                 recorder,
                 &mut identity_log,
@@ -499,7 +502,7 @@ where
                 destination,
                 &mut plan,
                 batch_index,
-                checked,
+                logged,
             )
             .and_then(|()| {
                 recorder
@@ -514,6 +517,7 @@ where
                     return Err(error);
                 }
                 return Err(rollback_after_publish_error(
+                    recorder,
                     staged,
                     destination,
                     &plan,
@@ -524,6 +528,7 @@ where
             #[cfg(feature = "e2e")]
             if batch_index == 0 {
                 crate::process::e2e_crash::crash_point("mid-promotion");
+                crate::process::e2e_crash::pause_thread_point("mid-promotion");
             }
             #[cfg(feature = "e2e")]
             if batch_index == index && end - index > 1 {
@@ -551,7 +556,7 @@ where
             if error.is_visible_but_unconfirmed() {
                 return Err(error);
             }
-            let rollback = rollback_move_records_impl(staged, destination, &plan, true);
+            let rollback = undo_merge(recorder, staged, destination, &plan);
             return Err(match rollback {
                 Ok(()) => error,
                 Err(rollback_error) => error.with_context(format!(
@@ -567,14 +572,7 @@ where
     changed.extend(destination.parent().map(std::path::Path::to_path_buf));
     changed.push(destination.to_path_buf());
     if let Err(error) = crate::fs_secure::sync_directories(&changed) {
-        let rollback =
-            rollback_move_records_impl(staged, destination, &plan, true).and_then(|()| {
-                sync_directory(destination)?;
-                if let Some(parent) = destination.parent() {
-                    sync_directory(parent)?;
-                }
-                Ok(())
-            });
+        let rollback = undo_merge(recorder, staged, destination, &plan);
         return Err(match rollback {
             Ok(()) => CommitError::rollback_safe(error),
             Err(rollback_error) => CommitError::rollback_safe(format!(
@@ -596,14 +594,7 @@ where
                  were retained",
             ));
         }
-        let rollback =
-            rollback_move_records_impl(staged, destination, &plan, true).and_then(|()| {
-                sync_directory(destination)?;
-                if let Some(parent) = destination.parent() {
-                    sync_directory(parent)?;
-                }
-                Ok(())
-            });
+        let rollback = undo_merge(recorder, staged, destination, &plan);
         return Err(match rollback {
             Ok(()) => error,
             Err(rollback_error) => error.with_context(format!(
@@ -949,6 +940,10 @@ impl ExtractArtifactRecorder for PathJournalExtractArtifactRecorder<'_> {
 
     fn record_stage_complete(&mut self) -> Result<(), JournalWriteFailure> {
         super::super::journal::mark_extract_stage_complete_at(self.journal_path, self.plan)
+    }
+
+    fn record_undone(&mut self) -> Result<(), JournalWriteFailure> {
+        super::super::journal::mark_extract_job_undone_at(self.journal_path, self.plan)
     }
 }
 
