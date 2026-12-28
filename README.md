@@ -218,7 +218,7 @@ native build runs.
   that version through native manifests, changelog download URLs, and
   AppStream, then refreshes lockfiles. It still does not install packages or
   execute dependency code. `release:prepare` / `workspace:bootstrap` also write
-  AppStream. You can run `sync-version` and the metainfo script alone.
+  AppStream. You can run `sync-version` alone; it writes AppStream too.
   `--check` remains available if you only want validation.
 - Do not push a release tag until every platform artifact is present and its
   updater signature and checksum have been verified.

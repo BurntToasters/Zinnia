@@ -1,6 +1,6 @@
 {
   "name": "zinnia",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "license": "MPL-2.0",
   "private": true,
   "packageManager": "npm@12.2.1",
@@ -57,7 +57,7 @@
     "7z:update:check": "node scripts/update-7z.js --check",
     "7z:update": "node scripts/update-7z.js --update",
     "prepare:win-shell-stubs": "node scripts/ensure-windows-context-menu-stubs.mjs --force",
-    "sync-version": "node scripts/sync-version.js",
+    "sync-version": "node scripts/sync-version.js && node scripts/update-metainfo.js",
     "licenses": "npm run licenses:npm && npm run licenses:cargo && npm run licenses:7zip",
     "licenses:npm": "node scripts/generate-npm-licenses.js",
     "licenses:cargo": "node scripts/generate-cargo-licenses.js",

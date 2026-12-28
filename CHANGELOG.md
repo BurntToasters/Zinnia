@@ -2,8 +2,8 @@
 
 | <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                            | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
-| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-macOS.dmg)**          | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Linux-x64.AppImage) |
-| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->       | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-macOS.zip)**          | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.0/Zinnia-Linux-x64.flatpak)   |
+| **EXE: [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Windows-arm64.exe)** | **[Universal DMG](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-macOS.dmg)**          | **AppImage:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Linux-x64.AppImage) |
+| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div>-->       | **[Universal ZIP](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-macOS.zip)**          | **Flatpak:** [x64](https://github.com/BurntToasters/Zinnia/releases/download/v0.7.1/Zinnia-Linux-x64.flatpak)   |
 
 > macOS downloads require macOS 15 or later.
 
@@ -15,6 +15,24 @@
 ### ℹ️ Enjoying Zinnia? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
+
+## Changes in `v0.7.1:`
+
+This release repairs problems found in `v0.7.0`. Settings and archives need no change.
+
+### Fixed
+
+- **Quick extract:** Closing the window or quitting during an extraction asks first, as in the main window. Before, nothing happened.
+- **Extract:** Small archives that expand a lot are no longer refused, including ones that Zinnia made. An archive may always expand to `1 GiB`. Above that, the limit is still 1000 times its size.
+- **Password:** Jobs with a password no longer fail at random with "Could not open 7-Zip password input".
+- **Recovery:** Losing a drive during a job no longer blocks Zinnia. The job ends with a clear message and the next one works. Zinnia removes its hidden leftovers from that drive at a later start.
+- **Recovery:** An interrupted extraction can be accepted when its destination was changed afterwards. Before, every later job was refused.
+- **Recovery:** After a crash, a file that Zinnia had not put in place yet is no longer reported as changed.
+- **Windows:** Sending files to Zinnia brings a minimized window back.
+- **Windows and Linux:** Starting Zinnia again brings its window to the front. Before, nothing happened.
+- **Compress and Convert:** "Store created & accessed times" is off for `.tar`, `.gz`, `.bz2` and `.xz`, which cannot store them. With it, `.gz`, `.bz2` and `.xz` failed.
+- **Basic:** A compressed TAR such as `.tar.gz` is unpacked once instead of twice, with progress and Cancel from the start.
+- **Updates:** `Check now` uses the channel that is picked in Settings, even before you save it.
 
 ## Changes in `v0.7.0:`
 

@@ -236,6 +236,23 @@ class, because other apps use it.
 When modern packages register successfully, keep ProgId **Open with Zinnia**
 only; Extract/Compress come from the sparse packages.
 
+## Opening Zinnia while it runs
+
+Run these on Windows and Linux with an installed package. The E2E build has no
+single instance check, so no automatic test starts Zinnia a second time.
+
+1. Start Zinnia and minimize it. Start it again from the Start menu or the app
+   list. Expect the same window to come back, and only one Zinnia process.
+2. Minimize it again. Use **Compress with Zinnia** on a file, or open a file with
+   Zinnia from the file manager. Expect the window to come back with that file in
+   its list.
+3. Maximize Zinnia, minimize it, and start it again. Expect it to come back
+   maximized.
+4. Quit Zinnia. Open a large archive so that only the quick extract window is
+   open, then start Zinnia while it extracts. Expect the main window beside the
+   quick extract window. The extraction continues, and the main window stays open
+   after it ends.
+
 ## Default Apps
 
 The NSIS install registers Zinnia for Windows Default Apps for the current user:
