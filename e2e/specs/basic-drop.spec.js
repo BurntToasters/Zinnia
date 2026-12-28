@@ -28,6 +28,7 @@ import {
   openBasicView,
   waitForBasicResult,
 } from "../helpers/basic.js";
+import { formatCount } from "../helpers/locale-format.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
@@ -147,7 +148,12 @@ describe("files that are dropped on Basic", function () {
     assert.equal(count, LIMIT);
     assert.equal(full.files.at(-1), `${LIMIT - 1}.txt`);
     assert.equal(isLastInSight, true);
-    assert.match(toasts.join("\n"), /4,096.*2 more items were not added/);
+    assert.ok(
+      toasts.includes(
+        `Added the first ${await formatCount(LIMIT)} unique items; 2 more items were not added.`,
+      ),
+      toasts.join("\n"),
+    );
   });
 
   it("replace the list outside of Compress", async () => {
