@@ -43,8 +43,15 @@ async function clickDom(selector) {
   }, selector);
 }
 
+const canDismiss = () =>
+  browser.execute(() => {
+    const button = document.getElementById("startup-recovery-banner-dismiss");
+    return Boolean(button && !button.hidden);
+  });
+
 describe("newer-format recovery journal", () => {
   const observed = [];
+  let atStart;
   before(async () => {
     assert.ok(CASE, "ZINNIA_E2E_CASE is not set");
     assert.ok(
@@ -75,6 +82,17 @@ describe("newer-format recovery journal", () => {
       "a newer-format journal changed files during startup",
     );
     observed.push({ step: "banner", text: banner.text });
+  });
+
+  // The question of Accept refers to this text.
+  it("keeps the text when the banner is dismissed", async () => {
+    atStart = await bannerState();
+    await clickDom("#startup-recovery-banner-dismiss");
+    await browser.pause(500);
+    const after = await bannerState();
+    observed.push({ step: "dismissed", text: after.text });
+    assert.deepEqual(after, atStart);
+    assert.equal(await canDismiss(), false, "Dismiss is shown for nothing");
   });
 
   it("blocks archive jobs and refuses a stale Accept after journal changes", async () => {
@@ -134,6 +152,11 @@ describe("newer-format recovery journal", () => {
       "stale Accept changed the changed journal bytes",
     );
     observed.push({ step: "stale-accept-refused", text: refused.text });
+    assert.ok(refused.text.startsWith(atStart.text), refused.text);
+    assert.equal(await canDismiss(), true, "the refusal cannot be dismissed");
+    await clickDom("#startup-recovery-banner-dismiss");
+    await browser.pause(500);
+    assert.deepEqual(await bannerState(), atStart);
 
     // Restore the exact startup journal and run another blocked mutation so the
     // latest permissive decision matches the startup evidence again.

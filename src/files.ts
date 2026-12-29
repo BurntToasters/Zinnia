@@ -19,6 +19,7 @@ import {
   setBasicBrowsePasswordVisible,
   setBasicView,
 } from "./basic";
+import { clearInputsFor } from "./basic/sync";
 import {
   archiveExtensionForFormat,
   deriveOutputArchivePath,
@@ -246,14 +247,16 @@ export async function openArchiveFromPicker(): Promise<void> {
   if (basic) {
     clearBrowsePasswordFields();
     setBasicBrowsePasswordVisible(false);
-    state.inputs.splice(0, state.inputs.length, path);
+    clearInputsFor([path]);
+    state.inputs.push(path);
     renderInputs();
     setBasicView("browse");
     await runBasicBrowseArchive();
     return;
   }
   setBrowsePasswordFieldVisible(false);
-  state.inputs.splice(0, state.inputs.length, path);
+  clearInputsFor([path]);
+  state.inputs.push(path);
   renderInputs();
   await browseArchive();
 }

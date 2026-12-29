@@ -22,7 +22,7 @@ import { openInOtherProgram } from "../helpers/open-file.js";
 import { seedE2eSettings, settingsFile } from "../helpers/profile.js";
 
 // The settings file is there, but Zinnia cannot read it.
-// Failure inventory: docs/validation/v080-settings.failure-modes.md (S1 to S9).
+// Failure inventory: docs/validation/v080-settings.failure-modes.md (S1 to S10).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -206,6 +206,75 @@ describe("a settings file that Zinnia cannot read", function () {
     await makeReadable();
     assert.match(text, UNREADABLE);
     await replaceFile("only at the start", Buffer.from(SETTINGS));
+  });
+
+  // Here the file can be read, but not replaced.
+  it("does not take away what was entered when it cannot be saved", async () => {
+    write(SETTINGS);
+    await reloadMainWindow();
+    const entered = {
+      "s-theme": "dark",
+      "s-ui-density": "compact",
+      "s-level": "9",
+      "s-update-channel": "beta",
+    };
+    const values = () =>
+      browser.execute(
+        (ids) =>
+          Object.fromEntries(
+            ids.map((id) => [id, document.getElementById(id).value]),
+          ),
+        Object.keys(entered),
+      );
+    const look = () =>
+      browser.execute(() => ({
+        theme: document.documentElement.dataset.theme,
+        density: document.getElementById("app").dataset.density,
+      }));
+    await openSettingsModal();
+    const before = { values: await values(), look: await look() };
+    for (const [id, value] of Object.entries(entered)) {
+      await setSelectValue(`#${id}`, value);
+    }
+    let allowSaving = () => fs.chmodSync(FOLDER, 0o755);
+    if (WINDOWS) {
+      allowSaving = await openInOtherProgram(FILE, { share: "None" });
+    } else {
+      fs.chmodSync(FOLDER, 0o555);
+    }
+    await dismissToasts();
+    await clickSettingsSave();
+    let failed;
+    try {
+      await browser.waitUntil(async () => (await toastTexts()).length > 0, {
+        timeout: 30_000,
+        timeoutMsg: "Zinnia does not say that it could not save",
+      });
+      failed = {
+        messages: await toastTexts(),
+        isOpen: await isSettingsOverlayOpen(),
+        values: await values(),
+        look: await look(),
+      };
+    } finally {
+      await allowSaving();
+    }
+    await dismissToasts();
+    await clickSettingsSave();
+    await waitForSettingsSavedAndClosed();
+    const saved = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    const scenario = "unreadable-settings-not-saved";
+    const details = { before, entered, failed, saved, look: await look() };
+    writeEvidence(EVIDENCE_DIR, scenario, { scenario, ...details });
+    assert.match(failed.messages.join(" "), /Failed to save settings/);
+    assert.ok(failed.isOpen, "the dialog was closed");
+    assert.deepEqual(failed.values, entered);
+    assert.deepEqual(failed.look, before.look);
+    assert.deepEqual(
+      [saved.theme, saved.uiDensity, saved.level, saved.updateChannel],
+      Object.values(entered),
+    );
+    assert.deepEqual(details.look, { theme: "dark", density: "compact" });
   });
 
   // Only Windows refuses to read or replace a file that is open. The other systems run

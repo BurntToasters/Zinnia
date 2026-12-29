@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { state } from "./state";
+import { state, type QuickActionMode } from "./state";
 import {
   devLog,
   log,
@@ -17,6 +17,7 @@ import {
   type ArchivePathValidation,
 } from "./archive-rules";
 import { handleBasicExtractAction, setBasicView } from "./basic";
+import { clearInputsFor } from "./basic/sync";
 import { showToast } from "./toast";
 import { isBlockingModalOpen } from "./power-helpers";
 import { refreshInputButtons } from "./input-lock";
@@ -468,25 +469,39 @@ function setExtractDestinationFields(destination: string): void {
  * An OS batch starts by itself only when all of these hold: it is an
  * extract handoff, every path is an archive by name and by backend, all are in
  * one folder, no blocking modal is open, the destination is the derived one,
- * and the inputs were replaced (not appended to the user's own list). The
- * limit check runs after the merge, in `applyIncomingPathsUnlocked`.
+ * and the inputs were replaced (not appended to the user's own list). This is
+ * the part that depends on the paths. `applyIncomingPathsUnlocked` checks the
+ * rest and the limit.
  */
-function canAutoStartBatch(
+function isAutoStartBatch(
   paths: readonly string[],
   mode: string,
   archivesAccepted: boolean,
-  replacesInputs: boolean,
 ): boolean {
   return (
     mode === "extract" &&
     archivesAccepted &&
-    replacesInputs &&
     paths.every((path) => isArchiveForRouting(path, true)) &&
-    sameParentFolder(paths) &&
-    !isBlockingModalOpen() &&
-    extractDestinationIsAutomatic()
+    sameParentFolder(paths)
   );
 }
+
+/** Goes to a mode with the paths in its list. Returns how many did not fit. */
+function listIncomingPaths(
+  paths: string[],
+  mode: QuickActionMode,
+  startsNewList: boolean,
+): number {
+  if (startsNewList) clearInputsFor(paths);
+  const { rejected } = mergeIncomingPaths(paths);
+  // Last, because it shows the list. Basic derives the places for the next job from it.
+  setMode(mode);
+  return rejected;
+}
+
+/** Files to compress join the list that the user is putting together, but not another one. */
+const startsNewCompressList = () =>
+  getMode() !== "add" || state.finishedMode === "add";
 
 /**
  * Applies the handoff to the inputs and the UI. Returns the batch the caller
@@ -499,13 +514,7 @@ async function applyIncomingPathsUnlocked(
   autoStart: boolean,
 ): Promise<AutoStartPlan | null> {
   if (mode === "compress") {
-    // Append only within an existing compress session; otherwise drop leftovers
-    // from extract/browse before merging the new handoff.
-    if (getMode() !== "add") {
-      state.inputs.length = 0;
-    }
-    setMode("add");
-    const { rejected } = mergeIncomingPaths(paths);
+    const rejected = listIncomingPaths(paths, "add", startsNewCompressList());
     renderInputs();
     devLog(`Received ${pluralize(paths.length, "path")} from ${source}.`);
     reportIncomingPathLimit(source, rejected);
@@ -547,50 +556,43 @@ async function applyIncomingPathsUnlocked(
   const shouldAutoExtract =
     mode === "extract" ||
     (mode !== "extract" && paths.length > 1 && allArchives);
-  const shouldAutoCompress = !shouldAutoExtract && !shouldAutoBrowse;
-  // An OS batch with auto-start replaces the list when there is nothing of the
-  // user's to keep: empty, the previous auto-started batch, or not in Extract.
+  // Explicit extract handoffs may arrive as multiple Explorer/Finder batches, so
+  // they join the list of Extract. A list with nothing of the user's to keep is
+  // replaced: an empty or a finished one, and the previous auto-started batch.
+  // Auto-detected extract (multi-archive drop without explicit mode) always
+  // starts a fresh extract input list.
   const replacesInputs =
-    autoStart &&
-    mode === "extract" &&
-    (state.inputs.length === 0 ||
-      getMode() !== "extract" ||
-      sameInputs(state.inputs, lastAutoStart?.inputs ?? null));
+    mode !== "extract" ||
+    state.inputs.length === 0 ||
+    getMode() !== "extract" ||
+    state.finishedMode === "extract" ||
+    (autoStart && sameInputs(state.inputs, lastAutoStart?.inputs ?? null));
   const startRun =
-    autoStart && canAutoStartBatch(paths, mode, allArchives, replacesInputs);
+    autoStart && replacesInputs && isAutoStartBatch(paths, mode, allArchives);
+  // Checked before the mode changes, because this closes the list of "Extract selected".
+  const isDialogOpen = isBlockingModalOpen();
+  let isDestinationAutomatic = extractDestinationIsAutomatic();
+  let rejected: number;
   if (shouldAutoExtract) {
-    // Explicit extract handoffs may arrive as multiple Explorer/Finder batches.
-    // Append only when the UI is already in extract; otherwise clear leftovers
-    // from compress/browse so they are not mixed into the extract session.
-    // Auto-detected extract (multi-archive drop without explicit mode) always
-    // starts a fresh extract input list.
-    const keepExistingInputs =
-      mode === "extract" && getMode() === "extract" && !replacesInputs;
-    if (!keepExistingInputs) {
-      state.inputs.length = 0;
+    rejected = listIncomingPaths(paths, "extract", replacesInputs);
+    // Basic has forgotten a folder that the user has chosen for other archives.
+    if (getWorkspaceMode() === "basic") {
+      isDestinationAutomatic ||= extractDestinationIsAutomatic();
     }
-    setMode("extract");
   } else if (shouldAutoBrowse) {
-    setMode("browse");
-    state.inputs.length = 0;
-  } else if (shouldAutoCompress) {
-    // An implicit non-archive handoff starts/continues a compression session.
-    // Never append it to stale extract/browse inputs.
-    if (getMode() !== "add") {
-      state.inputs.length = 0;
-    }
-    setMode("add");
+    rejected = listIncomingPaths(paths, "browse", true);
+    setBrowsePasswordFieldVisible(false);
+  } else {
+    rejected = listIncomingPaths(paths, "add", startsNewCompressList());
   }
 
-  const { rejected } = mergeIncomingPaths(paths);
-  if (shouldAutoBrowse) {
-    setBrowsePasswordFieldVisible(false);
-  }
   // The limit is an aggregate rule: a capped batch is filled, never started.
   let plan: AutoStartPlan | null = null;
-  if (startRun && rejected === 0) {
+  if (startRun && isDestinationAutomatic && rejected === 0) {
     const destination = derivedExtractDestination(state.inputs);
-    if (destination) {
+    if (destination && isDialogOpen) {
+      showToast(DIALOG_BLOCKED_START_TOAST, "info", 5000);
+    } else if (destination) {
       setExtractDestinationFields(destination);
       plan = {
         inputs: [...state.inputs],

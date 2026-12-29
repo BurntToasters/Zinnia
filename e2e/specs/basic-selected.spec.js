@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   cancelInputModal,
   clickPowerMode,
   confirmInputModal,
@@ -27,6 +28,7 @@ import {
 import {
   basicState,
   chooseExtractFolder,
+  dropFiles,
   openBasicView,
   waitForBasicResult,
 } from "../helpers/basic.js";
@@ -143,6 +145,72 @@ describe("extracting some files in Basic", function () {
     assert.deepEqual(wrongFiles(OUTPUT, { "z.txt": FILES["z.txt"] }), []);
     assert.equal(shown.view, "basic-extract");
     assert.equal(shownFolder, OUTPUT);
+  });
+
+  // The folder that the list offers is made for the first archive only.
+  it("does not change where all archives go", async () => {
+    writeArchive();
+    const archives = ["one", "two"].map((name) => {
+      const copy = path.join(ROOT, `${name}.7z`);
+      fs.copyFileSync(ARCHIVE, copy);
+      return copy;
+    });
+    await switchToBasicWorkspace();
+    await openBasicView("home");
+    await dropFiles(archives);
+    await openBasicView("browse");
+    await waitForArchiveIdle();
+    await openPicker();
+    const offered = await domValue("#selective-dest");
+    await toggleSelectiveMember("z.txt");
+    await click("selective-confirm");
+    const selected = await waitForBasicResult();
+    const place = await browser.execute(
+      () => document.getElementById("basic-extract-completion-path").title,
+    );
+    const files = filesIn(offered);
+    const forAll = await domValue("#basic-extract-path");
+    removeFolder(offered);
+    await click("basic-extract-completion-close");
+    await click("basic-run-extract");
+    const all = await waitForBasicResult();
+    const wrong = ["one", "two"].flatMap((name) =>
+      wrongFiles(path.join(ROOT, name), FILES).map((file) => `${name}/${file}`),
+    );
+    const results = { selected, place, files, forAll, all, wrong };
+    record("all-archives-after-it", { offered, ...results });
+    assert.equal(offered, path.join(ROOT, "one"));
+    assert.deepEqual(files, ["z.txt"]);
+    assert.equal(place, offered);
+    assert.equal(forAll, ROOT);
+    assert.match(all.title, /^Extraction complete$/);
+    assert.deepEqual(wrong, []);
+  });
+
+  it("closes for an archive from the file manager, and the user is told", async () => {
+    writeArchive();
+    const other = path.join(ROOT, "other.7z");
+    fs.copyFileSync(ARCHIVE, other);
+    await openInBrowse("Basic", ARCHIVE);
+    await openPicker();
+    await applyIncomingPaths([other], "extract", { autoStart: true });
+    await waitForArchiveIdle();
+    const toasts = await toastTexts();
+    const { isPickerOpen } = await jobState();
+    const { view, card } = await basicState();
+    const isExtracted = fs.existsSync(path.join(ROOT, "other"));
+    const shown = { isPickerOpen, view, card, isExtracted };
+    record("file-manager", { toasts, shown });
+    assert.deepEqual(shown, {
+      isPickerOpen: false,
+      view: "extract",
+      card: "other.7z",
+      isExtracted: false,
+    });
+    assert.match(
+      toasts.join(" "),
+      /not extracted because a dialog was open\. Choose Extract to start\./,
+    );
   });
 
   it("shows the folder that was chosen in the list", async () => {

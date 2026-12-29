@@ -379,10 +379,7 @@ export async function runExtractWindow(): Promise<void> {
   const offerNextSteps = (
     ...steps: [HTMLButtonElement, ...HTMLButtonElement[]]
   ) => {
-    for (const step of steps) {
-      step.disabled = false;
-      step.hidden = false;
-    }
+    for (const step of steps) step.hidden = false;
     setRecommendedAction(steps[0]);
     steps[0].focus();
   };
@@ -479,16 +476,21 @@ export async function runExtractWindow(): Promise<void> {
     await closeWindowSafely();
   });
 
+  // Not disabled meanwhile, because that would take the keyboard focus away.
+  let isOpeningDestination = false;
+
   openDestinationBtn.addEventListener("click", async () => {
-    if (!destination) return;
+    if (!destination || isOpeningDestination) return;
     // The window-level click listener cancels auto-close after this handler
     // yields, so record whether it was armed before that happens.
     const closeWhenOpened = autoClose.isActive();
-    openDestinationBtn.disabled = true;
+    isOpeningDestination = true;
     try {
       await invoke("register_extract_open_path", { path: destination });
       await invoke("open_path", { path: destination });
-      $("extract-status").textContent = "Destination opened.";
+      $("extract-error").hidden = true;
+      // The result stays on the screen, because it names what was left out.
+      announceExtract("Destination opened.");
       if (closeWhenOpened) await closeWindowSafely();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -498,10 +500,8 @@ export async function runExtractWindow(): Promise<void> {
       );
       if (titleEl) titleEl.textContent = "Could not open destination";
       setErrorDetail(detail);
-      $("extract-status").textContent =
-        "Extracted, but the destination could not be opened.";
     } finally {
-      openDestinationBtn.disabled = false;
+      isOpeningDestination = false;
     }
   });
 
@@ -803,15 +803,17 @@ export async function runExtractWindow(): Promise<void> {
     }
   };
 
+  // A button that is disabled loses the keyboard focus, so these stay enabled.
+  let isChoosingFolder = false;
+
   retryBtn.addEventListener("click", () => {
-    if (extractionRunning) return;
+    if (extractionRunning || isChoosingFolder) return;
     void runExtraction();
   });
 
   chooseFolderBtn.addEventListener("click", async () => {
-    if (extractionRunning) return;
-    chooseFolderBtn.disabled = true;
-    retryBtn.disabled = true;
+    if (extractionRunning || isChoosingFolder) return;
+    isChoosingFolder = true;
     try {
       const chosen = await invoke<string | null>("choose_extract_destination");
       if (!chosen) return;
@@ -822,8 +824,7 @@ export async function runExtractWindow(): Promise<void> {
     } catch (err) {
       showChooseError(err instanceof Error ? err.message : String(err));
     } finally {
-      chooseFolderBtn.disabled = false;
-      retryBtn.disabled = false;
+      isChoosingFolder = false;
     }
   });
 

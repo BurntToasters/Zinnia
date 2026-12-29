@@ -31,6 +31,7 @@ import {
   updateBasicSplitCustomVisibility,
   setBasicBrowsePasswordVisible,
   renderBasicInputs,
+  rederiveBasicDestinations,
   refreshBasicArchiveInfo,
   syncPowerToBasicExtract,
   syncBasicPasswordToPower,
@@ -42,6 +43,7 @@ import {
   setAutoOutputPath,
 } from "./sync";
 import {
+  basicResultPlace,
   hideBasicCompletion,
   updateBasicRunningState,
   updateBasicStatus,
@@ -50,6 +52,7 @@ import {
   handleBasicCompressAction,
   handleBasicDrop,
   runBasicBrowseArchive,
+  showArchiveInBrowse,
   openPathWithFeedback,
   togglePasswordVisibility,
   parentDirForPath,
@@ -241,7 +244,7 @@ export function initBasicWorkspace(): void {
       }
       const path = typeof selection === "string" ? selection : selection[0];
       if (path) {
-        state.inputs = [path];
+        replaceBasicInputs([path]);
         renderInputs();
         syncPowerToBasicExtract();
       }
@@ -264,7 +267,7 @@ export function initBasicWorkspace(): void {
       if (path) {
         clearBrowsePasswordFields();
         setBasicBrowsePasswordVisible(false);
-        state.inputs = [path];
+        replaceBasicInputs([path]);
         renderInputs();
         void runBasicBrowseArchive();
       }
@@ -315,6 +318,7 @@ export function initBasicWorkspace(): void {
       setBasicView("browse");
       setMode("browse");
       renderInputs();
+      void showArchiveInBrowse();
     });
   }
 
@@ -325,7 +329,12 @@ export function initBasicWorkspace(): void {
     },
     onSetRunning: (active) => {
       updateBasicRunningState(active);
-      renderBasicDestinations();
+      if (!active && getWorkspaceMode() === "basic") {
+        // The folder of a few extracted files is not the one for all archives.
+        rederiveBasicDestinations();
+      } else {
+        renderBasicDestinations();
+      }
     },
     onSetStatus: (text, errorDetail) => {
       updateBasicStatus(text, errorDetail);
@@ -333,11 +342,10 @@ export function initBasicWorkspace(): void {
     },
     onExtractSelected: (destination) => {
       if (getWorkspaceMode() !== "basic") return;
+      const isChoice = destination !== state.lastAutoExtractDestination;
       setMode("extract");
       showBasicView("extract");
-      if ($<HTMLInputElement>("basic-extract-path").value !== destination) {
-        chooseBasicExtractDestination(destination);
-      }
+      chooseBasicExtractDestination(destination, isChoice);
       updateBasicRunningState(true);
     },
   });
@@ -552,12 +560,7 @@ export function wireBasicCompressEvents(): void {
   const openDestBtn = document.getElementById("basic-compress-open-dest");
   if (openDestBtn) {
     openDestBtn.addEventListener("click", () => {
-      const outputPath =
-        (
-          document.getElementById(
-            "basic-output-path",
-          ) as HTMLInputElement | null
-        )?.value ?? "";
+      const outputPath = basicResultPlace("compress");
       if (outputPath) {
         const folder = parentDirForPath(outputPath);
         void openPathWithFeedback(folder);

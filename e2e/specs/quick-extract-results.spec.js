@@ -26,7 +26,7 @@ import {
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // What the quick extract window shows after a run, and what the user can do next.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C10).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (C1 to C12).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -58,6 +58,15 @@ const pick = (state, expected) =>
 const hasQuestion = (state) => state.question !== null;
 const readText = (...names) =>
   fs.readFileSync(path.join(FOLDER, ...names), "utf8");
+
+/** Writes an archive with links that Zinnia leaves out, which makes a long result. */
+function writeArchiveWithLinks() {
+  const archive = path.join(FOLDER, "links.zip");
+  const links = LINKS.map((name) => ({ name, symlinkTarget: "../../away" }));
+  const notes = { name: "notes.txt", data: "notes\n" };
+  fs.writeFileSync(archive, buildStoredZip([notes, ...links]));
+  return archive;
+}
 
 /** Chooses another folder and expects the archive to be extracted there. */
 async function extractToOtherFolder() {
@@ -114,11 +123,7 @@ describe("the result of a quick extract", function () {
   });
 
   it("can be read completely when it is long", async () => {
-    const archive = path.join(FOLDER, "links.zip");
-    const links = LINKS.map((name) => ({ name, symlinkTarget: "../../away" }));
-    const notes = { name: "notes.txt", data: "notes\n" };
-    fs.writeFileSync(archive, buildStoredZip([notes, ...links]));
-    await openQuickExtract(archive);
+    await openQuickExtract(writeArchiveWithLinks());
     const done = await waitForHeading("Extraction complete");
     const hidden = await hiddenParts();
     const readOut = await browser.execute(
@@ -138,6 +143,27 @@ describe("the result of a quick extract", function () {
     assert.equal(readOut, done.status);
   });
 
+  // A folder that can be opened would appear on the screen, so that has an isolated test.
+  it("stays when its folder cannot be opened", async () => {
+    await openQuickExtract(writeArchiveWithLinks());
+    const done = await waitForHeading("Extraction complete");
+    removeFolder(path.join(FOLDER, "links"));
+    await clickQuickExtract("open-destination-btn");
+    const failed = await waitForQuickExtract(
+      (state) => state.problem !== null,
+      "the window does not say that the folder is gone",
+    );
+    writeEvidence(EVIDENCE_DIR, "quick-extract-results-not-opened", {
+      scenario: "quick-extract-results-not-opened",
+      done,
+      failed,
+    });
+    assert.match(failed.problem, /^Could not open destination: ./);
+    assert.match(done.status, /Skipped 5 links/);
+    assert.equal(done.focus, "open-destination-btn");
+    assert.deepEqual({ ...failed, problem: null }, done);
+  });
+
   it("offers another folder when the user does not want the existing one", async () => {
     const declined = await declineExistingFolder();
     const hidden = await hiddenParts();
@@ -154,6 +180,23 @@ describe("the result of a quick extract", function () {
       treeManifest(DESTINATION).map((file) => file.path),
       ["mine.txt"],
     );
+  });
+
+  it("keeps the next steps when no other folder is chosen", async () => {
+    const declined = await declineExistingFolder();
+    // Without a file for the test, the dialog ends as if it was cancelled.
+    await clickQuickExtract("choose-folder-btn");
+    const after = await waitForQuickExtract(
+      ({ buttons }) => buttons.length === declined.buttons.length,
+      "the buttons did not come back",
+    );
+    writeEvidence(EVIDENCE_DIR, "quick-extract-results-not-chosen", {
+      scenario: "quick-extract-results-not-chosen",
+      declined,
+      after,
+    });
+    assert.equal(declined.focus, "choose-folder-btn");
+    assert.deepEqual(after, declined);
   });
 
   it("asks again after Retry, and the new run can be cancelled", async () => {

@@ -322,6 +322,7 @@ export function renderInputs() {
   const signature = JSON.stringify(state.inputs);
   const signatureChanged = signature !== state.lastInputsSignature;
   if (signatureChanged) {
+    state.finishedMode = null;
     clearBrowsePickerSessionState();
     clearBrowsePasswordFields();
     clearPasswordOfOtherArchives(

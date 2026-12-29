@@ -30,6 +30,13 @@ apart by their address in memory, and the new one can get that of the old one. T
 that the old window is gone then removes the new one: nothing opens, and Zinnia still counts a
 window that nobody can see. Known in Tauri as #16717. Found by `cleanup-retry`, which failed in
 about one of 200 tries.
+C11. The user opens the destination. The window then says only "Destination opened.", so what
+was left out can no longer be read. When the folder cannot be opened, the error stays even after a
+later try has worked. Isolated test for the second part, because it opens a folder on the screen.
+C12. The window would close by itself, and the user stops that with a click or a key. The window
+stays, but it still says "Closing in 2s" instead of the result. Isolated test.
+C13. The user closes the folder dialog without a choice, or a folder cannot be opened. The
+keyboard focus is gone, so they have to find the button again. (macOS keeps it.)
 
 ## Several archives in Basic
 
@@ -51,6 +58,13 @@ B8. The user has chosen a folder and then takes an archive out of the list. The 
 another folder.
 B9. The user has chosen a folder for one list and then opens other archives. Their files go to
 the folder of the old list.
+B10. The user extracts only some files of the first archive. Zinnia takes the folder of this
+archive for a choice of the user, so later all archives go into it (suite `basic-selected`).
+B11. The first archive needs a password. The question does not name it, and it cannot be skipped.
+B12. A job is done, and the user extracts another archive from the file manager. It joins the
+list of the finished job, and nothing starts. The same in Power.
+B13. The user extracts an archive from the file manager while a dialog is open. The dialog closes
+and nothing starts, without a word (suite `basic-selected`).
 
 ## Dropping files on Compress in Basic
 
@@ -73,6 +87,16 @@ A11. The user has chosen where to save the archive. A file is added or taken out
 archive is saved somewhere else.
 A12. The list is cleared for a new archive. The password of the last one stays in its field,
 and the next archive gets it without a word.
+A13. A job is done, and the user compresses other files from the file manager. They join the
+files of the finished job, the archive keeps its old name, and Zinnia asks to replace the old one.
+The same in Power, and also after the user has left the view.
+A14. A job has failed, and the user adds a file. The archive keeps the name that Zinnia has made
+from the first file.
+A15. Other files replace a list, by a drop outside of Compress or from the file manager. They get
+the name, the place or the password that the user has typed for the old list. In Power this
+concerns the name and the place.
+A16. The new list has a file of the old one, so the user goes on with it. The password is gone,
+and the archive is not encrypted.
 
 ## Settings of Power after a job in Basic
 
@@ -112,10 +136,14 @@ K8. A password was typed, but the job did not start. It is then used for the nex
 the user reads that it is wrong although they have not typed one for this archive.
 K9. The user has looked at another mode before they add files. Zinnia has forgotten that the
 archive is encrypted: it asks for a known password again, or adds the files unencrypted.
+K10. The names in the archive are readable, so its list opens with any password. The user types a
+wrong one in Browse and presses Enter. The field goes away as if the password was right.
 
 ## Status and messages
 
-Suites: `stable-browse-state` (M1), `drive-loss` (M2), `full-drive` (M3), `nested-merge` (M4).
+Suites: `stable-browse-state` (M1), `drive-loss` (M2), `full-drive` (M3), `nested-merge` (M4),
+`stable-readonly-dirs` and `stable-windows-names` (M5), `newer-journal` (M6). M7 needs a broken
+drive, so it has an isolated test.
 
 M1. "Working…" stays in Browse after a job that ended early, for example because the file
 is gone. Or the message calls the file unsupported instead of missing.
@@ -124,3 +152,9 @@ of what happened.
 M3. The free space runs low during a job. The message names a reserve and a headroom.
 M4. A message starts with an internal step such as "Could not promote staged extraction
 safely".
+M5. The engine names the folder or the file and says what to do. The page shows a general hint
+instead, which names nothing.
+M6. A job was interrupted, and the user dismisses the banner. Its text goes away. Only Accept
+stays, and its question refers to the text.
+M7. A drive cannot read a file any more. Windows calls this a "data error", and the page then says
+that the archive is damaged.

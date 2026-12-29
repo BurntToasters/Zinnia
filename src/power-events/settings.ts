@@ -10,7 +10,6 @@ import {
   applySettingsToForm,
   closeSettingsModal,
   toggleSettingsModal,
-  populateSettingsModal,
   useSessionCompressionValues,
   syncSettingsMethodForSelectedFormat,
   requestCloseSettingsModal,
@@ -34,6 +33,7 @@ import {
 } from "../presets";
 import { discardPendingUpdate, discardUpdateOfOtherChannel } from "../updater";
 import { syncBasicWorkspaceFromPower } from "../basic";
+import { showArchiveInBrowse } from "../basic/actions";
 import { resumeBasicView, syncBasicChoicesToPower } from "../basic/sync";
 import { resetRuntimeStateForFirstRun } from "../power-helpers";
 import { showToast } from "../toast";
@@ -91,12 +91,10 @@ export function wireSettingsEvents(): void {
     }
     setWorkspaceMode(state.currentSettings.workspaceMode, { persist: false });
     void syncWorkspaceWindowFx();
-    if (
+    const comesFromPower =
       state.currentSettings.workspaceMode === "basic" &&
-      previous.workspaceMode !== "basic"
-    ) {
-      resumeBasicView();
-    }
+      previous.workspaceMode !== "basic";
+    if (comesFromPower) resumeBasicView();
     setUiDensity(state.currentSettings.uiDensity, { persist: false });
     if (compressionDefaultsChanged(previous, state.currentSettings)) {
       applySettingsToForm();
@@ -109,6 +107,7 @@ export function wireSettingsEvents(): void {
     const finishSettingsSaveSuccess = () => {
       log("Settings saved successfully.");
       closeSettingsModal({ preserveLivePreview: true, saved: true });
+      if (comesFromPower) void showArchiveInBrowse();
     };
 
     const rollbackSettingsSave = (err: unknown) => {
@@ -116,15 +115,17 @@ export function wireSettingsEvents(): void {
         state.currentSettings,
         previous,
       );
-      state.currentSettings = previous;
+      const entered = state.currentSettings;
+      const { basicWindowEffects } = entered; // The dialog goes on with its preview.
+      state.currentSettings = { ...previous, basicWindowEffects };
       applyTheme(state.currentSettings.theme);
       setWorkspaceMode(state.currentSettings.workspaceMode, { persist: false });
       setUiDensity(state.currentSettings.uiDensity, { persist: false });
+      // The dialog keeps what was entered, but these two calls have changed it.
+      $<HTMLSelectElement>("s-workspace-mode").value = entered.workspaceMode;
+      $<HTMLSelectElement>("s-ui-density").value = entered.uiDensity;
       if (compressionChanged) {
         applySettingsToForm();
-      }
-      populateSettingsModal();
-      if (compressionChanged) {
         updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
         onCompressionOptionChange();
       }

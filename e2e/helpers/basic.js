@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import { browser } from "@wdio/globals";
-import { sendOpenRequest, setInputValue } from "./ui-driver.js";
+import {
+  sendOpenRequest,
+  setInputValue,
+  waitForArchiveIdle,
+} from "./ui-driver.js";
 
 // Reads and drives the Basic workspace.
 
@@ -28,6 +32,8 @@ export function basicState() {
 }
 
 export async function openBasicView(name) {
+  // Browse reads the archive when it opens, and no other view opens before that has ended.
+  await waitForArchiveIdle();
   await browser.execute(
     (id) => document.getElementById(id).click(),
     `basic-tab-${name}`,

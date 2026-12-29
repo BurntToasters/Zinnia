@@ -64,6 +64,7 @@ export function resetRuntimeStateForFirstRun(): void {
   state.lastPersistedSettings = { ...SETTING_DEFAULTS };
   state.settingsExtras = {};
   state.inputs = [];
+  state.finishedMode = null;
   state.lastAutoExtractDestination = null;
   state.lastAutoOutputPath = null;
   state.browseArchiveInfoByPath.clear();

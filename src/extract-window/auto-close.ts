@@ -29,6 +29,13 @@ export function createAutoCloseController(
   let autoCloseListening = false;
   let autoClosePointer: { x: number; y: number } | null = null;
   let autoCloseLastAnnouncedSec = -1;
+  /** What the window says while it does not count down. */
+  let result = "";
+
+  const showStatus = (text: string) => {
+    const statusEl = document.getElementById("extract-status");
+    if (statusEl) statusEl.textContent = text;
+  };
 
   const stopAutoCloseTimer = () => {
     if (autoCloseInterval !== null) {
@@ -42,8 +49,7 @@ export function createAutoCloseController(
     if (remainingMs <= 0) {
       cancelAutoClose();
       closeBtn.textContent = "Closing…";
-      const statusEl = document.getElementById("extract-status");
-      if (statusEl) statusEl.textContent = "Closing…";
+      showStatus("Closing…");
       void closeWindowSafely().then(() => {
         closeBtn.textContent = "Close";
       });
@@ -53,8 +59,7 @@ export function createAutoCloseController(
     closeBtn.textContent = `Close (${sec}s)`;
     if (sec !== autoCloseLastAnnouncedSec) {
       autoCloseLastAnnouncedSec = sec;
-      const statusEl = document.getElementById("extract-status");
-      if (statusEl) statusEl.textContent = `Closing in ${sec}s`;
+      showStatus(`Closing in ${sec}s`);
     }
   };
 
@@ -73,6 +78,7 @@ export function createAutoCloseController(
     stopAutoCloseTimer();
     autoClosePaused = true;
     closeBtn.textContent = "Close (paused)";
+    showStatus(result);
   };
 
   const onAutoClosePointerMove = (event: MouseEvent) => {
@@ -125,10 +131,14 @@ export function createAutoCloseController(
     stopAutoCloseTimer();
     autoClosePaused = false;
     autoClosePointer = null;
-    if (resetLabel && wasActive) closeBtn.textContent = "Close";
+    if (resetLabel && wasActive) {
+      closeBtn.textContent = "Close";
+      showStatus(result);
+    }
   };
 
   const beginAutoClose = () => {
+    result = document.getElementById("extract-status")?.textContent ?? "";
     autoCloseListening = true;
     window.addEventListener("mousemove", onAutoClosePointerMove);
     for (const eventName of AUTO_CLOSE_CANCEL_EVENTS) {

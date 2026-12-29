@@ -30,11 +30,12 @@ import {
   dropFiles,
   openBasicView,
 } from "../helpers/basic.js";
+import { openInBrowse, pressKey } from "../helpers/browse.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // A password that opened an archive is not asked for again.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K9).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K10).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "known-password");
@@ -328,6 +329,50 @@ describe("the password of an archive", function () {
     const { prompts } = await record("cleared");
     assert.deepEqual(prompts, [ASKED, ASKED]);
   });
+
+  // The list of names opens without it, so the list does not show whether it is right.
+  for (const workspace of ["Basic", "Power"]) {
+    it(`is not taken as right in Browse of ${workspace} when the names are readable`, async () => {
+      const [field, extract] =
+        workspace === "Basic"
+          ? ["basic-browse-password", "basic-browse-extract-all"]
+          : ["browse-password", "browse-extract"];
+      writeArchive(ARCHIVE, "one", Object.keys(FILES));
+      await openInBrowse(workspace, ARCHIVE);
+      await setInputValue(`#${field}`, "wrong");
+      if (workspace === "Basic") {
+        await browser.execute(
+          (id) => document.getElementById(id).focus(),
+          field,
+        );
+        await pressKey("Enter");
+        await finish();
+      } else {
+        await run("browse-list");
+      }
+      const after = await browser.execute((id) => {
+        const input = document.getElementById(id);
+        return {
+          isShown: input.getClientRects().length > 0,
+          value: input.value,
+        };
+      }, field);
+      if (workspace === "Basic") {
+        await chooseExtractFolder(OUTPUT);
+        await run(extract, ["one"]);
+      } else {
+        await run(extract);
+        await setInputValue("#extract-path", OUTPUT);
+        await run("extract-run", ["one"]);
+      }
+      const { prompts, wrong } = await record(`not-checked-${workspace}`, {
+        after,
+      });
+      assert.deepEqual(after, { isShown: true, value: "wrong" });
+      assert.equal(prompts.length, 1);
+      assert.deepEqual(wrong, []);
+    });
+  }
 
   it("is asked for when a file needs another one", async () => {
     const archive = path.join(ROOT, "two-passwords.zip");

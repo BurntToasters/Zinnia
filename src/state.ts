@@ -62,6 +62,8 @@ export const state = {
   lastPersistedSettings: { ...SETTING_DEFAULTS } as UserSettings,
   settingsExtras: {} as Record<string, unknown>,
   inputs: [] as string[],
+  /** The mode of the last job if it did everything with the list, which is still the same. */
+  finishedMode: null as QuickActionMode | null,
   running: false,
   operationPreparing: false,
   incomingPathsApplying: false,

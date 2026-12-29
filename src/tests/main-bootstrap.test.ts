@@ -1270,7 +1270,8 @@ describe("main bootstrap", () => {
     );
     (document.getElementById("save-settings") as HTMLButtonElement).click();
     await flushAsync();
-    expect(mocks.settings.populateSettingsModal).toHaveBeenCalled();
+    // The dialog keeps what was entered.
+    expect(mocks.settings.populateSettingsModal).not.toHaveBeenCalled();
     expect(document.getElementById("toast-region")?.textContent).toContain(
       "Failed to save settings. disk full",
     );

@@ -37,6 +37,7 @@ vi.mock("../ui", () => ({
   setStatus: (...args: unknown[]) => setStatusMock(...args),
   triggerIconRefresh: vi.fn(),
   registerIconRefreshHook: vi.fn(),
+  resetPasswordFieldControl: vi.fn(),
 }));
 
 vi.mock("../archive", () => ({

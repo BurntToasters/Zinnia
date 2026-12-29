@@ -27,7 +27,7 @@ import {
 } from "../error-hints";
 import { parseArchiveListing } from "./listing";
 import { registerBrowseArchiveLoader } from "./browse-ui";
-import { clearBrowseListing, renderBrowseTable } from "./browse-view";
+import { clearBrowseListing, isInView, renderBrowseTable } from "./browse-view";
 import {
   clearPasswordFields,
   describeRunNotices,
@@ -216,15 +216,15 @@ export async function browseArchive(
   setRunning(true);
   state.cancelRequested = false;
   state.batchCancelled = false;
+  const archive = state.inputs[0];
+  // Keep identity local until the listing succeeds so a failed browse does
+  // not leave an orphan identity cache entry without archive info.
+  let listingIdentity = validatedArchiveIdentity ?? "";
   try {
-    const archive = state.inputs[0];
     if (!archive) {
       showToast("Select an archive to browse.", "info");
       return null;
     }
-    // Keep identity local until the listing succeeds so a failed browse does
-    // not leave an orphan identity cache entry without archive info.
-    let listingIdentity = validatedArchiveIdentity ?? "";
     try {
       if (!listingIdentity) {
         const [validation] = await ensureArchivePaths(
@@ -248,9 +248,11 @@ export async function browseArchive(
     }
 
     const typedPassword = $<HTMLInputElement>("browse-password").value;
-    const args = ["l", "-slt", "-spd"];
-    if (typedPassword) args.push(`-p${typedPassword}`);
-    args.push("--", archive);
+    const known = knownPassword(archive, listingIdentity);
+    // Readable names are listed with any password. So a typed one is left out until the
+    // archive needs it, or a wrong one would seem to be right.
+    const isUnchecked = typedPassword !== "" && typedPassword !== known;
+    const args = ["l", "-slt", "-spd", "--", archive];
 
     if (!(await ensureRuntimeReady())) return null;
     setStatus("Listing archive contents");
@@ -258,15 +260,14 @@ export async function browseArchive(
     debugLogCommand(args);
     // Prompt once for a password-required listing and retry in both modes.
     // Cancelling the prompt in Basic reveals the inline browse password field.
-    const passwordCarry = {
-      value: typedPassword || knownPassword(archive, listingIdentity),
-    };
+    const passwordCarry = { value: isUnchecked ? "" : known };
     const result = await runWithPasswordRetry(
       args,
       true,
       "Browse",
       listingIdentity,
       passwordCarry,
+      isUnchecked ? { typedPassword } : {},
     );
     if (state.cancelRequested) {
       clearBrowseListing();
@@ -279,14 +280,11 @@ export async function browseArchive(
     logTruncationNotice(result);
 
     if (result.code !== 0) {
-      // Do not retain stale browse cache when backend cannot prove the
-      // archive identity after a failed listing.
-      if (!result.archiveIdentityAfter) {
-        clearBrowseCache(archive);
-        clearBrowseListing();
-      } else if (result.archiveIdentityAfter !== listingIdentity) {
-        clearBrowseCache(archive);
-        clearBrowseListing();
+      const { archiveIdentityAfter = "" } = result;
+      const isChanged =
+        archiveIdentityAfter !== "" && archiveIdentityAfter !== listingIdentity;
+      listingIdentity = archiveIdentityAfter;
+      if (isChanged) {
         throw new Error(
           "Archive changed while its contents were being listed. Browse it again.",
         );
@@ -316,13 +314,7 @@ export async function browseArchive(
     }
 
     if (result.stdout_truncated) {
-      if (
-        !result.archiveIdentityAfter ||
-        result.archiveIdentityAfter !== listingIdentity
-      ) {
-        clearBrowseCache(archive);
-        clearBrowseListing();
-      }
+      listingIdentity = result.archiveIdentityAfter ?? "";
       setStatus("Archive listing too large", 3000);
       showToast(
         "This archive has too many entries to show (listing over 64 MiB). You can still extract all of it.",
@@ -334,19 +326,15 @@ export async function browseArchive(
 
     // Backend validates expected identity before listing and returns final
     // identity from same operation. Never substitute pre-run identity.
-    let afterListingIdentity: string;
-    try {
-      afterListingIdentity = requireFinalArchiveIdentity(
-        result,
-        listingIdentity,
-        "browse",
-      );
-    } catch (error) {
-      clearBrowseCache(archive);
-      clearBrowseListing();
-      throw error;
-    }
-    const info = parseArchiveListing(result.stdout);
+    const expectedIdentity = listingIdentity;
+    listingIdentity = "";
+    const afterListingIdentity = requireFinalArchiveIdentity(
+      result,
+      expectedIdentity,
+      "browse",
+    );
+    listingIdentity = afterListingIdentity;
+    const info = parseArchiveListing(result.stdout, archive);
     const acceptedWarning = isAcceptedWarningResult(result);
     clearBrowseCache(archive);
     cacheBrowseInfo(archive, info);
@@ -355,11 +343,13 @@ export async function browseArchive(
       rememberPassword(archive, afterListingIdentity, passwordCarry.value);
     }
     // The prompt has replaced a wrong password. Later jobs must not read it.
-    if (passwordCarry.value !== typedPassword) clearBrowsePasswordFields();
+    if (passwordCarry.value && passwordCarry.value !== typedPassword) {
+      clearBrowsePasswordFields();
+    }
     setBrowsePasswordFieldVisible(
       passwordCarry.value ? "unlocked" : info.encrypted ? "listed" : false,
     );
-    renderBrowseTable(info, archive);
+    renderBrowseTable(info, archive, afterListingIdentity);
     if (acceptedWarning) {
       const warningMessage =
         "Archive listed with warnings. Check the archive contents.";
@@ -391,6 +381,11 @@ export async function browseArchive(
     showToast(`Browse failed: ${truncateForDialog(msg, 1000)}`, "error", 0);
     return null;
   } finally {
+    // The old list of a file that is gone or has changed does not stay.
+    if (archive && !isInView(archive, listingIdentity)) {
+      clearBrowseCache(archive);
+      clearBrowseListing();
+    }
     setRunning(false);
   }
 }

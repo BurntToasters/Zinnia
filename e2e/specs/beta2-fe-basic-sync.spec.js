@@ -911,8 +911,16 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
 
     await openBasicCompress([HELLO_TXT]);
     await setInputValue("#basic-output-path", output);
+    await dispatchKeyOnField("basic-output-path", "Enter", true);
+    await browser.waitUntil(() => fs.existsSync(output), {
+      timeout: RUN_TIMEOUT_MS,
+      timeoutMsg: `Basic did not write ${output}`,
+    });
+    await waitForArchiveIdle();
+    await waitForCompletion("compress", "Basic showed no result");
+    fs.rmSync(path.dirname(output), { recursive: true });
     await browser.execute(() => {
-      document.getElementById("basic-compress-open-dest")?.click();
+      document.getElementById("basic-compress-open-dest").click();
     });
     const texts = await waitForToastContaining(
       "Could not open the folder:",

@@ -1,7 +1,25 @@
 import type { ArchiveInfo, BrowseEntry } from "../browse-model";
+import { splitVolumeBaseName } from "../extract-path";
+import { basename } from "../path-display";
 import { isEncryptedFlag, methodLooksEncrypted } from "./args";
 
-export function parseArchiveListing(stdout: string): ArchiveInfo {
+const COMPRESSED_TAR_SUFFIX = /\.(?:tgz|tpz|tbz2?|txz|tzst)$/i;
+
+/**
+ * The name that 7-Zip gives to a file when the archive does not store one, as with bzip2,
+ * xz and Zstandard.
+ */
+export function nameOfUnnamedFile(archive: string): string {
+  const name = basename(archive);
+  const whole = splitVolumeBaseName(name) ?? name;
+  if (COMPRESSED_TAR_SUFFIX.test(whole)) {
+    return whole.replace(COMPRESSED_TAR_SUFFIX, ".tar");
+  }
+  const end = whole.lastIndexOf(".");
+  return (end > 0 ? whole.slice(0, end) : `${whole}~`).trimEnd();
+}
+
+export function parseArchiveListing(stdout: string, archive = ""): ArchiveInfo {
   const lines = stdout.split(/\r?\n/);
   const info: ArchiveInfo = {
     type: "",
@@ -18,6 +36,9 @@ export function parseArchiveListing(stdout: string): ArchiveInfo {
   let attributesDirectory = false;
 
   const commitCurrent = (): void => {
+    if (current.size !== undefined && archive) {
+      current.path ??= nameOfUnnamedFile(archive);
+    }
     if (current.path === undefined) return;
     info.entries.push({
       path: current.path,
@@ -74,7 +95,7 @@ export function parseArchiveListing(stdout: string): ArchiveInfo {
         info.encrypted = true;
     } else if (inFiles) {
       if (key === "Path") current.path = value;
-      else if (key === "Size") current.size = parseInt(value) || 0;
+      else if (key === "Size") current.size = parseInt(value);
       else if (key === "Packed Size") current.packedSize = parseInt(value) || 0;
       else if (key === "Modified") current.modified = value;
       else if (key === "Folder") folderLine = value === "+";

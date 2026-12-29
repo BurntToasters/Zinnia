@@ -200,7 +200,11 @@ import {
   rederiveBasicDestinations,
   syncBasicOutputAutofill,
 } from "../basic/sync";
-import { setBasicBarDeterminate, resetBasicBar } from "../basic/progress";
+import {
+  resetBasicBar,
+  setBasicBarDeterminate,
+  showBasicCompletion,
+} from "../basic/progress";
 import { setSevenZipRunInFlight } from "../archive/runtime";
 
 const openMock = vi.mocked(open);
@@ -2143,8 +2147,13 @@ describe("basic-ui drag and init wiring", () => {
     expect(extractPassword.type).toBe("text");
     expect(extractToggle.textContent).toBe("Hide");
 
-    (document.getElementById("basic-extract-path") as HTMLInputElement).value =
-      "/tmp/destination";
+    const extractPath = document.getElementById(
+      "basic-extract-path",
+    ) as HTMLInputElement;
+    extractPath.value = "/tmp/destination";
+    showBasicCompletion("extract", true, "Extraction complete", "Done.");
+    // The field already has the folder for the next job.
+    extractPath.value = "/tmp/next";
     (
       document.getElementById("basic-extract-open-dest") as HTMLButtonElement
     ).click();

@@ -65,6 +65,7 @@ function returnFocusToPicker(): void {
 export async function runSelectiveExtractFromModal(): Promise<void> {
   if (state.running) return;
   setCompletionNotices([]);
+  state.finishedMode = null;
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -250,6 +251,9 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       }
       const existingNoticeLines = [...noticeLines];
       const incomplete = finderOmitted > 0 || selectedFinderMetadata.length > 0;
+      if (!incomplete && state.inputs.length === 1) {
+        state.finishedMode = "extract";
+      }
       for (const line of noticeLines) log(line);
       if (warningLine) log(warningLine);
       const basic = getWorkspaceMode() === "basic";

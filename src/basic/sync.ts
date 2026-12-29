@@ -600,6 +600,22 @@ export function resetBasicOutput(): void {
   if (seenInPower) seenInPower = { ...seenInPower, archiveName: "" };
 }
 
+/**
+ * Empties the list for other files. What was typed for the old files goes too, unless the
+ * new list goes on with some of them.
+ */
+export function clearInputsFor(next: string[]): void {
+  const old = new Set(state.inputs);
+  const goesOn =
+    old.size === 0 ||
+    (state.finishedMode !== "add" && next.some((path) => old.has(path)));
+  state.inputs.length = 0;
+  state.finishedMode = null;
+  if (goesOn) return;
+  if (getWorkspaceMode() === "basic") resetBasicOutput();
+  else resetOutputPath();
+}
+
 function setAutoExtractDestination(path: string | null): void {
   autoExtractDestination = path;
   state.lastAutoExtractDestination = path;
@@ -717,12 +733,25 @@ export function chooseBasicOutputPath(path: string): void {
   renderBasicDestinations();
 }
 
-export function chooseBasicExtractDestination(path: string): void {
+/** The place for the next job. The name field is empty after it, because the place has it. */
+export function takeBasicOutputPath(path: string): void {
+  const name = document.getElementById(
+    "basic-archive-name",
+  ) as HTMLInputElement | null;
+  if (name?.value || path !== autoOutputPath) chooseBasicOutputPath(path);
+  if (name) name.value = "";
+}
+
+/** `isChoice` is false for the folder that Zinnia has made from the name of an archive. */
+export function chooseBasicExtractDestination(
+  path: string,
+  isChoice = true,
+): void {
   const basicExtractPath = document.getElementById(
     "basic-extract-path",
   ) as HTMLInputElement | null;
   if (basicExtractPath) basicExtractPath.value = path;
-  setAutoExtractDestination(null);
+  setAutoExtractDestination(isChoice ? null : path);
   renderBasicDestinations();
 }
 

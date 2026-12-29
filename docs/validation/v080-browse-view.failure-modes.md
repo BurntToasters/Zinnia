@@ -24,6 +24,10 @@ F6. A path starts with `/` or contains `..` or `//`. The list shows a row withou
 one that cannot be opened.
 F7. A folder shows no size, or one that leaves out the files in its subfolders.
 F8. A folder is empty, and the table says nothing.
+F9. The archive holds one file without a name, as `.bz2`, `.xz` and `.zst` do. The view says that
+the archive is empty.
+F10. The view gives this file another name than the extraction does, so it cannot be chosen in
+"Extract selected". Or it shows an unknown size as 0.
 
 ## Moving around
 
@@ -42,6 +46,11 @@ hundreds of folders come before the buttons.
 N8. A screen reader does not say which folder is open now, how many items it has or how the
 list is sorted.
 N9. A job runs. The view does not react, or a click in it starts a second job.
+N11. In Basic, several archives were dropped, or one was opened in Extract. The user goes to
+Browse, and it is empty without a word (suite `basic-batch`). When the list holds ordinary files,
+Zinnia must not try to open them.
+N12. The archive was deleted, damaged or replaced since it was opened. Browse shows an error, and
+the old list stays.
 
 ## Search
 

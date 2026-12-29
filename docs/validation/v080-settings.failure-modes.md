@@ -24,6 +24,8 @@ S7. Windows: another program has the file open for a moment. Zinnia starts with 
 or the save fails, although nothing is wrong with the file.
 S8. The user says no. Nothing may change. (Suite `beta2-fe-chrome` covers this.)
 S9. The notice about the unreadable file stays on screen after the settings were saved.
+S10. The settings cannot be saved. All fields jump back, so the user has to enter everything
+again. Or they stay, and the app uses the values although they are not saved.
 
 ## Opening several archives at once
 

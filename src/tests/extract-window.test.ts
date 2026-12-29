@@ -1025,6 +1025,71 @@ describe("extract-window", () => {
     ).toBe(false);
   });
 
+  // The result names what was left out, so it must stay. A real run would open a folder on the
+  // screen. Failure inventory: docs/validation/v080-results.failure-modes.md (C11).
+  it("keeps the result after the destination was opened", async () => {
+    const { invokeMock } = await setupAndRun(async (cmd) => {
+      if (cmd === "load_settings") {
+        return JSON.stringify({ extractAutoCloseSeconds: -1 });
+      }
+      return undefined;
+    });
+    const announcer = document.createElement("div");
+    announcer.id = "extract-announcer";
+    document.body.append(announcer);
+    const status = document.getElementById("extract-status") as HTMLElement;
+    expect(status.textContent).toBe("Done");
+
+    (
+      document.getElementById("open-destination-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(announcer.textContent).toBe("Destination opened.");
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith("open_path", {
+      path: "/tmp/archive",
+    });
+    expect(status.textContent).toBe("Done");
+  });
+
+  // C12 of the same inventory. A real run would need several seconds for each case.
+  it("shows the result again when the user stops the countdown", async () => {
+    vi.useFakeTimers();
+    await setupAndRun();
+    const status = document.getElementById("extract-status") as HTMLElement;
+    expect(status.textContent).toBe("Closing in 2s");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+
+    expect(status.textContent).toBe("Done");
+    expect(document.getElementById("close-btn")?.textContent).toBe("Close");
+  });
+
+  it("takes away the error of an earlier try once the destination opens", async () => {
+    let isThere = false;
+    await setupAndRun(async (cmd) => {
+      if (cmd === "open_path" && !isThere) {
+        throw new Error("Path does not exist.");
+      }
+      return undefined;
+    });
+    const error = document.getElementById("extract-error") as HTMLElement;
+    const open = document.getElementById(
+      "open-destination-btn",
+    ) as HTMLButtonElement;
+
+    open.click();
+    await vi.waitFor(() => {
+      expect(error.hidden).toBe(false);
+    });
+    isThere = true;
+    open.click();
+    await vi.waitFor(() => {
+      expect(error.hidden).toBe(true);
+    });
+  });
+
   it("V-open-fails-stays: a failed open during auto-close keeps the window with the error", async () => {
     vi.useFakeTimers();
 
@@ -1038,8 +1103,8 @@ describe("extract-window", () => {
     ).click();
     await vi.waitFor(() => {
       expect(
-        (document.getElementById("extract-status") as HTMLElement).textContent,
-      ).toBe("Extracted, but the destination could not be opened.");
+        (document.getElementById("extract-error") as HTMLElement).hidden,
+      ).toBe(false);
     });
     vi.advanceTimersByTime(5000);
     await flushAsync();
@@ -1048,8 +1113,8 @@ describe("extract-window", () => {
       invokeMock.mock.calls.some(([name]) => name === "close_extract_window"),
     ).toBe(false);
     expect(
-      (document.getElementById("extract-error") as HTMLElement).hidden,
-    ).toBe(false);
+      (document.getElementById("extract-status") as HTMLElement).textContent,
+    ).toBe("Done");
     expect(
       (document.querySelector(".extract-error-title") as HTMLElement)
         .textContent,
@@ -1228,6 +1293,8 @@ describe("extract-window", () => {
       return undefined;
     });
 
+    const status = document.getElementById("extract-status") as HTMLElement;
+    const result = status.textContent;
     (
       document.getElementById("open-destination-btn") as HTMLButtonElement
     ).click();
@@ -1236,9 +1303,7 @@ describe("extract-window", () => {
     expect(invokeMock.mock.calls.some(([name]) => name === "open_path")).toBe(
       true,
     );
-    expect(
-      (document.getElementById("extract-status") as HTMLElement).textContent,
-    ).toBe("Extracted, but the destination could not be opened.");
+    expect(status.textContent).toBe(result);
     expect(
       (document.querySelector(".extract-error-title") as HTMLElement)
         .textContent,

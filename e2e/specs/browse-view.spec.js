@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
@@ -8,9 +9,14 @@ import {
   run7z,
 } from "../../scripts/archive-fixtures.js";
 import {
+  cancelInputModal,
+  confirmSelectiveExtract,
   dismissToasts,
+  isInputModalOpen,
+  openSelectiveExtractPicker,
   queueDialogResult,
   toastTexts,
+  toggleSelectiveMember,
   switchToBasicWorkspace,
   switchToPowerWorkspace,
   waitForArchiveIdle,
@@ -44,6 +50,10 @@ import { removeFolder, writeFiles } from "../helpers/files.js";
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "browse-view");
+/** The bundled 7-Zip reads this format but does not write it. */
+const ZSTANDARD = fileURLToPath(
+  new URL("../../zips/hello.zst", import.meta.url),
+);
 const PAGE = 1_000;
 const MANY = 40_000;
 /** Far more than a fast computer needs, but still not felt as a stop. */
@@ -352,6 +362,108 @@ describe("the file view of Browse", function () {
     record("added", { view });
     assert.deepEqual(namesOf(view), ["docs/", "added.txt"]);
   });
+
+  // 7-Zip lists such a file without a name, and some without a size. It takes the name of the
+  // extracted file from that of the archive.
+  it("shows the file of an archive that holds only one", async () => {
+    writeFiles(ROOT, { "notes.txt": "notes\n" });
+    const types = {
+      "notes.txt.bz2": "bzip2",
+      "notes.txt.xz": "xz",
+      "notes.txt.gz": "gzip",
+      "UPPER.BZ2": "bzip2",
+      "space .bz2": "bzip2",
+    };
+    for (const [name, type] of Object.entries(types)) {
+      const args = ["a", `-t${type}`, path.join(ROOT, name), "notes.txt"];
+      run7z(requireHostSidecar(), args, { cwd: ROOT });
+    }
+    fs.copyFileSync(ZSTANDARD, path.join(ROOT, "notes.txt.zst"));
+    const names = [...Object.keys(types), "notes.txt.zst"];
+
+    const shown = {};
+    for (const name of names) {
+      await openInBrowse("Power", path.join(ROOT, name));
+      const { rows, count, empty } = await browseView();
+      shown[name] = { rows, count, empty };
+    }
+    record("one-file", { shown });
+    for (const [name, { rows }] of Object.entries(shown)) {
+      assert.equal(rows.length, 1, `${name} shows ${rows.length} files`);
+    }
+    const sizes = names.map((name) => shown[name].rows[0].size);
+    assert.deepEqual(sizes, ["-", "6 B", "6 B", "-", "-", "-"]);
+
+    const extracted = {};
+    for (const [index, name] of names.entries()) {
+      const output = path.join(ROOT, `out-${index}`);
+      await openInBrowse("Power", path.join(ROOT, name));
+      await openSelectiveExtractPicker();
+      await toggleSelectiveMember(shown[name].rows[0].name);
+      await confirmSelectiveExtract(output);
+      await browser.waitUntil(() => fs.existsSync(output), {
+        timeout: 30_000,
+        timeoutMsg: `nothing was extracted from ${name}`,
+      });
+      await waitForArchiveIdle();
+      extracted[name] = fs.readdirSync(output);
+    }
+    record("one-file", { shown, extracted });
+    for (const name of names) {
+      assert.deepEqual(extracted[name], namesOf(shown[name]));
+    }
+    assert.deepEqual(extracted["notes.txt.bz2"], ["notes.txt"]);
+  });
+
+  for (const [change, apply] of [
+    ["deleted", fs.rmSync],
+    ["damaged", (archive) => fs.writeFileSync(archive, "not an archive")],
+    [
+      "replaced by one with a password",
+      (archive) => {
+        fs.rmSync(archive);
+        const args = ["a", "-psecret", "-mhe=on", archive, "new.txt"];
+        run7z(requireHostSidecar(), args, { cwd: ROOT });
+      },
+    ],
+  ]) {
+    it(`does not keep the list of an archive that was ${change}`, async () => {
+      const archive = path.join(ROOT, "changing.7z");
+      writeFiles(ROOT, { "old.txt": "old\n", "new.txt": "new\n" });
+      run7z(requireHostSidecar(), ["a", archive, "old.txt"], { cwd: ROOT });
+      await openInBrowse("Power", archive);
+      const before = namesOf(await browseView());
+      apply(archive);
+      await browser.execute(() =>
+        document.getElementById("browse-list").click(),
+      );
+      await browser.waitUntil(
+        async () => {
+          if (await isInputModalOpen()) await cancelInputModal();
+          const status = await browser.execute(
+            () => document.getElementById("status").textContent,
+          );
+          return (
+            (await toastTexts()).length > 0 || status.trim() === "Cancelled"
+          );
+        },
+        { timeout: 30_000, timeoutMsg: "the archive was not read again" },
+      );
+      await waitForArchiveIdle();
+      const toasts = await toastTexts();
+      const after = namesOf(await browseView());
+      const isListShown = await browser.execute(
+        () =>
+          document.getElementById("browse-contents").getClientRects().length >
+          0,
+      );
+      const scenario = `changed-${change.split(" ")[0]}`;
+      record(scenario, { before, toasts, after, isListShown });
+      assert.deepEqual(before, ["old.txt"]);
+      assert.deepEqual(after, []);
+      assert.equal(isListShown, false);
+    });
+  }
 
   it("does not keep the old list when Cancel stops reading the new one", async () => {
     // Large enough that the app is still checking the archive when Cancel comes.

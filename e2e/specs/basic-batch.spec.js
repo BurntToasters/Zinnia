@@ -2,14 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
+import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   clickBasicRunExtract,
+  clickPowerMode,
   confirmInputModal,
+  dismissToasts,
   domValue,
+  inputModalLabel,
   isInputModalOpen,
   sendOpenRequest,
   setInputValue,
   switchToBasicWorkspace,
+  switchToPowerWorkspace,
+  toastTexts,
+  waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
@@ -19,16 +27,17 @@ import {
   openBasicView,
   waitForBasicResult,
 } from "../helpers/basic.js";
+import { browseView, namesOf } from "../helpers/browse.js";
 import {
   secondsLeft,
   writeSlowArchive,
   wrongTimesLeft,
 } from "../helpers/archive-writers.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
-import { removeFolder } from "../helpers/files.js";
+import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // Several archives in Basic: the list before the run, and the progress during it.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (B1 to B9).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (B1 to B13).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-batch");
@@ -44,6 +53,18 @@ function makeCopies(archive, name, count) {
     fs.copyFileSync(archive, copy);
     return copy;
   });
+}
+
+const hasOutputOf = (archive) =>
+  fs.existsSync(path.join(archive.replace(/\.7z$/, ""), "hello.txt"));
+
+/** What the file view of Browse shows once nothing runs any more. */
+async function listedInBrowse() {
+  await waitForArchiveIdle();
+  // A listing would start right after the view has opened.
+  await browser.pause(500);
+  await waitForArchiveIdle();
+  return namesOf(await browseView());
 }
 
 /** Takes an archive out of the list of Extract, with the button in its row. */
@@ -107,6 +128,9 @@ describe("several archives in Basic", function () {
     removeFolder(ROOT);
     fs.mkdirSync(OUTPUT, { recursive: true });
     await openBasicView("home");
+    await browser.execute(() =>
+      document.getElementById("basic-clear-inputs").click(),
+    );
   });
 
   it("are listed, and what the user takes out is not extracted", async () => {
@@ -206,6 +230,119 @@ describe("several archives in Basic", function () {
       extract: "Extract all",
     });
   });
+
+  it("show the contents of the first one in Browse", async () => {
+    const archives = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "part", 2);
+    await dropFiles(archives);
+    await openBasicView("browse");
+    const opened = await listedInBrowse();
+    // Power forgets the contents when its own Extract is opened.
+    await switchToPowerWorkspace();
+    await clickPowerMode("extract");
+    await browser.execute(() =>
+      document.querySelector("#input-list [data-input-remove]").click(),
+    );
+    await switchToBasicWorkspace();
+    const afterPower = await listedInBrowse();
+
+    // Files that are to be compressed are no archives.
+    await openBasicView("home");
+    await dismissToasts();
+    await dropFiles([process.env.ZINNIA_E2E_HELLO_TXT]);
+    await openBasicView("browse");
+    const ofText = await listedInBrowse();
+    const toasts = await toastTexts();
+    writeEvidence(EVIDENCE_DIR, "basic-batch-browse-contents", {
+      scenario: "basic-batch-browse-contents",
+      opened,
+      afterPower,
+      ofText,
+      toasts,
+    });
+    assert.deepEqual(opened, ["hello.txt"]);
+    assert.deepEqual(afterPower, ["hello.txt"]);
+    assert.deepEqual(ofText, []);
+    assert.deepEqual(toasts, []);
+  });
+
+  it("have a password question that names the archive and can be skipped", async () => {
+    const locked = path.join(ROOT, "locked.7z");
+    writeFiles(ROOT, { "secret.txt": "secret\n" });
+    const args = ["a", `-p${PASSWORD}`, locked, "secret.txt"];
+    run7z(requireHostSidecar(), args, { cwd: ROOT });
+    const [open] = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "part", 1);
+    await dropFiles([locked, open]);
+    await setInputValue("#basic-extract-path", OUTPUT);
+    await clickBasicRunExtract();
+    await browser.waitUntil(isInputModalOpen, {
+      timeout: 60_000,
+      timeoutMsg: "no password was asked for",
+    });
+    const question = await inputModalLabel();
+    const buttons = await browser.execute(() =>
+      [...document.querySelectorAll("#input-modal-overlay .btn")]
+        .filter((button) => button.getClientRects().length > 0)
+        .map((button) => button.textContent.trim()),
+    );
+    await browser.execute(() => {
+      const shown = [...document.querySelectorAll("#input-modal-overlay .btn")];
+      const skip = shown.find((button) => /skip/i.test(button.textContent));
+      (skip ?? document.getElementById("input-modal-cancel")).click();
+    });
+    await waitForArchiveIdle();
+    const folders = fs.readdirSync(OUTPUT).sort();
+    writeEvidence(EVIDENCE_DIR, "basic-batch-first-password", {
+      scenario: "basic-batch-first-password",
+      question,
+      buttons,
+      folders,
+    });
+    assert.equal(question, '"locked.7z" is encrypted. Enter its password:');
+    assert.ok(buttons.includes("Skip this archive"), buttons.join(", "));
+    assert.deepEqual(folders, ["part-1"]);
+  });
+
+  // "Extract with Zinnia" for several archives.
+  for (const workspace of ["Basic", "Power"]) {
+    it(`start by themselves from the file manager after a job in ${workspace}`, async () => {
+      const archives = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "part", 4);
+      const [first, next] = [archives.slice(0, 2), archives.slice(2)];
+      const isDone = (list) => () => list.every(hasOutputOf);
+      if (workspace === "Power") {
+        await switchToPowerWorkspace();
+        await clickPowerMode("browse");
+      }
+      await applyIncomingPaths(first, "extract");
+      const run = workspace === "Power" ? "extract-run" : "basic-run-extract";
+      await browser.execute((id) => document.getElementById(id).click(), run);
+      await browser.waitUntil(isDone(first), {
+        timeout: 60_000,
+        timeoutMsg: "the first archives were not extracted",
+      });
+      await waitForArchiveIdle();
+      await applyIncomingPaths(next, "extract", { autoStart: true });
+      const isStarted = await browser
+        .waitUntil(isDone(next), { timeout: 15_000 })
+        .catch(() => false);
+      await waitForArchiveIdle();
+      const listed = await browser.execute(() =>
+        [...document.querySelectorAll("#input-list .list__item-path")].map(
+          (row) => row.textContent,
+        ),
+      );
+      const firstFiles = fs.readdirSync(path.join(ROOT, "part-1"));
+      await switchToBasicWorkspace();
+      writeEvidence(EVIDENCE_DIR, `basic-batch-file-manager-${workspace}`, {
+        scenario: `basic-batch-file-manager-${workspace}`,
+        isStarted,
+        listed,
+        firstFiles,
+      });
+      assert.deepEqual(listed, next);
+      assert.ok(isStarted, "the next archives were not extracted");
+      assert.deepEqual(firstFiles, ["hello.txt"]);
+    });
+  }
 
   it("can still be taken out after a job that was started at once", async () => {
     const archives = makeCopies(process.env.ZINNIA_E2E_HELLO_7Z, "quick", 3);

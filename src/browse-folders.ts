@@ -12,7 +12,7 @@ export interface BrowseItem {
   name: string;
   /** The folder it is in. Only the archive itself has none. */
   parent: BrowseFolder | null;
-  /** The size of a folder is the size of everything in it. */
+  /** The size of a folder is the size of everything in it. NaN if this is unknown. */
   size: number;
   packedSize: number;
   /** As 7-Zip prints it. Empty if the archive does not tell. */
@@ -176,10 +176,13 @@ const NAMES = new Intl.Collator(undefined, {
   sensitivity: "base",
 });
 
+/** An unknown size is less than any other. */
+const sortable = (size: number) => (Number.isNaN(size) ? -1 : size);
+
 const COMPARE: Record<BrowseColumn, (a: BrowseItem, b: BrowseItem) => number> =
   {
     name: () => 0,
-    size: (a, b) => a.size - b.size,
+    size: (a, b) => sortable(a.size) - sortable(b.size),
     packed: (a, b) => a.packedSize - b.packedSize,
     modified: (a, b) =>
       a.modified === b.modified ? 0 : a.modified < b.modified ? -1 : 1,

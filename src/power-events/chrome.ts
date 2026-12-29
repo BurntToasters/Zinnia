@@ -7,6 +7,7 @@ import {
   setUiDensity,
 } from "../ui";
 import { setBasicView, syncBasicWorkspaceFromPower } from "../basic";
+import { showArchiveInBrowse } from "../basic/actions";
 import { resumeBasicView, syncBasicChoicesToPower } from "../basic/sync";
 import { refreshQuickActionRepeatState } from "../quick-actions";
 
@@ -30,6 +31,7 @@ export function wireWorkspaceChromeEvents(): void {
             setBasicView("home");
           } else {
             resumeBasicView();
+            void showArchiveInBrowse();
           }
         }
         refreshQuickActionRepeatState();

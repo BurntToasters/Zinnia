@@ -37,6 +37,8 @@ const BY_NAME: BrowseOrder = { column: "name", isDescending: false };
 
 interface Listing {
   archive: string;
+  /** The state of the archive when it was read. */
+  identity: string;
   index: BrowseIndex;
   folder: BrowseFolder;
   /** The text in the search field. */
@@ -121,7 +123,7 @@ function formatDate(text: string): string {
 
 /** Files that were compressed together have no size of their own. */
 const packedText = ({ size, packedSize }: BrowseItem) =>
-  size > 0 && packedSize === 0 ? "" : formatSize(packedSize);
+  size !== 0 && packedSize === 0 ? "" : formatSize(packedSize);
 
 function newRow(
   item: BrowseItem,
@@ -442,7 +444,11 @@ function drawSummary(info: ArchiveInfo, index: BrowseIndex): void {
       countOf(fileCount, "file"),
       ...(folderCount ? [countOf(folderCount, "folder")] : []),
     ].join(", "),
-    [formatSize(root.size), packedText(root)].filter(Boolean).join(" → "),
+    ...(Number.isNaN(root.size)
+      ? []
+      : [
+          [formatSize(root.size), packedText(root)].filter(Boolean).join(" → "),
+        ]),
   ];
   for (const workspace of WORKSPACES) {
     part(workspace, "summary").replaceChildren(
@@ -453,7 +459,11 @@ function drawSummary(info: ArchiveInfo, index: BrowseIndex): void {
 }
 
 /** Shows the contents of an archive. A new listing of the same one keeps the place. */
-export function renderBrowseTable(info: ArchiveInfo, archive: string): void {
+export function renderBrowseTable(
+  info: ArchiveInfo,
+  archive: string,
+  identity: string,
+): void {
   const index = indexFolders(info.entries);
   const place = browsePlace();
   const isSame = place?.archive === archive;
@@ -461,6 +471,7 @@ export function renderBrowseTable(info: ArchiveInfo, archive: string): void {
   lastPlace = null;
   listing = {
     archive,
+    identity,
     index,
     folder: isSame ? folderAt(index, place.folder) : index.root,
     query: isSame ? place.query : "",
@@ -470,6 +481,12 @@ export function renderBrowseTable(info: ArchiveInfo, archive: string): void {
   for (const id of LISTING_PARTS) $(id).hidden = false;
   drawSummary(info, index);
   refresh();
+}
+
+/** True while the view shows this archive, and as this state of it if one is given. */
+export function isInView(archive: string, identity?: string): boolean {
+  if (listing?.archive !== archive) return false;
+  return identity === undefined || listing.identity === identity;
 }
 
 /** Empties the view in both workspaces. */

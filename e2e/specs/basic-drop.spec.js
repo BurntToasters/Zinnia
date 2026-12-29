@@ -8,7 +8,9 @@ import {
   run7z,
 } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   clickBasicRecentArchive,
+  clickPowerMode,
   confirmDialogTitles,
   dismissToasts,
   domValue,
@@ -16,6 +18,7 @@ import {
   queueConfirmResult,
   queueDialogResult,
   setInputValue,
+  startPowerCompress,
   switchToBasicWorkspace,
   switchToPowerWorkspace,
   toastTexts,
@@ -33,8 +36,9 @@ import { formatCount } from "../helpers/locale-format.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
-// Files that are dropped while Compress is open in Basic are added to its list.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A12).
+// Files that are dropped while Compress is open in Basic are added to its list. The suite also
+// covers "Compress with Zinnia" of the file manager.
+// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A16).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-drop");
@@ -58,6 +62,37 @@ async function compress() {
 async function compressTo(archive) {
   await setInputValue("#basic-output-path", archive);
   return compress();
+}
+
+/** What is set for the next archive. */
+const compressForm = async () => ({
+  place: await domValue("#basic-output-path"),
+  password: await domValue("#basic-password"),
+});
+
+/** The form for a new list. */
+const formFor = (name) => ({
+  place: path.join(ROOT, `${name}.7z`),
+  password: "",
+});
+
+/** Chooses the name and the place with Change, and types a password. */
+async function fillCompressForm(archive, password) {
+  await queueDialogResult(archive);
+  await browser.execute(() =>
+    document.getElementById("basic-change-save-location").click(),
+  );
+  await browser.waitUntil(
+    async () => (await compressForm()).place === archive,
+    { timeout: 10_000, timeoutMsg: "the place was not changed" },
+  );
+  await setInputValue("#basic-password", password);
+}
+
+/** "Compress with Zinnia" of the file manager. */
+async function compressFromFileManager(...names) {
+  await applyIncomingPaths(inRoot(...names), "compress");
+  await waitForArchiveIdle();
 }
 
 const clearList = () =>
@@ -173,6 +208,20 @@ describe("files that are dropped on Basic", function () {
     assert.equal(next.result, null);
   });
 
+  // Zinnia has made the name from the first file, so it must fit the list of now.
+  it("are in the name of the archive after a job that failed", async () => {
+    const [missing] = inRoot("a.txt");
+    await dropFiles([missing]);
+    fs.rmSync(missing);
+    const result = await compress();
+    fs.writeFileSync(missing, "a.txt");
+    await dropFiles(inRoot("b.txt"));
+    const form = await compressForm();
+    record("name-after-failure", { result, form });
+    assert.notEqual(result.title, "Archive created");
+    assert.deepEqual(form, formFor("basic-drop"));
+  });
+
   it("are left out when the list is full, and the user is told", async () => {
     const many = Array.from({ length: LIMIT + 2 }, (_, i) => `many/${i}.txt`);
     writeFiles(ROOT, Object.fromEntries(many.map((name) => [name, ""])));
@@ -214,6 +263,88 @@ describe("files that are dropped on Basic", function () {
     assert.equal(onExtract.view, "extract");
     assert.deepEqual(onExtract.files, ["two.7z", "three.7z"]);
   });
+
+  it("do not get what was typed for the list that they replace", async () => {
+    const mine = { place: path.join(ROOT, "mine.7z"), password: "secret" };
+    await dropFiles(inRoot("a.txt"));
+    await fillCompressForm(mine.place, mine.password);
+    const typed = await compressForm();
+    await openBasicView("home");
+    // The user goes on with the same file, so what they typed is still for it.
+    const same = await dropFiles(inRoot("a.txt", "b.txt"));
+    const forSame = await compressForm();
+    await openBasicView("home");
+    await dropFiles(inRoot("c.txt"));
+    const forOther = await compressForm();
+    record("typed", { typed, same, forSame, forOther });
+    assert.deepEqual(typed, mine);
+    assert.deepEqual(same.files, ["a.txt", "b.txt"]);
+    assert.deepEqual(forSame, mine);
+    assert.deepEqual(forOther, formFor("c.txt"));
+  });
+
+  // The user can have left the view, so the result does not have to be on the screen.
+  for (const from of ["the result", "another view"]) {
+    it(`start a new list from the file manager after a job, from ${from}`, async () => {
+      const archive = path.join(ROOT, "mine.7z");
+      await dropFiles(inRoot("a.txt"));
+      await fillCompressForm(archive, "secret");
+      const result = await compress();
+      if (from === "another view") await openBasicView("home");
+      await compressFromFileManager("b.txt");
+      // The file manager can send the files one after the other.
+      await compressFromFileManager("c.txt");
+      const next = await basicState();
+      const form = await compressForm();
+      const members = membersOf(archive);
+      const name = from.replace(" ", "-");
+      record(`file-manager-${name}`, { result, next, form, members });
+      assert.equal(result.title, "Archive created");
+      assert.deepEqual(members, ["a.txt"]);
+      assert.deepEqual(
+        [next.view, next.files],
+        ["compress", ["b.txt", "c.txt"]],
+      );
+      assert.equal(next.result, null);
+      assert.deepEqual(form, formFor("basic-drop"));
+    });
+  }
+
+  for (const after of ["a job", "a look at Extract"]) {
+    it(`start a new list from the file manager after ${after} in Power`, async () => {
+      const archive = path.join(ROOT, "mine.7z");
+      await startPowerCompress(inRoot("a.txt")[0], archive, { run: false });
+      await setInputValue("#archive-name", "mine");
+      if (after === "a job") {
+        await browser.execute(() =>
+          document.getElementById("run-action").click(),
+        );
+        await browser.waitUntil(() => fs.existsSync(archive), {
+          timeout: 60_000,
+          timeoutMsg: "the archive was not created",
+        });
+        await waitForArchiveIdle();
+      } else {
+        await clickPowerMode("extract");
+      }
+      await compressFromFileManager("b.txt");
+      const next = {
+        files: await browser.execute(() =>
+          [...document.querySelectorAll("#input-list .list__item-path")].map(
+            (row) => row.textContent,
+          ),
+        ),
+        name: await domValue("#archive-name"),
+        place: await domValue("#output-path"),
+      };
+      record(`file-manager-power-${after.replaceAll(" ", "-")}`, { next });
+      assert.deepEqual(next, {
+        files: inRoot("b.txt"),
+        name: "",
+        place: path.join(ROOT, "b.txt.7z"),
+      });
+    });
+  }
 
   for (const workspace of ["Basic", "Power"]) {
     it(`can be taken out again when they come from Add files in ${workspace}`, async () => {

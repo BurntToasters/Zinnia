@@ -125,6 +125,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
 
   setCompletionNotices([]);
   setCompletionTitle("");
+  state.finishedMode = null;
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -286,6 +287,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
       const finderOmitted = finderMetadataOmittedCount(result);
       const leftOut =
         mode === "extract" ? finderOmitted > 0 : skippedInputCount(result) > 0;
+      if (!leftOut) state.finishedMode = mode;
       for (const line of noticeLines) log(line);
       if (warningLine) log(warningLine);
       const basic = getWorkspaceMode() === "basic";
@@ -518,6 +520,7 @@ export async function runBatchExtract() {
   if (state.running) return;
   setCompletionNotices([]);
   setCompletionTitle("");
+  state.finishedMode = null;
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
@@ -762,6 +765,7 @@ export async function runBatchExtract() {
         showToast("Batch extraction was cancelled.", "info", 5000);
       }
     } else if (failed === 0 && skipped === 0) {
+      if (notices.finderMetadata === 0) state.finishedMode = "extract";
       const warning = warningSuccesses > 0;
       setStatus(basic ? "Done" : warning ? "Done with warnings" : "Done", 3000);
       if (!basic) {

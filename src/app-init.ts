@@ -67,6 +67,8 @@ import { installNativeWebviewContextMenuGuard } from "./webview-context-menu";
 let persistentAlertDismissWired = false;
 const PERSISTENT_BANNER_MAX_MESSAGES = 3;
 let persistentBannerMessages: string[] = [];
+/** The question of Accept refers to this text, so it stays as long as the button. */
+let recoveryMessage = "";
 let preservedRecoveryAcknowledgementAvailable = false;
 type StartupRecoveryKind = "newer" | "older" | "ambiguous" | "error";
 type StartupRecoveryStatus = {
@@ -92,7 +94,13 @@ function showPersistentAlertBanner(
   ) as HTMLButtonElement | null;
   if (!banner || !text) return;
   const trimmed = message.trim();
-  if (trimmed) {
+  if (canAcknowledge !== undefined) {
+    preservedRecoveryAcknowledgementAvailable =
+      canAcknowledge && kind !== "error";
+    recoveryMessage = preservedRecoveryAcknowledgementAvailable ? trimmed : "";
+    if (kind !== "error") preservedRecoveryKind = kind;
+  }
+  if (trimmed && trimmed !== recoveryMessage) {
     persistentBannerMessages = [
       ...persistentBannerMessages.filter((existing) => existing !== trimmed),
       trimmed,
@@ -100,17 +108,13 @@ function showPersistentAlertBanner(
   }
   // Reveal the live region before changing its text so screen readers
   // announce the message, not just the presence of the banner.
-  if (canAcknowledge !== undefined) {
-    preservedRecoveryAcknowledgementAvailable =
-      canAcknowledge && kind !== "error";
-    if (preservedRecoveryAcknowledgementAvailable) {
-      if (kind !== "error") preservedRecoveryKind = kind;
-    }
-  }
   banner.hidden =
     persistentBannerMessages.length === 0 &&
     !preservedRecoveryAcknowledgementAvailable;
-  text.textContent = persistentBannerMessages.join(" ");
+  text.textContent = [recoveryMessage, ...persistentBannerMessages]
+    .filter(Boolean)
+    .join(" ");
+  if (dismiss) dismiss.hidden = persistentBannerMessages.length === 0;
   if (acknowledge) {
     if (preservedRecoveryAcknowledgementAvailable) {
       acknowledge.hidden = false;
@@ -155,6 +159,7 @@ function showPersistentAlertBanner(
             "acknowledge_preserved_transaction",
           );
           persistentBannerMessages = [];
+          recoveryMessage = "";
           text.textContent = "";
           preservedRecoveryAcknowledgementAvailable = false;
           preservedRecoveryKind = "ambiguous";
@@ -175,13 +180,7 @@ function showPersistentAlertBanner(
   persistentAlertDismissWired = true;
   dismiss?.addEventListener("click", () => {
     persistentBannerMessages = [];
-    text.textContent = "";
-    if (acknowledge && preservedRecoveryAcknowledgementAvailable) {
-      acknowledge.hidden = false;
-      banner.hidden = false;
-    } else {
-      banner.hidden = true;
-    }
+    showPersistentAlertBanner("");
   });
 }
 

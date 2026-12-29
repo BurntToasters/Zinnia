@@ -13,7 +13,7 @@ import {
   noteBasicChoice,
   renderBasicDestinations,
 } from "./sync";
-import { hideBasicCompletion } from "./progress";
+import { basicResultPlace, hideBasicCompletion } from "./progress";
 import {
   handleBasicExtractAction,
   openPathWithFeedback,
@@ -133,12 +133,7 @@ export function wireBasicExtractEvents(): void {
   document
     .getElementById("basic-extract-open-dest")
     ?.addEventListener("click", () => {
-      const path =
-        (
-          document.getElementById(
-            "basic-extract-path",
-          ) as HTMLInputElement | null
-        )?.value ?? "";
+      const path = basicResultPlace("extract");
       if (path) void openPathWithFeedback(path);
     });
   document

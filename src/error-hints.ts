@@ -55,6 +55,10 @@ export const PERMISSION_DENIED_HINT =
 const IN_USE_HINT = "A file is in use by another app. Close it and try again.";
 const DAMAGED_HINT =
   "The archive appears damaged. Download it again or ask the sender for a new copy.";
+const DRIVE_FAILURE_PATTERN =
+  /cyclic redundancy check|i\/o device error|input\/output error/;
+const DRIVE_FAILURE_HINT =
+  "The drive reports an error while Zinnia reads or writes. Check its connection, or try again with a copy on another drive.";
 const MISSING_SPLIT_PART_HINT =
   "A part of this split archive is missing. Put all parts in the same folder and try again.";
 const WINDOWS_LINK_PRIVILEGE_HINT =
@@ -161,6 +165,8 @@ export function describe7zError(stdout: string, stderr: string): string {
   ) {
     return withAffectedFile(IN_USE_HINT, diagnostic);
   }
+  // Before the damaged archive, because Windows also calls this a "data error".
+  if (DRIVE_FAILURE_PATTERN.test(text)) return DRIVE_FAILURE_HINT;
   if (
     text.includes("crc failed") ||
     text.includes("data error") ||
@@ -232,6 +238,12 @@ export const FILES_LEFT_NOTE =
 const CLEANUP_ALSO_FAILED =
   /; (?:also failed to (?:clean staging|clear recovery journal)|(?:staging|recovery journal) cleanup also failed): /;
 
+/** Refusals of the backend that name the folder or the file. A hint would hide it. */
+const NAMED_REFUSALS = [
+  /Cannot add files to .+? because it is read-only\. Change its permissions or choose another destination\./s,
+  /Archive contains a file name that Windows cannot create safely: .+/s,
+];
+
 /** User-visible text for a rejected backend `invoke`; never raw 7-Zip output. */
 export function userFacingBackendError(detail: string): string {
   // It names the state and the way out, which a general hint would hide.
@@ -241,6 +253,10 @@ export function userFacingBackendError(detail: string): string {
     const [reason = errors] = errors.split(CLEANUP_ALSO_FAILED, 1);
     const text = userFacingBackendError(reason);
     return `${text}${/[.!?]$/.test(text) ? "" : "."} ${FILES_LEFT_NOTE}`;
+  }
+  for (const refusal of NAMED_REFUSALS) {
+    const named = refusal.exec(detail)?.[0];
+    if (named) return named;
   }
   const hint = describe7zError("", detail);
   if (hint) return hint;

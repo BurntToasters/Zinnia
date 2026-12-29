@@ -20,6 +20,7 @@ import {
   parseArchiveListing,
 } from "../archive";
 import { isCompoundTarName } from "../archive/args";
+import { isInView } from "../archive/browse-view";
 import { runActionAfterNativeSave } from "../archive/ops";
 import { findKnownPassword } from "../known-password";
 import { MISSING_FILE_REASON, missingFilesMessage } from "../path-display";
@@ -41,9 +42,10 @@ import {
   syncBasicBeforeRun,
   syncBasicBrowsePasswordToPower,
   chooseBasicExtractDestination,
-  chooseBasicOutputPath,
+  clearInputsFor,
   renderBasicDestinations,
   resetBasicOutput,
+  takeBasicOutputPath,
 } from "./sync";
 import {
   showBasicProgress,
@@ -110,6 +112,14 @@ export async function runBasicBrowseArchive(): Promise<void> {
   }
 }
 
+/** Reads the first archive of the list, unless Browse shows it already. */
+export async function showArchiveInBrowse(): Promise<void> {
+  const archive = state.inputs[0];
+  if (!archive || getBasicView() !== "browse" || isInView(archive)) return;
+  // The list can also hold files for a new archive.
+  if (isArchiveForRouting(archive, true)) await runBasicBrowseArchive();
+}
+
 export async function partitionByArchive(
   paths: string[],
 ): Promise<{ archives: string[]; others: string[] } | null> {
@@ -166,7 +176,8 @@ function showBasicInputLimitToast(overLimit: number): void {
 /** Replace Basic inputs and return paths rejected only because of the hard cap. */
 export function replaceBasicInputs(paths: string[]): number {
   const limited = limitBasicInputPaths(paths);
-  state.inputs.splice(0, state.inputs.length, ...limited.paths);
+  clearInputsFor(limited.paths);
+  state.inputs.push(...limited.paths);
   return limited.overLimit;
 }
 
@@ -457,14 +468,7 @@ async function handleBasicCompressActionOnce(
     return;
   }
 
-  chooseBasicOutputPath(output);
-
-  const basicArchiveName = document.getElementById(
-    "basic-archive-name",
-  ) as HTMLInputElement | null;
-  if (basicArchiveName) {
-    basicArchiveName.value = ""; // Let output path dictate name
-  }
+  takeBasicOutputPath(output);
 
   setMode("add");
   const restorePowerForm = syncBasicBeforeRun();
@@ -565,8 +569,11 @@ async function handleBasicExtractActionOnce(
   // 1. Check if archive is encrypted. `null` means the check could not decide
   // (busy backend, truncated listing, IPC error). Do not prompt upfront then:
   // the run prompts when 7-Zip reports that a password is required, so a
-  // plaintext archive is never blocked by a failed check.
-  const encryptionCheck = await isArchiveEncrypted(archive);
+  // plaintext archive is never blocked by a failed check. With several archives
+  // the run always asks itself, because its question names the archive and can
+  // skip it.
+  const encryptionCheck =
+    state.inputs.length === 1 ? await isArchiveEncrypted(archive) : false;
   if (!isBasicPreparationCurrent(preparation)) return;
   if (encryptionCheck === null) {
     let validations: Awaited<ReturnType<typeof validateArchivePaths>>;

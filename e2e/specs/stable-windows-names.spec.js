@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   startPowerExtract,
+  toastTexts,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -19,8 +20,9 @@ import { buildStoredZip, buildUstarTar } from "../helpers/archive-writers.js";
 // Windows. The created paths are checked by Win32 rules, not by spelling,
 // because the exact spelling 7-Zip picks is not pinned here. A `...` member
 // is still refused. macOS and Linux keep the literal names. A `./` tar extracts
-// on every platform. Failure inventory:
-// docs/validation/windows-names.failure-modes.md.
+// on every platform. Failure inventories:
+// docs/validation/windows-names.failure-modes.md and
+// docs/validation/v080-results.failure-modes.md (M5).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "stable-windows-names");
@@ -226,8 +228,10 @@ describe("stable Windows member names", () => {
     ];
     const work = prepareCase("dots-win", "dots.zip", buildStoredZip(entries));
     const failures = await extractInPower(work);
+    const messages = await toastTexts();
 
     assert.ok(failures.length > 0, "the `...` member produced no failure");
+    assert.match(messages.join("\n"), /dots\\\.\.\.\\x\.txt/);
     assert.equal(fs.existsSync(work.dest), false);
     assert.deepEqual(treeManifest(work.guard), work.guardBefore);
     assert.equal(siblingsChanged(work.caseDir, work.siblingsBefore), false);

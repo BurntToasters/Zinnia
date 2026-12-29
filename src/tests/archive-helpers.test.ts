@@ -339,6 +339,18 @@ describe("describe7zError", () => {
     );
   });
 
+  // M7 in docs/validation/v080-results.failure-modes.md. A real run would need a broken
+  // drive.
+  it.each([
+    "Data error (cyclic redundancy check). (os error 23)",
+    "The request could not be performed because of an I/O device error. (os error 1117)",
+    "Input/output error (os error 5)",
+  ])("does not call the archive damaged when the drive fails: %s", (error) => {
+    const hint = userFacingBackendError(`Could not read D:\\a.7z: ${error}`);
+    expect(hint).toMatch(/drive/i);
+    expect(hint).not.toMatch(/damaged|D:/);
+  });
+
   it("V-affected-file-suffix: one unambiguous member names the first affected file", () => {
     expect(
       describe7zError(

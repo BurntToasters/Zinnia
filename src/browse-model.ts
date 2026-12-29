@@ -1,5 +1,6 @@
 export interface BrowseEntry {
   path: string;
+  /** NaN if the archive does not tell. */
   size: number;
   packedSize: number;
   modified: string;

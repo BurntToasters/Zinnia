@@ -181,6 +181,13 @@ function completionPathForDisplay(path: string): string {
   return `…${folder.slice(folder.length - keep)}${name}`;
 }
 
+/** Where the shown results are. The fields already have the places for the next job. */
+const resultPlaces = { compress: "", extract: "" };
+
+export function basicResultPlace(section: "compress" | "extract"): string {
+  return resultPlaces[section];
+}
+
 function renderBasicCompletion(
   section: "compress" | "extract",
   variant: BasicCompletionVariant,
@@ -192,6 +199,10 @@ function renderBasicCompletion(
   if (!completion) return;
   const succeeded = variant === "success";
   const opensFolder = variant === "success" || variant === "partial";
+  const place = document.getElementById(
+    section === "compress" ? "basic-output-path" : "basic-extract-path",
+  ) as HTMLInputElement | null;
+  resultPlaces[section] = place?.value ?? "";
 
   completion.classList.remove(
     "basic-completion--success",

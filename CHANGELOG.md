@@ -37,6 +37,8 @@ These notes cover everything since `v0.7.1`.
 - **Basic:** Files that you drop on Compress are added to the list. Before, they replaced it.
 - **Power:** A job in Basic no longer changes the compression settings of Power.
 - **Password:** A password that worked is not asked for again while the archive stays in the list. Zinnia keeps it in memory only.
+- **File manager:** After a finished job, `Compress with Zinnia` and `Extract with Zinnia` start a new list. Before, the files joined the old one, the new archive kept the old name, and extracting did not start by itself.
+- **Basic:** The Browse tab opens the first archive of the list by itself.
 - **Windows:** An update no longer changes which program opens an archive type. A first installation still makes Zinnia the default for all of them.
 
 ### Fixed
@@ -57,10 +59,18 @@ These notes cover everything since `v0.7.1`.
 - **macOS:** A finished extraction no longer fails because Finder adds a `.DS_Store` at the same moment.
 - **Settings:** A settings file that Zinnia cannot read is kept under another name before a new one is written.
 - **Progress:** The time left no longer counts the time in which you type a password, and it is right for every archive of a batch.
-- **Quick extract:** A long result can be read to its end.
+- **Quick extract:** A long result can be read to its end. It stays when you open the destination or stop the window from closing.
 - **Quick extract:** On a Mac, an archive always gets its window. Before, sometimes none appeared when you opened the archive in the moment in which another window closed.
 - **UI:** Files dropped while several archives start are no longer ignored.
-- **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added.
+- **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added. It also goes away when the archive was deleted, replaced or damaged.
+- **Browse:** A `.bz2`, `.xz` or `.zst` file shows the file in it. Before, Zinnia said that the archive is empty.
+- **Browse:** A wrong password is no longer taken as right when the names in the archive can be read without one.
+- **Basic:** A new list no longer gets the name, the place or the password that you typed for the last one. After a failed job, added files are in the name of the archive again.
+- **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
+- **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
+- **Settings:** When the settings cannot be saved, the dialog keeps what you entered.
+- **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create. An error of the drive is no longer called a damaged archive.
+- **Recovery:** The text about an interrupted job stays as long as you can accept it.
 
 ### Under the hood
 

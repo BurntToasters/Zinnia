@@ -72,8 +72,9 @@ two calls in `src/app-init.ts`. The E2E hook passes it only when the spec asks.
    Covered by "does not auto-start over the path limit" (main-bootstrap).
 6. A non-archive in the batch: fill only. Covered by E8 and
    "does not auto-start a batch that holds a non-archive" (main-bootstrap).
-7. The setup wizard or any blocking modal open: fill only. Covered by
-   "does not auto-start while a modal is open" (main-bootstrap).
+7. The setup wizard or any blocking modal open: fill only, and say so. Covered
+   by "does not auto-start while a modal is open" (main-bootstrap) and B13 in
+   `v080-results.failure-modes.md`.
 8. An operation or Basic preparation active: the batch waits on the lock and
    starts only after it is released, in the same synchronous step that starts
    the run (so no other batch can change the inputs in between). Covered by
@@ -84,8 +85,10 @@ two calls in `src/app-init.ts`. The E2E hook passes it only when the spec asks.
 10. A second batch waits for the first run and then runs by itself, with its
     own inputs. Covered by E6 (the second batch) and "replaces the previous auto-started batch and starts the next one" (main-bootstrap).
 11. Inputs: an auto-started batch replaces the list when the list is empty,
-    equal to the previous auto-started batch, or the UI is not in extract mode.
-    Covered by E6 and "replaces the previous auto-started batch and starts the next one" (main-bootstrap).
+    equal to the previous auto-started batch, completely extracted, or the UI
+    is not in extract mode. Covered by E6 and "replaces the previous
+    auto-started batch and starts the next one" (main-bootstrap), and for a
+    finished job by B12 in `v080-results.failure-modes.md`.
 12. A second batch does not extract the first batch again, so no folder is
     renamed to `name (2)` and no duplicate is written. Covered by E6.
 13. The user is preparing their own extraction (extract mode, own inputs):

@@ -11,6 +11,7 @@ import {
   queueConfirmResult,
   reloadMainWindow,
   startPowerExtract,
+  toastTexts,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -24,8 +25,9 @@ import {
 // Archives whose folders have no owner write (mode 0555) extract, merge and
 // clean up like any other archive. A merge that would add files to the user's
 // own 0555 folder is refused before anything is renamed, and the app stays
-// usable in the same session. Failure inventory:
-// docs/validation/readonly-dirs.failure-modes.md.
+// usable in the same session. Failure inventories:
+// docs/validation/readonly-dirs.failure-modes.md and
+// docs/validation/v080-results.failure-modes.md (M5).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "stable-readonly-dirs");
@@ -246,6 +248,15 @@ async function extractInPower(archive, dest, marker, { confirmExisting }) {
   return lines;
 }
 
+/** The activity log can be hidden, so the message must name the folder too. */
+async function assertRefusalIsShown() {
+  const messages = await toastTexts();
+  assert.ok(
+    messages.some((text) => REFUSAL.test(text)),
+    `the message does not name the folder: ${JSON.stringify(messages)}`,
+  );
+}
+
 async function assertRecoveryIsClean() {
   await reloadMainWindow();
   const recovery = await awaitStartupRecoveryStatus();
@@ -380,6 +391,7 @@ describeUnlessWindows("stable read-only folders", function () {
         refusal,
         `no clean refusal was shown: ${JSON.stringify(failures.slice(-4))}`,
       );
+      await assertRefusalIsShown();
       assert.equal(
         fs.existsSync(path.join(work.dest, LAST_PAYLOAD)),
         false,
@@ -465,6 +477,7 @@ describeUnlessWindows("stable read-only folders", function () {
       failures.some((line) => REFUSAL.test(line)),
       `no clean refusal was shown: ${JSON.stringify(failures.slice(-4))}`,
     );
+    await assertRefusalIsShown();
     await assertRecoveryIsClean();
   });
 

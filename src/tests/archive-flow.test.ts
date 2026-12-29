@@ -3267,7 +3267,7 @@ function browseEntry(member: string): ArchiveInfo["entries"][number] {
 }
 
 function renderListing(archive: string, member: string): void {
-  renderBrowseTable(archiveInfo([browseEntry(member)]), archive);
+  renderBrowseTable(archiveInfo([browseEntry(member)]), archive, "identity");
 }
 
 function expectListingCleared(): void {
