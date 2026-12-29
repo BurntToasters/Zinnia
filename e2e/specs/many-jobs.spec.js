@@ -25,7 +25,7 @@ import {
   sevenZipProcesses,
   writeEvidence,
 } from "../helpers/recovery-harness.js";
-import { appResources } from "../helpers/app-process.js";
+import { appProcess } from "../helpers/app-process.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // Jobs of every kind in a row, most of them cancelled at a random moment.
@@ -37,6 +37,8 @@ const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "many-jobs");
 /** Another number gives another order. The evidence says which one was used. */
 const SEED = Number(process.env.ZINNIA_E2E_SEED ?? 20261228);
 const RUN_MS = Number(process.env.ZINNIA_E2E_MANY_JOBS_MS ?? 60_000);
+/** The number of open files goes up and down a little without any job. */
+const MORE_OPEN_FILES = 20;
 const MEGABYTE = 1024 * 1024;
 
 /** The same numbers from 0 to 1 for the same seed (mulberry32). */
@@ -270,14 +272,14 @@ describe("many jobs in a row", function () {
       if (!(await isRight(name, null))) break;
       cancelOffMs[name] = jobs.at(-1).cancelOffMs;
     }
-    resources.push(appResources());
+    resources.push(appProcess());
     while (problem === null && Date.now() < endsAt) {
       const name = names[Math.floor(random() * names.length)];
       const isLeftAlone = random() < 0.15;
       const moment = Math.round(random() * cancelOffMs[name]);
       await isRight(name, isLeftAlone ? null : moment);
     }
-    resources.push(appResources());
+    resources.push(appProcess());
 
     const count = (said) =>
       jobs.filter((job) => job.said.startsWith(said)).length;
@@ -300,5 +302,7 @@ describe("many jobs in a row", function () {
     assert.equal(problem, null, JSON.stringify(problem, null, 2));
     assert.ok(summary.cancelled > 5, `${summary.cancelled} cancelled jobs`);
     assert.deepEqual(running, []);
+    const [first, last] = resources.map((app) => app.openFiles);
+    assert.ok(last - first < MORE_OPEN_FILES, `${first}, then ${last} files`);
   });
 });

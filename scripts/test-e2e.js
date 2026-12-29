@@ -936,10 +936,12 @@ async function runWdio(
     logName ??
       (spec.includes("extract-window") ? "extract-window.log" : "main.log"),
   );
+  // The driver starts the app through a small program and sees only that one.
+  env.ZINNIA_E2E_APP = env.ZINNIA_E2E_BINARY;
   let handoff;
   try {
     handoff = await createE2eWebdriverPortHandoff({
-      binary: e2eBinaryPath(),
+      binary: env.ZINNIA_E2E_APP,
       args: appArgs,
       directory: profile.work,
       reservation: webdriverReservation,

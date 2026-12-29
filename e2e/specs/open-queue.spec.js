@@ -23,6 +23,10 @@ const FOLDER = path.dirname(CASE?.archive ?? "");
 const DROPPED = path.join(CASE?.root ?? "", "dropped.txt");
 const ARCHIVES = ["first-1", "first-2", "second-1", "second-2"];
 
+/** The first job can have begun already, so its hidden folders do not count. */
+const archives = () =>
+  treeManifest(FOLDER).filter(({ path: name }) => /^[^/]+\.7z$/.test(name));
+
 const extractedFiles = () =>
   treeManifest(FOLDER)
     .map((file) => file.path)
@@ -54,7 +58,7 @@ describe("two batches of archives that arrive while Zinnia starts", function () 
 
   it("are all extracted, and the window reacts to dropped files meanwhile", async () => {
     writeFiles(CASE.root, { "dropped.txt": "dropped\n" });
-    const before = treeManifest(FOLDER);
+    const before = archives();
     await waitForMainWindow();
     await waitForPauseMarker(CASE.marker, CASE.point);
     const isRefusal = (texts) => texts.some((text) => /again/.test(text));
@@ -66,7 +70,7 @@ describe("two batches of archives that arrive while Zinnia starts", function () 
       timeoutMsg: "the second batch was not extracted",
     });
     await waitForArchiveIdle();
-    const after = treeManifest(FOLDER);
+    const after = archives();
     const extracted = extractedFiles();
     await dismissToasts();
     const hasDropped = ({ files }) => files.some((f) => /dropped/.test(f));
@@ -87,8 +91,7 @@ describe("two batches of archives that arrive while Zinnia starts", function () 
       "the window did not react before the whole first batch was extracted",
     );
     assert.deepEqual(extracted, all);
-    const archives = after.filter(({ path: name }) => name.endsWith(".7z"));
-    assert.deepEqual(archives, before);
+    assert.deepEqual(after, before);
     assert.equal(afterJobs.view, "basic-compress");
     assert.equal(afterJobs.files.length, 1);
     assert.match(afterJobs.files[0], /dropped\.txt/);
