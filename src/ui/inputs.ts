@@ -186,6 +186,17 @@ function applyBasicBrowsePasswordPresentation(
   if (unlock) unlock.hidden = presentation === "listed";
 }
 
+/** For each change of a password for a new archive by the user. */
+export function notePendingPassword(password: string): void {
+  state.pendingPassword = password === "" ? null : "typed";
+}
+
+/** Clears the password for a new archive in Basic and Power and resets Show/Hide toggles. */
+export function clearNewArchivePassword(): void {
+  resetPasswordFieldControl("basic-password", "basic-toggle-password");
+  resetPasswordFieldControl("password", "toggle-password");
+}
+
 /** Clears Basic then Power browse password fields and resets Show/Hide toggles. */
 export function clearBrowsePasswordFields(): void {
   resetPasswordFieldControl(

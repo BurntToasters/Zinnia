@@ -53,6 +53,12 @@ have its hidden name again, and nothing knows about it any more. No suite, becau
 failed job and a power cut in a row.
 W16. The undo of a Replace flushes the folder after each file. On FAT32 with Linux each of these
 flushes writes everything on the drive (W14), so a large undo takes minutes. No suite measures it.
+W17. NTFS writes the content of each small file, its entry and the log of the drive, and all that for one
+file after the other. A drive that is slow or busy needs 7 ms for each file, so an archive with 2,000
+files takes 15 seconds longer. The entries are in the log, and the last flush of the job saves it anyway.
+W18. The files that a conversion unpacks are deleted as soon as the new archive has them. Zinnia waits
+until they are on the drive, which takes long for a large archive. No suite measures it, only the
+benchmark.
 
 ## Files that appear in a folder that was just published
 

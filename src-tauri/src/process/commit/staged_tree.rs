@@ -45,15 +45,29 @@ pub(crate) fn assert_path_under_root(
     Ok(())
 }
 
-pub(crate) fn validate_staged_tree(root: &std::path::Path, max_bytes: u64) -> Result<(), String> {
-    validate_staged_tree_impl(root, max_bytes, false, false).map(|_| ())
+/// What happens to the files of a stage while it is checked.
+#[derive(Clone, Copy, Default)]
+struct Contents {
+    sync: bool,
+    fingerprint: bool,
 }
 
-pub(super) fn validate_and_sync_staged_tree(
+pub(crate) fn validate_staged_tree(root: &std::path::Path, max_bytes: u64) -> Result<(), String> {
+    validate_staged_tree_impl(root, max_bytes, Contents::default()).map(|_| ())
+}
+
+/// Returns the identity of the stage with a fingerprint of everything in it. With `sync`, all
+/// of it is also flushed.
+pub(super) fn fingerprint_staged_tree(
     root: &std::path::Path,
     max_bytes: u64,
+    sync: bool,
 ) -> Result<FileIdentity, String> {
-    validate_staged_tree_impl(root, max_bytes, true, true)?.map_or_else(
+    let contents = Contents {
+        sync,
+        fingerprint: true,
+    };
+    validate_staged_tree_impl(root, max_bytes, contents)?.map_or_else(
         || Err("Staged tree fingerprint was not produced during final validation.".to_string()),
         |fingerprint| {
             let identity = path_entry_identity(root)?;
@@ -66,7 +80,11 @@ pub(super) fn sync_staged_tree_without_fingerprint(
     root: &std::path::Path,
     max_bytes: u64,
 ) -> Result<(), String> {
-    validate_staged_tree_impl(root, max_bytes, true, false).map(|_| ())
+    let contents = Contents {
+        sync: true,
+        fingerprint: false,
+    };
+    validate_staged_tree_impl(root, max_bytes, contents).map(|_| ())
 }
 
 enum StagedFingerprintEntry {
@@ -78,8 +96,7 @@ enum StagedFingerprintEntry {
 fn validate_staged_tree_impl(
     root: &std::path::Path,
     max_bytes: u64,
-    sync_contents: bool,
-    fingerprint_contents: bool,
+    contents: Contents,
 ) -> Result<Option<ObjectFingerprint>, String> {
     let mut pending = vec![root.to_path_buf()];
     let mut directories = Vec::new();
@@ -140,7 +157,7 @@ fn validate_staged_tree_impl(
             }
             if meta.file_type().is_symlink() {
                 crate::path_safety::assert_relative_symlink_within_root(root, &path)?;
-                if fingerprint_contents {
+                if contents.fingerprint {
                     let identity = path_entry_identity(&path)?;
                     let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
                     fingerprint_entries.push((
@@ -162,10 +179,12 @@ fn validate_staged_tree_impl(
                     path.display()
                 ));
             }
-            let sync_identity = fingerprint_contents
+            let sync_identity = contents
+                .fingerprint
                 .then(|| path_entry_identity(&path))
                 .transpose()?;
-            let sync_relative = fingerprint_contents
+            let sync_relative = contents
+                .fingerprint
                 .then(|| {
                     path.strip_prefix(root)
                         .map(|relative| fingerprint_path_bytes(relative.as_os_str()))
@@ -193,7 +212,7 @@ fn validate_staged_tree_impl(
                         ));
                     }
                 }
-                if sync_contents {
+                if contents.sync || contents.fingerprint {
                     regular_files.push(path.clone());
                 }
                 if let (Some(identity), Some(relative)) = (sync_identity, sync_relative) {
@@ -259,9 +278,9 @@ fn validate_staged_tree_impl(
     assert_staged_hardlinks_self_contained(&hardlink_files)?;
     #[cfg(windows)]
     assert_staged_hardlinks_self_contained(&hardlink_files)?;
-    if sync_contents {
-        let fingerprints = sync_staged_regular_files(&regular_files, fingerprint_contents)?;
-        if !fingerprint_contents {
+    if contents.sync || contents.fingerprint {
+        let fingerprints = read_staged_regular_files(&regular_files, contents)?;
+        if !contents.fingerprint {
             directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
             for directory in directories {
                 crate::fs_secure::sync_directory_nofollow(&directory, Flush::HandOver)?;
@@ -303,21 +322,23 @@ fn validate_staged_tree_impl(
                 ));
             }
         }
-        directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        for directory in directories {
-            crate::fs_secure::sync_directory_nofollow(&directory, Flush::HandOver)?;
+        if contents.sync {
+            directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+            for directory in directories {
+                crate::fs_secure::sync_directory_nofollow(&directory, Flush::HandOver)?;
+            }
         }
         return Ok(Some(fingerprint_records(records)));
     }
     Ok(None)
 }
 
-fn sync_staged_regular_files(
+fn read_staged_regular_files(
     paths: &[std::path::PathBuf],
-    fingerprint_contents: bool,
+    contents: Contents,
 ) -> Result<Option<std::collections::HashMap<std::path::PathBuf, ObjectFingerprint>>, String> {
     if paths.is_empty() {
-        return Ok(fingerprint_contents.then(std::collections::HashMap::new));
+        return Ok(contents.fingerprint.then(std::collections::HashMap::new));
     }
     let worker_count = std::thread::available_parallelism()
         .map(|count| count.get().min(8))
@@ -355,9 +376,11 @@ fn sync_staged_regular_files(
                             path.display()
                         ));
                     }
-                    // The drive is flushed once, before the job commits.
-                    crate::fs_secure::sync_finished_file(path, &file, Flush::HandOver)?;
-                    if !fingerprint_contents {
+                    if contents.sync {
+                        // The drive is flushed once, before the job commits.
+                        crate::fs_secure::sync_finished_file(path, &file, Flush::HandOver)?;
+                    }
+                    if !contents.fingerprint {
                         let after_identity = path_identity(path)?;
                         if !file_identities_match(&opened_identity, &after_identity) {
                             return Err(format!(
@@ -418,7 +441,7 @@ fn sync_staged_regular_files(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .map_or_else(
             || {
-                Ok(fingerprint_contents.then(|| {
+                Ok(contents.fingerprint.then(|| {
                     fingerprints
                         .into_inner()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -79,6 +79,12 @@ async function connectWindowsDrive({ image, fileSystem, megabytes, label }) {
     root: `${letter}:\\`,
     remove,
     save: () => powershell(`Write-VolumeCache -DriveLetter ${letter}`),
+    writes: () =>
+      Number(
+        powershell(
+          `(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object Name -like '${disk} *').DiskWritesPersec`,
+        ),
+      ),
     device: `\\\\.\\PhysicalDrive${disk}`,
   };
 }
@@ -266,7 +272,8 @@ export async function connectDiskCopy(image) {
  * Connects an empty virtual disk that is stored in `folder`. Returns its root,
  * how to remove it, how to save what was written to it so far and how to copy it
  * (see `copyDisk`), or `null` where that is not possible. On CI it must be possible,
- * so nobody mistakes a skipped suite for a tested one. On macOS and Linux, the disk
+ * so nobody mistakes a skipped suite for a tested one. On Windows, `writes` tells how
+ * often something was written to the disk so far. On macOS and Linux, the disk
  * can appear at a folder of your choice (`root`) and connect again (`reconnect`).
  * Linux has only FAT32 and exFAT, and only on CI, because it needs `sudo`.
  */

@@ -27,6 +27,16 @@ fn prune_reserved_temp_extract_paths(reserved: &mut std::collections::HashSet<st
     }
 }
 
+/// Whether a conversion has reserved this path to unpack an archive. Its random name is enough
+/// to recognize it.
+pub(crate) fn is_reserved_for_conversion(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        reserved_temp_extract_paths()
+            .lock()
+            .is_ok_and(|reserved| reserved.iter().any(|path| path.file_name() == Some(name)))
+    })
+}
+
 fn managed_base(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("convert"))

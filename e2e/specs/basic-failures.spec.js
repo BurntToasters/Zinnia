@@ -13,6 +13,7 @@ import {
   switchToBasicWorkspace,
   switchToPowerWorkspace,
   toastTexts,
+  typeInto,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -30,7 +31,7 @@ import { removeFolder } from "../helpers/files.js";
 
 // A failed job in Basic: its reasons stay on the screen until the user has read them. 7-Zip is
 // held right after its start, until the test lets it go on.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (J1 to J7).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (J1 to J7, M9).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -71,18 +72,6 @@ async function letGoUntil(isDone, message) {
 
 const click = (id) =>
   browser.execute((name) => document.getElementById(name).click(), id);
-
-/** Types into a field, also when it is in a part of the page that is closed. */
-const type = (id, text) =>
-  browser.execute(
-    (name, value) => {
-      const field = document.getElementById(name);
-      field.value = value;
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    },
-    id,
-    text,
-  );
 
 /** Runs the job of the open view to its end, and returns its result. */
 async function run(start = () => click("basic-run-extract")) {
@@ -180,6 +169,12 @@ describe("a job in Basic that has failed", function () {
     fs.mkdirSync(OUTPUT, { recursive: true });
     await openBasicView("home");
     await click("basic-clear-inputs");
+    await setSelectValue("#basic-format", "7z");
+    await setSelectValue("#basic-split-size", "");
+    await browser.execute(() => {
+      const isTicked = document.getElementById("basic-encrypt-headers").checked;
+      if (isTicked) document.getElementById("basic-encrypt-headers").click();
+    });
   });
 
   afterEach(letGo);
@@ -218,9 +213,9 @@ describe("a job in Basic that has failed", function () {
         await openBasicView("extract");
       },
       "one is taken out": () => takeOut(good[1]),
-      "a password is typed": () => type("basic-extract-password", "secret"),
+      "a password is typed": () => typeInto("basic-extract-password", "secret"),
       "another folder is typed": () =>
-        type("basic-extract-path", inFolder("other")),
+        typeInto("basic-extract-path", inFolder("other")),
       "the others are taken out": async () => {
         for (const name of broken) await takeOut(name);
       },
@@ -307,24 +302,109 @@ describe("a job in Basic that has failed", function () {
 
   it("is explained in Compress too, and the next one can start", async () => {
     const file = inFolder("notes.txt");
-    fs.writeFileSync(file, "notes");
     await openBasicView("compress");
+    // The file is on a drive that is not there at the moment.
     await dropFiles([file]);
-    await setInputValue("#basic-output-path", inFolder("missing/notes.7z"));
+    await setInputValue("#basic-output-path", inFolder("notes.7z"));
     const start = () => click("basic-run-compress");
     const failed = await run(start);
+    fs.writeFileSync(file, "notes");
     await setSelectValue("#basic-format", "zip");
     const changed = await page();
     await setInputValue("#basic-output-path", inFolder("notes.zip"));
     const next = await run(start);
     record("compress", { failed, changed, next });
 
-    assert.equal(failed.title, "Operation failed");
+    assert.deepEqual(failed, {
+      title: "Operation failed",
+      message:
+        "A file or folder in the operation no longer exists. Refresh your selection.",
+    });
     assert.equal(changed.message, failed.message);
     assert.deepEqual(changed.reachable, REACHABLE);
     assert.equal(next.title, "Archive created");
     assert.ok(fs.existsSync(inFolder("notes.zip")));
   });
+
+  it("goes away when the same archives are opened again", async () => {
+    // Two archives do not start by themselves, and the user could have repaired one.
+    const archives = [writeArchive("good.7z"), writeBrokenArchive("broken.7z")];
+    await dropFiles(archives);
+    await setInputValue("#basic-extract-path", OUTPUT);
+    const failed = await run();
+    await startIncomingPaths(archives, "extract");
+    await browser.waitUntil(async () => (await page()).title === null, {
+      timeout: 5_000,
+      timeoutMsg: "the old failure is still there",
+    });
+    const again = await page();
+    const { files } = await basicState();
+    record("same-again", { failed, again, files });
+    assert.equal(failed.title, "Finished with errors");
+    assert.equal(again.reachable.start, true);
+    assert.deepEqual(files, ["good.7z", "broken.7z"]);
+  });
+
+  // What is wrong, how it is corrected, and what Zinnia says before that.
+  const WRONG_CHOICES = {
+    "the password for hidden file names": {
+      choose: () => click("basic-encrypt-headers"),
+      correct: () => typeInto("basic-password", "secret"),
+      reason: "Enter a password to enable file-name encryption.",
+    },
+    "the size of the volumes": {
+      choose: async () => {
+        await setSelectValue("#basic-split-size", "custom");
+        await typeInto("basic-split-custom", "1k");
+      },
+      correct: () => setSelectValue("#basic-split-size", ""),
+      reason: "Split size must be at least 1 MiB.",
+    },
+    "the folder for the new archive": {
+      choose: () =>
+        setInputValue("#basic-output-path", inFolder("missing/notes.7z")),
+      correct: () => setInputValue("#basic-output-path", inFolder("notes.7z")),
+      reason:
+        "The folder for the new archive does not exist. Choose another place for it.",
+    },
+    "the folder for the files": {
+      view: "extract",
+      choose: () =>
+        setInputValue("#basic-extract-path", inFolder("missing/deep/out")),
+      correct: () => setInputValue("#basic-extract-path", OUTPUT),
+      reason:
+        "The destination folder does not exist. Choose an existing parent folder as the destination.",
+    },
+  };
+  for (const [name, choice] of Object.entries(WRONG_CHOICES)) {
+    it(`does not name ${name} once it is right`, async () => {
+      const { view = "compress", choose, correct, reason } = choice;
+      // Zinnia asks about files that have been in an archive with a password.
+      const file = inFolder(`${name}.txt`);
+      fs.writeFileSync(file, "notes");
+      await openBasicView(view);
+      await dropFiles([view === "extract" ? writeArchive("one.7z") : file]);
+      await openBasicView(view);
+      await choose();
+      const start = () => click(`basic-run-${view}`);
+      const refused = await run(start);
+      await correct();
+      const corrected = await page();
+      const next = await run(start);
+      record(`wrong-${name}`.replaceAll(" ", "-"), {
+        refused,
+        corrected,
+        next,
+      });
+
+      assert.deepEqual(refused.message, reason);
+      const { title, reachable } = corrected;
+      assert.deepEqual([title, reachable.start], [null, true]);
+      const done =
+        view === "extract" ? "Extraction complete" : "Archive created";
+      assert.equal(next.title, done);
+    });
+  }
 
   it("does not say that files are missing when they are there", async () => {
     const file = inFolder("notes.txt");
@@ -383,16 +463,24 @@ describe("a job in Basic that has failed", function () {
       }, "the files were not taken over");
       const messages = await toastTexts();
       const shown = await basicState();
+      const { message } = await page();
       record(`waiting-${effect.replaceAll(" ", "-")}`, {
         failed,
         messages,
-        shown,
+        shown: { ...shown, message },
       });
       assert.equal(failed.title, "Operation failed");
       assert.equal(shown.view, view);
-      const report = messages.find((text) => text.includes("broken.7z"));
-      assert.ok(report, "nothing says that the job has failed");
-      assert.ok(report.includes(failed.message), "the reason is missing");
+      const inMessage = messages.filter((text) =>
+        text.includes(failed.message),
+      );
+      // Next to the list that the files have joined, or in a message with the name.
+      if (message === failed.message) {
+        assert.deepEqual(inMessage, [], "the reason is there twice");
+      } else {
+        assert.equal(inMessage.length, 1, "the reason cannot be read");
+        assert.ok(inMessage[0].includes("broken.7z"), "the name is missing");
+      }
     });
   }
 

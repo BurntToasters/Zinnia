@@ -28,7 +28,7 @@ use super::super::CleanupPlan;
 use super::archive_promote::{ownership_error, promote_archive_family_with_commit};
 use super::publish::rename_file_no_replace;
 use super::staged_tree::{
-    plan_staged_contents, sync_staged_tree_without_fingerprint, validate_and_sync_staged_tree,
+    fingerprint_staged_tree, plan_staged_contents, sync_staged_tree_without_fingerprint,
     ApprovedReplacement, ExistingReplaced, ExistingRules, ExistingSkips, MAX_EXTRACTED_BYTES,
 };
 use super::{
@@ -293,6 +293,8 @@ where
     // and make every regular file plus directory entry durable before any
     // staged object becomes visible at the destination.
     let destination_preexisting = path_entry_exists(destination)?;
+    // A conversion deletes the folder as soon as its new archive is there.
+    let is_kept = !crate::tempdir::is_reserved_for_conversion(destination);
     let publish_identity = if destination_preexisting {
         // Existing destinations use the per-record target-local plan below;
         // hashing the entire staged tree here would duplicate those file
@@ -301,7 +303,7 @@ where
         sync_staged_tree_without_fingerprint(staged, max_bytes)?;
         None
     } else {
-        Some(validate_and_sync_staged_tree(staged, max_bytes)?)
+        Some(fingerprint_staged_tree(staged, max_bytes, is_kept)?)
     };
     if !path_entry_exists(destination)? {
         if let Some(parent) = destination.parent() {
@@ -371,8 +373,11 @@ where
                 "{error}; {files_are_there}"
             )));
         }
-        let mut changed = vec![destination.to_path_buf()];
-        changed.extend(destination.parent().map(std::path::Path::to_path_buf));
+        let mut changed = Vec::new();
+        if is_kept {
+            changed.push(destination.to_path_buf());
+            changed.extend(destination.parent().map(std::path::Path::to_path_buf));
+        }
         if let Err(error) = crate::fs_secure::sync_directories(&changed) {
             return Err(CommitError::rollback_safe(format!(
                 "{error}; {files_are_there}"

@@ -19,7 +19,7 @@ import {
   isAcceptedWarningResult,
   NOTHING_EXTRACTED_MESSAGE,
   nothingExtractedMessage,
-  setCompletionTitle,
+  setFailureKind,
   splitArgs,
   type BatchNoticeSummary,
 } from "../utils";
@@ -34,6 +34,7 @@ import {
   setRunning,
   getMode,
   getWorkspaceMode,
+  clearNewArchivePassword,
 } from "../ui";
 import { ensureArchivePaths, validateExtraArgs } from "../archive-rules";
 import { knownPassword, rememberPassword } from "../known-password";
@@ -117,16 +118,21 @@ export async function runActionAfterNativeSave() {
 const NO_PASSWORD_TITLE = "Create an archive without a password?";
 
 /**
- * A complete archive takes its password along. If the same files go into another one, nothing
- * but this question tells the user that it will not be encrypted.
+ * A complete archive takes its password along, and a field for a password can be emptied before
+ * a job: with the list, or for a format that has none. Nothing but this question tells the user
+ * that the new archive will not be encrypted.
  */
 async function confirmNoPassword(): Promise<boolean> {
   const { inputs, encryptedInputs } = state;
-  if (!inputs.some((path) => encryptedInputs.has(path))) return true;
+  const hadPassword = inputs.some((path) => encryptedInputs.has(path));
+  if (!hadPassword && state.pendingPassword === null) return true;
+  const reason = hadPassword
+    ? "The last archive of these files has a password."
+    : "The password that you typed has not been used.";
   const isAccepted = await confirmWithE2eQueue(
     () =>
       confirm(
-        "The last archive of these files has a password. The new one will have none, so anyone who gets it can open it.",
+        `${reason} The new archive will have none, so anyone who gets it can open it.`,
         {
           title: NO_PASSWORD_TITLE,
           kind: "warning",
@@ -136,7 +142,10 @@ async function confirmNoPassword(): Promise<boolean> {
       ),
     NO_PASSWORD_TITLE,
   );
-  if (isAccepted) for (const path of inputs) encryptedInputs.delete(path);
+  if (isAccepted) {
+    for (const path of inputs) encryptedInputs.delete(path);
+    state.pendingPassword = null;
+  }
   return isAccepted;
 }
 
@@ -150,7 +159,6 @@ async function runSingleOperation(outputConfirmed: boolean) {
   }
 
   setCompletionNotices([]);
-  setCompletionTitle("");
   state.finishedMode = null;
   state.batchCancelled = false;
   state.cancelRequested = false;
@@ -284,6 +292,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
 
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
+      if (isEncrypted) state.pendingPassword = "tried";
       return runWithPasswordRetry(
         args,
         mode === "extract",
@@ -401,6 +410,7 @@ async function runSingleOperation(outputConfirmed: boolean) {
     log(`Error: ${raw}`, "error");
     if (isDebugEnabled()) debugLog(`${mode} operation threw: ${raw}`);
     const messageText = userFacingBackendError(raw);
+    if (!sevenZipStarted) setFailureKind("refused");
     setStatus("Error", 3000, messageText);
     hideProgress();
     // Basic mode already shows the in-app completion panel for failures.
@@ -412,10 +422,14 @@ async function runSingleOperation(outputConfirmed: boolean) {
       );
     }
   } finally {
+    if (sevenZipStarted) clearPasswordFields();
     // Nothing asks for the password of a new archive again. Until the archive is complete, it
-    // stays for the next try, which would not be encrypted without it.
-    const isIncomplete = mode === "add" && state.finishedMode === null;
-    if (sevenZipStarted && !isIncomplete) clearPasswordFields();
+    // stays for the next try, which would not be encrypted without it. One that was typed during
+    // the job is for the next archive.
+    if (state.finishedMode === "add" && state.pendingPassword === "tried") {
+      clearNewArchivePassword();
+      state.pendingPassword = null;
+    }
     if (mode === "extract") resetReplacePolicyAfterExtraction();
     setRunning(false);
   }
@@ -443,8 +457,6 @@ type BatchOutcome = {
   failedReasons: string[];
   skippedNames: string[];
 };
-
-const FINISHED_WITH_ERRORS_TITLE = "Finished with errors";
 
 function plainReason(reason: string): string {
   return reason.replace(/\s+/g, " ").trim().replace(/\.$/, "");
@@ -553,7 +565,6 @@ function batchOutcomeSummary(outcome: BatchOutcome): string {
 export async function runBatchExtract() {
   if (state.running) return;
   setCompletionNotices([]);
-  setCompletionTitle("");
   state.finishedMode = null;
   state.batchCancelled = false;
   state.cancelRequested = false;
@@ -856,7 +867,7 @@ export async function runBatchExtract() {
       const summary = batchOutcomeSummary(outcome);
       log(summary, "error");
       if (basic) {
-        if (succeeded > 0) setCompletionTitle(FINISHED_WITH_ERRORS_TITLE);
+        if (succeeded > 0) setFailureKind("partial");
         setStatus("Error", 4000, basicBatchFailureDetail(outcome, notices));
       } else {
         setStatus("Error", 4000, summary);
@@ -880,6 +891,7 @@ export async function runBatchExtract() {
     const raw = err instanceof Error ? err.message : String(err);
     log(`Error: ${raw}`, "error");
     const msg = userFacingBackendError(raw);
+    if (!batchStarted) setFailureKind("refused");
     setStatus("Error", 3000, msg);
     hideProgress();
     if (getWorkspaceMode() !== "basic") {

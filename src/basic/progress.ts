@@ -6,11 +6,7 @@ import {
   takeCompletionNotices,
   takeCompletionWarning,
 } from "../archive/runtime";
-import {
-  completionWithNotices,
-  focusIfLost,
-  takeCompletionTitle,
-} from "../utils";
+import { completionWithNotices, focusIfLost, takeFailureKind } from "../utils";
 import { readSplitSize } from "../archive";
 import { WAITING_FOR_OTHER_JOB } from "../archive/backend-ipc";
 import { state } from "../state";
@@ -348,22 +344,26 @@ export function updateResultsForList(): void {
 }
 
 /**
- * Files that have waited for a job take its place at once. A failure that nobody could read
- * becomes a message.
+ * Files that have waited for a job take its place at once, before the user can read why it has
+ * failed. Returns a function for the moment after that: it shows the reason in a message, if it
+ * is not on the screen any more.
  */
-export function keepUnreadFailure(): void {
-  if (getWorkspaceMode() !== "basic") return;
-  for (const section of BASIC_SECTIONS) {
+export function keepUnreadFailure(): () => void {
+  const isShown = (section: BasicSection, state = "") =>
+    document.querySelector(
+      `.basic-view.is-active #basic-${section}-completion.is-active${state}`,
+    ) !== null;
+  const unread = BASIC_SECTIONS.flatMap((section) => {
     const result = results[section];
-    const isShown = document.querySelector(
-      `#basic-${section}-completion.is-active:not(.is-outdated)`,
-    );
-    if (!result || !isShown) continue;
-    if (result.variant === "success" || result.variant === "cancelled") {
-      continue;
+    if (!result || !isShown(section, ":not(.is-outdated)")) return [];
+    const isFailure = !["success", "cancelled"].includes(result.variant);
+    return isFailure ? [{ section, text: result.text }] : [];
+  });
+  return () => {
+    for (const { section, text } of unread) {
+      if (!isShown(section)) showToast(text, "error", 0);
     }
-    showToast(result.text, "error", 0);
-  }
+  };
 }
 
 let basicProgressUnlisten: (() => void) | null = null;
@@ -695,9 +695,9 @@ function splitVolumesApply(): boolean {
 }
 
 export function updateBasicStatus(text: string, errorDetail?: string): void {
+  const failureKind = takeFailureKind();
   if (getWorkspaceMode() !== "basic") return;
 
-  const failureTitle = takeCompletionTitle();
   const section = resolveBasicProgressSection();
   if (section === "browse") {
     const runningLike =
@@ -845,12 +845,9 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       detail =
         "Something went wrong. The archive tool did not give a clear reason. Try again.";
     }
-    if (failureTitle) {
-      // Some archives of a batch were extracted, so Open folder stays useful.
-      showBasicCompletion(section, "partial", failureTitle, detail);
-    } else {
-      showBasicCompletion(section, "error", "Operation failed", detail);
-    }
+    const title =
+      failureKind === "partial" ? "Finished with errors" : "Operation failed";
+    showBasicCompletion(section, failureKind, title, detail);
   } else if (text === "Cancelled") {
     hideBasicProgress(section);
     showBasicCancelled(section, errorDetail);

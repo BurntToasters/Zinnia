@@ -688,8 +688,9 @@ pub(crate) fn is_drive_lost(error: &io::Error) -> bool {
 /// How far a flush goes. Only Windows, and Linux on FAT32, tell the two apart.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Flush {
-    /// Gives it to the drive, which can still have it only in its own memory. Not enough for a
-    /// folder in which files were renamed.
+    /// Gives it to the drive, which can still have it only in its own memory. Of a file, this can
+    /// be the content alone, so the job has to end with `Save`. Not enough for a folder in which
+    /// files were renamed.
     HandOver,
     /// Also makes the drive save everything that it was given so far.
     Save,

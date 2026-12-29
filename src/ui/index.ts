@@ -36,6 +36,8 @@ export {
   mapArchiveValidationResult,
   getMode,
   clearBrowsePasswordFields,
+  clearNewArchivePassword,
+  notePendingPassword,
   resetPasswordFieldControl,
   setBrowsePasswordFieldVisible,
   setMode,

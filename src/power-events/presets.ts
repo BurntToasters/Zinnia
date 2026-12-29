@@ -4,6 +4,7 @@ import { state } from "../state";
 import { syncSettingsSecurityControlsForFormat } from "../settings";
 import {
   setStatus,
+  notePendingPassword,
   persistSettingsImmediately,
   awaitInFlightSettingsPersistence,
   isSettingsPersistSupersededError,
@@ -189,6 +190,8 @@ export function wirePresetAndCompressionEvents(): void {
   });
 
   wirePasswordToggle("password", "toggle-password");
+  const password = $<HTMLInputElement>("password");
+  password.addEventListener("input", () => notePendingPassword(password.value));
 
   wirePasswordToggle("extract-password", "toggle-extract-password");
 

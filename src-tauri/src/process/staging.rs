@@ -124,6 +124,15 @@ pub(crate) struct ArchiveOutputSelection {
 pub(crate) fn archive_output_selection_details(
     path: &std::path::Path,
 ) -> Result<ArchiveOutputSelection, String> {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    if folder.is_some_and(|folder| matches!(folder.try_exists(), Ok(false))) {
+        return Err(
+            "The folder for the new archive does not exist. Choose another place for it."
+                .to_string(),
+        );
+    }
     let family = archive_destination_family_snapshot(path)?;
     Ok(archive_output_selection_from_snapshots(path, &family))
 }

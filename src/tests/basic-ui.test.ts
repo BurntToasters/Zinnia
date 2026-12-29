@@ -48,6 +48,12 @@ const uiMocks = vi.hoisted(() => {
     }),
     renderInputs: vi.fn(),
     clearBrowsePasswordFields,
+    clearNewArchivePassword: () => {
+      for (const id of ["basic-password", "password"]) {
+        const input = document.getElementById(id) as HTMLInputElement | null;
+        if (input) input.value = "";
+      }
+    },
     resetPasswordFieldControl: (inputId: string, toggleId: string) => {
       const input = document.getElementById(inputId) as HTMLInputElement | null;
       const toggle = document.getElementById(
@@ -116,6 +122,8 @@ vi.mock("../ui", () => ({
   setMode: uiMocks.setMode,
   renderInputs: uiMocks.renderInputs,
   clearBrowsePasswordFields: uiMocks.clearBrowsePasswordFields,
+  clearNewArchivePassword: uiMocks.clearNewArchivePassword,
+  notePendingPassword: vi.fn(),
   resetPasswordFieldControl: uiMocks.resetPasswordFieldControl,
   setBrowsePasswordFieldVisible: uiMocks.setBrowsePasswordFieldVisible,
   registerBasicHooks: uiMocks.registerBasicHooks,

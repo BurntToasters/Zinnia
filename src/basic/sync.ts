@@ -6,7 +6,7 @@ import {
   setMode,
   renderInputs,
   clearBrowsePasswordFields,
-  resetPasswordFieldControl,
+  clearNewArchivePassword,
   setBrowsePasswordFieldVisible,
   triggerIconRefresh,
 } from "../ui";
@@ -534,6 +534,10 @@ function fillBasicInputList(list: HTMLElement, focusWhenGone: string): void {
     removeBtn.addEventListener("click", () => {
       if (isInputListLocked()) return;
       state.inputs.splice(index, 1);
+      // The next files are for another archive, so they do not get a password that was tried.
+      if (state.inputs.length === 0 && state.pendingPassword === "tried") {
+        clearNewArchivePassword();
+      }
       renderInputs();
       // The list was drawn again, so keep the keyboard focus near this row.
       const buttons = list.querySelectorAll<HTMLButtonElement>("button");
@@ -596,8 +600,7 @@ export function setAutoOutputPath(path: string | null): void {
 
 /** Forgets the name, place and password of the last archive, so the next list gets its own. */
 export function resetBasicOutput(): void {
-  resetPasswordFieldControl("basic-password", "basic-toggle-password");
-  resetPasswordFieldControl("password", "toggle-password");
+  clearNewArchivePassword();
   resetBasicOutputPath();
 }
 

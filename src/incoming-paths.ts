@@ -21,7 +21,7 @@ import {
   type ArchivePathValidation,
 } from "./archive-rules";
 import { handleBasicExtractAction, setBasicView } from "./basic";
-import { keepUnreadFailure } from "./basic/progress";
+import { hideBasicResults, keepUnreadFailure } from "./basic/progress";
 import { clearInputsFor } from "./basic/sync";
 import { showToast } from "./toast";
 import { isBlockingModalOpen } from "./power-helpers";
@@ -235,7 +235,7 @@ export async function applyIncomingPaths(
   const hasToWait = isIncomingPathMutationBlocked();
   notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
-  if (hasToWait) keepUnreadFailure();
+  const reportUnreadFailure = hasToWait ? keepUnreadFailure() : null;
   let plan: AutoStartPlan | null = null;
   try {
     plan = await applyIncomingPathsUnlocked(
@@ -246,6 +246,7 @@ export async function applyIncomingPaths(
     );
   } finally {
     releaseIncomingPathLock();
+    reportUnreadFailure?.();
   }
   if (plan) await startWhenBackendIdle(plan, source);
 }
@@ -503,8 +504,11 @@ function listIncomingPaths(
   mode: QuickActionMode,
   startsNewList: boolean,
 ): number {
+  const old = [...state.inputs];
   if (startsNewList) clearInputsFor(paths);
   const { rejected } = mergeIncomingPaths(paths);
+  // The user wants to do it again, for example after a repair. What has failed is out of date.
+  if (sameInputs(state.inputs, old)) hideBasicResults();
   // Last, because it shows the list. Basic derives the places for the next job from it.
   setMode(mode);
   return rejected;

@@ -149,14 +149,13 @@ export function showOperationError(
 // after a user clicked "Show", so the next password typed into that field
 // stayed visible in plaintext for the rest of the session.
 const PASSWORD_FIELD_TOGGLES: ReadonlyArray<readonly [string, string]> = [
-  ["password", "toggle-password"],
   ["extract-password", "toggle-extract-password"],
   ["browse-password", "toggle-browse-password"],
-  ["basic-password", "basic-toggle-password"],
   ["basic-extract-password", "basic-toggle-extract-password"],
   ["basic-browse-password", "basic-toggle-browse-password"],
 ];
 
+/** Clears the passwords of existing archives. The one for a new archive can still be needed. */
 export function clearPasswordFields(): void {
   for (const [inputId, toggleId] of PASSWORD_FIELD_TOGGLES) {
     resetPasswordFieldControl(inputId, toggleId);

@@ -505,8 +505,11 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     const started = Date.now();
     const output = path.join(ROOT, "ctrl-compress", "keys.7z");
     mkdirFresh(path.dirname(output));
+    // Not a file from the encrypted archive above, because Zinnia would ask about the password.
+    const input = path.join(ROOT, "ctrl-compress", "keys.txt");
+    fs.writeFileSync(input, "keys");
 
-    await openBasicCompress([HELLO_TXT]);
+    await openBasicCompress([input]);
     await setInputValue("#basic-output-path", output);
     await watchProgressPanel("compress");
     await dispatchKeyOnField("basic-output-path", "Enter", true);
@@ -908,8 +911,10 @@ describe("beta 2 Basic sync, Basic run keys and Basic failure panels", function 
     const started = Date.now();
     const output = path.join(ROOT, "open-folder", "sample.7z");
     mkdirFresh(path.dirname(output));
+    const input = path.join(ROOT, "open-folder", "sample.txt");
+    fs.writeFileSync(input, "sample");
 
-    await openBasicCompress([HELLO_TXT]);
+    await openBasicCompress([input]);
     await setInputValue("#basic-output-path", output);
     await dispatchKeyOnField("basic-output-path", "Enter", true);
     await browser.waitUntil(() => fs.existsSync(output), {

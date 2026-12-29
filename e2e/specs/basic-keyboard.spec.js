@@ -7,11 +7,11 @@ import {
   dispatchDocumentKey,
   prepareBasicExtract,
   queueDialogResult,
-  sendOpenRequest,
   setInputValue,
   setSelectValue,
   switchToBasicWorkspace,
   toastTexts,
+  waitForToastContaining,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -159,15 +159,15 @@ describe("Basic and the keyboard", function () {
   });
 
   it("the focus stays where the user has put it", async () => {
+    // The message of a failed test stays until the user closes it.
+    await prepareBasicExtract(writeBrokenArchive("broken.7z"), OUTPUT);
+    await openBasicView("browse");
+    await waitForArchiveIdle();
+    await click("#basic-browse-test");
+    await waitForToastContaining("integrity test failed", "no message");
+    await waitForArchiveIdle();
     await prepareBasicExtract(writeSlowArchive(ROOT), OUTPUT);
     await pressButton("basic-run-extract");
-    // A drop during a job is answered with a message.
-    sendOpenRequest({ dropped: [path.join(ROOT, "slow.txt")] });
-    await browser.waitUntil(async () => (await toastTexts()).length > 0, {
-      timeout: 10_000,
-      interval: 50,
-      timeoutMsg: "the drop was not answered",
-    });
     await browser.execute(() => {
       const button = document.querySelector(".toast button");
       button.id = "e2e-message-button";

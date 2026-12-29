@@ -9,14 +9,17 @@ import {
 } from "../../scripts/archive-fixtures.js";
 import {
   cancelDuringPause,
+  clickPowerMode,
   confirmDialogTitles,
   dismissToasts,
   domValue,
   queueConfirmResult,
   setInputValue,
+  setSelectValue,
   startPowerCompress,
   switchToBasicWorkspace,
   switchToPowerWorkspace,
+  typeInto,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -29,7 +32,7 @@ import { writeEvidence } from "../helpers/recovery-harness.js";
 // The password for a new archive stays until the archive is complete, so a second try is
 // encrypted too. Later, Zinnia asks before the same files go into an archive without a password.
 // 7-Zip is held right after its start, until the test lets it go on.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (E1 to E7).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (E1 to E9).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -37,6 +40,7 @@ const FOLDER = path.join(CASE?.root ?? "", "work");
 const INPUT = path.join(FOLDER, "letters");
 const ARCHIVE = path.join(FOLDER, "letters.7z");
 const OTHER_INPUT = path.join(FOLDER, "recipes");
+const OLD_ARCHIVE = path.join(FOLDER, "old.7z");
 const QUESTION = "Create an archive without a password?";
 const PASSWORD = "only for me";
 const MEMBERS = ["a.txt", "b.txt"].map((name) => path.join("letters", name));
@@ -62,10 +66,15 @@ const WORKSPACES = {
   Basic: {
     start: "basic-run-compress",
     cancel: "basic-compress-cancel",
+    test: "basic-browse-test",
     place: "#basic-output-path",
+    format: "#basic-format",
+    openCompress: () => openBasicView("compress"),
+    openBrowse: () => openBasicView("browse"),
     async prepare(input = INPUT, archive = ARCHIVE, password = PASSWORD) {
       await switchToBasicWorkspace();
       await openBasicView("compress");
+      await setSelectValue("#basic-format", "7z");
       await dropFiles([input]);
       await setInputValue("#basic-output-path", archive);
       if (password) await setInputValue("#basic-password", password);
@@ -74,7 +83,11 @@ const WORKSPACES = {
   Power: {
     start: "run-action",
     cancel: "cancel-action",
+    test: "browse-test",
     place: "#output-path",
+    format: "#format",
+    openCompress: () => clickPowerMode("add"),
+    openBrowse: () => clickPowerMode("browse"),
     prepare: (input = INPUT, archive = ARCHIVE, password = PASSWORD) =>
       startPowerCompress(input, archive, {
         format: "7z",
@@ -152,6 +165,7 @@ describe("a second try for an encrypted archive", function () {
         fs.writeFileSync(path.join(folder, name), `${name}\n`);
       }
     }
+    fs.copyFileSync(CASE.archive, OLD_ARCHIVE);
   });
 
   afterEach(async () => {
@@ -160,7 +174,9 @@ describe("a second try for an encrypted archive", function () {
     await openBasicView("compress");
     await click("basic-clear-inputs");
     await switchToPowerWorkspace();
-    await setInputValue("#password", "");
+    await setSelectValue("#format", "7z");
+    // The user empties the field, so the next test does not get a question for this one.
+    await typeInto("password", "");
     await dismissToasts();
   });
 
@@ -192,6 +208,48 @@ describe("a second try for an encrypted archive", function () {
         assert.deepEqual(second.left, { Basic: "", Power: "" });
       });
     }
+
+    it(`in ${name} has its password after a test of another archive`, async () => {
+      await workspace.prepare(OLD_ARCHIVE);
+      await FIRST_TRIES["was cancelled"](workspace);
+      await workspace.openBrowse();
+      await letJobEnd();
+      await click(workspace.test);
+      await letJobEnd();
+      await workspace.openCompress();
+      const left = await passwords();
+      await click(workspace.start);
+      await letJobEnd();
+      const archive = inspectArchive();
+      record(`${name}-after-a-test`.toLowerCase(), { left, archive });
+
+      assert.equal(left[name], PASSWORD);
+      assert.equal(archive.isEncrypted, true);
+    });
+
+    it(`in ${name} is not dropped for another format without a word`, async () => {
+      // These files have never been in an encrypted archive.
+      await workspace.prepare(OTHER_INPUT);
+      const before = (await confirmDialogTitles()).length;
+      await setSelectValue(workspace.format, "tar");
+      const place = path.join(FOLDER, "recipes.tar");
+      await setInputValue(workspace.place, place);
+      const left = await passwords();
+      await queueConfirmResult(false);
+      await click(workspace.start);
+      await letJobEnd();
+      const questions = (await confirmDialogTitles()).slice(before);
+      const isCreated = fs.existsSync(place);
+      record(`${name}-other-format`.toLowerCase(), {
+        left,
+        questions,
+        isCreated,
+      });
+
+      assert.equal(left[name], "");
+      assert.deepEqual(questions, [QUESTION]);
+      assert.equal(isCreated, false);
+    });
 
     it(`in ${name} needs a password too, or the user has to agree`, async () => {
       const { prepare, start, place } = workspace;
@@ -234,22 +292,78 @@ describe("a second try for an encrypted archive", function () {
     });
   }
 
-  it("in Basic does not give its password to other files", async () => {
-    const { prepare, start } = WORKSPACES.Basic;
+  it("in Power keeps the password that is typed for the next one meanwhile", async () => {
+    const { prepare, start } = WORKSPACES.Power;
+    const next = "for the next one";
     await prepare();
-    await FIRST_TRIES["has failed"](WORKSPACES.Basic);
-    const kept = await passwords();
-    await click("basic-clear-inputs");
+    await click(start);
+    await waitForPauseMarker(CASE.marker, "run-spawned");
+    await setInputValue("#password", next);
+    await letJobEnd();
+    const left = await passwords();
+    const archive = inspectArchive();
+    record("typed-meanwhile", { left, archive });
+
+    assert.equal(archive.opensWithPassword, true);
+    assert.equal(left.Power, next);
+  });
+
+  const takeOutTheFile = () =>
+    browser.execute(() =>
+      document.querySelector("#basic-input-list button").click(),
+    );
+  const EMPTY_THE_LIST = {
+    "is cleared": () => click("basic-clear-inputs"),
+    "has lost its last file": takeOutTheFile,
+  };
+  for (const [change, emptyTheList] of Object.entries(EMPTY_THE_LIST)) {
+    it(`in Basic does not give its password to other files when the list ${change}`, async () => {
+      const { prepare, start } = WORKSPACES.Basic;
+      await prepare();
+      await FIRST_TRIES["has failed"](WORKSPACES.Basic);
+      const kept = await passwords();
+      const before = (await confirmDialogTitles()).length;
+      await emptyTheList();
+      await dropFiles([OTHER_INPUT]);
+      const left = await passwords();
+      // The user may not know that it has gone.
+      await queueConfirmResult(true);
+      await setInputValue("#basic-output-path", ARCHIVE);
+      await click(start);
+      await letJobEnd();
+      const questions = (await confirmDialogTitles()).slice(before);
+      const archive = inspectArchive();
+      record(`list-${change}`.replaceAll(" ", "-"), {
+        kept,
+        left,
+        questions,
+        archive,
+      });
+
+      assert.equal(kept.Basic, PASSWORD);
+      assert.deepEqual(left, { Basic: "", Power: "" });
+      assert.deepEqual(questions, [QUESTION]);
+      assert.equal(archive.isEncrypted, false);
+    });
+  }
+
+  it("in Basic keeps a password that no job has had yet when a wrong file is replaced", async () => {
+    const { prepare, start } = WORKSPACES.Basic;
+    await prepare(OTHER_INPUT);
+    await takeOutTheFile();
     await dropFiles([INPUT]);
     const left = await passwords();
     await setInputValue("#basic-output-path", ARCHIVE);
     await click(start);
     await letJobEnd();
     const archive = inspectArchive();
-    record("other-files", { kept, left, archive });
+    record("replaced-file", { left, archive });
 
-    assert.equal(kept.Basic, PASSWORD);
-    assert.deepEqual(left, { Basic: "", Power: "" });
-    assert.equal(archive.isEncrypted, false);
+    assert.equal(left.Basic, PASSWORD);
+    assert.deepEqual(archive, {
+      members: MEMBERS,
+      isEncrypted: true,
+      opensWithPassword: true,
+    });
   });
 });

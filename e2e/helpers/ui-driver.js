@@ -256,6 +256,19 @@ export async function setInputValue(selector, value) {
   await el.setValue(value);
 }
 
+/** The same as typing, also for a field in a part of the page that is closed. */
+export async function typeInto(id, text) {
+  await browser.execute(
+    (name, value) => {
+      const field = document.getElementById(name);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    },
+    id,
+    text,
+  );
+}
+
 /** Opens the "More options" part that a field is in, if it is still closed. */
 async function openFoldedSection(selector) {
   await browser.execute((target) => {
@@ -587,23 +600,12 @@ export async function startPowerCompress(input, output, options = {}) {
   await applyIncomingPaths([input], "compress");
   await setCheckbox("#encrypt-headers", false);
   await setCheckbox("#update-mode", false);
-  await browser.execute(() => {
-    const password = document.getElementById("password");
-    if (password) password.value = "";
-    const splitCustom = document.getElementById("split-custom");
-    if (splitCustom) splitCustom.value = "";
-  });
+  await typeInto("password", "");
+  await typeInto("split-custom", "");
   if (options.format) await setSelectValue("#format", options.format);
   if (options.level) await setSelectValue("#level", options.level);
   await setSelectValue("#split-size", options.splitSize ?? "");
-  if (options.splitCustom) {
-    await browser.execute((value) => {
-      const input = document.getElementById("split-custom");
-      if (!input) throw new Error("missing #split-custom");
-      input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, options.splitCustom);
-  }
+  if (options.splitCustom) await typeInto("split-custom", options.splitCustom);
   if (options.password) await setInputValue("#password", options.password);
   if (options.encryptHeaders) await setCheckbox("#encrypt-headers", true);
   await setInputValue("#output-path", output);

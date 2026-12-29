@@ -390,6 +390,8 @@ pub fn resolve_regular_file_input(path: &Path) -> Result<std::path::PathBuf, Str
 #[serde(rename_all = "camelCase")]
 pub enum ExtractDestinationStatus {
     Missing,
+    /// The folder above it is missing too, so nothing can be extracted there.
+    NoParent,
     Directory,
     Invalid,
 }
@@ -397,6 +399,12 @@ pub enum ExtractDestinationStatus {
 pub fn classify_extract_destination(path: &Path) -> Result<ExtractDestinationStatus, String> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            if parent.is_some_and(|parent| matches!(parent.try_exists(), Ok(false))) {
+                return Ok(ExtractDestinationStatus::NoParent);
+            }
             Ok(ExtractDestinationStatus::Missing)
         }
         Err(error) => Err(error.to_string()),

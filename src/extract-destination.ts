@@ -11,7 +11,9 @@ import { basename } from "./path-display";
 import { confirmChoice } from "./prompt-modal";
 import { isConsentToken, type ReplaceConsent } from "./archive/backend-ipc";
 
-export type ExtractDestinationStatus = "missing" | "directory" | "invalid";
+/** `noParent`: the folder above it is missing too, so nothing can be extracted there. */
+export type ExtractDestinationStatus =
+  "missing" | "noParent" | "directory" | "invalid";
 
 /** What the backend reported, plus the identity it authenticated, if any. */
 type DestinationInspection = {
@@ -43,7 +45,7 @@ const EXISTS_TITLE = "Destination already exists";
 const REPLACE_TITLE = "Replace existing files?";
 const INVALID_DESTINATION_MESSAGE =
   "Choose a normal folder as the destination. Files, links and junctions cannot be used.";
-const MISSING_BATCH_PARENT_MESSAGE =
+const MISSING_PARENT_MESSAGE =
   "The destination folder does not exist. Choose an existing parent folder as the destination.";
 const INSPECTION_MESSAGE = "Could not check the destination folder.";
 const EXISTS_SUFFIX_FOR_POLICY: Record<
@@ -61,8 +63,12 @@ function replaceMessage(subject: string): string {
 }
 
 function parseStatus(value: unknown): ExtractDestinationStatus {
-  if (value === "missing" || value === "directory" || value === "invalid") {
-    return value;
+  switch (value) {
+    case "missing":
+    case "noParent":
+    case "directory":
+    case "invalid":
+      return value;
   }
   throw new Error(INSPECTION_MESSAGE);
 }
@@ -207,6 +213,9 @@ export async function confirmExtractDestinationConsent(
   if (inspection.status === "invalid") {
     throw new Error(INVALID_DESTINATION_MESSAGE);
   }
+  if (inspection.status === "noParent") {
+    throw new Error(MISSING_PARENT_MESSAGE);
+  }
   // A destination that did not exist at inspection grants no destructive rights.
   // Replace becomes Keep both; Skip stays Skip because it drops nothing.
   if (inspection.status === "missing") {
@@ -293,10 +302,11 @@ export async function confirmBatchExtractDestinationsConsent(
   // folders. All single-stream destinations use the parent itself and keep the
   // existing missing-folder support.
   if (
-    parentInspection.status === "missing" &&
-    destinations.some((destination) => destination !== parent)
+    parentInspection.status === "noParent" ||
+    (parentInspection.status === "missing" &&
+      destinations.some((destination) => destination !== parent))
   ) {
-    throw new Error(MISSING_BATCH_PARENT_MESSAGE);
+    throw new Error(MISSING_PARENT_MESSAGE);
   }
 
   // Under Replace, a single-stream output goes into `parent` and replaces a file

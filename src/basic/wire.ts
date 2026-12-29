@@ -9,6 +9,7 @@ import {
   renderInputs,
   registerBasicHooks,
   clearBrowsePasswordFields,
+  notePendingPassword,
   setStatus,
 } from "../ui";
 import { cancelAction } from "../archive";
@@ -498,6 +499,7 @@ export function wireBasicCompressEvents(): void {
   ) as HTMLInputElement | null;
   if (basicPasswordInput) {
     basicPasswordInput.addEventListener("input", () => {
+      notePendingPassword(basicPasswordInput.value);
       syncBasicPasswordToPower();
       allowNextBasicJob("compress");
     });

@@ -430,6 +430,7 @@ pub(crate) fn destination_in_chosen_folder(
             Err("A file or link already uses that name in the chosen folder.".to_string())
         }
         crate::path_safety::ExtractDestinationStatus::Missing
+        | crate::path_safety::ExtractDestinationStatus::NoParent
         | crate::path_safety::ExtractDestinationStatus::Directory => Ok(destination),
     }
 }

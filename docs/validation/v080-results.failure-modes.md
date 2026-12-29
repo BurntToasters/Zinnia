@@ -152,10 +152,11 @@ J3. The result stays next to the button, and there is no room left for the list.
 so long that they push the buttons out of the window, or their end cannot be read with the keyboard.
 J4. The next job has begun or has ended, or the user has opened other archives, or the same one again
 after it was repaired. The old failure is still there. The next job can also have been in Power.
-J5. A job has not begun because something is missing. The user adds it, and Zinnia still says that it
-is missing.
+J5. A job has not begun because something is missing or wrong: a file, the password for hidden file
+names, the folder. The user adds or corrects it, and Zinnia still says that it is missing.
 J6. Files from the file manager wait for the job, and it fails. They take its place at once, so the
-user cannot read why it has failed, or does not notice it at all.
+user cannot read why it has failed, or does not notice it at all. Or they join its list, and Zinnia
+shows the same failure twice.
 J7. The user has cancelled the job, and files from the file manager take its place. Zinnia reports a
 failure.
 
@@ -168,16 +169,24 @@ archive does not: without a password it is simply not encrypted. So its password
 archive is complete, in Basic and in Power.
 
 E1. The job fails. The user removes the cause and starts again. The password has gone without a word,
-and everybody can open the new archive.
+and everybody can open the new archive. Or it has gone because the user has tested or unpacked another
+archive meanwhile.
 E2. The same happens after the user has cancelled the job, for example to choose another level.
 E3. Zinnia has created the archive without a file that it could not read. The next try replaces it
 with an archive that is not encrypted.
 E4. The password stays after an archive that is complete, and the next archive gets it.
-E5. The user clears the list in Basic after the failed job, and other files get its password.
+E5. The user clears the list in Basic after the failed job, or takes its last file out, and other
+files get its password. Or the password goes although no job has had it yet, and the user has only
+replaced a wrong file.
 E6. The archive is complete, so its password has gone. The user chooses another format, or adds a file
 that was forgotten, and starts again. The new archive is not encrypted, and Zinnia does not say so.
 E7. Zinnia asks about the password although it should not: for files that have never been in an
 encrypted archive, or again after the user has agreed.
+E8. The user has typed a password, and Zinnia empties the field before an archive has it: with the
+list, or because the chosen format cannot have one. The archive is not encrypted, and Zinnia does not
+say so.
+E9. A job runs in Power. The user types the password for the next archive, and Zinnia empties the field
+at the end of the job.
 
 ## Settings of Power after a job in Basic
 
@@ -258,8 +267,8 @@ covered the next step.
 ## Status and messages
 
 Suites: `stable-browse-state` (M1 and M8), `drive-loss` (M2), `full-drive` (M3), `nested-merge` (M4),
-`stable-readonly-dirs` and `stable-windows-names` (M5), `newer-journal` (M6). M7 needs a broken
-drive, so it has an isolated test.
+`stable-readonly-dirs` and `stable-windows-names` (M5), `newer-journal` (M6), `basic-failures` (M9).
+M7 needs a broken drive, so it has an isolated test.
 
 M1. "Working…" stays in Browse after a job that ended early, for example because the file
 is gone. Or the message calls the file unsupported instead of missing.
@@ -275,3 +284,6 @@ stays, and its question refers to the text.
 M7. A drive cannot read a file any more. Windows calls this a "data error", and the page then says
 that the archive is damaged.
 M8. A file dialog cannot be opened. Browse in Basic says nothing about it.
+M9. The folder for a new archive does not exist (any more). The message blames the selected files.
+M10. The same for the folder that a single archive is extracted into, for example after its USB stick was
+pulled out. Only for several archives did the message name the reason.

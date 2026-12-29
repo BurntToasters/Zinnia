@@ -27,6 +27,7 @@ vi.mock("../ui", () => ({
   hideProgress: vi.fn(),
   setProgress: vi.fn(),
   setCancelAvailable: vi.fn(),
+  clearNewArchivePassword: vi.fn(),
   resetPasswordFieldControl: vi.fn(),
 }));
 

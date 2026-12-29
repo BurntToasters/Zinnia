@@ -23,6 +23,7 @@ import {
   switchToBasicWorkspace,
   switchToPowerWorkspace,
   toastTexts,
+  typeInto,
   waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
@@ -123,6 +124,7 @@ describe("files that are dropped on Basic", function () {
     await openBasicView("compress");
     await clearList();
     await setSelectValue("#basic-format", "7z");
+    await typeInto("basic-password", "");
   });
 
   it("are added to the list of Compress", async () => {
@@ -164,14 +166,19 @@ describe("files that are dropped on Basic", function () {
 
   it("do not get the password of a list that was cleared", async () => {
     const archive = path.join(ROOT, "open.7z");
+    const before = (await confirmDialogTitles()).length;
     await dropFiles(inRoot("a.txt"));
     await setInputValue("#basic-password", "secret");
     await clearList();
     await dropFiles(inRoot("b.txt"));
+    // The user could think that the password is still there.
+    await queueConfirmResult(true);
     await compressTo(archive);
+    const asked = (await confirmDialogTitles()).slice(before);
     const { stdout } = run7z(requireHostSidecar(), ["l", "-slt", archive]);
     const encrypted = /^Encrypted = (.)/m.exec(stdout)[1];
-    record("password", { encrypted });
+    record("password", { asked, encrypted });
+    assert.deepEqual(asked, ["Create an archive without a password?"]);
     assert.equal(encrypted, "-");
   });
 
@@ -234,8 +241,11 @@ describe("files that are dropped on Basic", function () {
   }
 
   it("are added to the list of a job that failed", async () => {
-    await dropFiles(inRoot("a.txt"));
-    const result = await compressTo(path.join(ROOT, "missing", "new.7z"));
+    const [input] = inRoot("a.txt");
+    await dropFiles([input]);
+    fs.rmSync(input);
+    const result = await compressTo(path.join(ROOT, "new.7z"));
+    fs.writeFileSync(input, "a.txt");
     const next = await dropFiles(inRoot("b.txt"));
     record("after-failure", { result, next });
     assert.notEqual(result.title, "Archive created");

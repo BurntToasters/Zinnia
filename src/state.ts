@@ -66,6 +66,11 @@ export const state = {
   finishedMode: null as QuickActionMode | null,
   /** The files and folders that Zinnia has put into an archive with a password. */
   encryptedInputs: new Set<string>(),
+  /**
+   * The password that the user has typed for a new archive, until a complete archive has it.
+   * "tried": a job has had it.
+   */
+  pendingPassword: null as "typed" | "tried" | null,
   running: false,
   operationPreparing: false,
   incomingPathsApplying: false,

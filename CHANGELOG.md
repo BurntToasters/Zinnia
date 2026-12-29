@@ -43,10 +43,11 @@ These notes cover everything since `v0.7.1`.
 
 ### Fixed
 
-- **Compress:** When a job for an encrypted archive fails or you cancel it, the password stays for the next try. Before, the next archive was not encrypted, and Zinnia did not say so. It now also asks before the same files go into another archive without a password.
+- **Compress:** When a job for an encrypted archive fails or you cancel it, the password stays for the next try. Before, the next archive was not encrypted, and Zinnia did not say so. It now also asks before it creates an archive without a password, if you typed one that was not used or if the last archive of the same files had one.
 - **Windows:** A power cut right after a job could destroy the new folder or an updated archive, including its old content. New files are now saved on the drive before old ones are deleted. Jobs with big files take a little longer for that.
 - **Windows:** Extracting to FAT32 and exFAT drives works. Before, it ended with an error although the files were there, and every later job was refused. Replace and adding files to an archive work there too.
 - **Windows:** A job waits for a file that a virus scanner or a preview has open for a moment. Before, it failed.
+- **Windows:** Extracting many small files no longer writes the metadata of each file separately, so it is not much slower than before.
 - **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts, and it no longer gives an archive type to a program that is gone.
 - **Windows:** The Windows 11 menu is there too when the installer was started from PowerShell 7.
 - **Linux:** On a FAT32 USB stick, files are safe as soon as Zinnia says that a job is done. Before, new files could be empty when you pulled out the stick in the next 30 seconds, and the old ones that they replaced were gone.
@@ -84,7 +85,7 @@ These notes cover everything since `v0.7.1`.
 - **Settings:** Running the setup again keeps your choices for the next archive. It no longer drops the new workspace when Zinnia is reading an archive.
 - **Updates:** When you change the update channel, an update that was already downloaded no longer stays in memory. After a change in the setup, it is no longer offered.
 - **Updates:** Looking for an update no longer hides what a job is doing. While an update is installed, a new job is refused with the reason.
-- **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create. An error of the drive is no longer called a damaged archive.
+- **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create, and it says when the folder for a new archive does not exist. An error of the drive is no longer called a damaged archive.
 - **Recovery:** The text about an interrupted job stays as long as you can accept it.
 
 ### Under the hood

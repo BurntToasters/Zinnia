@@ -29,7 +29,7 @@ import {
 
 // What a power cut leaves right after Zinnia has reported success. The test
 // copies the raw disk at that moment and connects the copy.
-// Failure inventory: docs/validation/v080-engine.failure-modes.md (W1 to W12).
+// Failure inventory: docs/validation/v080-engine.failure-modes.md (W1 to W12, W17).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const WORK = process.env.ZINNIA_E2E_WORK;
@@ -58,6 +58,14 @@ function makeFiles() {
   return { ...files, [READ_ONLY]: randomText(5_000) };
 }
 
+/** Too large to be stored in their entries, so each one needs a write of its own. */
+const SMALL_FILES = Object.fromEntries(
+  Array.from({ length: 1_000 }, (_, index) => [
+    `many/${index}.txt`,
+    randomText(5_000),
+  ]),
+);
+
 const FILES = makeFiles();
 const OLD_FILES = Object.fromEntries(
   Object.keys(FILES).map((name) => [name, `old ${name}\n`]),
@@ -82,11 +90,13 @@ describe("a power cut right after a job", function () {
 
   let archive = "";
   let oldArchive = "";
+  let smallArchive = "";
 
   before(async () => {
     removeFolder(ROOT);
     archive = makeArchive("new", FILES);
     oldArchive = makeArchive("old", { "old.txt": "old\n" });
+    smallArchive = makeArchive("small", SMALL_FILES);
     randomBytesFile(ADDED, 24 * MEGABYTE);
     await waitForMainWindow();
     await waitForE2eHook();
@@ -126,12 +136,7 @@ describe("a power cut right after a job", function () {
         drive = null;
       });
 
-      /**
-       * Waits for the result and connects what is on the disk at that moment. A file
-       * that nobody has saved must be missing there, or the copy proves nothing. The
-       * system can save it by chance, so then the job runs once more.
-       */
-      async function cutPower() {
+      async function waitForMessages() {
         let messages = [];
         await browser.waitUntil(
           async () => (messages = await toastTexts()).length > 0,
@@ -141,6 +146,16 @@ describe("a power cut right after a job", function () {
             timeoutMsg: "the job showed no result",
           },
         );
+        return messages;
+      }
+
+      /**
+       * Waits for the result and connects what is on the disk at that moment. A file
+       * that nobody has saved must be missing there, or the copy proves nothing. The
+       * system can save it by chance, so then the job runs once more.
+       */
+      async function cutPower() {
+        const messages = await waitForMessages();
         const unsaved = { [UNSAVED]: randomText(4 * MEGABYTE) };
         writeFiles(drive.root, unsaved);
         const image = drive.copy();
@@ -190,6 +205,23 @@ describe("a power cut right after a job", function () {
         await startPowerExtract(archive, path.join(drive.root, HOME, "work"));
         const messages = await cutPower();
         assertComplete("new-folder", messages);
+      });
+
+      // Windows alone counts the writes, and only NTFS has a log of the drive.
+      const itOnNtfs = fileSystem === "NTFS" ? it : it.skip;
+      itOnNtfs("writes each small file only once", async () => {
+        const folder = path.join(drive.root, HOME, "work");
+        const before = drive.writes();
+        await startPowerExtract(smallArchive, folder);
+        const messages = await waitForMessages();
+        await waitForArchiveIdle();
+        const writes = drive.writes() - before;
+        const files = Object.keys(SMALL_FILES).length;
+        const wrong = wrongFiles(folder, SMALL_FILES);
+        report("small-files", { files, writes, wrong, messages });
+        assert.deepEqual(wrong, []);
+        assert.ok(writes > files / 2, `only ${writes} writes were counted`);
+        assert.ok(writes < files * 1.3, `${writes} writes for ${files} files`);
       });
 
       it("keeps the new files of a Replace", async () => {

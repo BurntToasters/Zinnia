@@ -49,7 +49,9 @@ export function isImeComposing(event: KeyboardEvent): boolean {
 
 /** Laid out and enabled. Hidden or disabled controls cannot take focus. */
 function isFocusCandidate(el: HTMLElement): boolean {
-  if (el.offsetParent === null) return false;
+  if (el === document.body || el === document.documentElement) return false;
+  const laidOut = el.offsetParent !== null || el.getClientRects().length > 0;
+  if (!laidOut) return false;
   return (el as HTMLButtonElement).disabled !== true;
 }
 
@@ -648,20 +650,26 @@ export function acceptedWarningBatchNotice(count: number): string {
   return `${noun}. Check the extracted files.`;
 }
 
-let completionTitle = "";
+/**
+ * "partial": some archives of a list were extracted. "refused": the job has not begun, so the
+ * reason is out of date with the next change.
+ */
+export type FailureKind = "error" | "partial" | "refused";
+
+let failureKind: FailureKind = "error";
 
 /**
- * Title for the Basic failure completion of the status call that follows.
- * The next Basic status update takes it, so it cannot reach a later run.
+ * The kind of failure in the status call that follows. The next Basic status update takes it,
+ * so it cannot reach a later run.
  */
-export function setCompletionTitle(title: string): void {
-  completionTitle = title;
+export function setFailureKind(kind: FailureKind): void {
+  failureKind = kind;
 }
 
-export function takeCompletionTitle(): string {
-  const title = completionTitle;
-  completionTitle = "";
-  return title;
+export function takeFailureKind(): FailureKind {
+  const kind = failureKind;
+  failureKind = "error";
+  return kind;
 }
 
 /**
