@@ -36,7 +36,7 @@ const WORK = process.env.ZINNIA_E2E_WORK;
 const ROOT = path.join(WORK, "written-to-disk");
 const WINDOWS = process.platform === "win32";
 const MEGABYTE = 1024 * 1024;
-const DRIVE_MEGABYTES = 64;
+const DRIVE_MEGABYTES = 128;
 // USB sticks have FAT32 or exFAT. There, Windows flushes a folder in another way.
 const FILE_SYSTEMS = [WINDOWS ? "NTFS" : "APFS", "FAT32", "exFAT"];
 // Not the root of the drive, because Windows treats that folder in its own way too.
