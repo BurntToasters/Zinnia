@@ -624,6 +624,59 @@ export async function waitForFile(file, timeout = 60_000) {
   }
 }
 
+/**
+ * Keeps a backend command of the current window waiting, until `answerCommand` or
+ * `releaseCommand` is called. Tauri turns every command into JSON before it sends it, and
+ * only there a test can step in. The backend gets a command without an effect instead.
+ */
+export function holdCommand(command) {
+  return browser.execute((held) => {
+    if (!window.e2eHeldCommands) {
+      const { callbacks, invoke, transformCallback } =
+        window.__TAURI_INTERNALS__;
+      const stringify = JSON.stringify;
+      window.e2eHeldCommands = new Map();
+      JSON.stringify = (message, ...rest) => {
+        const entry = window.e2eHeldCommands.get(message?.cmd);
+        if (!entry) return stringify(message, ...rest);
+        const { cmd, payload, options } = message;
+        const succeed = callbacks.get(message.callback);
+        const fail = callbacks.get(message.error);
+        void entry.answer.then((answer) => {
+          if (!answer) invoke(cmd, payload, options).then(succeed, fail);
+          else if ("failure" in answer) fail(answer.failure);
+          else succeed(answer.result);
+        });
+        const nobody = transformCallback(() => {});
+        const other = { cmd: "plugin:app|name", payload: {} };
+        const replies = { callback: nobody, error: nobody };
+        return stringify({ ...message, ...other, ...replies }, ...rest);
+      };
+    }
+    const entry = {};
+    entry.answer = new Promise((resolve) => (entry.settle = resolve));
+    window.e2eHeldCommands.set(held, entry);
+  }, command);
+}
+
+/** Answers a held command and its later calls, with `{ result }` or `{ failure }`. */
+export function answerCommand(command, answer) {
+  return browser.execute(
+    (held, reply) => window.e2eHeldCommands.get(held).settle(reply),
+    command,
+    answer,
+  );
+}
+
+/** Sends a held command and its later calls to the backend. */
+export function releaseCommand(command) {
+  return browser.execute((held) => {
+    const entry = window.e2eHeldCommands.get(held);
+    window.e2eHeldCommands.delete(held);
+    entry.settle(null);
+  }, command);
+}
+
 /** Runs one backend command from the current window and returns its result. */
 export async function invokeBackend(command, args = {}) {
   // WebDriver takes a result with the key "error" for its own error.
@@ -704,6 +757,33 @@ export function clickAndLoseWindow(id) {
   return browser.execute((target) => {
     window.setTimeout(() => document.getElementById(target).click(), 50);
   }, id);
+}
+
+/** Quits the way Cmd+Q does. The app may be gone before it could answer. */
+export function requestQuit() {
+  return browser.execute(() => {
+    window.__TAURI__.core
+      .invoke("plugin:process|exit", { code: 0 })
+      .catch(() => undefined);
+  });
+}
+
+/** Waits until the app has ended. This has to be the last step of a spec. */
+export async function waitForAppEnd(timeout) {
+  const isGone = () =>
+    browser
+      .execute(() => document.readyState)
+      .then(
+        () => false,
+        () => true,
+      );
+  await browser.waitUntil(isGone, {
+    timeout,
+    interval: 250,
+    timeoutMsg: "Zinnia did not quit",
+  });
+  // The teardown must not ask the app to quit once more.
+  globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;
 }
 
 /**
@@ -864,6 +944,41 @@ export function updateOnOffer() {
 export async function isSetupWizardVisible() {
   return browser.execute(
     () => document.getElementById("setup-wizard-overlay")?.hidden === false,
+  );
+}
+
+/** Runs the setup again from Settings, with these choices. */
+export async function runSetupAgain({ workspace = null, channel = null }) {
+  if (!(await isSettingsOverlayOpen())) await openSettingsModal();
+  await browser.execute(() =>
+    document.getElementById("rerun-setup-wizard").click(),
+  );
+  await browser.waitUntil(isSetupWizardVisible, {
+    timeout: 10_000,
+    timeoutMsg: "the setup did not open",
+  });
+  await browser.waitUntil(
+    async () => {
+      await browser.execute(
+        (mode, nextChannel) => {
+          if (mode) {
+            document.querySelector(`[data-workspace-value="${mode}"]`).click();
+          }
+          if (nextChannel) {
+            const choice = document.getElementById("setup-update-channel");
+            choice.value = nextChannel;
+            choice.dispatchEvent(new Event("change"));
+          }
+          const steps = [...document.querySelectorAll(".setup-wizard-step")];
+          const step = steps.find((each) => each.getClientRects().length > 0);
+          step?.querySelector(".btn--primary").click();
+        },
+        workspace,
+        channel,
+      );
+      return !(await isSetupWizardVisible());
+    },
+    { timeout: 20_000, timeoutMsg: "the setup did not end" },
   );
 }
 

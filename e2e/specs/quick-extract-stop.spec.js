@@ -8,7 +8,9 @@ import {
   invokeBackend,
   minimizeWindow,
   openQuickExtract,
+  requestQuit,
   startPowerExtract,
+  waitForAppEnd,
   waitForE2eHook,
   waitForFile,
   waitForInputModalLabel,
@@ -58,15 +60,6 @@ async function waitForQuestion(action) {
     5_000,
   );
   assert.deepEqual(state.question, question(action));
-}
-
-/** Quits the way Cmd+Q does. The app may be gone before it could answer. */
-function requestQuit() {
-  return browser.execute(() => {
-    window.__TAURI__.core
-      .invoke("plugin:process|exit", { code: 0 })
-      .catch(() => undefined);
-  });
 }
 
 async function declineAndKeepRunning() {
@@ -280,23 +273,8 @@ describe("stopping a quick extract", function () {
     await requestQuit();
     await browser.tauri.switchWindow(label);
     await waitForQuestion("quit");
-    // The app ends here, so the teardown must not ask it to quit once more.
-    globalThis.__ZINNIA_E2E_APP_CLOSED_BY_SPEC__ = true;
     await clickQuickExtract("input-modal-confirm");
-    await browser.waitUntil(
-      async () =>
-        browser
-          .execute(() => document.readyState)
-          .then(
-            () => false,
-            () => true,
-          ),
-      {
-        timeout: STOP_WAIT_MS + 10_000,
-        interval: 250,
-        timeoutMsg: "Zinnia did not quit",
-      },
-    );
+    await waitForAppEnd(STOP_WAIT_MS + 10_000);
     const quitAfterMs = Date.now() - heldAt;
     assertNothingLeft();
     writeEvidence(EVIDENCE_DIR, "quick-extract-stop-quit", {

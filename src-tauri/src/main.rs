@@ -264,6 +264,7 @@ fn defer_exit_while_operation_finishes(
         return true;
     };
 
+    process::set_quitting(&app.state::<RunningProcess>(), true);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         match launch::cancel_owner_and_wait(&handle, &owner).await {

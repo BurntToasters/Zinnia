@@ -43,6 +43,8 @@ U14. The user looks for an update while Browse is open in Basic. The text about 
 good.
 U15. The user changes from Beta to Stable in the setup. The beta version that Zinnia has found
 before can still be installed.
+U16. A question about a job is open when the check ends, and the user answers it with Cancel.
+"Checking updates" stays in the status line of Power.
 
 ## Not covered
 

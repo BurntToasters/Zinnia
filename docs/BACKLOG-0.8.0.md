@@ -66,5 +66,10 @@ not set an order or a release.
 - **Error hints need English system texts:** the page finds the reason of a failure by
   English words such as "Access is denied". On a Windows in another language, some
   hints are missing. The number of the error is the same in every language.
+- **Commands use Tauri's fallback channel:** the content policy allows no `ipc:`
+  address, so Tauri sends every answer as a script that the page has to run. This
+  works, but a list of many thousand files costs more time and memory than needed.
+  Allowing the address changes how every command travels, so it needs its own
+  measurement and a complete test run.
 - **Tray icon in the Flatpak:** the package has no indicator library, so keeping
   quick extract ready does nothing there. Bundling the library would enable it.

@@ -29,7 +29,8 @@ again. Or they stay, and the app uses the values although they are not saved.
 
 ## Saving and closing Settings
 
-Suites: `settings-during-a-job` (V1 to V3, and the benchmark) and `audit-settings` (V4 and V5).
+Suites: `settings-during-a-job` (V1 to V3, V6 to V8, and the benchmark) and `audit-settings` (V4 and
+V5).
 
 V1. Settings is open while Zinnia reads an archive from the file manager. The user chooses the other
 workspace and saves. The choice is dropped without a word, and everything else is saved.
@@ -38,6 +39,12 @@ V3. The benchmark runs, and the user saves. They get the refusal although nothin
 V4. The user has changed nothing. Zinnia still asks whether to drop the changes, because the window
 got another size meanwhile.
 V5. The user has changed something, and Zinnia no longer asks, because it compares less.
+V6. The user runs the setup again while Zinnia reads an archive, and chooses the other workspace.
+The choice is dropped without a word.
+V7. The user saves during the benchmark, and discards the changes before it has ended. They are
+saved all the same.
+V8. The benchmark cannot be stopped. Save cannot be used until it ends by itself, and nothing says
+why.
 
 ## The benchmark in Settings
 

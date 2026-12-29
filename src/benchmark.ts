@@ -42,11 +42,11 @@ export async function runBenchmark(): Promise<void> {
   currentBenchmark = null;
 }
 
-/** Cancels the benchmark, if one runs, and waits until it has ended. */
+/** Cancels the benchmark, if one runs, and waits until it has ended if that was possible. */
 export async function stopBenchmark(): Promise<void> {
   if (!currentBenchmark) return;
   await cancelBenchmark();
-  await currentBenchmark;
+  if (state.cancelRequested) await currentBenchmark;
 }
 
 // The main window can cancel it too, like every job.

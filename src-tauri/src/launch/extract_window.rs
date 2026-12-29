@@ -289,6 +289,8 @@ pub fn enter_extract_warm_idle(app: &tauri::AppHandle) -> bool {
         set_macos_activation_policy(app, tauri::ActivationPolicy::Accessory);
     }
 
+    // The user may have quit during a job, but Zinnia goes on for the next one.
+    crate::process::set_quitting(&app.state::<RunningProcess>(), false);
     // Refresh the idle timer when ExitRequested and Destroyed both fire.
     EXTRACT_WARM_IDLE_ACTIVE.store(true, Ordering::SeqCst);
     let generation = EXTRACT_WARM_IDLE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;

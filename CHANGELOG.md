@@ -64,6 +64,7 @@ These notes cover everything since `v0.7.1`.
 - **UI:** Files dropped while several archives start are no longer ignored.
 - **UI:** A job that starts while another window is still working waits for it and then goes on by itself. Before, it failed.
 - **UI:** Cancelling the very first job no longer says that 7-Zip is missing.
+- **UI:** When you quit during a job, Zinnia no longer asks again because another archive was waiting.
 - **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added. It also goes away when the archive was deleted, replaced or damaged.
 - **Browse:** A `.bz2`, `.xz` or `.zst` file shows the file in it. Before, Zinnia said that the archive is empty.
 - **Browse:** A wrong password is no longer taken as right when the names in the archive can be read without one.
@@ -73,11 +74,12 @@ These notes cover everything since `v0.7.1`.
 - **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
 - **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
 - **Basic:** After a job, the keyboard is on `Open folder` or `Close`. The shortcut for the main action no longer repeats a finished job.
+- **Basic:** After a job, the button for the next one is back as soon as you change something. Before, you had to close the result first.
 - **Settings:** When the settings cannot be saved, the dialog keeps what you entered. During a job it says so, instead of dropping the choice of the workspace.
 - **Settings:** Closing asks about changes only if you made some. It also ends a benchmark that is still running.
-- **Settings:** Running the setup again keeps your choices for the next archive.
+- **Settings:** Running the setup again keeps your choices for the next archive. It no longer drops the new workspace when Zinnia is reading an archive.
 - **Updates:** When you change the update channel, an update that was already downloaded no longer stays in memory. After a change in the setup, it is no longer offered.
-- **Updates:** Looking for an update no longer hides what a job is doing.
+- **Updates:** Looking for an update no longer hides what a job is doing. While an update is installed, a new job is refused with the reason.
 - **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create. An error of the drive is no longer called a damaged archive.
 - **Recovery:** The text about an interrupted job stays as long as you can accept it.
 

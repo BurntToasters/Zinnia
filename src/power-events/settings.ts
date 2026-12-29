@@ -102,7 +102,14 @@ export function wireSettingsEvents(): void {
     if (saveButton.disabled) return;
     saveButton.disabled = true;
     const replacementAllowed = takeSettingsReplacementPermit();
+    const overlay = $("settings-overlay");
+    const wasOpen = !overlay.hidden;
     await stopBenchmark();
+    if (wasOpen && overlay.hidden) {
+      // The user has discarded the changes meanwhile.
+      saveButton.disabled = false;
+      return;
+    }
     // The workspace cannot change during a job, and a job reads the form for a new archive.
     if (isInputListLocked()) {
       showToast(

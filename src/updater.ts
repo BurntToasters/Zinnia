@@ -10,7 +10,7 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import { notify } from "./notifications";
-import { log, devLog, setStatus as setAppStatus } from "./ui";
+import { log, devLog, setUpdateStatus as setStatus } from "./ui";
 import { state } from "./state";
 import type { UpdateChannel } from "./settings-model";
 import { debugLog, isDebugEnabled } from "./debug-mode";
@@ -66,11 +66,6 @@ function failureLabel(stage: UpdateStage): string {
   if (stage === "download") return "Update download failed.";
   if (stage === "install") return "Update install failed.";
   return "Failed to check for updates.";
-}
-
-/** Says what the updater does. The status line belongs to a job while one runs. */
-function setStatus(text: string): void {
-  if (!state.running && !state.operationPreparing) setAppStatus(text);
 }
 
 function isBasicWorkspaceActive(): boolean {

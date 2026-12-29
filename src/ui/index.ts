@@ -24,6 +24,7 @@ export {
   setActivityPanelVisible,
   toggleActivity,
   setStatus,
+  setUpdateStatus,
   setProgress,
   hideProgress,
   setRunning,

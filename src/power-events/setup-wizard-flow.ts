@@ -1,7 +1,14 @@
 import { state } from "../state";
 import { applyTheme } from "../settings";
-import { setWorkspaceMode, setUiDensity, resizeWorkspaceWindow } from "../ui";
+import {
+  getWorkspaceMode,
+  setWorkspaceMode,
+  setUiDensity,
+  resizeWorkspaceWindow,
+} from "../ui";
 import { setBasicView, syncBasicWorkspaceFromPower } from "../basic";
+import { syncBasicChoicesToPower } from "../basic/sync";
+import { waitUntilIncomingPathIdle } from "../incoming-paths";
 import { discardUpdateOfOtherChannel } from "../updater";
 import {
   showSetupWizard,
@@ -35,7 +42,13 @@ export async function runSetupWizardFlow(
 
   discardUpdateOfOtherChannel();
   applyTheme(state.currentSettings.theme);
-  setWorkspaceMode(state.currentSettings.workspaceMode, { persist: false });
+  const { workspaceMode } = state.currentSettings;
+  // The workspace cannot change during a job, such as reading an archive from the file manager.
+  await waitUntilIncomingPathIdle();
+  if (workspaceMode === "power" && getWorkspaceMode() === "basic") {
+    syncBasicChoicesToPower();
+  }
+  setWorkspaceMode(workspaceMode, { persist: false });
   setUiDensity(state.currentSettings.uiDensity, { persist: false });
   // Same resync as the Settings save path: a re-run that picks Basic must
   // refresh the Basic view from the values of Power.

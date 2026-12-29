@@ -188,6 +188,11 @@ function completionPathForDisplay(path: string): string {
 
 /** Where the shown results are. The fields already have the places for the next job. */
 const resultPlaces = { compress: "", extract: "" };
+/** The list that each shown result belongs to. */
+const resultInputs: Record<"compress" | "extract", string[]> = {
+  compress: [],
+  extract: [],
+};
 
 export function basicResultPlace(section: "compress" | "extract"): string {
   return resultPlaces[section];
@@ -208,6 +213,7 @@ function renderBasicCompletion(
     section === "compress" ? "basic-output-path" : "basic-extract-path",
   ) as HTMLInputElement | null;
   resultPlaces[section] = place?.value ?? "";
+  resultInputs[section] = [...state.inputs];
 
   completion.classList.remove(
     "basic-completion--success",
@@ -276,9 +282,20 @@ function renderBasicCompletion(
   focusNewResult();
 }
 
+/** Hide it when the user changes something, because it hides the button for the next job. */
 export function hideBasicCompletion(section: "compress" | "extract"): void {
   const completion = document.getElementById(`basic-${section}-completion`);
   if (completion) completion.classList.remove("is-active");
+}
+
+export function hideResultsOfOtherLists(): void {
+  for (const section of ["compress", "extract"] as const) {
+    const inputs = resultInputs[section];
+    const isSameList =
+      inputs.length === state.inputs.length &&
+      inputs.every((path, index) => path === state.inputs[index]);
+    if (!isSameList) hideBasicCompletion(section);
+  }
 }
 
 let basicProgressUnlisten: (() => void) | null = null;
@@ -651,10 +668,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       setBasicBrowseStatusMessage(errorDetail.trim(), "error");
       return;
     }
-    // Without a job, the text is about something else, such as an update.
-    if (state.running && text && text !== "Idle") {
-      setBasicBrowseStatusMessage(text, "idle");
-    }
+    if (text && text !== "Idle") setBasicBrowseStatusMessage(text, "idle");
     return;
   }
 
@@ -774,6 +788,10 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     showBasicCancelled(section, errorDetail);
   } else if (BATCH_POSITION_PATTERN.test(text)) {
     startBasicProgressStep(section, `${text}…`);
+    resetBasicBar(section);
+  } else if (text === WAITING_FOR_OTHER_JOB) {
+    // The next attempt starts from the beginning.
+    setBasicProgressDetail(section, { percent: "", eta: "", file: text });
     resetBasicBar(section);
   } else if (text !== "Idle" && text.trim()) {
     // Mid-run notes such as "Cancelling…" go on the detail line. "Running" ends them.

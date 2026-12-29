@@ -145,6 +145,8 @@ export function invokeRun7z<T>(request: Run7zRequest): Promise<T> {
 
 // The backend runs one job at a time for all windows. These are its exact texts.
 const OTHER_JOB_REFUSAL = "Another archive operation is already running.";
+const UPDATE_REFUSAL =
+  "Zinnia is installing an update. Try again after the restart.";
 const NOT_OWN_JOB_REFUSAL =
   "Only the window that started this operation can cancel it.";
 
@@ -159,6 +161,16 @@ const isRefusal = (error: unknown, text: string): boolean =>
 /** True if a job was not started because another window has one. */
 export function isOtherJobRefusal(error: unknown): boolean {
   return isRefusal(error, OTHER_JOB_REFUSAL);
+}
+
+/** True if 7-Zip was not started because of something else that Zinnia does. */
+export function isBusyRefusal(error: unknown): boolean {
+  return isOtherJobRefusal(error) || isRefusal(error, UPDATE_REFUSAL);
+}
+
+/** Whether a new job has to wait for the one of another window. */
+export function mustWaitForOtherJob(): Promise<boolean> {
+  return invoke<boolean>("is_7z_running", { mode: "must_wait" });
 }
 
 /**
@@ -177,22 +189,27 @@ export async function startInTurn<T>(
       if (!isOtherJobRefusal(error)) throw error;
     }
     showWaiting(true);
-    let isBusy = true;
-    while (isBusy) {
+    let mustWait = true;
+    while (mustWait) {
       if (isCancelled()) return null;
       await new Promise((resolve) => setTimeout(resolve, OTHER_JOB_POLL_MS));
       // Without an answer, the start itself reports the problem.
-      isBusy = await invoke<boolean>("is_7z_running").catch(() => false);
+      mustWait = await mustWaitForOtherJob().catch(() => false);
     }
     if (isCancelled()) return null;
     showWaiting(false);
   }
 }
 
-/** Cancels the job of this window. False if it has none, for example while it waits. */
-export async function cancelOwnJob(): Promise<boolean> {
+/**
+ * Cancels the job of this window. False if it has none, for example while it waits. With
+ * `isQuitting`, no other job starts before Zinnia ends.
+ */
+export async function cancelOwnJob(isQuitting = false): Promise<boolean> {
   try {
-    return await invoke<boolean>("cancel_7z");
+    return isQuitting
+      ? await invoke<boolean>("cancel_7z", { quit: true })
+      : await invoke<boolean>("cancel_7z");
   } catch (error) {
     if (isRefusal(error, NOT_OWN_JOB_REFUSAL)) return false;
     throw error;

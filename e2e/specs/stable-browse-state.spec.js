@@ -4,16 +4,20 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  answerCommand,
   applyIncomingPaths,
+  basicBrowseStatusState,
   cancelInputModal,
   clearPowerExtractSession,
   confirmInputModal,
   dismissToasts,
+  holdCommand,
   inputModalLabel,
   isInputModalOpen,
   openBasicBrowseForArchive,
   openBrowseArchive,
   queueDialogResult,
+  releaseCommand,
   setInputValue,
   startIncomingPaths,
   uiDiagnostics,
@@ -700,4 +704,32 @@ describe("stable browse state", function () {
       assert.match(status.classes, /is-error/);
     });
   }
+
+  it("E9 says that the file dialog cannot be opened", async function () {
+    await resetForScenario();
+    await openBasicBrowseForArchive(process.env.ZINNIA_E2E_HELLO_7Z);
+    await browser.waitUntil(
+      async () => (await listingState()).basicText.includes("hello.txt"),
+      { timeout: LISTING_TIMEOUT_MS, timeoutMsg: "the archive was not listed" },
+    );
+    await waitForArchiveIdle();
+    const dialog = "plugin:dialog|open";
+    await holdCommand(dialog);
+    await answerCommand(dialog, { failure: "There is no file dialog." });
+    let status;
+    try {
+      await browser.execute(() =>
+        document.getElementById("basic-browse-archive-info").click(),
+      );
+      await browser.pause(500);
+      status = (await basicBrowseStatusState()).text;
+    } finally {
+      await releaseCommand(dialog);
+    }
+    writeEvidence(EVIDENCE_DIR, "stable-browse-state-e9-dialog", {
+      scenario: "stable-browse-state-e9-dialog",
+      status,
+    });
+    assert.equal(status, "Could not open the file dialog");
+  });
 });

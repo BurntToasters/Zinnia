@@ -44,6 +44,7 @@ async function changeBasicExtractFolder(): Promise<void> {
   const extractPath = $<HTMLInputElement>("extract-path").value;
   if (extractPath && extractPath !== before) {
     chooseBasicExtractDestination(extractPath);
+    hideBasicCompletion("extract");
   }
   renderBasicDestinations();
 }
@@ -71,11 +72,13 @@ export function wireBasicExtractEvents(): void {
   extractPathInput?.addEventListener("input", () => {
     $<HTMLInputElement>("extract-path").value = extractPathInput.value;
     renderBasicDestinations();
+    hideBasicCompletion("extract");
   });
   document
     .getElementById("basic-extract-password")
     ?.addEventListener("input", () => {
       syncBasicExtractPasswordToPower();
+      hideBasicCompletion("extract");
     });
   document
     .getElementById("basic-choose-extract")

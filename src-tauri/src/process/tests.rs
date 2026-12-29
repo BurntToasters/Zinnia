@@ -167,6 +167,48 @@ fn ensure_idle_detects_busy_state() {
     assert!(ensure_idle(&cancelling).is_err());
 }
 
+// Failure modes W11 to W13 in docs/validation/v080-results.failure-modes.md. The E2E suite
+// `job-in-another-window` covers the first two in the app.
+#[test]
+fn a_job_is_refused_with_the_reason_during_an_update() {
+    let mut process = ProcessState::idle();
+    process.preparing = true;
+    process.abort_reason = Some(UPDATE_INSTALL_RESERVATION_REASON.to_string());
+    process.update_reserved_at = Some(std::time::Instant::now());
+    assert_eq!(ensure_idle(&process), Err(UPDATE_REFUSAL.to_string()));
+    process.release_prepare_slot();
+    assert_eq!(ensure_idle(&process), Ok(()));
+}
+
+#[test]
+fn no_job_starts_between_the_cancelled_one_and_the_end_of_zinnia() {
+    let state = RunningProcess::new();
+    lock_process(&state).unwrap().preparing = true;
+    set_quitting(&state, true);
+    let mut process = lock_process(&state).unwrap();
+    process.release_prepare_slot();
+    assert_eq!(ensure_idle(&process), Err(OTHER_JOB_REFUSAL.to_string()));
+    // Nothing runs, so nothing may keep Zinnia open.
+    assert!(!archive_slot_is_busy(&process));
+}
+
+#[test]
+fn jobs_start_again_when_zinnia_stays_open() {
+    let state = RunningProcess::new();
+    set_quitting(&state, true);
+    assert!(ensure_idle(&lock_process(&state).unwrap()).is_err());
+    set_quitting(&state, false);
+    assert!(ensure_idle(&lock_process(&state).unwrap()).is_ok());
+
+    set_quitting(&state, true);
+    let mut process = lock_process(&state).unwrap();
+    process.quitting_since = process
+        .quitting_since
+        .and_then(|since| since.checked_sub(QUIT_TTL));
+    assert!(process.quitting_since.is_some());
+    assert!(ensure_idle(&process).is_ok());
+}
+
 #[test]
 fn running_process_is_busy_after_stale_update_reservation_expires() {
     let state = RunningProcess::new();

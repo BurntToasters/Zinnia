@@ -4,25 +4,33 @@ import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import { requireHostSidecar, run7z } from "../../scripts/archive-fixtures.js";
 import {
+  applyIncomingPaths,
   cancelDuringPause,
   clickAndLoseWindow,
   clickBasicRunExtract,
+  confirmDialogTitles,
   confirmInputModal,
   dismissToasts,
   domText,
+  inputModalLabel,
   invokeBackend,
+  isInputModalOpen,
   openQuickExtract,
   prepareBasicExtract,
+  queueConfirmResult,
+  requestQuit,
   startPowerBatchExtract,
   startPowerExtract,
   toastTexts,
+  waitForAppEnd,
   waitForArchiveIdle,
   waitForE2eHook,
+  waitForInputListCleared,
   waitForInputModalLabel,
   waitForMainWindow,
   waitForPauseMarker,
 } from "../helpers/ui-driver.js";
-import { waitForBasicResult } from "../helpers/basic.js";
+import { basicState, waitForBasicResult } from "../helpers/basic.js";
 import {
   clickQuickExtract,
   closeFromTitleBar,
@@ -33,19 +41,25 @@ import {
   waitForQuickExtract,
   waitForWindowClosed,
 } from "../helpers/quick-extract.js";
-import { writeEvidence } from "../helpers/recovery-harness.js";
+import { writeSlowArchive } from "../helpers/archive-writers.js";
+import {
+  findLeftovers,
+  sevenZipProcesses,
+  writeEvidence,
+} from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // Zinnia runs one job at a time in all its windows. A job that meets the job of another
 // window has to wait for it. Every job is held right after 7-Zip has started, until the
 // test lets it go on.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (W1 to W9).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (W1 to W12).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const PAYLOAD = process.env.ZINNIA_E2E_PAYLOAD;
 const PASSWORD = process.env.ZINNIA_E2E_PASSWORD;
 const WAITING = "Waiting for another job to finish…";
+const UPDATING = "Zinnia is installing an update. Try again after the restart.";
 const FOLDER = path.join(CASE?.root ?? "", "work");
 const OUTPUT = path.join(FOLDER, "out");
 const PLAIN = ["plain", "second", "quick"];
@@ -57,6 +71,14 @@ function writeLockedArchive() {
   writeFiles(source, { [CASE.payloadFile]: PAYLOAD });
   const args = ["a", `-p${PASSWORD}`, "-mhe=on", archive("locked")];
   run7z(requireHostSidecar(), [...args, CASE.payloadFile], { cwd: source });
+}
+
+/** A wrong password shows only after its first file, which takes some seconds. */
+function writeHalfLockedArchive() {
+  writeSlowArchive(FOLDER, "half.7z");
+  const source = path.join(FOLDER, "source");
+  const args = ["a", `-p${PASSWORD}`, archive("half"), CASE.payloadFile];
+  run7z(requireHostSidecar(), args, { cwd: source });
 }
 
 /** The archives that were extracted into a folder. */
@@ -131,6 +153,22 @@ async function waitForWaiting(selector) {
   return text;
 }
 
+/** Asks the quick extract to stop, for its window or for all of Zinnia. */
+async function waitForStopQuestion(action) {
+  await waitForQuickExtract(
+    ({ question }) => question?.confirm === `Cancel and ${action}`,
+    `no question before the ${action}`,
+    5_000,
+  );
+}
+
+/** A window in the background gets its timers late. The gap between two jobs is shorter. */
+const delayTimers = () =>
+  browser.execute(() => {
+    const later = window.setTimeout.bind(window);
+    window.setTimeout = (run, ms, ...args) => later(run, ms + 2_000, ...args);
+  });
+
 const waitForQuickResult = async (label) => {
   await browser.tauri.switchWindow(label);
   return waitForQuickExtract(
@@ -163,10 +201,7 @@ describe("a job that meets the job of another window", function () {
     writeLockedArchive();
   });
 
-  after(async () => {
-    letGo();
-    await closeQuickExtracts();
-  });
+  after(letGo);
 
   // The first two tests need an app that has not started 7-Zip yet.
   it("is simply cancelled during the first check of 7-Zip", async () => {
@@ -339,18 +374,9 @@ describe("a job that meets the job of another window", function () {
     await startPowerExtract(archive("plain"), path.join(OUTPUT, "plain"));
     await waitForWaiting("#status");
     await browser.tauri.switchWindow(label);
-    // A window in the background gets its timers late. The gap between the two jobs is
-    // shorter than that.
-    await browser.execute(() => {
-      const later = window.setTimeout.bind(window);
-      window.setTimeout = (run, ms, ...args) => later(run, ms + 2_000, ...args);
-    });
+    await delayTimers();
     await closeFromTitleBar();
-    await waitForQuickExtract(
-      ({ question }) => question !== null,
-      "no question before the window closes",
-      5_000,
-    );
+    await waitForStopQuestion("close");
     await clickQuickExtract("input-modal-confirm");
     await switchToMain();
     letGo();
@@ -367,5 +393,105 @@ describe("a job that meets the job of another window", function () {
     });
     assert.equal(isMainRunning, true);
     assert.deepEqual(extractedIn(FOLDER), []);
+  });
+
+  it("does not show the progress of a failed attempt while it waits", async () => {
+    writeHalfLockedArchive();
+    const progress = "#basic-extract-progress";
+    await prepareBasicExtract(archive("half"), path.join(OUTPUT, "half"));
+    await clickBasicRunExtract();
+    await letGoUntil(isInputModalOpen, "no password was asked");
+    await confirmInputModal("wrong");
+    await letGoUntil(
+      async () => (await inputModalLabel()).startsWith("Incorrect password"),
+      "the wrong password was not refused",
+    );
+    const failed = await domText(progress);
+    const label = await holdQuickExtract("quick");
+    await confirmInputModal(PASSWORD);
+    const during = await waitForWaiting(progress);
+    const bar = await browser.execute(() =>
+      document
+        .querySelector("#basic-extract-progress [role=progressbar]")
+        .getAttribute("aria-valuenow"),
+    );
+    await letGoUntil(
+      async () => (await basicState()).result !== null,
+      "the job did not end",
+    );
+    const result = await waitForBasicResult();
+    const quick = await waitForQuickResult(label);
+    record("failed-attempt", { failed, during, bar, result, quick });
+    assert.match(failed, /[1-9]\d?%/, "the first attempt showed no progress");
+    assert.doesNotMatch(during, /%/);
+    assert.equal(bar, "0");
+    assert.equal(result.title, "Extraction complete");
+  });
+
+  it("is refused with the reason while Zinnia installs an update", async () => {
+    const refused = {};
+    await invokeBackend("is_7z_running", { mode: "reserve_update" });
+    try {
+      await prepareBasicExtract(archive("plain"), path.join(OUTPUT, "plain"));
+      await clickBasicRunExtract();
+      refused.basic = await waitForBasicResult(10_000);
+
+      // Only a new list starts by itself.
+      await browser.execute(() =>
+        document.getElementById("clear-inputs").click(),
+      );
+      await waitForInputListCleared();
+      await applyIncomingPaths([archive("second")], "extract", {
+        autoStart: true,
+      });
+      refused.fromFileManager = await waitForBasicResult(10_000);
+
+      await dismissToasts();
+      await startPowerExtract(archive("plain"), path.join(OUTPUT, "plain"));
+      await browser.waitUntil(async () => (await toastTexts()).length > 0, {
+        timeout: 10_000,
+        timeoutMsg: "Power says nothing",
+      });
+      refused.power = await toastTexts();
+    } finally {
+      record("update", { refused });
+      await invokeBackend("is_7z_running", { mode: "release_update" });
+    }
+    const failure = { title: "Operation failed", message: UPDATING };
+    assert.deepEqual(refused.basic, failure);
+    assert.deepEqual(refused.fromFileManager, failure);
+    assert.match(refused.power.join("\n"), /is installing an update/);
+    await waitForArchiveIdle();
+    assert.deepEqual(extractedIn(OUTPUT), []);
+  });
+
+  // The app ends here, so this test has to be the last one.
+  it("does not start any more when the user quits", async () => {
+    const label = await holdQuickExtract("quick");
+    await startPowerExtract(archive("plain"), path.join(OUTPUT, "plain"));
+    await waitForWaiting("#status");
+    // The answer to a second question. Without one, the test would wait for a real dialog.
+    await queueConfirmResult(false);
+    await requestQuit();
+    await browser.tauri.switchWindow(label);
+    await delayTimers();
+    await waitForStopQuestion("quit");
+    await clickQuickExtract("input-modal-confirm");
+    await browser.pause(500);
+    letGo();
+    try {
+      await waitForAppEnd(20_000);
+    } catch (error) {
+      await switchToMain();
+      const asked = await confirmDialogTitles();
+      throw new Error(`${error.message}; it has asked ${asked}`);
+    }
+    const left = {
+      extracted: [...extractedIn(FOLDER), ...extractedIn(OUTPUT)],
+      leftovers: findLeftovers(CASE.root),
+      processes: sevenZipProcesses(),
+    };
+    record("quit", left);
+    assert.deepEqual(left, { extracted: [], leftovers: [], processes: [] });
   });
 });

@@ -3,17 +3,22 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
+  answerCommand,
   clickPowerMode,
   clickSettingsSave,
   clickSettingsTab,
   dismissToasts,
   dispatchDocumentKey,
   domText,
+  holdCommand,
   invokeBackend,
   invokeLoadSettingsRaw,
   isSettingsOverlayOpen,
   openSettingsModal,
   prepareBasicExtract,
+  queueConfirmResult,
+  releaseCommand,
+  runSetupAgain,
   setSelectValue,
   startIncomingPaths,
   switchToBasicWorkspace,
@@ -35,7 +40,8 @@ import { removeFolder } from "../helpers/files.js";
 
 // Settings is open while Zinnia works. 7-Zip is held right after its start, until the test
 // lets it go on.
-// Failure inventory: docs/validation/v080-settings.failure-modes.md (V1 to V3 and P1 to P4).
+// Failure inventory: docs/validation/v080-settings.failure-modes.md (V1 to V3, V6 to V8 and
+// P1 to P4).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -66,11 +72,25 @@ async function savedChoices() {
   return { workspace: saved.workspaceMode, theme: saved.theme };
 }
 
+/** Shows Power and resolves to the choices in the settings file, which follows a bit later. */
+async function goToPower() {
+  await switchToPowerWorkspace();
+  let saved;
+  await browser.waitUntil(
+    async () => (saved = await savedChoices()).workspace === "power",
+    { timeout: 10_000, timeoutMsg: "the workspace was not saved" },
+  );
+  return saved;
+}
+
 const shownChoices = () =>
   browser.execute(() => {
     const value = (id) => document.getElementById(id).value;
     return { workspace: value("s-workspace-mode"), theme: value("s-theme") };
   });
+
+const shownWorkspace = () =>
+  browser.execute(() => document.getElementById("app").dataset.workspaceMode);
 
 const choose = async ({ workspace, theme }) => {
   await setSelectValue("#s-workspace-mode", workspace);
@@ -116,8 +136,7 @@ describe("Settings while Zinnia works", function () {
   afterEach(letGo);
 
   it("does not drop a choice without a word", async () => {
-    await switchToPowerWorkspace();
-    const before = await savedChoices();
+    const before = await goToPower();
     const chosen = { workspace: "basic", theme: "dark" };
     await openSettingsModal();
     await startIncomingPaths([ARCHIVE], "");
@@ -146,6 +165,91 @@ describe("Settings while Zinnia works", function () {
     assert.match(refused.messages.join("\n"), /still (working|reading)/i);
     assert.deepEqual(refused.shown, chosen);
     assert.deepEqual(refused.saved, before);
+  });
+
+  it("does not drop the workspace that is chosen in the setup", async () => {
+    await switchToPowerWorkspace();
+    await openSettingsModal();
+    await startIncomingPaths([ARCHIVE], "");
+    await waitUntilHeld();
+    await runSetupAgain({ workspace: "basic" });
+    const during = await shownWorkspace();
+    letGo();
+    await waitForArchiveIdle();
+    await browser
+      .waitUntil(async () => (await shownWorkspace()) === "basic", {
+        timeout: 5_000,
+      })
+      .catch(() => {});
+    const after = await shownWorkspace();
+    const saved = (await savedChoices()).workspace;
+    record("setup", { during, after, saved });
+    assert.equal(after, "basic", "the choice was dropped");
+    assert.equal(saved, "basic");
+  });
+
+  it("does not save what the user has discarded meanwhile", async () => {
+    const before = await goToPower();
+    await startBenchmark();
+    const chosen = {
+      workspace: "basic",
+      theme: before.theme === "dark" ? "light" : "dark",
+    };
+    await choose(chosen);
+    await clickSettingsSave();
+    await queueConfirmResult(true);
+    await click("cancel-settings");
+    await browser.waitUntil(async () => !(await isSettingsOverlayOpen()), {
+      timeout: 5_000,
+      timeoutMsg: "Settings did not close",
+    });
+    letGo();
+    await waitForArchiveIdle();
+    // Saving would follow at once.
+    await browser.pause(1_000);
+    const after = await savedChoices();
+    const workspace = await shownWorkspace();
+    await openSettingsModal();
+    const canSave = await browser.execute(
+      () => !document.getElementById("save-settings").disabled,
+    );
+    await dispatchDocumentKey("Escape");
+    record("discarded", { before, chosen, after, workspace, canSave });
+    assert.deepEqual(after, before);
+    assert.equal(workspace, "power");
+    assert.ok(canSave, "nothing can be saved any more");
+  });
+
+  it("says why it is not saved when the benchmark cannot be stopped", async () => {
+    await switchToPowerWorkspace();
+    await startBenchmark();
+    const chosen = { workspace: "power", theme: "dark" };
+    await choose(chosen);
+    await holdCommand("cancel_7z");
+    await answerCommand("cancel_7z", { failure: "7-Zip does not react." });
+    await clickSettingsSave();
+    await browser
+      .waitUntil(async () => (await toastTexts()).length > 0, {
+        timeout: 5_000,
+      })
+      .catch(() => {});
+    const refused = {
+      messages: await toastTexts(),
+      canSave: await browser.execute(
+        () => !document.getElementById("save-settings").disabled,
+      ),
+      benchmark: (await benchmark()).text,
+    };
+    await releaseCommand("cancel_7z");
+    if (refused.canSave) await clickSettingsSave();
+    letGo();
+    await waitForSettingsSavedAndClosed();
+    const saved = await savedChoices();
+    record("benchmark-stays", { refused, saved });
+    assert.match(refused.messages.join("\n"), /still working/i);
+    assert.ok(refused.canSave, "Save cannot be used");
+    assert.match(refused.benchmark, /could not cancel/i);
+    assert.deepEqual(saved, chosen);
   });
 
   it("is saved during the benchmark, which ends then", async () => {

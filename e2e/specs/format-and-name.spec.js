@@ -13,6 +13,7 @@ import {
   openSettingsModal,
   preparePowerPresetPanel,
   queueConfirmResult,
+  runSetupAgain,
   selectPowerPreset,
   setInputValue,
   setSelectValue,
@@ -31,7 +32,7 @@ import { removeFolder, writeFiles } from "../helpers/files.js";
 import { openInOtherProgram } from "../helpers/open-file.js";
 
 // The name of a new archive ends like its format, however the format was chosen.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (F1 to F6).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (F1 to F7).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "format-and-name");
@@ -203,8 +204,39 @@ describe("the name of a new archive and its format", function () {
       timeout: 10_000,
       timeoutMsg: "the setup did not close",
     });
+    // It saves and applies its choices after its window has closed.
+    await browser.pause(500);
     const after = await choices();
     record("setup", { before, after });
     assert.deepEqual(after, before);
+  });
+
+  it("come along when the setup changes from Basic to Power", async () => {
+    await switchToBasicWorkspace();
+    await openBasicView("home");
+    await dropFiles([FILE]);
+    await setSelectValue("#basic-format", "zip");
+    await browser.execute(() => {
+      const field = document.getElementById("basic-archive-name");
+      field.value = "holiday";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const basic = await target("basic-");
+    await runSetupAgain({ workspace: "power" });
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () =>
+            document.getElementById("app").dataset.workspaceMode === "power",
+        ),
+      { timeout: 10_000, timeoutMsg: "Power is not shown" },
+    );
+    const power = await target();
+    record("setup-from-basic", { basic, power });
+    assert.deepEqual(basic, {
+      format: "zip",
+      place: path.join(ROOT, "holiday.zip"),
+    });
+    assert.deepEqual(power, basic);
   });
 });

@@ -3,16 +3,21 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
+  answerCommand,
   basicBrowseStatusState,
   checkForUpdatesInMenu,
   closeSettingsModalViaUi,
   dismissToasts,
   domText,
+  holdCommand,
   invokeBackend,
   invokeLoadSettingsRaw,
-  isSetupWizardVisible,
+  openBrowseArchive,
+  openSelectiveExtractPicker,
   openSettingsModal,
   queueConfirmResult,
+  releaseCommand,
+  runSetupAgain,
   saveUpdateChannel,
   setSelectValue,
   startPowerExtract,
@@ -30,7 +35,7 @@ import { writeEvidence } from "../helpers/recovery-harness.js";
 // saved. The menu command uses the saved channel. The E2E build never asks the
 // network. It finds an update only after a test offered one.
 // Failure inventory: docs/validation/stable-0.7.1.failure-modes.md (N1 to N3
-// and N5 to N8) and docs/validation/v080-self-update.failure-modes.md (U13 to U15).
+// and N5 to N8) and docs/validation/v080-self-update.failure-modes.md (U13 to U16).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const UP_TO_DATE = "You are running the latest version.";
@@ -56,32 +61,6 @@ const clickCheckNow = () =>
   browser.execute(() => {
     document.getElementById("check-updates").click();
   });
-
-/** Goes through the setup, which can be started again in Settings. */
-async function chooseChannelInSetup(channel) {
-  await openSettingsModal();
-  await browser.execute(() =>
-    document.getElementById("rerun-setup-wizard").click(),
-  );
-  await browser.waitUntil(isSetupWizardVisible, {
-    timeout: 10_000,
-    timeoutMsg: "the setup did not open",
-  });
-  await browser.waitUntil(
-    async () => {
-      await browser.execute((next) => {
-        const choice = document.getElementById("setup-update-channel");
-        choice.value = next;
-        choice.dispatchEvent(new Event("change"));
-        const steps = [...document.querySelectorAll(".setup-wizard-step")];
-        const step = steps.find((each) => each.getClientRects().length > 0);
-        step?.querySelector(".btn--primary").click();
-      }, channel);
-      return !(await isSetupWizardVisible());
-    },
-    { timeout: 20_000, timeoutMsg: "the setup did not end" },
-  );
-}
 
 /** Zinnia drops an update when another channel is saved. */
 async function dropUpdate() {
@@ -117,12 +96,17 @@ const waitForOffer = (expected, message) =>
     timeoutMsg: message,
   });
 
-const waitForStatus = (expected) =>
-  browser.waitUntil(async () => (await domText("#status")) === expected, {
-    timeout: 5_000,
-    interval: 50,
-    timeoutMsg: `the status never became "${expected}"`,
-  });
+async function waitForStatus(expected) {
+  let shown;
+  await browser
+    .waitUntil(async () => (shown = await domText("#status")) === expected, {
+      timeout: 5_000,
+      interval: 50,
+    })
+    .catch(() => {
+      throw new Error(`the status is "${shown}" and not "${expected}"`);
+    });
+}
 
 describe("Check now and the update channel", function () {
   this.timeout(3 * 60_000);
@@ -312,6 +296,51 @@ describe("Check now and the update channel", function () {
     assert.deepEqual(after, before);
   });
 
+  it("leaves no text behind when a question was open at its end", async () => {
+    const version = "plugin:app|version";
+    const question = "plugin:dialog|message";
+    await dropUpdate();
+    await dismissToasts();
+    await openBrowseArchive(process.env.ZINNIA_E2E_HELLO_7Z, "hello.txt");
+    await openSelectiveExtractPicker();
+    // Zinnia ignores this one, but it first asks for its own version.
+    await browser.execute(() => window.__ZINNIA_E2E__.offerUpdate("0.0.1"));
+    await holdCommand(version);
+    await holdCommand(question);
+    try {
+      await checkForUpdatesInMenu();
+      await waitForStatus("Checking updates");
+      await browser.execute(() =>
+        document.getElementById("selective-confirm").click(),
+      );
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            () => document.getElementById("open-settings").disabled,
+          ),
+        { timeout: 5_000, timeoutMsg: "no question about the job is open" },
+      );
+      await answerCommand(version, { result: OFFERED });
+      await waitForToastContaining(UP_TO_DATE, "the check did not finish");
+    } finally {
+      await releaseCommand(version);
+      // Without this answer, a real dialog would open.
+      await answerCommand(question, { result: "Cancel" });
+      await waitForArchiveIdle();
+      await releaseCommand(question);
+    }
+    await browser.pause(500);
+    const status = await domText("#status");
+    await browser.execute(() =>
+      document.getElementById("close-selective").click(),
+    );
+    writeEvidence(EVIDENCE_DIR, "update-channel-check-question", {
+      scenario: "update-channel-check-question",
+      status,
+    });
+    assert.equal(status, "Idle");
+  });
+
   it("drops an update of the channel that the setup has replaced", async () => {
     await dropUpdate();
     await browser.execute(
@@ -321,9 +350,12 @@ describe("Check now and the update channel", function () {
     await queueConfirmResult(false); // Later
     await checkForUpdatesInMenu();
     await waitForOffer(READY, "the beta was not offered");
-    await chooseChannelInSetup("stable");
-    const channel = await savedChannel();
-    assert.equal(channel, "stable");
+    await runSetupAgain({ channel: "stable" });
+    let channel;
+    await browser.waitUntil(
+      async () => (channel = await savedChannel()) === "stable",
+      { timeout: 10_000, timeoutMsg: "the channel was not saved" },
+    );
     await waitForOffer(
       null,
       "a beta can be installed although Stable was chosen in the setup",

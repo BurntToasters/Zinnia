@@ -153,9 +153,10 @@ let seenInPower: ReturnType<typeof readSharedSettings> | null = null;
 /** True after a choice in Basic that Power does not have yet. */
 let hasNewChoice = false;
 
-/** Notes a choice in Basic. Power gets it when the user goes there. */
+/** Notes a choice for a new archive in Basic. Power gets it when the user goes there. */
 export function noteBasicChoice(): void {
   hasNewChoice = true;
+  hideBasicCompletion("compress");
 }
 
 /** Copies the form of Basic to Power, for a job or when the user goes there. */

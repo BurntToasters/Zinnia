@@ -225,7 +225,8 @@ pub async fn probe_7z(
     run::probe_7z_inner(app, window, state).await
 }
 
-/// Cancel the in-flight 7z job owned by this window.
+/// Cancel the in-flight 7z job owned by this window. With `quit`, no other job starts
+/// before Zinnia ends.
 ///
 /// Returns `Ok(true)` when a child was killed or a prepare slot was marked
 /// cancelling. Returns `Ok(false)` when idle (nothing to kill). Callers should
@@ -234,6 +235,7 @@ pub async fn probe_7z(
 #[tauri::command]
 pub async fn cancel_7z(
     window: tauri::Window,
+    quit: Option<bool>,
     state: tauri::State<'_, RunningProcess>,
 ) -> Result<bool, String> {
     let (child, armed) = {
@@ -244,6 +246,9 @@ pub async fn cancel_7z(
                     "Only the window that started this operation can cancel it.".to_string()
                 );
             }
+        }
+        if quit == Some(true) {
+            process.quitting_since = Some(std::time::Instant::now());
         }
         match process.child.as_ref().map(Arc::clone) {
             Some(child) => {
@@ -283,6 +288,12 @@ pub fn is_7z_running(
         None | Some("check") => {
             process.expire_stale_update_reservation();
             Ok(process.child.is_some() || process.preparing || process.cancelling)
+        }
+        // Whether a new job has to wait for its turn, see `ensure_idle`.
+        Some("must_wait") => {
+            process.expire_stale_update_reservation();
+            let refusal = super::ensure_idle(&process).err();
+            Ok(refusal.as_deref() == Some(super::OTHER_JOB_REFUSAL))
         }
         // Whether the job of the asking window still runs. Another window can start one as
         // soon as it has ended.

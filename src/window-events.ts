@@ -76,8 +76,8 @@ export function getDefaultThreads(): number {
 }
 
 /** Resolves once the job of this window has ended, or false when it goes on. */
-async function stopOwnedOperation(): Promise<boolean> {
-  if (!(await cancelOwnJob())) return true;
+async function stopOwnedOperation(isQuitting: boolean): Promise<boolean> {
+  if (!(await cancelOwnJob(isQuitting))) return true;
   for (let attempt = 0; attempt < STOP_POLL_ATTEMPTS; attempt += 1) {
     if (!(await invoke<boolean>("is_7z_running", { mode: "own" }))) return true;
     await new Promise((resolve) => window.setTimeout(resolve, STOP_POLL_MS));
@@ -109,7 +109,7 @@ async function confirmStopOperation(
     handlers.beforeStop();
     let stopped = false;
     try {
-      stopped = await stopOwnedOperation();
+      stopped = await stopOwnedOperation(quitting);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`Could not stop the running operation: ${msg}`);

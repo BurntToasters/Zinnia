@@ -6,8 +6,10 @@ import {
   dismissToasts,
   dispatchDocumentKey,
   prepareBasicExtract,
+  queueDialogResult,
   sendOpenRequest,
   setInputValue,
+  setSelectValue,
   switchToBasicWorkspace,
   toastTexts,
   waitForArchiveIdle,
@@ -15,6 +17,7 @@ import {
   waitForMainWindow,
 } from "../helpers/ui-driver.js";
 import {
+  basicState,
   dropFiles,
   openBasicView,
   waitForBasicResult,
@@ -25,7 +28,7 @@ import { removeFolder } from "../helpers/files.js";
 
 // Basic is used with the keyboard: where the focus is after a job, and the shortcut for the
 // main action.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (T1 to T3).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (T1 to T5).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-keyboard");
@@ -62,6 +65,36 @@ function writeBrokenArchive(name) {
   const whole = fs.readFileSync(process.env.ZINNIA_E2E_HELLO_7Z);
   fs.writeFileSync(archive, whole.subarray(0, whole.length - 20));
   return archive;
+}
+
+const click = (selector) =>
+  browser.execute((target) => document.querySelector(target).click(), selector);
+
+/** Whether the open view shows a result, and whether it shows the button for a new job. */
+async function nextJob() {
+  const canStart = await browser.execute(() =>
+    ["basic-run-compress", "basic-run-extract"].some(
+      (id) => document.getElementById(id).getClientRects().length > 0,
+    ),
+  );
+  return { result: (await basicState()).result, canStart };
+}
+
+/** Changes something after a job, and starts the next one with the shortcut. */
+async function startAfter(change) {
+  await change();
+  await waitForArchiveIdle();
+  const before = await nextJob();
+  await dismissToasts();
+  await pressShortcut();
+  await browser
+    .waitUntil(async () => (await toastTexts()).length > 0, {
+      timeout: 15_000,
+      interval: 50,
+    })
+    .catch(() => {});
+  await waitForArchiveIdle();
+  return { before, toasts: await toastTexts() };
 }
 
 function record(name, details) {
@@ -171,5 +204,50 @@ describe("Basic and the keyboard", function () {
     assert.equal(done.title, "Extraction complete");
     assert.deepEqual(after, done);
     assert.deepEqual(files, ["hello.txt"]);
+  });
+
+  it("the next job can start at once after a change", async () => {
+    const files = ["one.txt", "two.txt"].map((name) => path.join(ROOT, name));
+    for (const file of files) fs.writeFileSync(file, file);
+    const next = {};
+
+    await prepareBasicExtract(copyArchive("first.7z"), OUTPUT);
+    await pressShortcut();
+    await waitForBasicResult();
+    next.otherArchive = await startAfter(async () => {
+      await queueDialogResult(copyArchive("second.7z"));
+      await click("#basic-extract-archive-info");
+    });
+    next.otherFolder = await startAfter(async () => {
+      await queueDialogResult(path.join(OUTPUT, "folder"));
+      await click("#basic-change-extract-folder");
+    });
+
+    await openBasicView("home");
+    await dropFiles([files[0]]);
+    await pressShortcut();
+    await waitForBasicResult();
+    next.oneMoreFile = await startAfter(async () => {
+      await queueDialogResult([files[1]]);
+      await click("#basic-add-files");
+    });
+    next.otherFormat = await startAfter(() =>
+      setSelectValue("#basic-format", "zip"),
+    );
+    next.otherPreset = await startAfter(async () => {
+      await click('[data-basic-preset="ultra"]');
+      await setInputValue("#basic-output-path", path.join(OUTPUT, "small.zip"));
+    });
+
+    const created = fs.readdirSync(ROOT).sort();
+    const extracted = fs.readdirSync(OUTPUT).sort();
+    record("next-job", { next, created, extracted });
+    const ready = { result: null, canStart: true };
+    for (const [change, { before, toasts }] of Object.entries(next)) {
+      assert.deepEqual(before, ready, `${change}: the old result stays`);
+      assert.equal(toasts.length, 1, `${change}: no job was started`);
+    }
+    assert.ok(created.some((name) => name.endsWith(".zip")));
+    assert.ok(extracted.includes("small.zip"));
   });
 });

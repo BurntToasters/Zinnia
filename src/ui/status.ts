@@ -74,16 +74,34 @@ function announceRunEnd(text: string): void {
   announceProgress(message);
 }
 
-export function setStatus(
-  text: string,
-  autoResetMs?: number,
-  errorDetail?: string,
-) {
+function writeStatusLine(text: string): void {
   if (state.statusTimeout !== undefined) {
     clearTimeout(state.statusTimeout);
     state.statusTimeout = undefined;
   }
   dom.statusEl.textContent = text;
+}
+
+/** The last text of the updater, if something has to follow it. */
+let openUpdateStatus: string | null = null;
+
+/**
+ * Says what the updater does. The status line belongs to a job while one runs, unless the
+ * last text of the updater is still there. Basic shows only what is about its jobs.
+ */
+export function setUpdateStatus(text: string): void {
+  const isBusy = state.running || state.operationPreparing;
+  if (isBusy && dom.statusEl.textContent !== openUpdateStatus) return;
+  writeStatusLine(text);
+  openUpdateStatus = text === "Idle" ? null : text;
+}
+
+export function setStatus(
+  text: string,
+  autoResetMs?: number,
+  errorDetail?: string,
+) {
+  writeStatusLine(text);
   getBasicHooks()?.onSetStatus(text, errorDetail);
   announceRunEnd(text);
   if (autoResetMs) {

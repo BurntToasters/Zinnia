@@ -23,7 +23,7 @@ const { logMock, devLogMock, setStatusMock, mockState } = vi.hoisted(() => ({
 vi.mock("../ui", () => ({
   log: (...args: unknown[]) => logMock(...args),
   devLog: (...args: unknown[]) => devLogMock(...args),
-  setStatus: (...args: unknown[]) => setStatusMock(...args),
+  setUpdateStatus: (...args: unknown[]) => setStatusMock(...args),
   triggerIconRefresh: vi.fn(),
   registerIconRefreshHook: vi.fn(),
 }));

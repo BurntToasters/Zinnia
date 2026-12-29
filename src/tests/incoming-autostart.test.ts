@@ -54,15 +54,15 @@ vi.mock("../toast", () => ({
 
 const invokeMock = vi.mocked(invoke);
 
-/** Scripted answers of `is_7z_running`; the last one repeats. */
+/** Scripted answers to whether a job must wait; the last one repeats. */
 function scriptBackend(answers: Array<boolean | Error>): {
   polls: () => number;
 } {
   let polls = 0;
   invokeMock.mockImplementation(async (command: string, ...rest: unknown[]) => {
     if (command !== "is_7z_running") return undefined;
-    // The idle wait asks about the whole backend; a mode would ask for a lock.
-    expect(rest).toEqual([]);
+    // The idle wait only asks. Other modes reserve the backend.
+    expect(rest).toEqual([{ mode: "must_wait" }]);
     const answer = answers[Math.min(polls, answers.length - 1)];
     polls += 1;
     if (answer instanceof Error) throw answer;
@@ -136,7 +136,9 @@ describe("auto-start waits for the backend to be idle", () => {
     expect(backend.polls()).toBe(4);
     expect(h.runAction).toHaveBeenCalledTimes(1);
     expect(h.setStatus).toHaveBeenLastCalledWith("Idle");
-    expect(invokeMock).toHaveBeenCalledWith("is_7z_running");
+    expect(invokeMock).toHaveBeenCalledWith("is_7z_running", {
+      mode: "must_wait",
+    });
   });
 
   it("T2 starts at once when the backend is idle", async () => {

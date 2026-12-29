@@ -21,7 +21,7 @@ import {
   parseArchiveListing,
 } from "../archive";
 import { isCompoundTarName } from "../archive/args";
-import { isOtherJobRefusal } from "../archive/backend-ipc";
+import { isBusyRefusal } from "../archive/backend-ipc";
 import { isInView } from "../archive/browse-view";
 import { runActionAfterNativeSave } from "../archive/ops";
 import { findKnownPassword, isPasswordDeclined } from "../known-password";
@@ -550,8 +550,8 @@ export async function isArchiveEncrypted(
     const info = parseArchiveListing(result.stdout);
     return info.encrypted;
   } catch (err) {
-    // The job waits for the other window, and asks for a password itself.
-    if (isOtherJobRefusal(err)) return null;
+    // The job waits for its turn, or it is refused. It asks for a password itself.
+    if (isBusyRefusal(err)) return null;
     const msg = err instanceof Error ? err.message : String(err);
     log(`Encryption check failed: ${msg}`, "error");
     return null;

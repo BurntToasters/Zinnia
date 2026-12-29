@@ -29,7 +29,7 @@ import { createRunClock, type ProgressUpdate } from "../progress-update";
 import { debugLog, isDebugEnabled } from "../debug-mode";
 import {
   invokeRun7z as invokeRun7zRequest,
-  isOtherJobRefusal,
+  isBusyRefusal,
   startInTurn,
   WAITING_FOR_OTHER_JOB,
   type ReplaceConsent,
@@ -230,8 +230,8 @@ export async function ensureRuntimeReady(): Promise<boolean> {
     return true;
   } catch (err) {
     runtimeProbePromise = null;
-    // Another window uses 7-Zip, so it is there. The job itself waits for its turn.
-    if (isOtherJobRefusal(err)) return true;
+    // 7-Zip was not even tried. The job itself waits for its turn, or it is refused.
+    if (isBusyRefusal(err)) return true;
     if (state.running && state.cancelRequested) {
       setStatus("Cancelled", 2000);
       hideProgress();

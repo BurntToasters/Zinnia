@@ -90,6 +90,18 @@ W8. The user closes a quick extract that works, while the main window waits. The
 at once, so the closing window takes it for its own and stays open.
 W9. Zinnia checks 7-Zip before the first job, and the user cancels at this moment. The message
 says that 7-Zip is missing or broken.
+W10. An attempt fails halfway because of a wrong password, and the next one has to wait. The
+percentage of the failed one stays next to the text about the wait.
+W11. The user starts a job while Zinnia installs an update. The job waits, and it is lost without a
+word when Zinnia restarts. It must be refused, and the message must give the reason.
+W12. The user quits during a job and agrees to cancel it. At this moment the waiting job of another
+window starts, or an archive that has come from the file manager. Zinnia stays open and asks again.
+W13. The user has agreed to quit, but Zinnia stays open, for example because the job could not be
+stopped. Every later job waits for good.
+
+Accepted: a job that waits in the main window is dropped without a question when this window is
+closed. It has not begun, so nothing is lost but the wait. A job that starts in the moment in which
+Zinnia restarts is not cut off either: Zinnia stays open and asks, as it does when the user quits.
 
 ## Dropping files on Compress in Basic
 
@@ -155,6 +167,8 @@ F4. Settings cannot be saved, so the old format comes back. The name keeps the e
 F5. The setup is run again from Settings. It asks nothing about compression, but the format and the
 other choices of this session are gone.
 F6. The user has typed a name or a place. It is replaced by the one that Zinnia would choose.
+F7. The user has chosen a format and a name in Basic, runs the setup again and chooses Power there.
+Power shows another format and another name.
 
 ## The keyboard in Basic
 
@@ -166,6 +180,9 @@ T2. The user reads something else when the job ends, for example the list in Bro
 The focus is taken away from it.
 T3. The result is on screen, and the user presses the shortcut for the main action once more. The
 finished job starts again.
+T4. After a job the user adds a file, chooses another archive or changes a choice. The old result
+stays. It hides the button for the next job, and the shortcut does nothing, without a word.
+T5. The result goes away although the user has changed nothing.
 
 ## A password that was accepted
 
@@ -196,7 +213,7 @@ covered the next step.
 
 ## Status and messages
 
-Suites: `stable-browse-state` (M1), `drive-loss` (M2), `full-drive` (M3), `nested-merge` (M4),
+Suites: `stable-browse-state` (M1 and M8), `drive-loss` (M2), `full-drive` (M3), `nested-merge` (M4),
 `stable-readonly-dirs` and `stable-windows-names` (M5), `newer-journal` (M6). M7 needs a broken
 drive, so it has an isolated test.
 
@@ -213,3 +230,4 @@ M6. A job was interrupted, and the user dismisses the banner. Its text goes away
 stays, and its question refers to the text.
 M7. A drive cannot read a file any more. Windows calls this a "data error", and the page then says
 that the archive is damaged.
+M8. A file dialog cannot be opened. Browse in Basic says nothing about it.

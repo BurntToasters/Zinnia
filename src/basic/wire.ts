@@ -45,6 +45,7 @@ import {
 import {
   basicResultPlace,
   hideBasicCompletion,
+  hideResultsOfOtherLists,
   updateBasicInteractionLock,
   updateBasicRunningState,
   updateBasicStatus,
@@ -327,6 +328,7 @@ export function initBasicWorkspace(): void {
     onRenderInputs: () => {
       renderBasicInputs();
       refreshBasicArchiveInfo();
+      hideResultsOfOtherLists();
     },
     onSetRunning: (active, isBehindDialog) => {
       if (isBehindDialog) {
@@ -496,6 +498,7 @@ export function wireBasicCompressEvents(): void {
   if (basicPasswordInput) {
     basicPasswordInput.addEventListener("input", () => {
       syncBasicPasswordToPower();
+      hideBasicCompletion("compress");
     });
   }
 

@@ -405,6 +405,8 @@ pub struct ProcessState {
     /// if the webview dies without `release_update` (soft-lock watchdog).
     pub(crate) update_reserved_at: Option<std::time::Instant>,
     pub(crate) cleanup_plan: Option<CleanupPlan>,
+    /// When the user agreed to quit. Not part of the job, so it outlives it.
+    pub(crate) quitting_since: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -461,6 +463,15 @@ pub(crate) struct ArchiveDestinationSnapshot {
 /// Rolling TTL; must outlast auth prompts (pkexec / AppleScript).
 pub(crate) const UPDATE_RESERVATION_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
 
+/// How long no job starts after the user has agreed to quit. Zinnia can stay open after all,
+/// for example because it could not stop the running job.
+pub(crate) const QUIT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+// The page knows both texts, see `src/archive/backend-ipc.ts`.
+pub(crate) const OTHER_JOB_REFUSAL: &str = "Another archive operation is already running.";
+pub(crate) const UPDATE_REFUSAL: &str =
+    "Zinnia is installing an update. Try again after the restart.";
+
 /// Single identity so TTL, heartbeat, expiry, and Quit blocking cannot drift.
 pub(crate) const UPDATE_INSTALL_RESERVATION_REASON: &str = "Installing application update";
 
@@ -488,6 +499,7 @@ impl ProcessState {
             operation_liveness: None,
             update_reserved_at: None,
             cleanup_plan: None,
+            quitting_since: None,
         }
     }
 
@@ -568,6 +580,11 @@ impl ProcessState {
         self.release_prepare_slot();
     }
 
+    fn is_quitting(&self) -> bool {
+        self.quitting_since
+            .is_some_and(|since| since.elapsed() < QUIT_TTL)
+    }
+
     pub(crate) fn blocks_quit_for_update_install(&self) -> bool {
         self.child.is_none()
             && self.preparing
@@ -624,16 +641,27 @@ pub(crate) fn release_preparation_failure_best_effort(state: &RunningProcess) {
     }
 }
 
-// By design, only one 7z process runs at a time across all windows.
-// A second invocation (e.g. a concurrent extract window) gets a clear error;
-// the frontend prevents this in normal flow. This keeps resource use
-// predictable and avoids partial-output races on shared state.
+/// With `true` no other job starts, because Zinnia ends as soon as the running one has stopped.
+pub(crate) fn set_quitting(state: &RunningProcess, is_quitting: bool) {
+    let mut process = state
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    process.quitting_since = is_quitting.then(std::time::Instant::now);
+}
+
+// By design, only one 7z process runs at a time across all windows. This keeps
+// resource use predictable and avoids partial-output races on shared state.
+// The page waits after `OTHER_JOB_REFUSAL`. During an update it must not wait,
+// because the restart would drop the job without a word.
 pub fn ensure_idle(state: &ProcessState) -> Result<(), String> {
-    if archive_slot_is_busy(state) {
-        Err("Another archive operation is already running.".to_string())
-    } else {
-        Ok(())
+    if state.blocks_quit_for_update_install() {
+        return Err(UPDATE_REFUSAL.to_string());
     }
+    if archive_slot_is_busy(state) || state.is_quitting() {
+        return Err(OTHER_JOB_REFUSAL.to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn archive_slot_is_busy(state: &ProcessState) -> bool {

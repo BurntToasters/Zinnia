@@ -11,7 +11,10 @@ import {
   setBrowsePasswordFieldVisible,
 } from "./ui";
 import { browseArchive, runAction } from "./archive";
-import { WAITING_FOR_OTHER_JOB } from "./archive/backend-ipc";
+import {
+  mustWaitForOtherJob,
+  WAITING_FOR_OTHER_JOB,
+} from "./archive/backend-ipc";
 import {
   MAX_ARCHIVE_PATHS,
   validateArchivePaths,
@@ -252,7 +255,7 @@ export async function probeBackendRunning(): Promise<boolean> {
 /** A rejected poll counts as idle: the run itself reports the real problem. */
 async function backendIsIdle(): Promise<boolean> {
   try {
-    return !(await probeBackendRunning());
+    return !(await mustWaitForOtherJob());
   } catch {
     return true;
   }
