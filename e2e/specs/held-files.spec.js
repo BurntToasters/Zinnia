@@ -408,14 +408,25 @@ describe("a file that another program has open", function () {
       const beforeClosing = await toastTexts();
       await closeSecond();
       const { messages } = await waitForToast("the job");
-      const unchanged = visibleFiles(WORK) === before;
-      const details = { beforeClosing, messages, unchanged };
-      await record("split-archive", details);
-      assert.ok(unchanged, messages.join("\n"));
+      await endHold();
+      await dismissToasts();
+      fs.rmSync(CASE.marker, { force: true });
+      const next = path.join(ROOT, "next");
+      removeFolder(next);
+      await startPowerExtract(CASE.archive, next);
+      const { messages: nextMessages } = await waitForToast("the next job");
+      const result = {
+        unchanged: visibleFiles(WORK) === before,
+        nextJobWorked: wrongFiles(next, FILES).length === 0,
+      };
+      const details = { beforeClosing, messages, nextMessages, ...result };
+      const state = await record("split-archive", details);
+      assert.deepEqual(result, { unchanged: true, nextJobWorked: true });
       assert.deepEqual(beforeClosing, [], "volume 2 was in nobody's way");
       const text = messages.join("\n");
       assert.match(text, IN_USE);
       assert.ok(text.includes(volume(3)), `no file name in: ${text}`);
+      assert.deepEqual(state, CLEAN);
     });
 
     it("stops a Replace", async () => {
