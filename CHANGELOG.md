@@ -69,6 +69,7 @@ These notes cover everything since `v0.7.1`.
 - **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
 - **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
 - **Settings:** When the settings cannot be saved, the dialog keeps what you entered.
+- **Updates:** When you change the update channel, an update that was already downloaded no longer stays in memory.
 - **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create. An error of the drive is no longer called a damaged archive.
 - **Recovery:** The text about an interrupted job stays as long as you can accept it.
 

@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
-  clickSettingsSave,
+  checkForUpdatesInMenu,
   closeSettingsModalViaUi,
   dismissToasts,
   domText,
   invokeLoadSettingsRaw,
-  isSettingsOverlayOpen,
   openSettingsModal,
   queueConfirmResult,
+  saveUpdateChannel,
   setSelectValue,
+  updateOnOffer,
   waitForE2eHook,
   waitForMainWindow,
-  waitForSettingsSavedAndClosed,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
@@ -48,20 +48,8 @@ const clickCheckNow = () =>
     document.getElementById("check-updates").click();
   });
 
-const chooseCheckInMenu = () =>
-  browser.execute(() => {
-    window.__ZINNIA_E2E__.dispatchAppMenuAction("menu-check-updates");
-  });
-
 async function savedChannel() {
   return JSON.parse(await invokeLoadSettingsRaw()).updateChannel;
-}
-
-async function saveChannel(channel) {
-  if (!(await isSettingsOverlayOpen())) await openSettingsModal();
-  await setSelectValue("#s-update-channel", channel);
-  await clickSettingsSave();
-  await waitForSettingsSavedAndClosed();
 }
 
 /** Closes Settings and confirms that the picked channel is not kept. */
@@ -81,13 +69,6 @@ async function checkOfferedBeta(downloadMs) {
   await setSelectValue("#s-update-channel", "beta");
   await clickCheckNow();
 }
-
-/** The text of the button that installs an update, or null without one. */
-const updateOnOffer = () =>
-  browser.execute(() => {
-    const button = document.getElementById("update-ready-indicator");
-    return button.hidden ? null : button.textContent;
-  });
 
 const waitForOffer = (expected, message) =>
   browser.waitUntil(async () => (await updateOnOffer()) === expected, {
@@ -112,7 +93,7 @@ describe("Check now and the update channel", function () {
 
   it("checks the picked channel without saving it", async () => {
     // Auto depends on the version under test, so start from a fixed channel.
-    await saveChannel("stable");
+    await saveUpdateChannel("stable");
     assert.equal(await savedChannel(), "stable");
 
     await openSettingsModal();
@@ -130,7 +111,7 @@ describe("Check now and the update channel", function () {
 
     await discardSettings();
     assert.deepEqual(
-      await targetsOf(chooseCheckInMenu),
+      await targetsOf(checkForUpdatesInMenu),
       ["default"],
       "the menu used a channel that was picked and then discarded",
     );
@@ -201,7 +182,7 @@ describe("Check now and the update channel", function () {
   });
 
   it("drops an update of a channel that was not saved", async () => {
-    await saveChannel("stable");
+    await saveUpdateChannel("stable");
     await queueConfirmResult(false); // Later
     await checkOfferedBeta(0);
     await waitForOffer(READY, "the beta was not offered");
@@ -227,14 +208,14 @@ describe("Check now and the update channel", function () {
   });
 
   it("keeps an update of the channel that is saved next", async () => {
-    await saveChannel("stable");
+    await saveUpdateChannel("stable");
     await queueConfirmResult(false); // Later
     await checkOfferedBeta(0);
     await waitForOffer(READY, "the beta was not offered");
-    await saveChannel("beta");
+    await saveUpdateChannel("beta");
     assert.equal(await updateOnOffer(), READY, "saving Beta dropped the beta");
 
-    await saveChannel("stable");
+    await saveUpdateChannel("stable");
     await waitForOffer(
       null,
       "a beta can be installed although Stable is saved",
@@ -242,7 +223,7 @@ describe("Check now and the update channel", function () {
     await checkOfferedBeta(DOWNLOAD_MS);
     await waitForStatus("Downloading update");
     await queueConfirmResult(false); // Later
-    await saveChannel("beta");
+    await saveUpdateChannel("beta");
     await waitForOffer(READY, "saving Beta stopped the download of the beta");
     writeEvidence(EVIDENCE_DIR, "update-channel-check-saved", {
       scenario: "update-channel-check-saved",

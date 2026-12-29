@@ -67,6 +67,10 @@ import {
   rollBackVerifiedJournalAndMoveDestinationAway,
 } from "../e2e/helpers/recovery-harness.js";
 import { connectVirtualDrive } from "../e2e/helpers/virtual-drive.js";
+import {
+  forgetInstalledApp,
+  prepareSelfUpdate,
+} from "../e2e/helpers/installed-app.js";
 export { reserveE2eWebdriverPort };
 
 import { usesWindowsCmdShell } from "./npm-safe-update.mjs";
@@ -1599,6 +1603,9 @@ export async function runRecoveryScenarios({
           envOverrides = {
             ZINNIA_E2E_CASE: JSON.stringify(preparePendingRegistry(profile)),
           };
+        } else if (spec === "./specs/self-update.spec.js") {
+          appArgs = ["--zinnia-e2e-argument"];
+          envOverrides = prepareSelfUpdate(profile, e2eBinaryPath(), appArgs);
         } else if (hasPauseCase(path.basename(spec, ".spec.js"))) {
           const info = preparePauseCase(
             profile,
@@ -1624,6 +1631,7 @@ export async function runRecoveryScenarios({
           }
         }
       } finally {
+        if (spec === "./specs/self-update.spec.js") forgetInstalledApp(profile);
         cleanupProfile(profile.profileDir);
       }
     }

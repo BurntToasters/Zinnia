@@ -69,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     # Longer than the limit of the E2E run in it (scripts/test-e2e.js
     # e2eWrapperTimeoutMs), which grows with the number of suites.
-    timeout-minutes: 280
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -448,7 +448,7 @@ jobs:
         os: [windows-latest, macos-26, ubuntu-24.04-arm, windows-11-arm]
     runs-on: ${{ matrix.os }}
     # Longer than the limit of the E2E run, as in quality-gate.
-    timeout-minutes: 280
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

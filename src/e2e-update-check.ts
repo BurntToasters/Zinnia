@@ -7,6 +7,12 @@ import { isE2eFrontend } from "./e2e-env";
 
 const askedTargets: string[] = [];
 let offered: Update | null = null;
+let asksServer = false;
+
+/** Lets later checks ask the server in the configuration of the E2E build. */
+export function askE2eUpdateServer(): void {
+  asksServer = true;
+}
 
 /** Lets later checks find `version`, which can be downloaded but not installed. */
 export function offerE2eUpdate(version: string | null, downloadMs = 0): void {
@@ -23,12 +29,12 @@ export function offerE2eUpdate(version: string | null, downloadMs = 0): void {
 
 /**
  * Asks the update server. An E2E build only records the feed and answers with
- * the offered update, so its suites need neither the network nor a release.
+ * the offered update, so its suites need neither a server nor a release.
  */
 export async function checkForUpdate(
   options: CheckOptions,
 ): Promise<Update | null> {
-  if (!isE2eFrontend()) return check(options);
+  if (!isE2eFrontend() || asksServer) return check(options);
   askedTargets.push(options.target ?? "default");
   return offered;
 }

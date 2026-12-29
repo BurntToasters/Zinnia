@@ -22,5 +22,16 @@
         }
       ]
     }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "http://127.0.0.1:21417/latest/latest-{{target}}-{{arch}}.json",
+        "http://127.0.0.1:21417/latest/latest-{{target}}.json",
+        "http://127.0.0.1:21417/v{{current_version}}/latest-{{target}}-{{arch}}.json",
+        "http://127.0.0.1:21417/v{{current_version}}/latest-{{target}}.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IFppbm5pYSBFMkUgdXBkYXRlcwpSV1MxNlFWTXEvYVhsYldlc1JKekk2ZkFHYUovSVhHZU9CRzVBeVZjUmFVZjQ4SU95MkJLZVBKdAo="
+    }
   }
 }

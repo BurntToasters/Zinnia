@@ -938,7 +938,8 @@
     "./specs/basic-keeps-power.spec.js",
     "./specs/known-password.spec.js",
     "./specs/browse-view.spec.js",
-    "./specs/basic-selected.spec.js"
+    "./specs/basic-selected.spec.js",
+    "./specs/self-update.spec.js"
   ],
-  "suiteCount": 283
+  "suiteCount": 284
 }

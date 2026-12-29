@@ -11,7 +11,11 @@ import {
   readE2eConfirmTitles,
   resetE2eQuestions,
 } from "./e2e-dialog";
-import { offerE2eUpdate, takeE2eUpdateTargets } from "./e2e-update-check";
+import {
+  askE2eUpdateServer,
+  offerE2eUpdate,
+  takeE2eUpdateTargets,
+} from "./e2e-update-check";
 import { installWdioGuestPluginIfEnabled } from "./e2e-wdio-plugin";
 import type {
   ArchiveBenchmarkRequest,
@@ -44,6 +48,7 @@ export type E2eHook = {
   dispatchAppMenuAction: (action: string) => void;
   takeUpdateTargets: () => string[];
   offerUpdate: (version: string | null, downloadMs?: number) => void;
+  askUpdateServer: () => void;
   runArchiveBenchmarkOperation: (
     request: ArchiveBenchmarkRequest,
   ) => Promise<ArchiveBenchmarkResult>;
@@ -75,6 +80,7 @@ export async function installE2eHookIfEnabled(): Promise<void> {
     dispatchAppMenuAction: handleAppMenuAction,
     takeUpdateTargets: takeE2eUpdateTargets,
     offerUpdate: offerE2eUpdate,
+    askUpdateServer: askE2eUpdateServer,
     runArchiveBenchmarkOperation,
   };
 }

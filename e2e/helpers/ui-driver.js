@@ -840,6 +840,27 @@ export async function waitForSettingsSavedAndClosed(timeout = 30_000) {
   );
 }
 
+export async function saveUpdateChannel(channel) {
+  if (!(await isSettingsOverlayOpen())) await openSettingsModal();
+  await setSelectValue("#s-update-channel", channel);
+  await clickSettingsSave();
+  await waitForSettingsSavedAndClosed();
+}
+
+export function checkForUpdatesInMenu() {
+  return browser.execute(() => {
+    window.__ZINNIA_E2E__.dispatchAppMenuAction("menu-check-updates");
+  });
+}
+
+/** The text of the button that installs an update, or null without one. */
+export function updateOnOffer() {
+  return browser.execute(() => {
+    const button = document.getElementById("update-ready-indicator");
+    return button.hidden ? null : button.textContent;
+  });
+}
+
 export async function isSetupWizardVisible() {
   return browser.execute(
     () => document.getElementById("setup-wizard-overlay")?.hidden === false,
