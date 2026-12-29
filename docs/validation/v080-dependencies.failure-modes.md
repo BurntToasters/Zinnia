@@ -60,3 +60,9 @@ The new code runs in CI first, never first on a workstation
     build leaves the tree changed. Check: the schema step in `e2e-runner-windows`.
 18. A new crate version has no license text, and the notices are incomplete. Check:
     `licenses:cargo:strict`.
+19. Two packages bring a command with the same name, and npm links the other one. With
+    WebdriverIO 10, `dotenv` 18 hid the command of `dotenv-cli`, and every build, signing
+    and publishing step of a release stopped at once. CI never runs these steps. Found when
+    a CI runner built the AppImage in the way of the release script. Check: "every release
+    command gets the values of .env" in `scripts/run-release.test.js` runs the start of
+    these commands with npm.

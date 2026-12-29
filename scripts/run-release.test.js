@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { main, parseReleaseArgs } from "./run-release.js";
+
+const PROJECT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
 
 test("parseReleaseArgs accepts platform and optional release flags", () => {
   assert.deepEqual(parseReleaseArgs(["win"]), {
@@ -63,4 +73,39 @@ test("parseReleaseArgs rejects unknown flags and platforms", () => {
   assert.throws(() => parseReleaseArgs([]), /Usage/);
   assert.throws(() => parseReleaseArgs(["bsd"]), /Usage/);
   assert.throws(() => parseReleaseArgs(["win", "mac"]), /Usage/);
+});
+
+test("every release command gets the values of .env", () => {
+  const { scripts } = JSON.parse(
+    fs.readFileSync(path.join(PROJECT, "package.json"), "utf8"),
+  );
+  const loaders = Object.values(scripts).flatMap((script) =>
+    [...script.matchAll(/\S+ -e \.env --/g)].map(([loader]) => loader),
+  );
+  assert.ok(loaders.length > 0);
+
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "zinnia-dotenv-"));
+  try {
+    fs.symlinkSync(
+      path.join(PROJECT, "node_modules"),
+      path.join(folder, "node_modules"),
+      "junction",
+    );
+    fs.writeFileSync(path.join(folder, ".env"), "ZINNIA_TRY=from-env\n");
+    for (const loader of new Set(loaders)) {
+      const print = `${loader} node -p process.env.ZINNIA_TRY`;
+      fs.writeFileSync(
+        path.join(folder, "package.json"),
+        JSON.stringify({ private: true, scripts: { print } }),
+      );
+      const { stdout, stderr } = spawnSync("npm run --silent print", {
+        cwd: folder,
+        encoding: "utf8",
+        shell: true,
+      });
+      assert.equal(stdout.trim(), "from-env", `${loader}\n${stderr}`);
+    }
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 });
