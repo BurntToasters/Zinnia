@@ -23,8 +23,8 @@ import {
   ARCHIVE_NAME_SEPARATOR_MESSAGE,
   archiveNameHasSeparator,
   outputPathForArchiveName,
-  outputPathForFormatChange,
 } from "../extract-path";
+import { syncOutputPathForFormat } from "../output-path";
 import { wirePasswordToggle } from "../power-helpers";
 import { showToast } from "../toast";
 
@@ -50,29 +50,6 @@ async function persistPresetSettings(): Promise<void> {
 }
 
 export function wirePresetAndCompressionEvents(): void {
-  function syncOutputPathForFormat(): void {
-    const outputPathInput = document.getElementById(
-      "output-path",
-    ) as HTMLInputElement | null;
-    const archiveNameInput = document.getElementById(
-      "archive-name",
-    ) as HTMLInputElement | null;
-    if (!outputPathInput) return;
-    const format = $<HTMLSelectElement>("format").value;
-    const current = outputPathInput.value;
-    const wasAutofilled = !current || current === state.lastAutoOutputPath;
-    const next = outputPathForFormatChange(
-      current,
-      state.lastAutoOutputPath,
-      format,
-      archiveNameInput?.value ?? "",
-      (customName) => deriveOutputArchivePath(state.inputs, format, customName),
-    );
-    if (!next || next === current) return;
-    outputPathInput.value = next;
-    if (wasAutofilled) state.lastAutoOutputPath = next;
-  }
-
   const updateDeletePresetButton = () => {
     const isCustom = $<HTMLSelectElement>("preset").value.startsWith("custom:");
     $("delete-preset").hidden = !isCustom;
@@ -83,6 +60,7 @@ export function wirePresetAndCompressionEvents(): void {
 
   $<HTMLSelectElement>("preset").addEventListener("change", () => {
     applyPreset($<HTMLSelectElement>("preset").value);
+    syncOutputPathForFormat();
     updateDeletePresetButton();
   });
 

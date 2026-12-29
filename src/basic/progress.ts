@@ -6,8 +6,13 @@ import {
   takeCompletionNotices,
   takeCompletionWarning,
 } from "../archive/runtime";
-import { completionWithNotices, takeCompletionTitle } from "../utils";
+import {
+  completionWithNotices,
+  focusIfLost,
+  takeCompletionTitle,
+} from "../utils";
 import { readSplitSize } from "../archive";
+import { WAITING_FOR_OTHER_JOB } from "../archive/backend-ipc";
 import { state } from "../state";
 import { log, getWorkspaceMode, getMode, triggerIconRefresh } from "../ui";
 import { getBasicView } from "./sync";
@@ -267,13 +272,8 @@ function renderBasicCompletion(
       : document.getElementById("basic-run-extract");
   if (runBtn) (runBtn as HTMLButtonElement).disabled = false;
 
-  // The progress/Cancel controls disappear when the completion sheet takes
-  // over. Move focus to its first action so keyboard users are not stranded.
-  if (getWorkspaceMode() === "basic") {
-    const focusTarget =
-      openDestBtn && !openDestBtn.hidden ? openDestBtn : secondaryBtn;
-    focusTarget?.focus();
-  }
+  unseenResult = completion;
+  focusNewResult();
 }
 
 export function hideBasicCompletion(section: "compress" | "extract"): void {
@@ -346,7 +346,7 @@ function setControlInteractionLock(
 const isBrowseControl = (control: Element) =>
   control.closest(".browse-view") !== null;
 
-function updateBasicInteractionLock(active: boolean): void {
+export function updateBasicInteractionLock(active: boolean): void {
   // Workspace mode buttons have no independent disabled state. Keep their
   // disabled property owned by this lock so a stale lock snapshot cannot leave
   // Power inaccessible after a Basic operation finishes.
@@ -434,10 +434,24 @@ function applyBasicProgressUpdate(
   setBasicProgressDetail(section, values);
 }
 
+/** A new result, until its buttons are no longer locked. */
+let unseenResult: HTMLElement | null = null;
+
+/** The result replaces the button that had the keyboard focus, so it gets the focus. */
+function focusNewResult(): void {
+  if (!unseenResult || state.running || state.operationPreparing) return;
+  const action = unseenResult.querySelector<HTMLElement>(
+    ".basic-completion__actions button:not([hidden])",
+  );
+  unseenResult = null;
+  focusIfLost(action);
+}
+
 export function updateBasicPreparingState(active: boolean): void {
   state.operationPreparing = active;
   if (getWorkspaceMode() !== "basic") return;
   updateBasicInteractionLock(active || state.running);
+  focusNewResult();
 }
 
 const BROWSE_WORKING = "Working…";
@@ -555,6 +569,7 @@ export function updateBasicRunningState(active: boolean): void {
     el.classList.toggle("is-disabled", locked);
     if (el instanceof HTMLButtonElement) el.disabled = locked;
   }
+  focusNewResult();
 }
 
 type BasicProgressSection = "compress" | "extract" | "browse";
@@ -604,7 +619,8 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       text === "Running" ||
       text.startsWith("Listing") ||
       text.startsWith("Testing") ||
-      text === "Adding files";
+      text === "Adding files" ||
+      text === WAITING_FOR_OTHER_JOB;
     if (text === "Done" || text.startsWith("Integrity test passed")) {
       setBasicBrowseStatusMessage(
         text.startsWith("Integrity test passed") ? text : "Archive loaded",
@@ -635,14 +651,15 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       setBasicBrowseStatusMessage(errorDetail.trim(), "error");
       return;
     }
-    if (text && text !== "Idle") {
+    // Without a job, the text is about something else, such as an update.
+    if (state.running && text && text !== "Idle") {
       setBasicBrowseStatusMessage(text, "idle");
     }
     return;
   }
 
   // The operation label is set when the run starts and is not replaced here.
-  // "Running" and the 2-second "Idle" reset carry no information for Basic.
+  // The 2-second "Idle" reset carries no information for Basic.
   if (text === "Done") {
     setBasicBarDeterminate(section, 100);
     setBasicProgressDetail(section, { percent: "100%", eta: "", file: "" });
@@ -758,8 +775,8 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
   } else if (BATCH_POSITION_PATTERN.test(text)) {
     startBasicProgressStep(section, `${text}…`);
     resetBasicBar(section);
-  } else if (text !== "Running" && text !== "Idle" && text.trim()) {
-    // Mid-run notes such as "Cancelling..." go on the detail line.
-    setBasicProgressDetail(section, { file: text });
+  } else if (text !== "Idle" && text.trim()) {
+    // Mid-run notes such as "Cancelling…" go on the detail line. "Running" ends them.
+    setBasicProgressDetail(section, { file: text === "Running" ? "" : text });
   }
 }

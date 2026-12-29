@@ -284,6 +284,10 @@ pub fn is_7z_running(
             process.expire_stale_update_reservation();
             Ok(process.child.is_some() || process.preparing || process.cancelling)
         }
+        // Whether the job of the asking window still runs. Another window can start one as
+        // soon as it has ended.
+        Some("own") => Ok(super::archive_slot_is_busy(&process)
+            && process.owner_label.as_deref() == Some(window.label())),
         Some("reserve_update") => {
             process.expire_stale_update_reservation();
             if process.child.is_some() || process.preparing || process.cancelling {

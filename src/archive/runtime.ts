@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listenToOwnWindow } from "../window-events";
 import { redactSensitiveText } from "../utils";
-import { state } from "../state";
+import { dom, state } from "../state";
 import {
   getWorkspaceMode,
   hideProgress,
@@ -29,6 +29,9 @@ import { createRunClock, type ProgressUpdate } from "../progress-update";
 import { debugLog, isDebugEnabled } from "../debug-mode";
 import {
   invokeRun7z as invokeRun7zRequest,
+  isOtherJobRefusal,
+  startInTurn,
+  WAITING_FOR_OTHER_JOB,
   type ReplaceConsent,
   type Run7zRequest,
   type RunResult,
@@ -216,9 +219,6 @@ export function logTruncationNotice(result: Run7zResult): void {
   );
 }
 
-/** Exact backend text when a second archive operation is refused. */
-const BACKEND_BUSY_MESSAGE = "Another archive operation is already running.";
-
 export async function ensureRuntimeReady(): Promise<boolean> {
   try {
     runtimeProbePromise ??= withTimeout(
@@ -230,19 +230,14 @@ export async function ensureRuntimeReady(): Promise<boolean> {
     return true;
   } catch (err) {
     runtimeProbePromise = null;
-    const msg = err instanceof Error ? err.message : String(err);
-    // The backend refuses the probe while another window's job holds it. The
-    // runtime is fine then, so it must not be reported as broken.
-    if (msg.includes(BACKEND_BUSY_MESSAGE)) {
-      log(`7-Zip runtime check skipped: ${msg}`);
+    // Another window uses 7-Zip, so it is there. The job itself waits for its turn.
+    if (isOtherJobRefusal(err)) return true;
+    if (state.running && state.cancelRequested) {
+      setStatus("Cancelled", 2000);
       hideProgress();
-      showToast(
-        "Another archive operation is already running. Try again when it finishes.",
-        "info",
-        5000,
-      );
       return false;
     }
+    const msg = err instanceof Error ? err.message : String(err);
     log(`7-Zip runtime check failed: ${msg}`, "error");
     setStatus("Missing runtime dependency", 3000);
     hideProgress();
@@ -315,6 +310,25 @@ export async function invokeGuardedRun7z(
   } finally {
     setSevenZipRunInFlight(false);
   }
+}
+
+/** Like `invokeGuardedRun7z`, but waits while another window has a job. */
+export async function runGuarded7zInTurn(
+  ...run: Parameters<typeof invokeGuardedRun7z>
+): Promise<Run7zResult> {
+  let status = "";
+  const result = await startInTurn(
+    () => invokeGuardedRun7z(...run),
+    () => state.cancelRequested || state.batchCancelled,
+    (isWaiting) => {
+      if (isWaiting) {
+        status = dom.statusEl.textContent ?? "";
+        hideProgress();
+      }
+      setStatus(isWaiting ? WAITING_FOR_OTHER_JOB : status);
+    },
+  );
+  return result ?? cancelledRunResult();
 }
 
 function reportFilesLeft(cause: string): void {
@@ -431,7 +445,7 @@ async function invokeRunForPasswordRetry(
   passwordAlreadySent = false,
 ): Promise<Run7zResult> {
   try {
-    return await invokeGuardedRun7z(
+    return await runGuarded7zInTurn(
       args,
       expectedArchiveIdentity,
       undefined,

@@ -26,6 +26,7 @@ import {
   finderMetadataOmittedCount,
   redactSensitiveText,
 } from "../utils";
+import { cancelOwnJob } from "../archive/backend-ipc";
 import { sanitizeCommandArgsForPreview } from "../archive/command-sanitize";
 import {
   formatArchiveIoDiagnosticsForDebug,
@@ -466,7 +467,7 @@ export async function runExtractWindow(): Promise<void> {
     closeBtn.disabled = true;
     $("extract-status").textContent = "Cancelling…";
     try {
-      await invoke<boolean>("cancel_7z");
+      await cancelOwnJob();
     } catch (err) {
       showCancelFailed(err instanceof Error ? err.message : String(err));
     }

@@ -5,7 +5,12 @@ import {
 } from "../error-hints";
 import { withPassword } from "../password-args";
 import { createRunClock } from "../progress-update";
-import { invokeRun7z, type Run7zRequest } from "../archive/backend-ipc";
+import {
+  invokeRun7z,
+  startInTurn,
+  WAITING_FOR_OTHER_JOB,
+  type Run7zRequest,
+} from "../archive/backend-ipc";
 import { assertRunResult } from "../utils";
 import { startIndeterminateProgress, stopProgressAt } from "./dom";
 
@@ -52,7 +57,7 @@ function isPasswordRequiredResult(result: Run7zResult): boolean {
 
 async function invokeExtractRun(
   args: Run7zRequest,
-  includeIoDiagnostics = false,
+  includeIoDiagnostics: boolean,
 ): Promise<Run7zResult> {
   extractRunInFlight = true;
   extractRunClock.restart();
@@ -68,13 +73,37 @@ async function invokeExtractRun(
   }
 }
 
+/** Waits while another window has a job. */
+async function invokeExtractRunInTurn(
+  args: Run7zRequest,
+  includeIoDiagnostics: boolean,
+  isCancelled: () => boolean,
+): Promise<Run7zResult> {
+  const status = document.getElementById("extract-status");
+  const result = await startInTurn(
+    () => invokeExtractRun(args, includeIoDiagnostics),
+    isCancelled,
+    (isWaiting) => {
+      if (!status) return;
+      status.textContent = isWaiting ? WAITING_FOR_OTHER_JOB : "Extracting…";
+    },
+  );
+  if (result === null) throw new Error(EXTRACT_PASSWORD_PROMPT_CANCELLED);
+  return result;
+}
+
 async function invokeExtractRunForPassword(
   args: Run7zRequest,
   includeIoDiagnostics: boolean,
+  isCancelled: () => boolean,
   passwordAlreadySent = false,
 ): Promise<Run7zResult> {
   try {
-    return await invokeExtractRun(args, includeIoDiagnostics);
+    return await invokeExtractRunInTurn(
+      args,
+      includeIoDiagnostics,
+      isCancelled,
+    );
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     // Header encryption can make backend safety listing request a password
@@ -99,15 +128,17 @@ export async function runWithPasswordRetry(
     args,
     ...(expectedArchiveIdentity ? { expectedArchiveIdentity } : {}),
   };
+  const isCancelled = () => shouldAbort() || signal?.aborted === true;
   let result = await invokeExtractRunForPassword(
     invokeArgs,
     includeIoDiagnostics,
+    isCancelled,
   );
   // A password that was already sent is known to be wrong when 7-Zip asks again.
   let passwordSent = false;
   while (result.code > 1 && isPasswordRequiredResult(result)) {
     await waitForOpenQuestion?.();
-    if (shouldAbort() || signal?.aborted) {
+    if (isCancelled()) {
       return result;
     }
     // Same closed-stdin prompt after a password: the child never received `-p`.
@@ -129,7 +160,7 @@ export async function runWithPasswordRetry(
       confirmLabel: "Extract",
       signal,
     });
-    if (shouldAbort() || signal?.aborted || outcome.kind !== "submit") {
+    if (isCancelled() || outcome.kind !== "submit") {
       throw new Error(EXTRACT_PASSWORD_PROMPT_CANCELLED);
     }
     startIndeterminateProgress();
@@ -139,6 +170,7 @@ export async function runWithPasswordRetry(
         ...(expectedArchiveIdentity ? { expectedArchiveIdentity } : {}),
       },
       includeIoDiagnostics,
+      isCancelled,
       true,
     );
     passwordSent = true;

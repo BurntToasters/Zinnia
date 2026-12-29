@@ -15,7 +15,6 @@ const mocks = vi.hoisted(() => ({
   openSelectiveExtractModal: vi.fn().mockResolvedValue(undefined),
   applyPreset: vi.fn(),
   onCompressionOptionChange: vi.fn(),
-  resolveOutputArchiveAutofill: vi.fn(),
   getCompressionSecuritySupport: vi.fn(() => ({
     password: true,
     encryptHeaders: true,
@@ -33,11 +32,6 @@ vi.mock("../archive", () => ({
 vi.mock("../presets", () => ({
   applyPreset: mocks.applyPreset,
   onCompressionOptionChange: mocks.onCompressionOptionChange,
-}));
-
-vi.mock("../extract-path", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../extract-path")>()),
-  resolveOutputArchiveAutofill: mocks.resolveOutputArchiveAutofill,
 }));
 
 vi.mock("../compression-security", () => ({
@@ -76,8 +70,6 @@ beforeEach(() => {
   mocks.openSelectiveExtractModal.mockClear();
   mocks.applyPreset.mockClear();
   mocks.onCompressionOptionChange.mockClear();
-  mocks.resolveOutputArchiveAutofill.mockReset();
-  mocks.resolveOutputArchiveAutofill.mockReturnValue(null);
   mocks.getCompressionSecuritySupport.mockClear();
   mocks.getCompressionSecuritySupport.mockReturnValue({
     password: true,
@@ -104,17 +96,9 @@ describe("executeQuickAction", () => {
       mocks.applyPreset.mockImplementationOnce(() => {
         (document.getElementById("format") as HTMLSelectElement).value = "7z";
       });
-      mocks.resolveOutputArchiveAutofill.mockReturnValueOnce("/tmp/input.7z");
 
       await executeQuickAction(action);
 
-      expect(mocks.resolveOutputArchiveAutofill).toHaveBeenCalledWith(
-        "/tmp/input.zip",
-        "/tmp/input.zip",
-        ["/tmp/input"],
-        "7z",
-        undefined,
-      );
       expect(
         (document.getElementById("output-path") as HTMLInputElement).value,
       ).toBe("/tmp/input.7z");

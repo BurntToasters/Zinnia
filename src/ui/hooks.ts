@@ -10,7 +10,8 @@ export function triggerIconRefresh(): void {
 
 export type BasicHooks = {
   onRenderInputs: () => void;
-  onSetRunning: (active: boolean) => void;
+  /** Work behind a dialog only locks Basic, which still shows its last result. */
+  onSetRunning: (active: boolean, isBehindDialog: boolean) => void;
   onSetStatus: (text: string, errorDetail?: string) => void;
   /** The files chosen in Browse are being extracted now. */
   onExtractSelected: (destination: string) => void;

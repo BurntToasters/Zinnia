@@ -34,7 +34,7 @@ const QUIET_WINDOW_MS = 2_000;
 const TITLE_EXTRACT_OR_COMPRESS = "Extract or compress?";
 const TITLE_COMPRESS_EVERYTHING = "Compress everything?";
 const TITLE_EXISTS = "Destination already exists";
-const WAITING_STATUS = "Waiting for the current extraction to finish…";
+const WAITING_STATUS = "Waiting for another job to finish…";
 const BUSY_TOAST_FRAGMENTS = [
   "Another archive operation is already running",
   "runtime check failed",

@@ -11,7 +11,6 @@ import {
   isSettingsFileUnreadable,
   persistableSettingsSnapshot,
   saveSettings,
-  takeSettingsReplacementPermit,
 } from "../settings";
 import { syncWorkspaceWindowFx } from "../window-fx";
 import { showToast } from "../toast";
@@ -75,12 +74,12 @@ function enqueueSettingsPersist(
 export async function persistSettingsImmediately(
   snapshot: typeof state.currentSettings,
   extras: typeof state.settingsExtras,
+  replacementAllowed = false,
 ): Promise<void> {
   if (workingContextPersistTimer !== undefined) {
     clearTimeout(workingContextPersistTimer);
     workingContextPersistTimer = undefined;
   }
-  const replacementAllowed = takeSettingsReplacementPermit();
   const generation = ++settingsPersistGeneration;
   await enqueueSettingsPersist(
     { ...snapshot },

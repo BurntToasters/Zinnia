@@ -156,7 +156,7 @@ refused with "Another archive operation is already running.", and the user saw
 in `src/tests/incoming-autostart.test.ts` (T-items) and E9.
 
 1. The backend is busy, then an auto-start batch arrives: the batch is listed,
-   the status reads `Waiting for the current extraction to finish…`, and the run
+   the status reads `Waiting for another job to finish…`, and the run
    starts only after `is_7z_running` (no mode) reports idle. Covered by T1 "waits
    for the backend to be idle before it starts" and E9.
 2. The backend is idle at the first poll: no waiting status is shown and the
@@ -183,11 +183,12 @@ in `src/tests/incoming-autostart.test.ts` (T-items) and E9.
 10. The destination logic that reads `lastAutoStart?.destination` still accepts
     the derived destination after a started batch. Covered by E6 and T4.
 11. A busy backend is never reported as a broken runtime: when `probe_7z` is
-    refused with "Another archive operation is already running.", the toast says
-    `Another archive operation is already running. Try again when it finishes.`,
-    the status is not "Missing runtime dependency", and the text "Bundled 7-Zip
-    runtime check failed" is absent. Covered by T11 "reports a busy backend
-    as busy".
+    refused with "Another archive operation is already running.", the status is
+    not "Missing runtime dependency", and the text "Bundled 7-Zip runtime check
+    failed" is absent. Up to 0.7.1 a toast said that the user should try again
+    later. Since 0.8.0 the job goes on and waits for its turn itself (W1 to W9 in
+    `v080-results.failure-modes.md`). Covered by T11 "does not take a busy backend
+    for a broken 7-Zip".
 12. Any other probe failure keeps the existing message and status. Covered by
     T12 "keeps the runtime failure message for other probe errors".
 

@@ -45,6 +45,7 @@ import {
 import {
   basicResultPlace,
   hideBasicCompletion,
+  updateBasicInteractionLock,
   updateBasicRunningState,
   updateBasicStatus,
 } from "./progress";
@@ -327,7 +328,11 @@ export function initBasicWorkspace(): void {
       renderBasicInputs();
       refreshBasicArchiveInfo();
     },
-    onSetRunning: (active) => {
+    onSetRunning: (active, isBehindDialog) => {
+      if (isBehindDialog) {
+        updateBasicInteractionLock(active);
+        return;
+      }
       updateBasicRunningState(active);
       if (!active && getWorkspaceMode() === "basic") {
         // The folder of a few extracted files is not the one for all archives.

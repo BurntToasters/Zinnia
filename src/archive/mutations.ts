@@ -55,8 +55,8 @@ import { sanitizeCommandArgsForPreview } from "./preview";
 import {
   clearPasswordFields,
   ensureRuntimeReady,
-  invokeGuardedRun7z,
   logCommandResult,
+  runGuarded7zInTurn,
   runWithPasswordRetry,
   truncateForDialog,
   showOperationError,
@@ -995,7 +995,7 @@ export async function convertArchive(): Promise<void> {
     debugLogCommand(compress);
     const result = await withLiveProgress(() => {
       sevenZipStarted = true;
-      return invokeGuardedRun7z(compress, outputSelection.token, archive);
+      return runGuarded7zInTurn(compress, outputSelection.token, archive);
     });
     if (state.cancelRequested && result.code !== 0) {
       setStatus("Cancelled", 2000);

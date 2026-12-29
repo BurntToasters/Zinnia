@@ -93,6 +93,8 @@ E5. Basic shows no progress, no Cancel and no result.
 E6. The user closes the list or answers a question with Cancel and is no longer in Browse.
 E7. After the job, Power has other settings than before.
 E8. The password is known or typed, and a prompt asks for it anyway.
+E9. The archive is replaced while the list to choose from is open. The user is told to browse it
+again, but the list stays open and says the same at every try. The same in Power.
 
 ## Size of the window
 

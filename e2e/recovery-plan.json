@@ -939,7 +939,11 @@
     "./specs/known-password.spec.js",
     "./specs/browse-view.spec.js",
     "./specs/basic-selected.spec.js",
-    "./specs/self-update.spec.js"
+    "./specs/self-update.spec.js",
+    "./specs/job-in-another-window.spec.js",
+    "./specs/format-and-name.spec.js",
+    "./specs/basic-keyboard.spec.js",
+    "./specs/settings-during-a-job.spec.js"
   ],
-  "suiteCount": 284
+  "suiteCount": 288
 }

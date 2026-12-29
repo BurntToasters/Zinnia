@@ -1,12 +1,8 @@
 import { state } from "../state";
-import { $ } from "../utils";
-import { applyTheme, applySettingsToForm } from "../settings";
+import { applyTheme } from "../settings";
 import { setWorkspaceMode, setUiDensity, resizeWorkspaceWindow } from "../ui";
-import {
-  updateCompressionOptionsForFormat,
-  onCompressionOptionChange,
-} from "../presets";
 import { setBasicView, syncBasicWorkspaceFromPower } from "../basic";
+import { discardUpdateOfOtherChannel } from "../updater";
 import {
   showSetupWizard,
   markSetupComplete,
@@ -37,14 +33,12 @@ export async function runSetupWizardFlow(
     persistError = err;
   }
 
+  discardUpdateOfOtherChannel();
   applyTheme(state.currentSettings.theme);
   setWorkspaceMode(state.currentSettings.workspaceMode, { persist: false });
   setUiDensity(state.currentSettings.uiDensity, { persist: false });
-  applySettingsToForm();
-  updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
-  onCompressionOptionChange();
   // Same resync as the Settings save path: a re-run that picks Basic must
-  // refresh the Basic view from the Power values just applied.
+  // refresh the Basic view from the values of Power.
   if (state.currentSettings.workspaceMode === "basic") {
     if (previousWorkspaceMode !== "basic") setBasicView("home");
     syncBasicWorkspaceFromPower();

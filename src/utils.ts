@@ -53,6 +53,13 @@ function isFocusCandidate(el: HTMLElement): boolean {
   return (el as HTMLButtonElement).disabled !== true;
 }
 
+/** Gives an element the keyboard focus, unless something else that can be used has it. */
+export function focusIfLost(target: HTMLElement | null): void {
+  const current = document.activeElement;
+  if (current instanceof HTMLElement && isFocusCandidate(current)) return;
+  target?.focus();
+}
+
 const activeFocusTraps = new Map<HTMLElement, (e: KeyboardEvent) => void>();
 const focusTrapStack: HTMLElement[] = [];
 const isolatedForModal = new Map<HTMLElement, HTMLElement[]>();

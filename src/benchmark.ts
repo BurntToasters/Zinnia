@@ -1,10 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
-import { invokeRun7z } from "./archive/backend-ipc";
-import { setRunning } from "./ui";
+import { cancelOwnJob, invokeRun7z } from "./archive/backend-ipc";
+import { setRunning, setStatus } from "./ui";
 import { state } from "./state";
 import { $ } from "./utils";
 
-let benchmarkCancelRequested = false;
+/** The benchmark that runs. It never rejects. */
+let currentBenchmark: Promise<void> | null = null;
 
 function groupThousands(digits: string): string {
   return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -37,16 +37,31 @@ function setBenchmarkControls(running: boolean): void {
 
 export async function runBenchmark(): Promise<void> {
   if (state.running) return;
+  currentBenchmark = measure();
+  await currentBenchmark;
+  currentBenchmark = null;
+}
+
+/** Cancels the benchmark, if one runs, and waits until it has ended. */
+export async function stopBenchmark(): Promise<void> {
+  if (!currentBenchmark) return;
+  await cancelBenchmark();
+  await currentBenchmark;
+}
+
+// The main window can cancel it too, like every job.
+async function measure(): Promise<void> {
   const result = $("benchmark-result");
-  benchmarkCancelRequested = false;
-  setRunning(true);
+  state.cancelRequested = false;
+  state.batchCancelled = false;
+  setRunning(true, { isBehindDialog: true });
   setBenchmarkControls(true);
   result.textContent = "Running benchmark…";
   try {
     const res = await invokeRun7z<{ stdout: string; code: number }>({
       args: ["b"],
     });
-    if (benchmarkCancelRequested) {
+    if (state.cancelRequested) {
       result.textContent = "Benchmark cancelled.";
       return;
     }
@@ -57,31 +72,31 @@ export async function runBenchmark(): Promise<void> {
     const summary = parseBenchmarkSummary(res.stdout);
     result.textContent = summary ?? "Benchmark finished (no rating reported).";
   } catch (err) {
-    if (benchmarkCancelRequested) {
+    if (state.cancelRequested) {
       result.textContent = "Benchmark cancelled.";
       return;
     }
     const msg = err instanceof Error ? err.message : String(err);
     result.textContent = `Benchmark failed: ${msg}`;
   } finally {
-    benchmarkCancelRequested = false;
     setBenchmarkControls(false);
-    setRunning(false);
+    setRunning(false, { isBehindDialog: true });
+    setStatus("Idle");
   }
 }
 
 export async function cancelBenchmark(): Promise<void> {
-  if (!state.running || benchmarkCancelRequested) return;
-  benchmarkCancelRequested = true;
+  if (!state.running) return;
+  state.cancelRequested = true;
   const cancel = $("cancel-benchmark") as HTMLButtonElement;
   const result = $("benchmark-result");
   cancel.disabled = true;
   result.textContent = "Cancelling benchmark…";
   try {
-    await invoke<boolean>("cancel_7z");
+    await cancelOwnJob();
   } catch (err) {
     // The run is still going, so let the user try again.
-    benchmarkCancelRequested = false;
+    state.cancelRequested = false;
     cancel.disabled = false;
     const msg = err instanceof Error ? err.message : String(err);
     result.textContent = `Could not cancel the benchmark: ${msg}`;

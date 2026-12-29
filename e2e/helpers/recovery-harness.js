@@ -2402,6 +2402,17 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
+  // These two let each job go on themselves.
+  "job-in-another-window": {
+    point: "probe-spawned,run-spawned",
+    pauseMs: 30_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  "settings-during-a-job": {
+    point: "run-spawned",
+    pauseMs: 30_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
   "vanished-files": {
     point: "run-spawned,mid-promotion",
     pauseMs: 8_000,

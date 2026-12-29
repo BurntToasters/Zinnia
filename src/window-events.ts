@@ -6,6 +6,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { exit } from "@tauri-apps/plugin-process";
+import { cancelOwnJob } from "./archive/backend-ipc";
 import { SETTING_DEFAULTS } from "./settings-model";
 
 /**
@@ -74,11 +75,11 @@ export function getDefaultThreads(): number {
   return detectedCpuCount ?? SETTING_DEFAULTS.threads;
 }
 
-/** Resolves once the archive slot is idle, or false when it stays busy. */
+/** Resolves once the job of this window has ended, or false when it goes on. */
 async function stopOwnedOperation(): Promise<boolean> {
-  await invoke<boolean>("cancel_7z");
+  if (!(await cancelOwnJob())) return true;
   for (let attempt = 0; attempt < STOP_POLL_ATTEMPTS; attempt += 1) {
-    if (!(await invoke<boolean>("is_7z_running"))) return true;
+    if (!(await invoke<boolean>("is_7z_running", { mode: "own" }))) return true;
     await new Promise((resolve) => window.setTimeout(resolve, STOP_POLL_MS));
   }
   return false;

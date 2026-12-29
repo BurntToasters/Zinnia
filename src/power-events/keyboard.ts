@@ -20,9 +20,22 @@ const BASIC_PRIMARY_RUN_BUTTON_IDS: Partial<Record<BasicView, string>> = {
   browse: "basic-browse-extract-all",
 };
 
+/** True while the result of a job is shown that has produced something. */
+function isBasicJobDone(view: BasicView): boolean {
+  const openFolder = `#basic-${view}-open-dest:not([hidden])`;
+  return (
+    document.querySelector(
+      `#basic-${view}-completion.is-active ${openFolder}`,
+    ) !== null
+  );
+}
+
 function runBasicPrimaryAction(): void {
-  const buttonId = BASIC_PRIMARY_RUN_BUTTON_IDS[getBasicView()];
-  if (buttonId) document.getElementById(buttonId)?.click();
+  const view = getBasicView();
+  const buttonId = BASIC_PRIMARY_RUN_BUTTON_IDS[view];
+  // Pressed once more, the shortcut must not do the same job again.
+  if (!buttonId || isBasicJobDone(view)) return;
+  document.getElementById(buttonId)?.click();
 }
 
 /** Cmd+O on macOS, Ctrl+O elsewhere. The other modifier does not count. */

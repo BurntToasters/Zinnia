@@ -66,6 +66,31 @@ list of the finished job, and nothing starts. The same in Power.
 B13. The user extracts an archive from the file manager while a dialog is open. The dialog closes
 and nothing starts, without a word (suite `basic-selected`).
 
+## Jobs in two windows
+
+Suite: `job-in-another-window`.
+
+Zinnia runs one job at a time in all its windows. While one window asks for a password, or
+between two archives of a list, another window can start its job. The first one then has to wait.
+
+W1. The user enters the password for a list of archives, and a quick extract runs by now. The
+archive counts as failed because "another archive operation is already running", and so does every
+archive after it.
+W2. The same the other way round: a quick extract has asked for the password, and the main window
+runs a job by now. The window says that the extraction has failed.
+W3. The user starts a job in the main window while a quick extract runs. Nothing happens except
+for a message to try again.
+W4. Zinnia waits, but nothing says so. It looks like a job that hangs.
+W5. The wait is over, and the text about it stays on screen during the job.
+W6. The user cancels the job that waits. This stops the job of the other window, or a message says
+that it could not be cancelled.
+W7. The user closes a quick extract that waits. Zinnia asks whether to stop a job although this
+window has none, or the archive is extracted after the window has gone.
+W8. The user closes a quick extract that works, while the main window waits. The waiting job starts
+at once, so the closing window takes it for its own and stays open.
+W9. Zinnia checks 7-Zip before the first job, and the user cancels at this moment. The message
+says that 7-Zip is missing or broken.
+
 ## Dropping files on Compress in Basic
 
 Suite: `basic-drop`.
@@ -114,6 +139,33 @@ Basic, so the next job in Power is refused.
 P7. The user has typed a place in Power, and the job in Basic replaces it.
 P8. The list is cleared in Basic. Power takes the place of the old archive for one that the
 user has typed, and uses it for the next files.
+
+## The name of a new archive in Power
+
+Suite: `format-and-name`.
+
+The name of an archive has to end like its format, or it cannot be started. The list of formats
+takes care of this. The format can also change in other ways.
+
+F1. The user picks a preset with another format. The name keeps its old ending, and Run is refused.
+F2. The same with "Run balanced" or "Run ultra" after the user has typed a place.
+F3. The default format is changed in Settings. In Power, and in Basic, the name keeps its old
+ending.
+F4. Settings cannot be saved, so the old format comes back. The name keeps the ending of the new one.
+F5. The setup is run again from Settings. It asks nothing about compression, but the format and the
+other choices of this session are gone.
+F6. The user has typed a name or a place. It is replaced by the one that Zinnia would choose.
+
+## The keyboard in Basic
+
+Suite: `basic-keyboard`.
+
+T1. A job ends. The keyboard focus is nowhere, so the user has to go through the whole window to
+reach "Open folder". The same after a failure and after Cancel.
+T2. The user reads something else when the job ends, for example the list in Browse or a message.
+The focus is taken away from it.
+T3. The result is on screen, and the user presses the shortcut for the main action once more. The
+finished job starts again.
 
 ## A password that was accepted
 

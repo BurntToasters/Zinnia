@@ -33,6 +33,17 @@ U12. The user changes the channel, so Zinnia drops the update that it has downlo
 stays in memory until Zinnia is closed, and every further change adds another one. macOS goes on
 counting memory that a program has given back, so only Windows and Linux can show this.
 
+## What a check for updates shows
+
+Suite: `update-channel-check`.
+
+U13. Zinnia looks for an update while a job runs. "Checking updates" or "Idle" replaces the text of
+the job, so it looks as if the job had ended.
+U14. The user looks for an update while Browse is open in Basic. The text about it stays there for
+good.
+U15. The user changes from Beta to Stable in the setup. The beta version that Zinnia has found
+before can still be installed.
+
 ## Not covered
 
 - The real installer on Windows. `docs/validation/v080-windows-installer.failure-modes.md`

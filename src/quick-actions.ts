@@ -8,7 +8,7 @@ import {
 } from "./archive";
 import { applyPreset, onCompressionOptionChange } from "./presets";
 import { getCompressionSecuritySupport } from "./compression-security";
-import { fillOutputPath } from "./output-path";
+import { syncOutputPathForFormat } from "./output-path";
 import { state } from "./state";
 import { getMode, setMode } from "./ui";
 import type { ArchiveFormat } from "./settings-model";
@@ -90,13 +90,13 @@ async function runQuickAction(
     case "add-run-balanced":
       applyPreset("balanced");
       onCompressionOptionChange();
-      fillOutputPath();
+      syncOutputPathForFormat();
       await runAction();
       return true;
     case "add-run-ultra":
       applyPreset("ultra");
       onCompressionOptionChange();
-      fillOutputPath();
+      syncOutputPathForFormat();
       await runAction();
       return true;
     case "add-encrypt-run": {

@@ -50,7 +50,10 @@ import {
   getCurrentArchiveSelectionPaths,
   archiveHasRawSelection,
 } from "./browse-selective-helpers";
-import { closeSelectiveExtractModal } from "./browse-ui";
+import {
+  closeSelectiveExtractModal,
+  openSelectiveExtractModal,
+} from "./browse-ui";
 import { confirmWithE2eQueue } from "../e2e-dialog";
 import { getBasicHooks } from "../ui/hooks";
 
@@ -62,6 +65,13 @@ function returnFocusToPicker(): void {
   document.getElementById("selective-confirm")?.focus();
 }
 
+/** Shows what is in the archive now. The files that were chosen can be gone. */
+async function chooseAgain(): Promise<void> {
+  closeSelectiveExtractModal();
+  showToast("The archive has changed. Choose the files again.", "info", 7000);
+  await openSelectiveExtractModal();
+}
+
 export async function runSelectiveExtractFromModal(): Promise<void> {
   if (state.running) return;
   setCompletionNotices([]);
@@ -71,6 +81,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
   setRunning(true);
   // Password fields are cleared only once 7-Zip has been started.
   let sevenZipStarted = false;
+  let wasReplaced = false;
   try {
     const archive = state.selectiveActiveArchive ?? state.inputs[0] ?? null;
     if (!archive) {
@@ -103,9 +114,8 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
       validation.identity !== browsedIdentity
     ) {
       clearBrowseCache(archive);
-      throw new Error(
-        "Archive changed after it was browsed. Browse the current contents before extracting.",
-      );
+      wasReplaced = true;
+      return;
     }
 
     const destinationInput = document.getElementById(
@@ -311,6 +321,7 @@ export async function runSelectiveExtractFromModal(): Promise<void> {
     if (sevenZipStarted) clearPasswordFields();
     resetReplacePolicyAfterExtraction();
     setRunning(false);
-    returnFocusToPicker();
+    if (wasReplaced) await chooseAgain();
+    else returnFocusToPicker();
   }
 }

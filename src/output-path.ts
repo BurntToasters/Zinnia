@@ -1,6 +1,10 @@
 import { $ } from "./utils";
 import { state } from "./state";
-import { resolveOutputArchiveAutofill } from "./extract-path";
+import {
+  deriveOutputArchivePath,
+  outputPathForFormatChange,
+  resolveOutputArchiveAutofill,
+} from "./extract-path";
 
 // Where Power saves the next archive. The place follows the list until the user types one.
 
@@ -18,6 +22,24 @@ export function fillOutputPath(): void {
   if (!next) return;
   output.value = next;
   state.lastAutoOutputPath = next;
+}
+
+/** Gives the place the ending of the format. Belongs after everything that changes it. */
+export function syncOutputPathForFormat(): void {
+  const output = $<HTMLInputElement>("output-path");
+  const format = $<HTMLSelectElement>("format").value;
+  const current = output.value;
+  const wasAutofilled = !current || current === state.lastAutoOutputPath;
+  const next = outputPathForFormatChange(
+    current,
+    state.lastAutoOutputPath,
+    format,
+    $<HTMLInputElement>("archive-name").value,
+    (customName) => deriveOutputArchivePath(state.inputs, format, customName),
+  );
+  if (!next || next === current) return;
+  output.value = next;
+  if (wasAutofilled) state.lastAutoOutputPath = next;
 }
 
 /** Forgets the name and the place of the last archive, so the next list gets its own. */

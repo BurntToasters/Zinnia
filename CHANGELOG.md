@@ -62,14 +62,22 @@ These notes cover everything since `v0.7.1`.
 - **Quick extract:** A long result can be read to its end. It stays when you open the destination or stop the window from closing.
 - **Quick extract:** On a Mac, an archive always gets its window. Before, sometimes none appeared when you opened the archive in the moment in which another window closed.
 - **UI:** Files dropped while several archives start are no longer ignored.
+- **UI:** A job that starts while another window is still working waits for it and then goes on by itself. Before, it failed.
+- **UI:** Cancelling the very first job no longer says that 7-Zip is missing.
 - **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added. It also goes away when the archive was deleted, replaced or damaged.
 - **Browse:** A `.bz2`, `.xz` or `.zst` file shows the file in it. Before, Zinnia said that the archive is empty.
 - **Browse:** A wrong password is no longer taken as right when the names in the archive can be read without one.
+- **Browse:** When the archive is replaced while you choose files from it, you get the new list. Before, every try ended with an error.
+- **Power:** The name of the new archive gets the right ending when a preset, a quick action or Settings changes the format. Before, the job was refused.
 - **Basic:** A new list no longer gets the name, the place or the password that you typed for the last one. After a failed job, added files are in the name of the archive again.
 - **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
 - **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
-- **Settings:** When the settings cannot be saved, the dialog keeps what you entered.
-- **Updates:** When you change the update channel, an update that was already downloaded no longer stays in memory.
+- **Basic:** After a job, the keyboard is on `Open folder` or `Close`. The shortcut for the main action no longer repeats a finished job.
+- **Settings:** When the settings cannot be saved, the dialog keeps what you entered. During a job it says so, instead of dropping the choice of the workspace.
+- **Settings:** Closing asks about changes only if you made some. It also ends a benchmark that is still running.
+- **Settings:** Running the setup again keeps your choices for the next archive.
+- **Updates:** When you change the update channel, an update that was already downloaded no longer stays in memory. After a change in the setup, it is no longer offered.
+- **Updates:** Looking for an update no longer hides what a job is doing.
 - **Messages:** Zinnia names the folder that is read-only and the file name that Windows cannot create. An error of the drive is no longer called a damaged archive.
 - **Recovery:** The text about an interrupted job stays as long as you can accept it.
 

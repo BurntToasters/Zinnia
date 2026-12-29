@@ -10,6 +10,7 @@ import {
   confirmInputModal,
   dismissToasts,
   domValue,
+  hasSelectiveMember,
   isInputModalOpen,
   openSelectiveExtractPicker,
   queueConfirmResult,
@@ -43,7 +44,7 @@ import { treeManifest, writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // Extracts only some files from Browse in Basic.
-// Failure inventory: docs/validation/v080-browse-view.failure-modes.md (E1 to E8).
+// Failure inventory: docs/validation/v080-browse-view.failure-modes.md (E1 to E9).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-selected");
@@ -68,8 +69,9 @@ const filesIn = (folder) =>
     .map((entry) => entry.path);
 
 /** Opens the list as with the keyboard: a button that was clicked can be without focus. */
-async function openPicker() {
-  const button = "basic-browse-selective";
+async function openPicker(workspace = "Basic") {
+  const button =
+    workspace === "Basic" ? "basic-browse-selective" : "browse-selective";
   await browser.execute((id) => document.getElementById(id).focus(), button);
   await openSelectiveExtractPicker(button);
 }
@@ -440,6 +442,67 @@ describe("extracting some files in Basic", function () {
     assert.doesNotMatch(shown.browseStatus, /Working/);
     await click("selective-cancel");
   });
+
+  for (const workspace of ["Basic", "Power"]) {
+    it(`goes on in ${workspace} when the archive was replaced`, async () => {
+      writeArchive();
+      await openInBrowse(workspace, ARCHIVE);
+      await openPicker(workspace);
+      await setInputValue("#selective-dest", OUTPUT);
+      await toggleSelectiveMember("z.txt");
+      const newer = path.join(ROOT, "newer");
+      writeFiles(newer, { "new.txt": "new\n", "z.txt": "another z\n" });
+      fs.rmSync(ARCHIVE);
+      run7z(requireHostSidecar(), ["a", ARCHIVE, "new.txt", "z.txt"], {
+        cwd: newer,
+      });
+      await click("selective-confirm");
+      await browser.waitUntil(async () => (await toastTexts()).length > 0, {
+        timeout: 30_000,
+        timeoutMsg: "Zinnia does not say that the archive has changed",
+      });
+      const messages = await toastTexts();
+      assert.match(messages.join("\n"), /changed.*again/i);
+      await browser.waitUntil(() => hasSelectiveMember("new.txt"), {
+        timeout: 10_000,
+        timeoutMsg: "the list does not show what is in the archive now",
+      });
+      await waitForArchiveIdle();
+      const picker = await browser.execute(() => {
+        const rows = document.querySelectorAll(
+          "#selective-overlay [data-member-path]",
+        );
+        const chosen = [...rows].filter(
+          (row) => row.querySelector("input").checked,
+        );
+        const names = (list) =>
+          [...list].map((row) => row.dataset.memberPath).sort();
+        return {
+          isOpen: !document.getElementById("selective-overlay").hidden,
+          files: names(rows),
+          chosen: names(chosen),
+          folder: document.getElementById("selective-dest").value,
+        };
+      });
+      const extracted = filesIn(OUTPUT);
+      record(`replaced-${workspace}`, { messages, picker, extracted });
+      assert.deepEqual(extracted, []);
+      assert.deepEqual(picker, {
+        isOpen: true,
+        files: ["new.txt", "z.txt"],
+        chosen: [],
+        folder: OUTPUT,
+      });
+      await toggleSelectiveMember("new.txt");
+      await click("selective-confirm");
+      await browser.waitUntil(() => filesIn(OUTPUT).length > 0, {
+        timeout: 30_000,
+        timeoutMsg: "the new file was not extracted",
+      });
+      await waitForArchiveIdle();
+      assert.deepEqual(filesIn(OUTPUT), ["new.txt"]);
+    });
+  }
 
   it("does not ask again for a password", async () => {
     writeArchive(["-psecret", "-mhe=on"]);

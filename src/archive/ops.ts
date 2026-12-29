@@ -1,4 +1,3 @@
-import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { confirmWithE2eQueue } from "../e2e-dialog";
 import { listenToOwnWindow } from "../window-events";
@@ -64,7 +63,7 @@ import {
 } from "../error-hints";
 import { basename } from "../path-display";
 import type { ProgressUpdate } from "../progress-update";
-import type { ReplaceConsent } from "./backend-ipc";
+import { cancelOwnJob, type ReplaceConsent } from "./backend-ipc";
 import {
   ensureRuntimeReady,
   truncateForDialog,
@@ -836,6 +835,13 @@ export async function runBatchExtract() {
       showToast(batchSticky, "info", 0);
     }
   } catch (err) {
+    if (state.cancelRequested) {
+      setStatus("Cancelled", 2000);
+      hideProgress();
+      log("Operation cancelled by user");
+      return;
+    }
+
     const raw = err instanceof Error ? err.message : String(err);
     log(`Error: ${raw}`, "error");
     const msg = userFacingBackendError(raw);
@@ -877,7 +883,7 @@ export async function cancelAction() {
   state.cancelRequested = true;
   setStatus("Cancelling…");
   try {
-    const armed = await invoke<boolean>("cancel_7z");
+    const armed = await cancelOwnJob();
     if (armed) {
       devLog("Cancel signal sent to running process.");
     } else {

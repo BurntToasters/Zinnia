@@ -2,9 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { state as StateType } from "../state";
 
-const WAITING = "Waiting for the current extraction to finish…";
-const BUSY_TOAST =
-  "Another archive operation is already running. Try again when it finishes.";
+const WAITING = "Waiting for another job to finish…";
 
 const h = vi.hoisted(() => ({
   mode: "add" as "add" | "extract" | "browse",
@@ -655,7 +653,7 @@ describe("backend wait is announced and does not block startup", () => {
 });
 
 describe("runtime probe while another operation runs", () => {
-  it("T11 reports a busy backend as busy", async () => {
+  it("T11 does not take a busy backend for a broken 7-Zip", async () => {
     invokeMock.mockRejectedValue(
       "Another archive operation is already running.",
     );
@@ -663,15 +661,9 @@ describe("runtime probe while another operation runs", () => {
 
     const ready = await ensureRuntimeReady();
 
-    expect(ready).toBe(false);
-    expect(h.showToast).toHaveBeenCalledTimes(1);
-    expect(h.showToast.mock.calls[0][0]).toBe(BUSY_TOAST);
-    const shown = JSON.stringify([
-      h.showToast.mock.calls,
-      h.setStatus.mock.calls,
-    ]);
-    expect(shown).not.toContain("Missing runtime dependency");
-    expect(shown).not.toContain("runtime check failed");
+    expect(ready).toBe(true);
+    expect(h.showToast).not.toHaveBeenCalled();
+    expect(h.setStatus).not.toHaveBeenCalled();
   });
 
   it("T12 keeps the runtime failure message for other probe errors", async () => {

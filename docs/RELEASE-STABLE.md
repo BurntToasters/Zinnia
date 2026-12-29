@@ -433,7 +433,7 @@ condition.
     inputs and starts no extraction or compress.
 30. **Second archive during a long quick extraction (Windows and macOS).** Start
     a large quick extraction, then open a second archive. Pass: the status says
-    "Waiting for the current extraction to finish…", the second archive starts
+    "Waiting for another job to finish…", the second archive starts
     after the first finishes, and neither "Bundled 7-Zip runtime check failed"
     nor "Another archive operation is already running." appears.
 

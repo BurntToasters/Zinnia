@@ -133,6 +133,7 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("../settings", () => ({
+  takeSettingsReplacementPermit: () => false,
   applyTheme: mocks.settings.applyTheme,
   loadSettingsWithMetadata: mocks.settings.loadSettingsWithMetadata,
   readSettingsModal: mocks.settings.readSettingsModal,

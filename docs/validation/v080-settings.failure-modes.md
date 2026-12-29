@@ -27,6 +27,27 @@ S9. The notice about the unreadable file stays on screen after the settings were
 S10. The settings cannot be saved. All fields jump back, so the user has to enter everything
 again. Or they stay, and the app uses the values although they are not saved.
 
+## Saving and closing Settings
+
+Suites: `settings-during-a-job` (V1 to V3, and the benchmark) and `audit-settings` (V4 and V5).
+
+V1. Settings is open while Zinnia reads an archive from the file manager. The user chooses the other
+workspace and saves. The choice is dropped without a word, and everything else is saved.
+V2. Zinnia refuses to save, and what the user has entered is gone.
+V3. The benchmark runs, and the user saves. They get the refusal although nothing important runs.
+V4. The user has changed nothing. Zinnia still asks whether to drop the changes, because the window
+got another size meanwhile.
+V5. The user has changed something, and Zinnia no longer asks, because it compares less.
+
+## The benchmark in Settings
+
+P1. Settings is closed during the benchmark. Zinnia still works for up to a minute, and no job can
+start.
+P2. Basic shows it as a job that creates an archive, and the result of the last job is gone.
+P3. The user cancels it from the main window. "Cancelling…" stays in the status line for good.
+P4. The benchmark was stopped by closing Settings. Settings is opened again and still shows a
+benchmark that runs, or its button cannot be used.
+
 ## Opening several archives at once
 
 Suite: `open-queue`.

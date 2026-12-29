@@ -11,6 +11,7 @@ import {
   setBrowsePasswordFieldVisible,
 } from "./ui";
 import { browseArchive, runAction } from "./archive";
+import { WAITING_FOR_OTHER_JOB } from "./archive/backend-ipc";
 import {
   MAX_ARCHIVE_PATHS,
   validateArchivePaths,
@@ -56,8 +57,6 @@ type AutoStartPlan = {
 let lastAutoStart: AutoStartPlan | null = null;
 
 const BACKEND_IDLE_POLL_MS = 250;
-const WAITING_FOR_BACKEND_STATUS =
-  "Waiting for the current extraction to finish…";
 const DIALOG_BLOCKED_START_TOAST =
   "The archives are listed but were not extracted because a dialog was open. Choose Extract to start.";
 
@@ -369,9 +368,9 @@ async function startWhenBackendIdle(
       if (idle) break;
       if (!waiting) {
         waiting = true;
-        setStatus(WAITING_FOR_BACKEND_STATUS);
+        setStatus(WAITING_FOR_OTHER_JOB);
         // The status line is hidden in Basic, so the wait is also announced here.
-        showToast(WAITING_FOR_BACKEND_STATUS, "info", 5000);
+        showToast(WAITING_FOR_OTHER_JOB, "info", 5000);
         markBackendWaitBegun();
       }
       await new Promise<void>((resolve) =>

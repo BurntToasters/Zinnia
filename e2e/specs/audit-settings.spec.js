@@ -13,6 +13,7 @@ import {
   confirmDialogTitles,
   dispatchDocumentKey,
   flushPendingSettingsWrites,
+  invokeBackend,
   invokeLoadSettingsRaw,
   isSetupWizardVisible,
   isSettingsOverlayOpen,
@@ -268,8 +269,22 @@ describe("Audit settings flows", function () {
   });
 
   it("closes Settings without a prompt when nothing changed", async () => {
+    await switchToPowerWorkspace();
     await openSettingsModal();
     const titlesBefore = (await confirmDialogTitles()).length;
+    // Power remembers the size of its window, also while Settings is open.
+    const savedWidth = async () =>
+      (await loadSettingsObject()).powerWindowWidth;
+    const widthBefore = await savedWidth();
+    const width = await browser.execute(() => window.innerWidth - 40);
+    const height = await browser.execute(() => window.innerHeight);
+    await invokeBackend("plugin:window|set_size", {
+      value: { Logical: { width, height } },
+    });
+    await browser.waitUntil(async () => (await savedWidth()) !== widthBefore, {
+      timeout: 15_000,
+      timeoutMsg: "the new size was not saved, so this test shows nothing",
+    });
     await dispatchDocumentKey("Escape");
     await browser.waitUntil(async () => !(await isSettingsOverlayOpen()), {
       timeout: 5_000,
@@ -280,6 +295,13 @@ describe("Audit settings flows", function () {
       titlesBefore,
       "unchanged Settings asked a discard question",
     );
+    writeEvidence(EVIDENCE_DIR, "audit-settings-no-prompt", {
+      spec: "audit-settings",
+      case: "nothing-changed-but-the-window-size",
+      widthBefore,
+      widthAfter: await savedWidth(),
+      promptShown: false,
+    });
   });
 
   it("names the reset scope in its confirmation and keeps settings when declined", async () => {

@@ -137,7 +137,8 @@ function quickActionUnavailable(
   return !state.lastQuickActionByMode[modeName];
 }
 
-export function setRunning(active: boolean) {
+/** `isBehindDialog` is for work that a dialog shows, and not the workspace. */
+export function setRunning(active: boolean, { isBehindDialog = false } = {}) {
   state.running = active;
   const mode = getMode();
   // Both modes' controls are reset, not only the current mode's, so a Cancel
@@ -196,7 +197,7 @@ export function setRunning(active: boolean) {
     });
 
   refreshInputButtons();
-  getBasicHooks()?.onSetRunning(active);
+  getBasicHooks()?.onSetRunning(active, isBehindDialog);
 }
 
 export function setCancelAvailable(available: boolean): void {

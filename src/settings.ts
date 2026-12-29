@@ -55,6 +55,7 @@ export function setUnreadableFileReplacedListener(listener: () => void): void {
   onUnreadableFileReplaced = listener;
 }
 
+/** The user has just agreed to replace the unreadable file. Save has to ask for this at once. */
 export function takeSettingsReplacementPermit(): boolean {
   const permitted = settingsReplacementPermitted;
   settingsReplacementPermitted = false;
@@ -336,7 +337,8 @@ export function syncSettingsSecurityControlsForFormat(
   encryptHeadersCheckbox.disabled = !support.encryptHeaders;
 }
 
-export function readSettingsModal(): UserSettings {
+/** The values that can be entered. The other settings can change behind the dialog. */
+function readEnteredSettings() {
   const format = $<HTMLSelectElement>("s-format")
     .value as UserSettings["format"];
   const securitySupport = getCompressionSecuritySupport(format);
@@ -361,10 +363,6 @@ export function readSettingsModal(): UserSettings {
     localLoggingEnabled: $<HTMLInputElement>("s-local-logging").checked,
     logVerbosity: $<HTMLSelectElement>("s-log-verbosity")
       .value as UserSettings["logVerbosity"],
-    lastMode: state.currentSettings.lastMode,
-    debug: state.currentSettings.debug,
-    debugConsolePoppedOut: state.currentSettings.debugConsolePoppedOut,
-    showActivityPanel: state.currentSettings.showActivityPanel,
     workspaceMode: $<HTMLSelectElement>("s-workspace-mode")
       .value as UserSettings["workspaceMode"],
     uiDensity: $<HTMLSelectElement>("s-ui-density")
@@ -392,11 +390,11 @@ export function readSettingsModal(): UserSettings {
       ) as HTMLInputElement | null;
       return el ? el.checked : state.currentSettings.basicWindowEffects;
     })(),
-    customPresets: state.currentSettings.customPresets,
-    powerWindowWidth: state.currentSettings.powerWindowWidth,
-    powerWindowHeight: state.currentSettings.powerWindowHeight,
-    setupComplete: state.currentSettings.setupComplete,
-  };
+  } satisfies Partial<UserSettings>;
+}
+
+export function readSettingsModal(): UserSettings {
+  return { ...state.currentSettings, ...readEnteredSettings() };
 }
 
 function parseWarmIdleMinutes(raw: string, fallback: number): number {
@@ -512,7 +510,7 @@ export function openSettingsModal() {
 }
 
 function currentSettingsSnapshot(): string {
-  return JSON.stringify(readSettingsModal());
+  return JSON.stringify(readEnteredSettings());
 }
 
 function hasUnsavedSettingsEdits(): boolean {

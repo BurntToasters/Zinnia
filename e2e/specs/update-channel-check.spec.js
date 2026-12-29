@@ -1,27 +1,36 @@
+import fs from "node:fs";
+import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
+  basicBrowseStatusState,
   checkForUpdatesInMenu,
   closeSettingsModalViaUi,
   dismissToasts,
   domText,
+  invokeBackend,
   invokeLoadSettingsRaw,
+  isSetupWizardVisible,
   openSettingsModal,
   queueConfirmResult,
   saveUpdateChannel,
   setSelectValue,
+  startPowerExtract,
   updateOnOffer,
+  waitForArchiveIdle,
   waitForE2eHook,
   waitForMainWindow,
   waitForToastContaining,
 } from "../helpers/ui-driver.js";
+import { openInBrowse } from "../helpers/browse.js";
+import { writeSlowArchive } from "../helpers/archive-writers.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 
 // Check now uses the channel that is picked in Settings, also before it is
 // saved. The menu command uses the saved channel. The E2E build never asks the
 // network. It finds an update only after a test offered one.
 // Failure inventory: docs/validation/stable-0.7.1.failure-modes.md (N1 to N3
-// and N5 to N8).
+// and N5 to N8) and docs/validation/v080-self-update.failure-modes.md (U13 to U15).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const UP_TO_DATE = "You are running the latest version.";
@@ -47,6 +56,38 @@ const clickCheckNow = () =>
   browser.execute(() => {
     document.getElementById("check-updates").click();
   });
+
+/** Goes through the setup, which can be started again in Settings. */
+async function chooseChannelInSetup(channel) {
+  await openSettingsModal();
+  await browser.execute(() =>
+    document.getElementById("rerun-setup-wizard").click(),
+  );
+  await browser.waitUntil(isSetupWizardVisible, {
+    timeout: 10_000,
+    timeoutMsg: "the setup did not open",
+  });
+  await browser.waitUntil(
+    async () => {
+      await browser.execute((next) => {
+        const choice = document.getElementById("setup-update-channel");
+        choice.value = next;
+        choice.dispatchEvent(new Event("change"));
+        const steps = [...document.querySelectorAll(".setup-wizard-step")];
+        const step = steps.find((each) => each.getClientRects().length > 0);
+        step?.querySelector(".btn--primary").click();
+      }, channel);
+      return !(await isSetupWizardVisible());
+    },
+    { timeout: 20_000, timeoutMsg: "the setup did not end" },
+  );
+}
+
+/** Zinnia drops an update when another channel is saved. */
+async function dropUpdate() {
+  await saveUpdateChannel("stable");
+  await saveUpdateChannel("beta");
+}
 
 async function savedChannel() {
   return JSON.parse(await invokeLoadSettingsRaw()).updateChannel;
@@ -230,6 +271,67 @@ describe("Check now and the update channel", function () {
       savedChannel: await savedChannel(),
       offerAfterSave: await updateOnOffer(),
       status: await domText("#status"),
+    });
+  });
+
+  it("does not hide what a job does", async () => {
+    const folder = path.join(process.env.ZINNIA_E2E_WORK, "update-status");
+    fs.mkdirSync(folder, { recursive: true });
+    const archive = writeSlowArchive(folder);
+    await dropUpdate();
+    await browser.execute(() => window.__ZINNIA_E2E__.offerUpdate(null));
+    await dismissToasts();
+    await startPowerExtract(archive, path.join(folder, "out"));
+    await waitForStatus("Running");
+    await browser.execute(() => {
+      const status = document.getElementById("status");
+      window.e2eTexts = [status.textContent];
+      const note = () => window.e2eTexts.push(status.textContent);
+      new MutationObserver(note).observe(status, { childList: true });
+    });
+    await checkForUpdatesInMenu();
+    await waitForToastContaining(UP_TO_DATE, "the check did not finish");
+    const texts = await browser.execute(() => window.e2eTexts);
+    const isRunning = await invokeBackend("is_7z_running");
+    await waitForArchiveIdle();
+
+    await openInBrowse("Basic", archive);
+    const before = await basicBrowseStatusState();
+    await dismissToasts();
+    await checkForUpdatesInMenu();
+    await waitForToastContaining(UP_TO_DATE, "the check did not finish");
+    const after = await basicBrowseStatusState();
+    writeEvidence(EVIDENCE_DIR, "update-channel-check-job", {
+      scenario: "update-channel-check-job",
+      isRunning,
+      texts,
+      browse: { before, after },
+    });
+    assert.ok(isRunning, "the job had ended, so this test shows nothing");
+    assert.deepEqual(texts, ["Running"]);
+    assert.deepEqual(after, before);
+  });
+
+  it("drops an update of the channel that the setup has replaced", async () => {
+    await dropUpdate();
+    await browser.execute(
+      (version) => window.__ZINNIA_E2E__.offerUpdate(version),
+      OFFERED,
+    );
+    await queueConfirmResult(false); // Later
+    await checkForUpdatesInMenu();
+    await waitForOffer(READY, "the beta was not offered");
+    await chooseChannelInSetup("stable");
+    const channel = await savedChannel();
+    assert.equal(channel, "stable");
+    await waitForOffer(
+      null,
+      "a beta can be installed although Stable was chosen in the setup",
+    );
+    writeEvidence(EVIDENCE_DIR, "update-channel-check-setup", {
+      scenario: "update-channel-check-setup",
+      savedChannel: channel,
+      offerAfterSetup: await updateOnOffer(),
     });
   });
 });

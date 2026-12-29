@@ -1,7 +1,7 @@
 import { ask } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { relaunchApp } from "../relaunch";
-import { $ } from "../utils";
+import { $, focusIfLost } from "../utils";
 import { state } from "../state";
 import type { UserSettings } from "../settings-model";
 import {
@@ -14,6 +14,7 @@ import {
   syncSettingsMethodForSelectedFormat,
   requestCloseSettingsModal,
   setSettingsClosedListener,
+  takeSettingsReplacementPermit,
 } from "../settings";
 import {
   log,
@@ -41,6 +42,9 @@ import { runSetupWizardFlow } from "./setup-wizard-flow";
 import { refreshQuickActionRepeatState } from "../quick-actions";
 import { confirmWithE2eQueue } from "../e2e-dialog";
 import { probeBackendRunning } from "../incoming-paths";
+import { stopBenchmark } from "../benchmark";
+import { isInputListLocked } from "../input-lock";
+import { syncOutputPathForFormat } from "../output-path";
 
 const BASIC_RECENT_ARCHIVES_KEY = "zinnia.basic.recentArchives";
 
@@ -62,8 +66,25 @@ function compressionDefaultsChanged(
   return COMPRESSION_DEFAULT_KEYS.some((key) => before[key] !== after[key]);
 }
 
+/** Shows the saved defaults in the form for a new archive. */
+function showCompressionDefaults(): void {
+  applySettingsToForm();
+  updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
+  onCompressionOptionChange();
+  syncOutputPathForFormat();
+}
+
+async function endBenchmarkOfSettings(): Promise<void> {
+  await stopBenchmark();
+  // It kept this button disabled, so the dialog could not give the focus back.
+  focusIfLost($("open-settings"));
+}
+
 export function wireSettingsEvents(): void {
-  setSettingsClosedListener(discardUpdateOfOtherChannel);
+  setSettingsClosedListener(() => {
+    discardUpdateOfOtherChannel();
+    void endBenchmarkOfSettings();
+  });
   $("open-settings").addEventListener("click", toggleSettingsModal);
   document
     .getElementById("settings-use-session-values")
@@ -80,6 +101,18 @@ export function wireSettingsEvents(): void {
     const saveButton = $<HTMLButtonElement>("save-settings");
     if (saveButton.disabled) return;
     saveButton.disabled = true;
+    const replacementAllowed = takeSettingsReplacementPermit();
+    await stopBenchmark();
+    // The workspace cannot change during a job, and a job reads the form for a new archive.
+    if (isInputListLocked()) {
+      showToast(
+        "Zinnia is still working. Save again when it is done.",
+        "info",
+        5000,
+      );
+      saveButton.disabled = false;
+      return;
+    }
     const previous = { ...state.lastPersistedSettings };
     state.currentSettings = readSettingsModal();
     applyTheme(state.currentSettings.theme);
@@ -97,9 +130,7 @@ export function wireSettingsEvents(): void {
     if (comesFromPower) resumeBasicView();
     setUiDensity(state.currentSettings.uiDensity, { persist: false });
     if (compressionDefaultsChanged(previous, state.currentSettings)) {
-      applySettingsToForm();
-      updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
-      onCompressionOptionChange();
+      showCompressionDefaults();
     }
     if (state.currentSettings.workspaceMode === "basic") {
       syncBasicWorkspaceFromPower();
@@ -124,11 +155,7 @@ export function wireSettingsEvents(): void {
       // The dialog keeps what was entered, but these two calls have changed it.
       $<HTMLSelectElement>("s-workspace-mode").value = entered.workspaceMode;
       $<HTMLSelectElement>("s-ui-density").value = entered.uiDensity;
-      if (compressionChanged) {
-        applySettingsToForm();
-        updateCompressionOptionsForFormat($<HTMLSelectElement>("format").value);
-        onCompressionOptionChange();
-      }
+      if (compressionChanged) showCompressionDefaults();
       if (state.currentSettings.workspaceMode === "basic") {
         syncBasicWorkspaceFromPower();
       }
@@ -143,6 +170,7 @@ export function wireSettingsEvents(): void {
         await persistSettingsImmediately(
           state.currentSettings,
           state.settingsExtras,
+          replacementAllowed,
         );
       } catch (err) {
         if (!isSettingsPersistSupersededError(err)) throw err;
@@ -150,6 +178,7 @@ export function wireSettingsEvents(): void {
         await persistSettingsImmediately(
           state.currentSettings,
           state.settingsExtras,
+          replacementAllowed,
         );
       }
       finishSettingsSaveSuccess();
