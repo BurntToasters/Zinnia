@@ -21,6 +21,7 @@ import {
   type ArchivePathValidation,
 } from "./archive-rules";
 import { handleBasicExtractAction, setBasicView } from "./basic";
+import { keepUnreadFailure } from "./basic/progress";
 import { clearInputsFor } from "./basic/sync";
 import { showToast } from "./toast";
 import { isBlockingModalOpen } from "./power-helpers";
@@ -231,8 +232,10 @@ export async function applyIncomingPaths(
 
   // Serialize against Power drops and other handoffs, and against active jobs /
   // Basic preparation. Keeping this promise pending also preserves file-open FIFO.
+  const hasToWait = isIncomingPathMutationBlocked();
   notifyIncomingPathsQueuedIfBusy();
   await acquireIncomingPathLock();
+  if (hasToWait) keepUnreadFailure();
   let plan: AutoStartPlan | null = null;
   try {
     plan = await applyIncomingPathsUnlocked(
@@ -313,9 +316,15 @@ function startAutoStartWatch(): AutoStartWatch {
   let observer: MutationObserver | null = null;
   const app = document.getElementById("app");
   if (app) {
-    observer = new MutationObserver(invalidate);
+    observer = new MutationObserver((changes) => {
+      // Zinnia writes the same mode again after Settings and the setup.
+      const isOther = ({ attributeName, oldValue }: MutationRecord) =>
+        app.getAttribute(attributeName ?? "") !== oldValue;
+      if (changes.some(isOther)) invalidate();
+    });
     observer.observe(app, {
       attributes: true,
+      attributeOldValue: true,
       attributeFilter: ["data-mode", "data-workspace-mode"],
     });
   }

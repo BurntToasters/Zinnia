@@ -1,6 +1,6 @@
 const PASSWORD_MASK = "-p***";
 
-function isPasswordSwitchArg(arg: string): boolean {
+export function isPasswordSwitchArg(arg: string): boolean {
   const lower = arg.toLowerCase();
   // `-spd` is DisableWildcardMatching, not a password switch.
   if (lower === "-spd" || lower.startsWith("-spd")) return false;

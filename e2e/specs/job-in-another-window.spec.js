@@ -8,19 +8,26 @@ import {
   cancelDuringPause,
   clickAndLoseWindow,
   clickBasicRunExtract,
+  clickSettingsSave,
   confirmDialogTitles,
   confirmInputModal,
   dismissToasts,
   domText,
+  domValue,
   inputModalLabel,
   invokeBackend,
   isInputModalOpen,
   openQuickExtract,
+  openSettingsModal,
   prepareBasicExtract,
   queueConfirmResult,
   requestQuit,
+  runSetupAgain,
+  setSelectValue,
+  startIncomingPaths,
   startPowerBatchExtract,
   startPowerExtract,
+  switchToBasicWorkspace,
   toastTexts,
   waitForAppEnd,
   waitForArchiveIdle,
@@ -29,6 +36,8 @@ import {
   waitForInputModalLabel,
   waitForMainWindow,
   waitForPauseMarker,
+  waitForSettingsSavedAndClosed,
+  waitForToastContaining,
 } from "../helpers/ui-driver.js";
 import { basicState, waitForBasicResult } from "../helpers/basic.js";
 import {
@@ -52,7 +61,7 @@ import { removeFolder, writeFiles } from "../helpers/files.js";
 // Zinnia runs one job at a time in all its windows. A job that meets the job of another
 // window has to wait for it. Every job is held right after 7-Zip has started, until the
 // test lets it go on.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (W1 to W12).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (W1 to W12 and W14).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
@@ -102,6 +111,12 @@ async function letGoUntil(isDone, message) {
 }
 
 const waitUntilHeld = () => waitForPauseMarker(CASE.marker, "run-spawned");
+
+/** Only a new list from the file manager starts by itself. */
+async function clearList() {
+  await browser.execute(() => document.getElementById("clear-inputs").click());
+  await waitForInputListCleared();
+}
 
 /** Opens a quick extract, waits until it works, and goes back to the main window. */
 async function holdQuickExtract(name) {
@@ -395,6 +410,41 @@ describe("a job that meets the job of another window", function () {
     assert.deepEqual(extractedIn(FOLDER), []);
   });
 
+  const uses = {
+    "saves Settings": async () => {
+      await openSettingsModal();
+      const other = (await domValue("#s-theme")) === "dark" ? "light" : "dark";
+      await setSelectValue("#s-theme", other);
+      await clickSettingsSave();
+      await waitForSettingsSavedAndClosed();
+    },
+    "runs the setup again": () => runSetupAgain({ workspace: "basic" }),
+  };
+  for (const [use, apply] of Object.entries(uses)) {
+    it(`starts although the user ${use} meanwhile`, async () => {
+      await switchToBasicWorkspace();
+      await clearList();
+      const label = await holdQuickExtract("quick");
+      await startIncomingPaths(
+        [archive("plain"), archive("second")],
+        "extract",
+        { autoStart: true },
+      );
+      await waitForToastContaining(WAITING, "the archives do not wait");
+      await apply();
+      const isOtherRunning = await invokeBackend("is_7z_running");
+      await letGoUntil(
+        () => extractedIn(FOLDER).length === PLAIN.length,
+        "the archives were not extracted",
+      ).catch(() => {});
+      const extracted = extractedIn(FOLDER);
+      const quick = await waitForQuickResult(label);
+      record(use.replaceAll(" ", "-"), { isOtherRunning, extracted, quick });
+      assert.equal(isOtherRunning, true, "there was nothing to wait for");
+      assert.deepEqual(extracted, PLAIN);
+    });
+  }
+
   it("does not show the progress of a failed attempt while it waits", async () => {
     writeHalfLockedArchive();
     const progress = "#basic-extract-progress";
@@ -436,11 +486,7 @@ describe("a job that meets the job of another window", function () {
       await clickBasicRunExtract();
       refused.basic = await waitForBasicResult(10_000);
 
-      // Only a new list starts by itself.
-      await browser.execute(() =>
-        document.getElementById("clear-inputs").click(),
-      );
-      await waitForInputListCleared();
+      await clearList();
       await applyIncomingPaths([archive("second")], "extract", {
         autoStart: true,
       });

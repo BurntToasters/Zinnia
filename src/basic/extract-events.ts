@@ -13,7 +13,11 @@ import {
   noteBasicChoice,
   renderBasicDestinations,
 } from "./sync";
-import { basicResultPlace, hideBasicCompletion } from "./progress";
+import {
+  allowNextBasicJob,
+  basicResultPlace,
+  hideBasicCompletion,
+} from "./progress";
 import {
   handleBasicExtractAction,
   openPathWithFeedback,
@@ -44,7 +48,7 @@ async function changeBasicExtractFolder(): Promise<void> {
   const extractPath = $<HTMLInputElement>("extract-path").value;
   if (extractPath && extractPath !== before) {
     chooseBasicExtractDestination(extractPath);
-    hideBasicCompletion("extract");
+    allowNextBasicJob("extract");
   }
   renderBasicDestinations();
 }
@@ -72,13 +76,13 @@ export function wireBasicExtractEvents(): void {
   extractPathInput?.addEventListener("input", () => {
     $<HTMLInputElement>("extract-path").value = extractPathInput.value;
     renderBasicDestinations();
-    hideBasicCompletion("extract");
+    allowNextBasicJob("extract");
   });
   document
     .getElementById("basic-extract-password")
     ?.addEventListener("input", () => {
       syncBasicExtractPasswordToPower();
-      hideBasicCompletion("extract");
+      allowNextBasicJob("extract");
     });
   document
     .getElementById("basic-choose-extract")

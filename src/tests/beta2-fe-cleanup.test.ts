@@ -474,7 +474,13 @@ describe("V-completion: the Basic completion path keeps the full path for screen
   });
 
   it("V-completion-1 shows the file name and gives the path a full-path title", () => {
-    showBasicCompletion("compress", true, "Archive created", "Done.", OUTPUT);
+    showBasicCompletion(
+      "compress",
+      "success",
+      "Archive created",
+      "Done.",
+      OUTPUT,
+    );
     expect(completionPath().title).toBe(OUTPUT);
     expect(completionPath().textContent?.endsWith("basic-locked.7z")).toBe(
       true,
@@ -483,14 +489,26 @@ describe("V-completion: the Basic completion path keeps the full path for screen
   });
 
   it("V-completion-2 gives screen readers the full path as its accessible name", () => {
-    showBasicCompletion("compress", true, "Archive created", "Done.", OUTPUT);
+    showBasicCompletion(
+      "compress",
+      "success",
+      "Archive created",
+      "Done.",
+      OUTPUT,
+    );
     expect(completionPath().getAttribute("aria-label")).toBe(OUTPUT);
     expect(completionPath().getAttribute("role")).toBe("group");
   });
 
   it("V-completion-3 clears the name and role when the panel has no path", () => {
-    showBasicCompletion("compress", true, "Archive created", "Done.", OUTPUT);
-    showBasicCompletion("compress", true, "Archive created", "Done.");
+    showBasicCompletion(
+      "compress",
+      "success",
+      "Archive created",
+      "Done.",
+      OUTPUT,
+    );
+    showBasicCompletion("compress", "success", "Archive created", "Done.");
     expect(completionPath().hidden).toBe(true);
     expect(completionPath().hasAttribute("aria-label")).toBe(false);
     expect(completionPath().hasAttribute("role")).toBe(false);
@@ -500,7 +518,7 @@ describe("V-completion: the Basic completion path keeps the full path for screen
   it("V-completion-4 keeps a short path whole for the name and text", () => {
     showBasicCompletion(
       "compress",
-      true,
+      "success",
       "Archive created",
       "Done.",
       "/tmp/out.7z",

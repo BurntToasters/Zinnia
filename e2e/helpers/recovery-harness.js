@@ -2402,7 +2402,17 @@ const PAUSE_CASES = {
     point: "run-spawned",
     source: (profile) => profile.copies["hello.7z"],
   },
-  // These two let each job go on themselves.
+  // These four let each job go on themselves.
+  "basic-failures": {
+    point: "run-spawned",
+    pauseMs: 30_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
+  "encrypted-second-try": {
+    point: "run-spawned",
+    pauseMs: 30_000,
+    source: (profile) => profile.copies["hello.7z"],
+  },
   "job-in-another-window": {
     point: "probe-spawned,run-spawned",
     pauseMs: 30_000,

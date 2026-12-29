@@ -51,6 +51,7 @@ import {
 } from "./sync";
 import {
   showBasicProgress,
+  allowNextBasicJob,
   hideBasicCompletion,
   showBasicCompletion,
   updateBasicPreparingState,
@@ -355,13 +356,8 @@ export function resetBasicCompress(): void {
  * start a new list. After a failed one they join its list, as its Close button keeps it.
  */
 function addToBasicCompress(paths: string[]): void {
-  const result = document.getElementById("basic-compress-completion");
-  const again = document.getElementById("basic-compress-again");
-  const isFinished =
-    result?.classList.contains("is-active") === true &&
-    again?.dataset.completionAction === "reset";
-  if (isFinished) resetBasicCompress();
-  hideBasicCompletion("compress");
+  if (state.finishedMode === "add") clearInputsFor(paths);
+  allowNextBasicJob("compress");
   addInputPaths(paths);
   document
     .getElementById("basic-input-list")
@@ -384,7 +380,7 @@ async function handleBasicCompressActionOnce(
   if (state.inputs.length === 0) {
     showBasicCompletion(
       "compress",
-      false,
+      "refused",
       "Check your choices",
       "Add at least one file or folder.",
     );
@@ -400,7 +396,7 @@ async function handleBasicCompressActionOnce(
   ) {
     showBasicCompletion(
       "compress",
-      false,
+      "refused",
       "Check your choices",
       `${(formatEarly || "format").toUpperCase()} can hold only one file. Pick one file, or use 7z, ZIP or TAR.`,
     );
@@ -457,7 +453,7 @@ async function handleBasicCompressActionOnce(
       log(`Could not open the save-archive dialog: ${msg}`, "error");
       showBasicCompletion(
         "compress",
-        false,
+        "refused",
         "Operation failed",
         "Could not open the save dialog. Try again, or switch to Power mode for details.",
       );
@@ -566,7 +562,7 @@ async function handleBasicExtractActionOnce(
   if (!archive) {
     showBasicCompletion(
       "extract",
-      false,
+      "refused",
       "Operation failed",
       "Select an archive to extract.",
     );
@@ -592,7 +588,7 @@ async function handleBasicExtractActionOnce(
       log(`Archive path check failed: ${msg}`, "error");
       showBasicCompletion(
         "extract",
-        false,
+        "refused",
         "Operation failed",
         userFacingBackendError(msg).trim() ||
           "Could not check this archive. Try again.",
@@ -605,7 +601,7 @@ async function handleBasicExtractActionOnce(
       const reason = validation?.reason?.trim();
       showBasicCompletion(
         "extract",
-        false,
+        "refused",
         "Check your choices",
         reason === MISSING_FILE_REASON
           ? missingFilesMessage([archive])
@@ -675,7 +671,7 @@ async function handleBasicExtractActionOnce(
       log(`Could not open the destination-folder dialog: ${msg}`, "error");
       showBasicCompletion(
         "extract",
-        false,
+        "refused",
         "Operation failed",
         "Could not open the folder dialog. Try again, or switch to Power mode for details.",
       );

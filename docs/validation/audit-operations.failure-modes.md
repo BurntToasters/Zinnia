@@ -18,7 +18,9 @@ cancel feedback (C-11), and operation copy (C-39, browse limit copy).
   it after `withLiveProgress` begins misses nothing but must not run for a
   declined "Replace archive" confirm.
 - A cancel that arrives before the spawn (`state.cancelRequested` already set)
-  must not clear the fields. A cancel of a running job must clear them.
+  must not clear the fields. A cancel of a running job must clear them. (Since
+  0.8.0 not in Compress, where the next try would not be encrypted: see E1 to
+  E3 in `v080-results.failure-modes.md`.)
 - The success branch clears the fields and must keep doing so after a
   successful run, including on the Basic extract path.
 - Basic extract copies a prompted password into `#basic-extract-password` and

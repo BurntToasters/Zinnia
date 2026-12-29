@@ -60,16 +60,18 @@ export async function applyIncomingPaths(paths, mode, options = {}) {
   if (failed !== null) throw new Error(failed);
 }
 
-export async function startIncomingPaths(paths, mode) {
+/** The same without waiting, for example while a job runs. */
+export async function startIncomingPaths(paths, mode, options = {}) {
   await waitForE2eHook();
   await browser.execute(
-    (nextPaths, nextMode) => {
+    (...request) => {
       window.__ZINNIA_E2E__
-        .applyIncomingPaths(nextPaths, nextMode)
+        .applyIncomingPaths(...request)
         .catch(() => undefined);
     },
     paths,
     mode,
+    options,
   );
 }
 
@@ -639,6 +641,7 @@ export function holdCommand(command) {
       JSON.stringify = (message, ...rest) => {
         const entry = window.e2eHeldCommands.get(message?.cmd);
         if (!entry) return stringify(message, ...rest);
+        entry.calls += 1;
         const { cmd, payload, options } = message;
         const succeed = callbacks.get(message.callback);
         const fail = callbacks.get(message.error);
@@ -653,10 +656,22 @@ export function holdCommand(command) {
         return stringify({ ...message, ...other, ...replies }, ...rest);
       };
     }
-    const entry = {};
+    const entry = { calls: 0 };
     entry.answer = new Promise((resolve) => (entry.settle = resolve));
     window.e2eHeldCommands.set(held, entry);
   }, command);
+}
+
+/** Waits until the app has called a held command. */
+export async function waitForHeldCommand(command) {
+  await browser.waitUntil(
+    () =>
+      browser.execute(
+        (held) => window.e2eHeldCommands.get(held).calls > 0,
+        command,
+      ),
+    { timeout: 10_000, timeoutMsg: `${command} was not called` },
+  );
 }
 
 /** Answers a held command and its later calls, with `{ result }` or `{ failure }`. */

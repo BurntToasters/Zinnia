@@ -23,7 +23,11 @@ import {
   looksLikeWindowsPath,
 } from "../extract-path";
 import { getCompressionSecuritySupport } from "../compression-security";
-import { hideBasicCompletion, hideBasicProgress } from "./progress";
+import {
+  allowNextBasicJob,
+  hideBasicProgress,
+  hideBasicResults,
+} from "./progress";
 import { borrowPowerForm } from "./power-form";
 import { isInputListLocked } from "../input-lock";
 import { resetOutputPath } from "../output-path";
@@ -130,10 +134,10 @@ export function showBasicView(view: BasicView): void {
     updateBasicBrowseInfo();
   }
 
-  hideBasicProgress("compress");
-  hideBasicProgress("extract");
-  hideBasicCompletion("compress");
-  hideBasicCompletion("extract");
+  for (const section of ["compress", "extract"] as const) {
+    hideBasicProgress(section);
+    allowNextBasicJob(section);
+  }
   triggerIconRefresh();
 }
 
@@ -156,7 +160,7 @@ let hasNewChoice = false;
 /** Notes a choice for a new archive in Basic. Power gets it when the user goes there. */
 export function noteBasicChoice(): void {
   hasNewChoice = true;
-  hideBasicCompletion("compress");
+  allowNextBasicJob("compress");
 }
 
 /** Copies the form of Basic to Power, for a job or when the user goes there. */
@@ -285,6 +289,8 @@ export function syncBasicChoicesToPower(): void {
   }
   syncBasicPasswordToPower();
   syncBasicExtractPasswordToPower();
+  // A job in Power can have another result.
+  hideBasicResults();
 }
 
 export function syncPowerToBasicCompress(): void {
@@ -592,6 +598,10 @@ export function setAutoOutputPath(path: string | null): void {
 export function resetBasicOutput(): void {
   resetPasswordFieldControl("basic-password", "basic-toggle-password");
   resetPasswordFieldControl("password", "toggle-password");
+  resetBasicOutputPath();
+}
+
+function resetBasicOutputPath(): void {
   resetOutputPath();
   setAutoOutputPath(null);
   for (const id of ["basic-archive-name", "basic-output-path"]) {
@@ -607,14 +617,17 @@ export function resetBasicOutput(): void {
  */
 export function clearInputsFor(next: string[]): void {
   const old = new Set(state.inputs);
+  const isFinished = state.finishedMode === "add";
   const goesOn =
-    old.size === 0 ||
-    (state.finishedMode !== "add" && next.some((path) => old.has(path)));
+    old.size === 0 || (!isFinished && next.some((path) => old.has(path)));
   state.inputs.length = 0;
   state.finishedMode = null;
+  hideBasicResults();
   if (goesOn) return;
-  if (getWorkspaceMode() === "basic") resetBasicOutput();
-  else resetOutputPath();
+  if (getWorkspaceMode() !== "basic") resetOutputPath();
+  // The job has cleared its password, so this one was typed for the next archive.
+  else if (isFinished) resetBasicOutputPath();
+  else resetBasicOutput();
 }
 
 function setAutoExtractDestination(path: string | null): void {

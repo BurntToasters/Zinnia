@@ -172,6 +172,18 @@
   color: var(--text-secondary);
   margin: 0;
   word-break: break-word;
+  /* A long text scrolls, so the buttons stay in the window. */
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+/* After a change the list and the button for the next job need the room. */
+.basic-completion.is-outdated .basic-completion__icon {
+  display: none;
+}
+
+.basic-completion.is-outdated .basic-completion__message {
+  max-height: 15vh;
 }
 
 .basic-completion__path {

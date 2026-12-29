@@ -26,6 +26,7 @@ import {
   toastTexts,
   waitForArchiveIdle,
   waitForE2eHook,
+  waitForHeldCommand,
   waitForMainWindow,
   waitForPauseMarker,
   waitForSettingsSavedAndClosed,
@@ -40,13 +41,16 @@ import { removeFolder } from "../helpers/files.js";
 
 // Settings is open while Zinnia works. 7-Zip is held right after its start, until the test
 // lets it go on.
-// Failure inventory: docs/validation/v080-settings.failure-modes.md (V1 to V3, V6 to V8 and
+// Failure inventory: docs/validation/v080-settings.failure-modes.md (V1 to V3, V6 to V10 and
 // P1 to P4).
 
 const CASE = JSON.parse(process.env.ZINNIA_E2E_CASE ?? "null");
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const FOLDER = path.join(CASE?.root ?? "", "work");
 const ARCHIVE = path.join(FOLDER, "hello.7z");
+
+/** Asks whether to drop the changes. */
+const QUESTION = "plugin:dialog|message";
 
 const letGo = () => fs.rmSync(CASE.marker, { force: true });
 const waitUntilHeld = () => waitForPauseMarker(CASE.marker, "run-spawned");
@@ -82,6 +86,11 @@ async function goToPower() {
   );
   return saved;
 }
+
+const settingsState = async () => ({
+  isOpen: await isSettingsOverlayOpen(),
+  saved: await savedChoices(),
+});
 
 const shownChoices = () =>
   browser.execute(() => {
@@ -219,6 +228,43 @@ describe("Settings while Zinnia works", function () {
     assert.equal(workspace, "power");
     assert.ok(canSave, "nothing can be saved any more");
   });
+
+  for (const answer of ["Discard", "Keep editing"]) {
+    it(`does not save before the user has chosen "${answer}"`, async () => {
+      const before = await goToPower();
+      await startBenchmark();
+      const chosen = {
+        workspace: "basic",
+        theme: before.theme === "dark" ? "light" : "dark",
+      };
+      await choose(chosen);
+      await holdCommand(QUESTION);
+      await clickSettingsSave();
+      await click("cancel-settings");
+      await waitForHeldCommand(QUESTION);
+      letGo();
+      await waitForArchiveIdle();
+      // Saving would follow at once.
+      await browser.pause(1_000);
+      const asked = await settingsState();
+      await answerCommand(QUESTION, { result: answer });
+      await browser.pause(1_000);
+      const answered = await settingsState();
+      await releaseCommand(QUESTION);
+      let saved = null;
+      if (answered.isOpen) {
+        await clickSettingsSave();
+        await waitForSettingsSavedAndClosed();
+        saved = await savedChoices();
+      }
+      const name = answer.toLowerCase().replace(" ", "-");
+      record(`question-${name}`, { before, chosen, asked, answered, saved });
+      assert.deepEqual(asked, { isOpen: true, saved: before });
+      const isKept = answer !== "Discard";
+      assert.deepEqual(answered, { isOpen: isKept, saved: before });
+      assert.deepEqual(saved, isKept ? chosen : null);
+    });
+  }
 
   it("says why it is not saved when the benchmark cannot be stopped", async () => {
     await switchToPowerWorkspace();

@@ -14,6 +14,7 @@ import {
   syncSettingsMethodForSelectedFormat,
   requestCloseSettingsModal,
   setSettingsClosedListener,
+  settingsCloseRequests,
   takeSettingsReplacementPermit,
 } from "../settings";
 import {
@@ -102,11 +103,10 @@ export function wireSettingsEvents(): void {
     if (saveButton.disabled) return;
     saveButton.disabled = true;
     const replacementAllowed = takeSettingsReplacementPermit();
-    const overlay = $("settings-overlay");
-    const wasOpen = !overlay.hidden;
+    const closeRequests = settingsCloseRequests();
     await stopBenchmark();
-    if (wasOpen && overlay.hidden) {
-      // The user has discarded the changes meanwhile.
+    if (closeRequests !== settingsCloseRequests()) {
+      // The user has cancelled meanwhile.
       saveButton.disabled = false;
       return;
     }

@@ -2152,7 +2152,7 @@ describe("basic-ui drag and init wiring", () => {
       "basic-extract-path",
     ) as HTMLInputElement;
     extractPath.value = "/tmp/destination";
-    showBasicCompletion("extract", true, "Extraction complete", "Done.");
+    showBasicCompletion("extract", "success", "Extraction complete", "Done.");
     // The field already has the folder for the next job.
     extractPath.value = "/tmp/next";
     (

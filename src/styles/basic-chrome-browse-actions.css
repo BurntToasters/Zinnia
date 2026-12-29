@@ -370,11 +370,12 @@ html[data-window-fx="basic"]
   border-top-color: var(--basic-glass-border);
 }
 
-/* Hide run button when progress or completion is showing */
+/* Hide run button when progress or completion is showing, until the user changes something */
 .basic-view-sticky-bottom:has(.basic-progress.is-active) #basic-run-compress,
-.basic-view-sticky-bottom:has(.basic-completion.is-active) #basic-run-compress,
+.basic-view-sticky-bottom:has(.basic-completion.is-active:not(.is-outdated))
+  #basic-run-compress,
 .basic-view-sticky-bottom:has(.basic-progress.is-active) .basic-extract-actions,
-.basic-view-sticky-bottom:has(.basic-completion.is-active)
+.basic-view-sticky-bottom:has(.basic-completion.is-active:not(.is-outdated))
   .basic-extract-actions {
   display: none;
 }

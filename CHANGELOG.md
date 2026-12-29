@@ -43,7 +43,8 @@ These notes cover everything since `v0.7.1`.
 
 ### Fixed
 
-- **Windows:** A power cut right after a job could destroy the new folder or an updated archive, including its old content. New files are now saved on the drive before old ones are deleted.
+- **Compress:** When a job for an encrypted archive fails or you cancel it, the password stays for the next try. Before, the next archive was not encrypted, and Zinnia did not say so. It now also asks before the same files go into another archive without a password.
+- **Windows:** A power cut right after a job could destroy the new folder or an updated archive, including its old content. New files are now saved on the drive before old ones are deleted. Jobs with big files take a little longer for that.
 - **Windows:** Extracting to FAT32 and exFAT drives works. Before, it ended with an error although the files were there, and every later job was refused. Replace and adding files to an archive work there too.
 - **Windows:** A job waits for a file that a virus scanner or a preview has open for a moment. Before, it failed.
 - **Windows:** A silent uninstall no longer waits for a click, and a cancelled one keeps the Windows 11 menu. An uninstall also works when a policy allows only signed scripts, and it no longer gives an archive type to a program that is gone.
@@ -63,6 +64,7 @@ These notes cover everything since `v0.7.1`.
 - **Quick extract:** On a Mac, an archive always gets its window. Before, sometimes none appeared when you opened the archive in the moment in which another window closed.
 - **UI:** Files dropped while several archives start are no longer ignored.
 - **UI:** A job that starts while another window is still working waits for it and then goes on by itself. Before, it failed.
+- **UI:** Archives from the file manager that wait for another job still start when you save something in Settings meanwhile.
 - **UI:** Cancelling the very first job no longer says that 7-Zip is missing.
 - **UI:** When you quit during a job, Zinnia no longer asks again because another archive was waiting.
 - **Browse:** When you stop the reading of the new list after adding files, the old list no longer stays as if nothing had been added. It also goes away when the archive was deleted, replaced or damaged.
@@ -74,7 +76,9 @@ These notes cover everything since `v0.7.1`.
 - **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
 - **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
 - **Basic:** After a job, the keyboard is on `Open folder` or `Close`. The shortcut for the main action no longer repeats a finished job.
-- **Basic:** After a job, the button for the next one is back as soon as you change something. Before, you had to close the result first.
+- **Basic:** After a job, the button for the next one is back as soon as you change something. Before, you had to close the result first. What has failed can still be read then, and also after a look at another tab.
+- **Basic:** When a job fails while files from the file manager are waiting, a message says why. Before, the files took the place of the result at once.
+- **Basic:** A long list of failed archives scrolls. Before, it could push the buttons out of the window.
 - **Settings:** When the settings cannot be saved, the dialog keeps what you entered. During a job it says so, instead of dropping the choice of the workspace.
 - **Settings:** Closing asks about changes only if you made some. It also ends a benchmark that is still running.
 - **Settings:** Running the setup again keeps your choices for the next archive. It no longer drops the new workspace when Zinnia is reading an archive.

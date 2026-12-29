@@ -562,6 +562,7 @@ export async function requestCloseSettingsModal(
     closeSettingsModal(options);
     return true;
   }
+  closeRequests += 1;
   if (!(await confirmDiscardSettingsEdits())) return false;
   closeSettingsModal({ ...options, discardConfirmed: true });
   return true;
@@ -575,6 +576,13 @@ export function toggleSettingsModal() {
   }
 }
 
+let closeRequests = 0;
+
+/** How often Settings was asked to close. A Save that has to wait must not go on then. */
+export function settingsCloseRequests(): number {
+  return closeRequests;
+}
+
 let onSettingsClosed: (() => void) | null = null;
 
 /** Runs `listener` after Settings closed, saved or not. */
@@ -583,6 +591,7 @@ export function setSettingsClosedListener(listener: () => void): void {
 }
 
 export function closeSettingsModal(options: CloseSettingsOptions = {}) {
+  closeRequests += 1;
   if (
     !options.saved &&
     !options.discardConfirmed &&

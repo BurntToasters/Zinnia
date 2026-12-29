@@ -943,7 +943,9 @@
     "./specs/job-in-another-window.spec.js",
     "./specs/format-and-name.spec.js",
     "./specs/basic-keyboard.spec.js",
-    "./specs/settings-during-a-job.spec.js"
+    "./specs/settings-during-a-job.spec.js",
+    "./specs/basic-failures.spec.js",
+    "./specs/encrypted-second-try.spec.js"
   ],
-  "suiteCount": 288
+  "suiteCount": 290
 }

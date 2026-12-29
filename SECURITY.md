@@ -270,6 +270,10 @@ asked for again by the next test or extraction. It is kept in memory only, and
 only while the archive stays in the list and its file is unchanged. It is never
 used for another file, and no password field shows it.
 
+The password fields are emptied after a job. The password for a new archive stays
+in its field until the archive is complete: after a failed or cancelled job, the
+next try would otherwise create an archive that is not encrypted.
+
 The password necessarily exists transiently in Zinnia and 7-Zip process memory
 and in the OS pipe buffer. A process with sufficient same-user debugging or
 memory-inspection access, a crash dump, or a compromised user session may still

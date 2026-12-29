@@ -56,6 +56,7 @@ import {
   archiveVolumeConfirmationText,
   inspectArchiveOutputSelection,
 } from "./output-selection";
+import { isPasswordSwitchArg } from "./command-sanitize";
 import { sanitizeCommandArgsForPreview } from "./preview";
 import {
   userFacing7zErrorDetail,
@@ -113,6 +114,32 @@ export async function runActionAfterNativeSave() {
   return runSingleOperation(true);
 }
 
+const NO_PASSWORD_TITLE = "Create an archive without a password?";
+
+/**
+ * A complete archive takes its password along. If the same files go into another one, nothing
+ * but this question tells the user that it will not be encrypted.
+ */
+async function confirmNoPassword(): Promise<boolean> {
+  const { inputs, encryptedInputs } = state;
+  if (!inputs.some((path) => encryptedInputs.has(path))) return true;
+  const isAccepted = await confirmWithE2eQueue(
+    () =>
+      confirm(
+        "The last archive of these files has a password. The new one will have none, so anyone who gets it can open it.",
+        {
+          title: NO_PASSWORD_TITLE,
+          kind: "warning",
+          okLabel: "Create without password",
+          cancelLabel: "Cancel",
+        },
+      ),
+    NO_PASSWORD_TITLE,
+  );
+  if (isAccepted) for (const path of inputs) encryptedInputs.delete(path);
+  return isAccepted;
+}
+
 async function runSingleOperation(outputConfirmed: boolean) {
   if (state.running) return;
 
@@ -128,10 +155,10 @@ async function runSingleOperation(outputConfirmed: boolean) {
   state.batchCancelled = false;
   state.cancelRequested = false;
   setRunning(true);
-  // Password fields are cleared only once 7-Zip has been started for this run.
-  // Pre-run errors and declined confirms must leave what the user typed.
+  // Pre-run errors and declined confirms must leave the password that the user typed.
   let sevenZipStarted = false;
   let updateMode = false;
+  let isEncrypted = false;
   let archive = "";
   const passwordCarry = { value: "" };
   try {
@@ -184,6 +211,11 @@ async function runSingleOperation(outputConfirmed: boolean) {
     } else {
       args = buildArgs();
       updateMode = $<HTMLInputElement>("update-mode").checked;
+      isEncrypted = args.some(isPasswordSwitchArg);
+      if (!isEncrypted && !updateMode && !(await confirmNoPassword())) {
+        setStatus("Cancelled", 2000);
+        return;
+      }
       const outputPath = $<HTMLInputElement>("output-path").value;
       const outputSelection = await inspectArchiveOutputSelection(outputPath);
       expectedArchiveIdentity = outputSelection.token;
@@ -275,6 +307,8 @@ async function runSingleOperation(outputConfirmed: boolean) {
     if (result.code === 0) {
       if (mode === "extract") {
         rememberPassword(archive, expectedArchiveIdentity, passwordCarry.value);
+      } else if (isEncrypted) {
+        for (const path of state.inputs) state.encryptedInputs.add(path);
       }
       const acceptedWarning = isAcceptedWarningResult(result);
       const warningLine = acceptedWarning
@@ -342,8 +376,6 @@ async function runSingleOperation(outputConfirmed: boolean) {
         // Sticky until dismissed, so the skipped-link list is not lost.
         showToast(noticeLines.join(" "), "info", 0);
       }
-      // Clear every mirrored password field after a successful operation.
-      clearPasswordFields();
     } else {
       log(`7z exited with code ${result.code}`, "error");
       if (isDebugEnabled()) {
@@ -380,7 +412,10 @@ async function runSingleOperation(outputConfirmed: boolean) {
       );
     }
   } finally {
-    if (sevenZipStarted) clearPasswordFields();
+    // Nothing asks for the password of a new archive again. Until the archive is complete, it
+    // stays for the next try, which would not be encrypted without it.
+    const isIncomplete = mode === "add" && state.finishedMode === null;
+    if (sevenZipStarted && !isIncomplete) clearPasswordFields();
     if (mode === "extract") resetReplacePolicyAfterExtraction();
     setRunning(false);
   }

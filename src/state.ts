@@ -64,6 +64,8 @@ export const state = {
   inputs: [] as string[],
   /** The mode of the last job if it did everything with the list, which is still the same. */
   finishedMode: null as QuickActionMode | null,
+  /** The files and folders that Zinnia has put into an archive with a password. */
+  encryptedInputs: new Set<string>(),
   running: false,
   operationPreparing: false,
   incomingPathsApplying: false,

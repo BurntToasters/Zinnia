@@ -27,6 +27,7 @@ import {
 import { basename } from "../path-display";
 import { isInputListButton, refreshInputButtons } from "../input-lock";
 import { looksLikeWindowsPath } from "../extract-path";
+import { showToast } from "../toast";
 import { rememberRecentArchive } from "./recent";
 
 /** Operation labels stay on screen for the whole run, or for one archive of a batch. */
@@ -118,7 +119,12 @@ export function hideBasicProgress(section: "compress" | "extract"): void {
   }
 }
 
-type BasicCompletionVariant = "success" | "error" | "cancelled" | "partial";
+type BasicSection = "compress" | "extract";
+const BASIC_SECTIONS: BasicSection[] = ["compress", "extract"];
+
+/** `refused` is a job that has not begun, because something is missing or wrong. */
+type BasicCompletionVariant =
+  "success" | "partial" | "error" | "cancelled" | "refused";
 
 const COMPLETION_ICONS: Record<
   BasicCompletionVariant,
@@ -128,6 +134,7 @@ const COMPLETION_ICONS: Record<
   error: { icon: "alert-triangle", className: "lucide-icon text-danger" },
   cancelled: { icon: "ban", className: "lucide-icon" },
   partial: { icon: "alert-triangle", className: "lucide-icon text-danger" },
+  refused: { icon: "alert-triangle", className: "lucide-icon text-danger" },
 };
 
 const COMPLETION_TONE: Record<BasicCompletionVariant, string> = {
@@ -135,31 +142,13 @@ const COMPLETION_TONE: Record<BasicCompletionVariant, string> = {
   error: "error",
   cancelled: "cancelled",
   partial: "error",
+  refused: "error",
 };
 
-export function showBasicCompletion(
-  section: "compress" | "extract",
-  success: boolean,
-  title: string,
-  message: string,
-  pathLabel?: string,
-): void {
-  renderBasicCompletion(
-    section,
-    success ? "success" : "error",
-    title,
-    message,
-    pathLabel,
-  );
-}
-
 /** A user-requested stop. Neutral tone: it is not a failure. */
-function showBasicCancelled(
-  section: "compress" | "extract",
-  detail?: string,
-): void {
+function showBasicCancelled(section: BasicSection, detail?: string): void {
   const notice = detail?.trim() ?? "";
-  renderBasicCompletion(
+  showBasicCompletion(
     section,
     "cancelled",
     "Cancelled",
@@ -186,20 +175,30 @@ function completionPathForDisplay(path: string): string {
   return `…${folder.slice(folder.length - keep)}${name}`;
 }
 
-/** Where the shown results are. The fields already have the places for the next job. */
-const resultPlaces = { compress: "", extract: "" };
-/** The list that each shown result belongs to. */
-const resultInputs: Record<"compress" | "extract", string[]> = {
-  compress: [],
-  extract: [],
+type BasicResult = {
+  variant: BasicCompletionVariant;
+  /** Where the result is. The fields already have the places for the next job. */
+  place: string;
+  /** The list that it belongs to. */
+  inputs: string[];
+  /** The whole result as one message. */
+  text: string;
 };
 
-export function basicResultPlace(section: "compress" | "extract"): string {
-  return resultPlaces[section];
+const results: Partial<Record<BasicSection, BasicResult>> = {};
+
+export function basicResultPlace(section: BasicSection): string {
+  return results[section]?.place ?? "";
 }
 
-function renderBasicCompletion(
-  section: "compress" | "extract",
+/** The archive of a job. A list has none, because its result names the archives. */
+function archiveOfResult(section: BasicSection, place: string): string {
+  if (section === "compress") return basename(place);
+  return state.inputs.length === 1 ? basename(state.inputs[0]) : "";
+}
+
+export function showBasicCompletion(
+  section: BasicSection,
   variant: BasicCompletionVariant,
   title: string,
   message: string,
@@ -209,13 +208,20 @@ function renderBasicCompletion(
   if (!completion) return;
   const succeeded = variant === "success";
   const opensFolder = variant === "success" || variant === "partial";
-  const place = document.getElementById(
+  const field = document.getElementById(
     section === "compress" ? "basic-output-path" : "basic-extract-path",
   ) as HTMLInputElement | null;
-  resultPlaces[section] = place?.value ?? "";
-  resultInputs[section] = [...state.inputs];
+  const place = field?.value ?? "";
+  const archive = archiveOfResult(section, place);
+  results[section] = {
+    variant,
+    place,
+    inputs: [...state.inputs],
+    text: `${archive ? `${archive}: ` : ""}${title}. ${message}`,
+  };
 
   completion.classList.remove(
+    "is-outdated",
     "basic-completion--success",
     "basic-completion--error",
     "basic-completion--cancelled",
@@ -271,6 +277,7 @@ function renderBasicCompletion(
   }
 
   triggerIconRefresh();
+  updateMessageScrolling(section);
 
   const runBtn =
     section === "compress"
@@ -282,19 +289,80 @@ function renderBasicCompletion(
   focusNewResult();
 }
 
-/** Hide it when the user changes something, because it hides the button for the next job. */
-export function hideBasicCompletion(section: "compress" | "extract"): void {
+/** A text that is too long for its area can be scrolled with the keyboard too. */
+function updateMessageScrolling(section: BasicSection): void {
+  const message = document.getElementById(`basic-${section}-completion-msg`);
+  if (!message) return;
+  if (message.scrollHeight > message.clientHeight + 1) {
+    message.tabIndex = 0;
+    message.setAttribute("role", "group");
+    message.setAttribute(
+      "aria-labelledby",
+      `basic-${section}-completion-title`,
+    );
+  } else {
+    for (const name of ["tabindex", "role", "aria-labelledby"]) {
+      message.removeAttribute(name);
+    }
+  }
+}
+
+export function hideBasicCompletion(section: BasicSection): void {
   const completion = document.getElementById(`basic-${section}-completion`);
   if (completion) completion.classList.remove("is-active");
 }
 
-export function hideResultsOfOtherLists(): void {
-  for (const section of ["compress", "extract"] as const) {
-    const inputs = resultInputs[section];
+/** For another list, or for another workspace. */
+export function hideBasicResults(): void {
+  for (const section of BASIC_SECTIONS) hideBasicCompletion(section);
+}
+
+/**
+ * The user has changed something or was in another view, so the button for the next job comes
+ * back. What has failed stays next to it, because the user may need it for the next attempt.
+ */
+export function allowNextBasicJob(section: BasicSection): void {
+  const variant = results[section]?.variant;
+  if (variant === "error" || variant === "partial") {
+    document
+      .getElementById(`basic-${section}-completion`)
+      ?.classList.add("is-outdated");
+    updateMessageScrolling(section);
+  } else {
+    hideBasicCompletion(section);
+  }
+}
+
+/** Updates the results after a change of the list. Those of other files go away. */
+export function updateResultsForList(): void {
+  const listed = new Set(state.inputs);
+  for (const section of BASIC_SECTIONS) {
+    const inputs = results[section]?.inputs ?? [];
     const isSameList =
       inputs.length === state.inputs.length &&
       inputs.every((path, index) => path === state.inputs[index]);
-    if (!isSameList) hideBasicCompletion(section);
+    if (isSameList) continue;
+    if (inputs.some((path) => listed.has(path))) allowNextBasicJob(section);
+    else hideBasicCompletion(section);
+  }
+}
+
+/**
+ * Files that have waited for a job take its place at once. A failure that nobody could read
+ * becomes a message.
+ */
+export function keepUnreadFailure(): void {
+  if (getWorkspaceMode() !== "basic") return;
+  for (const section of BASIC_SECTIONS) {
+    const result = results[section];
+    const isShown = document.querySelector(
+      `#basic-${section}-completion.is-active:not(.is-outdated)`,
+    );
+    if (!result || !isShown) continue;
+    if (result.variant === "success" || result.variant === "cancelled") {
+      continue;
+    }
+    showToast(result.text, "error", 0);
   }
 }
 
@@ -702,7 +770,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     const leftOut = takeCompletionIncomplete();
     const warningLine = takeCompletionWarning();
     if (partialSummary) {
-      renderBasicCompletion(
+      showBasicCompletion(
         section,
         "partial",
         "Extraction incomplete",
@@ -717,7 +785,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       // stays reachable, but neither is the whole selection. The completion
       // stays until the user dismisses it.
       const extracting = section === "extract";
-      renderBasicCompletion(
+      showBasicCompletion(
         section,
         "partial",
         extracting ? "Extraction incomplete" : "Archive incomplete",
@@ -738,7 +806,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       const extracting = section === "extract";
       showBasicCompletion(
         section,
-        true,
+        "success",
         extracting
           ? "Extraction complete with warnings"
           : "Archive created with warnings",
@@ -753,7 +821,7 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     } else {
       showBasicCompletion(
         section,
-        true,
+        "success",
         section === "compress" ? "Archive created" : "Extraction complete",
         [
           section === "compress"
@@ -779,9 +847,9 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
     }
     if (failureTitle) {
       // Some archives of a batch were extracted, so Open folder stays useful.
-      renderBasicCompletion(section, "partial", failureTitle, detail);
+      showBasicCompletion(section, "partial", failureTitle, detail);
     } else {
-      showBasicCompletion(section, false, "Operation failed", detail);
+      showBasicCompletion(section, "error", "Operation failed", detail);
     }
   } else if (text === "Cancelled") {
     hideBasicProgress(section);

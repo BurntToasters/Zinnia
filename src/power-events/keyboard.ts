@@ -20,14 +20,11 @@ const BASIC_PRIMARY_RUN_BUTTON_IDS: Partial<Record<BasicView, string>> = {
   browse: "basic-browse-extract-all",
 };
 
-/** True while the result of a job is shown that has produced something. */
+/** True while the result of a job has produced something, and nothing has changed since. */
 function isBasicJobDone(view: BasicView): boolean {
+  const result = `#basic-${view}-completion.is-active:not(.is-outdated)`;
   const openFolder = `#basic-${view}-open-dest:not([hidden])`;
-  return (
-    document.querySelector(
-      `#basic-${view}-completion.is-active ${openFolder}`,
-    ) !== null
-  );
+  return document.querySelector(`${result} ${openFolder}`) !== null;
 }
 
 function runBasicPrimaryAction(): void {

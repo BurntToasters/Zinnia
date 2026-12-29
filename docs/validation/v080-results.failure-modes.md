@@ -98,6 +98,8 @@ W12. The user quits during a job and agrees to cancel it. At this moment the wai
 window starts, or an archive that has come from the file manager. Zinnia stays open and asks again.
 W13. The user has agreed to quit, but Zinnia stays open, for example because the job could not be
 stopped. Every later job waits for good.
+W14. Archives from the file manager wait for the job of another window. The user saves something in
+Settings meanwhile, or runs the setup again. The archives do not start any more, and nothing says so.
 
 Accepted: a job that waits in the main window is dropped without a question when this window is
 closed. It has not begun, so nothing is lost but the wait. A job that starts in the moment in which
@@ -110,8 +112,9 @@ Suite: `basic-drop`.
 A1. A second drop replaces the files of the first one.
 A2. The same file is dropped twice and is listed twice.
 A3. An archive is dropped on a list of files. The view changes and the list is gone.
-A4. The last job has finished and its result is on screen. A new drop is added to the
-files of that job, so they are packed again.
+A4. The last job has finished. A new drop is added to the files of that job, so they are packed
+again. The same after the user has made a choice for the next archive, which takes the result off
+the screen.
 A5. The last job has failed or was cancelled. The user drops the missing file, and the
 list of that job is gone.
 A6. The added files exceed the limit, and nothing says so.
@@ -134,6 +137,47 @@ the name, the place or the password that the user has typed for the old list. In
 concerns the name and the place.
 A16. The new list has a file of the old one, so the user goes on with it. The password is gone,
 and the archive is not encrypted.
+A17. After a job the user types the password for the next archive, and then its files come by a drop
+or from the file manager. The password is gone, and the archive is not encrypted.
+
+## Failed jobs in Basic
+
+Suite: `basic-failures`.
+
+J1. Some archives of a list have failed. The user takes one out, changes something else for the next
+attempt, or looks at an archive in Browse, as the text recommends. The result goes away, and nothing
+else says which archives have failed, and why.
+J2. The result stays, but it hides the button for the next job, or the shortcut does nothing.
+J3. The result stays next to the button, and there is no room left for the list. Or the reasons are
+so long that they push the buttons out of the window, or their end cannot be read with the keyboard.
+J4. The next job has begun or has ended, or the user has opened other archives, or the same one again
+after it was repaired. The old failure is still there. The next job can also have been in Power.
+J5. A job has not begun because something is missing. The user adds it, and Zinnia still says that it
+is missing.
+J6. Files from the file manager wait for the job, and it fails. They take its place at once, so the
+user cannot read why it has failed, or does not notice it at all.
+J7. The user has cancelled the job, and files from the file manager take its place. Zinnia reports a
+failure.
+
+## A second try for an encrypted archive
+
+Suite: `encrypted-second-try`.
+
+After a job, Zinnia empties the password fields. An extraction asks for the password again. A new
+archive does not: without a password it is simply not encrypted. So its password has to stay until the
+archive is complete, in Basic and in Power.
+
+E1. The job fails. The user removes the cause and starts again. The password has gone without a word,
+and everybody can open the new archive.
+E2. The same happens after the user has cancelled the job, for example to choose another level.
+E3. Zinnia has created the archive without a file that it could not read. The next try replaces it
+with an archive that is not encrypted.
+E4. The password stays after an archive that is complete, and the next archive gets it.
+E5. The user clears the list in Basic after the failed job, and other files get its password.
+E6. The archive is complete, so its password has gone. The user chooses another format, or adds a file
+that was forgotten, and starts again. The new archive is not encrypted, and Zinnia does not say so.
+E7. Zinnia asks about the password although it should not: for files that have never been in an
+encrypted archive, or again after the user has agreed.
 
 ## Settings of Power after a job in Basic
 

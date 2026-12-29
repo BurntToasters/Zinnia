@@ -18,6 +18,7 @@ import {
   queueConfirmResult,
   queueDialogResult,
   setInputValue,
+  setSelectValue,
   startPowerCompress,
   switchToBasicWorkspace,
   switchToPowerWorkspace,
@@ -38,7 +39,7 @@ import { removeFolder, writeFiles } from "../helpers/files.js";
 
 // Files that are dropped while Compress is open in Basic are added to its list. The suite also
 // covers "Compress with Zinnia" of the file manager.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A16).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (A1 to A17).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "basic-drop");
@@ -121,6 +122,7 @@ describe("files that are dropped on Basic", function () {
     }
     await openBasicView("compress");
     await clearList();
+    await setSelectValue("#basic-format", "7z");
   });
 
   it("are added to the list of Compress", async () => {
@@ -198,6 +200,39 @@ describe("files that are dropped on Basic", function () {
     assert.equal(next.result, null);
   });
 
+  const ways = {
+    "a drop": () => dropFiles(inRoot("d.txt")),
+    "a drop on Home": async () => {
+      await openBasicView("home");
+      await dropFiles(inRoot("d.txt"));
+    },
+    "the file manager": () => compressFromFileManager("d.txt"),
+  };
+  for (const [way, add] of Object.entries(ways)) {
+    it(`get the choices that were made for them after a job, with ${way}`, async () => {
+      await dropFiles(inRoot("a.txt", "b.txt"));
+      const done = await compressTo(path.join(ROOT, "new.7z"));
+      await setSelectValue("#basic-format", "zip");
+      await setInputValue("#basic-password", "secret");
+      await add();
+      const next = await basicState();
+      const form = await compressForm();
+      const result = await compress();
+      const [archive] = inRoot("d.txt.zip");
+      const listing = fs.existsSync(archive)
+        ? run7z(requireHostSidecar(), ["l", "-slt", archive]).stdout
+        : "";
+      const name = way.toLowerCase().replaceAll(" ", "-");
+      record(`after-choice-${name}`, { done, next, form, result });
+      assert.equal(done.title, "Archive created");
+      assert.deepEqual([next.view, next.files], ["compress", ["d.txt"]]);
+      assert.deepEqual(form, { place: archive, password: "secret" });
+      assert.equal(result.title, "Archive created");
+      assert.deepEqual(parseSltMemberPaths(listing), ["d.txt"]);
+      assert.match(listing, /Encrypted = \+/);
+    });
+  }
+
   it("are added to the list of a job that failed", async () => {
     await dropFiles(inRoot("a.txt"));
     const result = await compressTo(path.join(ROOT, "missing", "new.7z"));
@@ -205,7 +240,8 @@ describe("files that are dropped on Basic", function () {
     record("after-failure", { result, next });
     assert.notEqual(result.title, "Archive created");
     assert.deepEqual([next.view, next.files], ["compress", ["a.txt", "b.txt"]]);
-    assert.equal(next.result, null);
+    // The reason can still be read.
+    assert.equal(next.result, result.title);
   });
 
   // Zinnia has made the name from the first file, so it must fit the list of now.
