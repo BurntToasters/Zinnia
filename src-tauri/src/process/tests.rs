@@ -3907,14 +3907,15 @@ fn target_local_recovery_hydrates_append_only_identity_log() {
         .open(move_identity_log_path(&staged))
         .expect("identity log");
     writeln!(log, "{}", serde_json::to_string(&record).unwrap()).expect("identity record");
+    log.sync_all().expect("sync identity record");
+    let move_identity_log_identity =
+        super::journal::regular_file_identity_with_fingerprint(&move_identity_log_path(&staged))
+            .expect("identity log identity");
     // Simulate a crash during the next append. Recovery must ignore only this
     // incomplete final record and still use the prior durable identity.
     write!(log, "{{\"index\":").expect("torn record");
     log.sync_all().expect("sync identity log");
     drop(log);
-    let move_identity_log_identity =
-        super::journal::regular_file_identity_with_fingerprint(&move_identity_log_path(&staged))
-            .expect("identity log identity");
 
     rollback_persisted_move_plan(
         &staged,
