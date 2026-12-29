@@ -168,6 +168,10 @@ describe("Basic and the keyboard", function () {
     await waitForArchiveIdle();
     await prepareBasicExtract(writeSlowArchive(ROOT), OUTPUT);
     await pressButton("basic-run-extract");
+    await browser.waitUntil(
+      async () => (await focus()) === "basic-extract-cancel",
+      { timeout: 10_000, interval: 50, timeoutMsg: "Cancel has no focus" },
+    );
     await browser.execute(() => {
       const button = document.querySelector(".toast button");
       button.id = "e2e-message-button";
