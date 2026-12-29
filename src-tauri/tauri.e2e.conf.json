@@ -25,6 +25,7 @@
   },
   "plugins": {
     "updater": {
+      "dangerousInsecureTransportProtocol": true,
       "endpoints": [
         "http://127.0.0.1:21417/latest/latest-{{target}}-{{arch}}.json",
         "http://127.0.0.1:21417/latest/latest-{{target}}.json",

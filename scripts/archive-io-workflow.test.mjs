@@ -1866,6 +1866,23 @@ test("package scripts expose benchmark and comparison entry points", () => {
   );
 });
 
+test("a release build accepts the update addresses of the test app and of the real one", () => {
+  const updaterOf = (config) => JSON.parse(read(config)).plugins.updater;
+  const isSecure = (address) => address.startsWith("https://");
+  const real = updaterOf("src-tauri/tauri.conf.json");
+  const tested = {
+    ...real,
+    ...updaterOf("src-tauri/tauri.e2e.conf.json"),
+  };
+  assert.ok(real.endpoints.length > 0 && real.endpoints.every(isSecure));
+  assert.ok(!real.dangerousInsecureTransportProtocol);
+  assert.ok(
+    tested.endpoints.every(isSecure) ||
+      tested.dangerousInsecureTransportProtocol,
+    "the release build of the test app does not start",
+  );
+});
+
 test("link-bearing compatibility fixture requires real 7-Zip link metadata", () => {
   const benchmark = read("bench/archive-io/benchmark.mjs");
   assert.match(benchmark, /compatibility-links\.tar/);

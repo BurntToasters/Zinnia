@@ -205,3 +205,15 @@ green. The cases are in `scripts/archive-io-workflow.test.mjs`.
 3. The name does not exist. The baseline is unavailable, as before.
 4. The branch moves while the benchmark runs. The commit in the report is still the one that was
    checked out.
+
+## H16: the app of the benchmark does not start
+
+Context: the test app looks for updates on this computer, at an address with `http`. The updater
+allows that in a debug build, which the E2E suites use. The benchmark makes a release build, and
+there the updater refuses the address, so the app ends at its start. The case is in
+`scripts/archive-io-workflow.test.mjs`. The benchmark job of a full CI run shows it as well.
+
+1. The test app has an update address with `http`, but its settings do not allow that. The release
+   build cannot start.
+2. The app that users get allows `http` for updates. Someone in the same network could then hide
+   an update from them. Its addresses must use `https`, and it must not allow anything else.
