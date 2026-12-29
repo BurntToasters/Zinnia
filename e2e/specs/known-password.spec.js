@@ -30,12 +30,17 @@ import {
   dropFiles,
   openBasicView,
 } from "../helpers/basic.js";
-import { openInBrowse, pressKey } from "../helpers/browse.js";
+import {
+  browseView,
+  namesOf,
+  openInBrowse,
+  pressKey,
+} from "../helpers/browse.js";
 import { writeEvidence } from "../helpers/recovery-harness.js";
 import { removeFolder, writeFiles, wrongFiles } from "../helpers/files.js";
 
 // A password that opened an archive is not asked for again.
-// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K10).
+// Failure inventory: docs/validation/v080-results.failure-modes.md (K1 to K11).
 
 const EVIDENCE_DIR = process.env.ZINNIA_E2E_EVIDENCE_DIR;
 const ROOT = path.join(process.env.ZINNIA_E2E_WORK, "known-password");
@@ -373,6 +378,51 @@ describe("the password of an archive", function () {
       assert.deepEqual(wrong, []);
     });
   }
+
+  it("is not asked for again by itself after Cancel in Browse", async () => {
+    writeArchive(ARCHIVE, "one", Object.keys(FILES), ["-mhe=on"]);
+    const field = "basic-browse-password";
+    const isFieldShown = () =>
+      browser.execute(
+        (id) => document.getElementById(id).getClientRects().length > 0,
+        field,
+      );
+    await switchToBasicWorkspace();
+    await openBasicView("home");
+    sendOpenRequest({ dropped: [ARCHIVE] });
+    await browser.waitUntil(isInputModalOpen, {
+      timeout: 30_000,
+      timeoutMsg: "the archive did not ask for its password",
+    });
+    await finish();
+
+    const shown = {};
+    await switchToPowerWorkspace();
+    await switchToBasicWorkspace();
+    await finish();
+    shown.afterPower = await isFieldShown();
+    await switchToPowerWorkspace();
+    await clickPowerMode("extract");
+    await switchToBasicWorkspace();
+    await finish();
+    shown.afterExtractInPower = await isFieldShown();
+    await openBasicView("extract");
+    await openBasicView("browse");
+    await finish();
+    shown.afterExtract = await isFieldShown();
+
+    await setInputValue(`#${field}`, "one");
+    await run("basic-browse-unlock");
+    const names = namesOf(await browseView());
+    const { prompts } = await record("declined", { shown, names });
+    assert.deepEqual(prompts, [ASKED]);
+    assert.deepEqual(shown, {
+      afterPower: true,
+      afterExtractInPower: true,
+      afterExtract: true,
+    });
+    assert.deepEqual(names, Object.keys(FILES));
+  });
 
   it("is asked for when a file needs another one", async () => {
     const archive = path.join(ROOT, "two-passwords.zip");

@@ -40,7 +40,11 @@ import {
 import { debugLog, debugLogCommand, isDebugEnabled } from "../debug-mode";
 import type { ArchiveInfo } from "../browse-model";
 import { showToast } from "../toast";
-import { knownPassword, rememberPassword } from "../known-password";
+import {
+  declinePassword,
+  knownPassword,
+  rememberPassword,
+} from "../known-password";
 import { clearBrowsePasswordFields } from "../ui/inputs";
 
 export type ArchiveTestResult = "passed" | "failed" | "cancelled" | "error";
@@ -272,6 +276,7 @@ export async function browseArchive(
     if (state.cancelRequested) {
       clearBrowseListing();
       if (result.passwordRequired) {
+        declinePassword(archive);
         setBrowsePasswordFieldVisible("locked");
       }
       setStatus("Cancelled", 2000);

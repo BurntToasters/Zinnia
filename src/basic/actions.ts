@@ -8,6 +8,7 @@ import {
   getMode,
   setMode,
   renderInputs,
+  setBrowsePasswordFieldVisible,
   setStatus,
   triggerIconRefresh,
 } from "../ui";
@@ -22,7 +23,7 @@ import {
 import { isCompoundTarName } from "../archive/args";
 import { isInView } from "../archive/browse-view";
 import { runActionAfterNativeSave } from "../archive/ops";
-import { findKnownPassword } from "../known-password";
+import { findKnownPassword, isPasswordDeclined } from "../known-password";
 import { MISSING_FILE_REASON, missingFilesMessage } from "../path-display";
 import {
   clearPasswordFields,
@@ -117,7 +118,10 @@ export async function showArchiveInBrowse(): Promise<void> {
   const archive = state.inputs[0];
   if (!archive || getBasicView() !== "browse" || isInView(archive)) return;
   // The list can also hold files for a new archive.
-  if (isArchiveForRouting(archive, true)) await runBasicBrowseArchive();
+  if (!isArchiveForRouting(archive, true)) return;
+  // Only the user can start the question again that they have closed.
+  if (isPasswordDeclined(archive)) setBrowsePasswordFieldVisible("locked");
+  else await runBasicBrowseArchive();
 }
 
 export async function partitionByArchive(

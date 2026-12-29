@@ -7,6 +7,9 @@ import { state } from "./state";
  */
 const accepted = new Map<string, { identity: string; password: string }>();
 
+/** Archives of the list for which the user has closed the password question. */
+const declined = new Set<string>();
+
 export function rememberPassword(
   archive: string,
   identity: string,
@@ -14,6 +17,15 @@ export function rememberPassword(
 ): void {
   if (!password || !identity || !state.inputs.includes(archive)) return;
   accepted.set(archive, { identity, password });
+  declined.delete(archive);
+}
+
+export function declinePassword(archive: string): void {
+  if (state.inputs.includes(archive)) declined.add(archive);
+}
+
+export function isPasswordDeclined(archive: string): boolean {
+  return declined.has(archive);
 }
 
 /** The password that opened exactly this file, or "". */
@@ -39,7 +51,9 @@ export async function findKnownPassword(archive: string): Promise<string> {
 }
 
 export function forgetUnlistedPasswords(): void {
-  for (const archive of accepted.keys()) {
-    if (!state.inputs.includes(archive)) accepted.delete(archive);
+  for (const known of [accepted, declined]) {
+    for (const archive of known.keys()) {
+      if (!state.inputs.includes(archive)) known.delete(archive);
+    }
   }
 }

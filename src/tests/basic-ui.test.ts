@@ -152,6 +152,7 @@ vi.mock("../archive/ops", () => ({
 
 vi.mock("../known-password", () => ({
   findKnownPassword: vi.fn().mockResolvedValue(""),
+  isPasswordDeclined: vi.fn().mockReturnValue(false),
 }));
 
 vi.mock("../prompt-modal", () => ({

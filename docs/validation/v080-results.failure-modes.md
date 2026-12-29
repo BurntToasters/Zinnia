@@ -138,6 +138,9 @@ K9. The user has looked at another mode before they add files. Zinnia has forgot
 archive is encrypted: it asks for a known password again, or adds the files unencrypted.
 K10. The names in the archive are readable, so its list opens with any password. The user types a
 wrong one in Browse and presses Enter. The field goes away as if the password was right.
+K11. The user cancels the question in Browse of Basic and goes to another view or to Power. Zinnia
+asks again by itself as soon as they come back. Found by `ui-surfaces`, in which the question
+covered the next step.
 
 ## Status and messages
 
