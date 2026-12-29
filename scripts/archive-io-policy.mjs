@@ -400,6 +400,14 @@ function completeMeasurementRow(row, warmupIterations = null) {
   );
 }
 
+/** The commit of `ref`. A checkout of one branch knows the others only as `origin/<name>`. */
+export function findBaseline(ref, revisionOf) {
+  return (
+    revisionOf(`${ref}^{commit}`) ??
+    revisionOf(`refs/remotes/origin/${ref}^{commit}`)
+  );
+}
+
 export function pinBaselineCheckoutRevision(resolveHeadRevision) {
   if (typeof resolveHeadRevision !== "function") {
     throw new Error("Baseline checkout requires a HEAD revision resolver.");

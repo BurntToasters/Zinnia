@@ -26,6 +26,7 @@ import {
 import { compareBenchmarkReports } from "../bench/archive-io/benchmark.mjs";
 import {
   assertBaselineReport,
+  findBaseline,
   assertComparedBaseline,
   pinBaselineCheckoutRevision,
   writeFailureArtifacts,
@@ -1038,6 +1039,58 @@ test("manual baseline runs pin the checked-out SHA once", () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// H15 in docs/validation/ci-harness.failure-modes.md.
+test("the baseline can be a branch that exists only on the server", () => {
+  const directory = mkdtempSync(join(tmpdir(), "zinnia-baseline-branch-"));
+  const server = join(directory, "server");
+  const checkout = join(directory, "checkout");
+  const revisionIn = (cwd) => (ref) => {
+    const args = ["rev-parse", "--verify", "--quiet", ref];
+    const { status, stdout } = spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    return status === 0 ? stdout.trim() : null;
+  };
+  const git = (cwd, ...args) => {
+    const identity = ["-c", "user.name=Test", "-c", "user.email=t@example.com"];
+    const options = { cwd, encoding: "utf8", windowsHide: true };
+    const result = spawnSync("git", [...identity, ...args], options);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const commit = (cwd, message) =>
+    git(cwd, "commit", "--allow-empty", "-m", message);
+  try {
+    git(directory, "init", "-b", "main", server);
+    commit(server, "released");
+    git(server, "tag", "-a", "v1", "-m", "v1");
+    git(server, "checkout", "-b", "work");
+    commit(server, "candidate");
+    git(directory, "clone", "--branch", "work", server, checkout);
+    commit(checkout, "only here");
+
+    const released = revisionIn(server)("main");
+    const candidate = revisionIn(server)("work");
+    const local = revisionIn(checkout)("HEAD");
+    assert.equal(new Set([released, candidate, local]).size, 3);
+    for (const [ref, revision] of [
+      ["main", released],
+      ["v1", released],
+      [candidate, candidate],
+      ["work", local],
+      ["origin/work", candidate],
+      ["missing", null],
+    ]) {
+      assert.equal(findBaseline(ref, revisionIn(checkout)), revision, ref);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  const script = read("scripts/run-archive-io-benchmark.mjs");
+  assert.match(script, /findBaseline\(baselineRef, gitRevision\)/);
 });
 
 test("promotion validates ratio of medians for high-variance benchmark rows", () => {

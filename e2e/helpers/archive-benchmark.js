@@ -745,6 +745,20 @@ function windowsChildCreatedAfterParent(processInfo, parentIdentity) {
   );
 }
 
+/**
+ * Windows gives the number of an ended process to a new one, and a child keeps the number of
+ * its ended parent. So a process that is older than `parent` is no child of it.
+ */
+function isOlderWindowsProcess(processInfo, parent) {
+  const createdAt = windowsCreationTimeMs(processInfo.created);
+  const parentCreatedAt = windowsCreationTimeMs(parent.created);
+  return (
+    createdAt !== null &&
+    parentCreatedAt !== null &&
+    createdAt < parentCreatedAt
+  );
+}
+
 function processTreeFromTable(
   table,
   leaderIdentity,
@@ -803,33 +817,32 @@ function processTreeFromTable(
   const processes = [...processesByIdentity.values()].sort(
     (left, right) => left.pid - right.pid,
   );
-  const knownParentPids = new Set([
-    leaderIdentity.pid,
-    ...[...state.observed.values()].map((processInfo) => processInfo.pid),
-  ]);
-  const unresolvedParentPids = new Set();
-  const unresolvedDescendants = [];
+  const possibleParents = [leaderIdentity, ...state.observed.values()];
+  const unresolvedDescendants = new Set();
   let hasUnresolved = true;
   while (hasUnresolved) {
     hasUnresolved = false;
     for (const processInfo of table) {
+      if (unresolvedDescendants.has(processInfo)) continue;
       const identity = windowsProcessIdentity(processInfo);
       const identityKey = identity && windowsProcessIdentityKey(identity);
       if (identityKey && processesByIdentity.has(identityKey)) continue;
-      if (
-        !knownParentPids.has(processInfo.parentPid) &&
-        !unresolvedParentPids.has(processInfo.parentPid)
-      ) {
-        continue;
-      }
-      unresolvedDescendants.push(processInfo);
-      if (!unresolvedParentPids.has(processInfo.pid)) {
-        unresolvedParentPids.add(processInfo.pid);
-        hasUnresolved = true;
-      }
+      const isPossibleChild = possibleParents.some(
+        (parent) =>
+          parent.pid === processInfo.parentPid &&
+          !isOlderWindowsProcess(processInfo, parent),
+      );
+      if (!isPossibleChild) continue;
+      unresolvedDescendants.add(processInfo);
+      possibleParents.push(processInfo);
+      hasUnresolved = true;
     }
   }
-  return { reusedLeaderPid: false, processes, unresolvedDescendants };
+  return {
+    reusedLeaderPid: false,
+    processes,
+    unresolvedDescendants: [...unresolvedDescendants],
+  };
 }
 
 async function snapshotWindowsProcessTree(

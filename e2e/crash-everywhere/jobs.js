@@ -161,7 +161,7 @@ export const JOBS = {
   // The old file in there cannot be moved aside, after others were replaced already.
   "fails-in-the-middle": {
     ...extraction({ policy: "replace" }),
-    shows: "Operation failed: Zinnia does not have permission",
+    shows: "Operation failed: Cannot add files to",
     isUndone: true,
     prepare: (folder) =>
       fs.chmodSync(path.join(folder, "out", "docs", "deep"), 0o555),

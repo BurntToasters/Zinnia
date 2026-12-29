@@ -19,6 +19,7 @@ import {
   assertBaselineReport,
   assertComparedBaseline,
   benchmarkInventoryFromOptions,
+  findBaseline,
   pinBaselineCheckoutRevision,
   RELEASE_BENCHMARK_INVENTORY,
   writeFailureArtifacts,
@@ -300,9 +301,10 @@ async function runBaselineCheckout({
   let added = false;
   let pinnedBaselineRevision = null;
   try {
+    const baseline = findBaseline(baselineRef, gitRevision) ?? baselineRef;
     await runCommand(
       "git",
-      ["worktree", "add", "--detach", worktree, baselineRef],
+      ["worktree", "add", "--detach", worktree, baseline],
       REPO_ROOT,
     );
     added = true;

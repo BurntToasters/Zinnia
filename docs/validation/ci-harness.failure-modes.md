@@ -172,3 +172,36 @@ those suites run, for example on Windows. Everything else is skipped.
    Windows 11 ARM runner takes longer than the limit of the process listing or of the
    launcher that waits for it. Measured on five runners: 5 to 22 s for the first listing
    and 0.6 s for later ones. Checked by any run of single suites on `windows-11-arm`.
+
+## H14: Windows processes that are older than the benchmark count as its children
+
+Context: after the benchmark, the runner looks for processes that it left running. Windows
+gives the number (PID) of an ended process to a new one. `csrss.exe` and `winlogon.exe` keep
+the number of their ended parent for as long as the session lasts. On `windows-11-arm`, a
+helper of the benchmark got this number, and a run without any failure ended with "process
+tree did not stop". The cases are in `scripts/e2e-runner-reliability.test.mjs`.
+
+1. A process is older than every known process with the number of its parent. It is no child of
+   them and must not count.
+2. A child that started later is still running. It must count, also when an older process has
+   the same parent number.
+3. One of the two times is missing or cannot be read. The process must count.
+4. The number was used twice during the run, and the process is a child of the first one. It must
+   count.
+5. The children of an old system process that does not count. They must not count either.
+6. The same mistake while the benchmark runs. The capture is then marked as incomplete, which
+   also ends in a failure.
+
+## H15: the manual comparison compares nothing
+
+Context: `archive-io-benchmark.yml` checks out the candidate and gets `main` as the name of the
+baseline. In this checkout only the branch of the candidate has a local name. The others are
+known as `origin/<name>`. All reports of a run said "baseline unavailable", and the run was
+green. The cases are in `scripts/archive-io-workflow.test.mjs`.
+
+1. The baseline is a branch that exists only on the server. It must be found.
+2. The baseline is a local branch, a tag or a commit. It must be found as before, and a local
+   name goes before the one on the server.
+3. The name does not exist. The baseline is unavailable, as before.
+4. The branch moves while the benchmark runs. The commit in the report is still the one that was
+   checked out.

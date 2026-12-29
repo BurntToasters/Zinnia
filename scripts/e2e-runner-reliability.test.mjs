@@ -578,6 +578,73 @@ test("Windows cleanup fails closed when a new subchild appears after leader exit
   );
 });
 
+// Windows gives the number of an ended process to a new one. (H14 in
+// docs/validation/ci-harness.failure-modes.md)
+const HELPER = windowsProcess(51_235, 51_234, 12);
+const SECOND_USE = windowsProcess(0, 0, 20).created;
+const SYSTEM = [
+  windowsProcess(40, HELPER.pid, 1),
+  windowsProcess(41, HELPER.pid, 1),
+  windowsProcess(42, 41, 2),
+];
+const LATE_CHILD = windowsProcess(51_236, HELPER.pid, 13);
+const FIRST_HELPER = windowsProcess(HELPER.pid, 51_234, 11);
+for (const [name, isClean, during, after] of [
+  ["ignores older processes", true, [[HELPER, ...SYSTEM]], SYSTEM],
+  [
+    "finds a late child next to older processes",
+    false,
+    [[HELPER, ...SYSTEM]],
+    [...SYSTEM, LATE_CHILD],
+  ],
+  [
+    "does not ignore a process without a readable time",
+    false,
+    [[HELPER]],
+    [{ ...LATE_CHILD, created: "unknown" }],
+  ],
+  [
+    "finds the child of the first process with a number that was used twice",
+    false,
+    [[FIRST_HELPER], [{ ...HELPER, created: SECOND_USE }]],
+    [LATE_CHILD],
+  ],
+]) {
+  test(`Windows cleanup ${name} with the parent number of a helper`, async () => {
+    const child = windowsChild(51_234);
+    const leader = windowsProcess(child.pid, 1, 10);
+    let reads = 0;
+    await archiveBenchmark.captureWindowsProcessIdentity(child, {
+      platform: "win32",
+      captureIntervalMs: 2,
+      readWindowsProcessTable: async () => {
+        const table = during[Math.min(reads, during.length - 1)];
+        reads += 1;
+        return [leader, ...table];
+      },
+    });
+    while (reads <= during.length) await delay(2);
+    child.exitCode = 0;
+    const killed = [];
+    const stopped = await archiveBenchmark.terminateAndWaitForProcessTree(
+      child,
+      {
+        platform: "win32",
+        processTreeCleanupTimeoutMs: 200,
+        processTreeScanDelayMs: 2,
+        readWindowsProcessTable: async () => after,
+        killWindowsProcess: async (processInfo) => {
+          killed.push(processInfo.pid);
+          return true;
+        },
+      },
+    );
+    const reason = archiveBenchmark.windowsProcessCleanupFailure(child);
+    assert.equal(stopped, isClean, reason ?? "no reason");
+    assert.deepEqual(killed, [], "only proven children may be stopped");
+  });
+}
+
 test("Windows identity accepts a small spawn clock skew when the parent matches", async () => {
   const child = windowsChild(51_300);
   const spawnObservedAt = Date.UTC(2020, 0, 1, 0, 0, 10);
@@ -2014,9 +2081,9 @@ test("Windows E2E artifact passes with warned build steps but not unproven sessi
 test("Windows cleanup classifies a capture gap separately from survivors", async () => {
   const child = windowsChild(52_000);
   const leader = windowsProcess(child.pid, 1, 5);
-  // Parent PID matches the leader but it predates the leader, so ownership
-  // cannot be proven: the capture records a gap.
-  const unowned = windowsProcess(52_001, child.pid, 1);
+  // The leader can be its parent, but its time is not readable. So nobody can
+  // tell whether it belongs to the leader: the capture records a gap.
+  const unowned = { pid: 52_001, parentPid: child.pid, created: "unknown" };
   await archiveBenchmark.captureWindowsProcessIdentity(child, {
     platform: "win32",
     readWindowsProcessTable: async () => [leader, unowned],
