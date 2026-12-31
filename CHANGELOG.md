@@ -18,7 +18,7 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 
 ## Changes in `v0.7.2:`
 
-- **Fix:** (add release notes)
+- **7-Zip:** Updated bundled 7-Zip to `26.07`.
 
 ## Changes in `v0.7.1:`
 
