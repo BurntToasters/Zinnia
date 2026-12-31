@@ -274,6 +274,17 @@ pub(crate) fn harden_7z_args(args: &mut Vec<String>) {
     {
         args.insert(1, "-spod".to_string());
     }
+    // 7-Zip 26.07 ignores name case on macOS by default, so `-xr!__MACOSX` also
+    // drops `__macosx` and an update with `readme` replaces `README`. 7-Zip
+    // refuses a repeated `-ssc`, so a caller's own switch is left as the only one.
+    #[cfg(not(target_os = "windows"))]
+    if matches!(command, Some("a" | "u" | "x" | "t"))
+        && !switch_region(args)
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case("-ssc"))
+    {
+        args.insert(1, "-ssc".to_string());
+    }
     if crate::validation::is_password_protected_zip_create(args) {
         retain_switch_region(args, |arg| !arg.to_ascii_lowercase().starts_with("-mem="));
         let insert_at = switch_region_end(args);
