@@ -161,17 +161,22 @@ export function splitVolumeBaseName(archiveName: string): string | null {
   return null;
 }
 
+/**
+ * Stem of an archive file name: the base of a split volume (`a.7z.001` gives
+ * `a`), otherwise the name without its known archive suffix. "" when the name
+ * has no known archive suffix.
+ */
+export function archiveStemName(archiveName: string): string {
+  const volumeBase = splitVolumeBaseName(archiveName);
+  if (volumeBase) return stripKnownArchiveSuffix(volumeBase) || volumeBase;
+  return stripKnownArchiveSuffix(archiveName);
+}
+
 export function deriveExtractFolderName(archiveName: string): string {
   const cleanedName = archiveName;
   if (!cleanedName) return "";
 
-  const volumeBase = splitVolumeBaseName(cleanedName);
-  if (volumeBase) {
-    const volumeStem = stripKnownArchiveSuffix(volumeBase) || volumeBase;
-    return sanitizeExtractFolderName(volumeStem);
-  }
-
-  const stripped = stripKnownArchiveSuffix(cleanedName);
+  const stripped = archiveStemName(cleanedName);
   const folder = stripped || `${cleanedName}_extracted`;
   return sanitizeExtractFolderName(folder);
 }

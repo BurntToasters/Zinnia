@@ -278,7 +278,10 @@ function wireTitlebar(): void {
 
 /** File manager that hands paths to Zinnia on this platform, for log text. */
 function fileManagerName(): string {
-  return state.platformName === "macos" ? "Finder" : "Explorer";
+  // platformName is the Rust OS name: "macos", "windows", "linux", or "" before detection.
+  if (state.platformName === "macos") return "Finder";
+  if (state.platformName === "windows") return "Explorer";
+  return "file manager";
 }
 
 export async function init() {

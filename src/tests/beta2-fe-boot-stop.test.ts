@@ -777,7 +777,7 @@ describe("main window bootstrap ordering and banner", () => {
       expect(mocks.applyIncomingPaths).toHaveBeenCalledWith(
         ["/tmp/event.7z"],
         "extract",
-        "Explorer",
+        "file manager",
         { autoStart: true },
       ),
     );

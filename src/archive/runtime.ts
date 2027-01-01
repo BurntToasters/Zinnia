@@ -94,7 +94,10 @@ export function takeCompletionWarning(): string | null {
   return warning;
 }
 
+// Backend output limits (src-tauri/src/output.rs): 10 MiB for every command
+// except the listing `l`, which allows 64 MiB.
 const OUTPUT_TRUNCATION_LIMIT_MIB = 10;
+export const LISTING_OUTPUT_LIMIT_MIB = 64;
 const RUNTIME_PROBE_TIMEOUT_MS = 7000;
 let runtimeProbePromise: Promise<string> | null = null;
 
@@ -207,13 +210,16 @@ async function withTimeout<T>(
   }
 }
 
-export function logTruncationNotice(result: Run7zResult): void {
+export function logTruncationNotice(
+  result: Run7zResult,
+  limitMib = OUTPUT_TRUNCATION_LIMIT_MIB,
+): void {
   if (!result.stdout_truncated && !result.stderr_truncated) return;
   const streams: string[] = [];
   if (result.stdout_truncated) streams.push("stdout");
   if (result.stderr_truncated) streams.push("stderr");
   log(
-    `7z ${streams.join(" and ")} output exceeded ${OUTPUT_TRUNCATION_LIMIT_MIB} MiB and was truncated.`,
+    `7z ${streams.join(" and ")} output exceeded ${limitMib} MiB and was truncated.`,
     "error",
   );
 }

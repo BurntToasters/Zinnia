@@ -104,6 +104,37 @@ the Power progress line never shows a percent.
    flag. Clearing after the extract phase only when recompress starts would
    leave the password behind after an extract failure.
 
+## Proposed save name: split volumes and unknown suffixes
+
+Context: `convertDefaultName` in `mutations.ts` strips the suffix with its own
+pattern, which does not know `.rar` or split volumes. It proposed `photos.rar.7z`
+for `photos.rar` and `a.7z.001.7z` for `a.7z.001`. The stem now comes from the
+same helper that derives extract folder names, so both agree.
+
+1. `photos.rar` with format 7z must propose `photos.7z`, not `photos.rar.7z`.
+2. A split volume `a.7z.001` must propose `a.7z`, not `a.7z.001.7z`. The first
+   volume number is dropped along with the archive suffix.
+3. A RAR part `a.part1.rar` must propose `a.7z`, not `a.part1.rar.7z` and not
+   `a.part1.7z`.
+4. A compound TAR name `b.tar.gz` must propose `b.7z`. Stripping only the last
+   suffix (`b.tar.7z`) is a regression.
+5. A dotted name with a numeric tail that is not a volume (`report.2024`) must
+   keep the whole name and propose `report.2024.7z`. A numeric tail counts as a
+   split volume only when the base already ends in a known archive suffix.
+6. A bare suffix `.7z` has no stem. The helper returns "", and the dialog must
+   fall back to the whole base name, so `.7z` proposes `.7z.7z` as it does
+   today, not an empty name and not "undefined".
+7. The helper must not change `deriveExtractFolderName`. Every folder name must
+   stay identical, including the `sanitizeExtractFolderName` rules and the
+   `_extracted` fallback (for example `CON.zip` still gives `_extracted`).
+8. The proposed name is only a proposal. A proposed name that resolves to the
+   source archive path (7z to 7z, `a.7z`) must still be refused before
+   extraction, as in item 9 above.
+9. The format extension is still added by `CONVERT_EXTENSIONS`: gzip gives
+   `.gz`, bzip2 gives `.bz2`. The stem is not changed by the format.
+10. The dialog shows the proposed name in "Saves as", which is what the E2E
+    case reads. The name must be the same value that the save dialog receives.
+
 ## Cross-cutting
 
 - The Convert dialog is a modal: `role="dialog"`, `aria-modal="true"`, a

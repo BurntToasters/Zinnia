@@ -90,11 +90,6 @@ export async function persistSettingsImmediately(
 }
 
 /**
- * Stop debounced settings writes and wait for any write already in flight.
- * Reset-settings uses this barrier before deleting backend settings so a stale
- * frontend snapshot cannot be written back after the reset completes.
- */
-/**
  * Wait for queued or in-flight settings writes without bumping generation
  * (unlike flushPendingSettingsPersistence, which cancels stale snapshots).
  */
@@ -102,6 +97,11 @@ export async function awaitInFlightSettingsPersistence(): Promise<void> {
   await settingsPersistQueue.catch(() => undefined);
 }
 
+/**
+ * Stop debounced settings writes and wait for any write already in flight.
+ * Reset-settings uses this barrier before deleting backend settings so a stale
+ * frontend snapshot cannot be written back after the reset completes.
+ */
 export async function flushPendingSettingsPersistence(): Promise<void> {
   if (workingContextPersistTimer !== undefined) {
     clearTimeout(workingContextPersistTimer);

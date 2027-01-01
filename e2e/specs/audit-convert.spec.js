@@ -278,6 +278,34 @@ function makePlainSource(name, payload, archiveName) {
   return archive;
 }
 
+/**
+ * A split ZIP made with `-v`, so the source name is its first volume
+ * (`photos.zip.001`). Random payload makes several volumes.
+ */
+function makeSplitZipSource(name) {
+  const dir = path.join(ROOT, name);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  randomBytesFile(path.join(dir, "hello.txt"), 200 * 1024);
+  const archive = path.join(dir, "photos.zip.001");
+  run7z(
+    sidecar,
+    [
+      "a",
+      "-tzip",
+      "-v64k",
+      "-y",
+      path.join(dir, "photos.zip"),
+      "--",
+      "hello.txt",
+    ],
+    {
+      cwd: dir,
+    },
+  );
+  return archive;
+}
+
 /** A valid minimal AppleDouble sidecar with one 32-byte Finder Info entry. */
 function appleDoubleSidecar() {
   const bytes = Buffer.alloc(38 + 32);
@@ -785,6 +813,37 @@ describe("audit convert and add-files flows", function () {
       percentSamples: percentLines.length,
       sampleLine: percentLines[0] ?? null,
       observedLines: observed.lines.slice(0, 40),
+    });
+  });
+
+  it("proposes the stem name for a split ZIP volume, without the volume number", async () => {
+    const archive = makeSplitZipSource("split-name");
+    const dir = path.dirname(archive);
+    await openBrowseArchive(archive, "hello.txt");
+
+    await clickBrowseConvert();
+    await waitForConvertDialog();
+    const opened = await convertDialogState();
+    await browser.execute(() => {
+      document.getElementById("convert-cancel")?.click();
+    });
+    await waitForConvertDialogClosed();
+    await waitForArchiveIdle();
+
+    assert.ok(
+      opened.output.startsWith("Saves as photos.7z,"),
+      `Convert proposed the wrong name: ${JSON.stringify(opened.output)}`,
+    );
+    assert.equal(
+      fs.existsSync(path.join(dir, "photos.7z")),
+      false,
+      "cancelling Convert wrote a file",
+    );
+    writeEvidence(EVIDENCE_DIR, "audit-convert-split-proposed-name", {
+      scenario: "audit-convert-split-proposed-name",
+      archive,
+      dialogOutput: opened.output,
+      expectedName: "photos.7z",
     });
   });
 });

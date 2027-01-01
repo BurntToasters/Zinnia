@@ -707,9 +707,12 @@ export function updateBasicStatus(text: string, errorDetail?: string): void {
       text === "Adding files" ||
       text === WAITING_FOR_OTHER_JOB;
     if (text === "Done" || text.startsWith("Integrity test passed")) {
+      // A pass with warnings is not a clean pass, so it gets no success colour.
+      const tone =
+        text === "Integrity test passed with warnings" ? "idle" : "success";
       setBasicBrowseStatusMessage(
         text.startsWith("Integrity test passed") ? text : "Archive loaded",
-        "success",
+        tone,
       );
       return;
     }

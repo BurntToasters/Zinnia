@@ -37,6 +37,7 @@ import {
   syncTimestampsOption,
   validateCompressionSecurityOptions,
 } from "../compression-security";
+import { archiveStemName } from "../extract-path";
 import { showToast } from "../toast";
 import { promptPassword } from "../prompt-modal";
 import { SAFE_EXTRACT_OVERWRITE_MODE } from "../extract-policy";
@@ -399,8 +400,6 @@ const CONVERT_EXTENSIONS: Record<string, string> = {
   xz: "xz",
 };
 
-const ARCHIVE_SUFFIX_PATTERN =
-  /\.(?:tar\.(?:gz|bz2|xz|zst)|tgz|tbz2|txz|tzst|7z|zip|tar|gz|bz2|xz|zst)$/i;
 const SPLIT_SIZE_PATTERN = /^\d+(?:b|k|m|g)?$/i;
 const SPLIT_SIZE_PARTS = /^(\d+)(b|k|m|g)?$/i;
 const SPLIT_UNIT_BYTES: Record<string, number> = {
@@ -415,7 +414,7 @@ const UNENCRYPTED_COPY_TITLE = "Write an unencrypted copy?";
 /** Save name the dialog proposes: the source stem plus the new extension. */
 function convertDefaultName(archive: string, format: string): string {
   const base = basename(archive);
-  const stem = base.replace(ARCHIVE_SUFFIX_PATTERN, "") || base;
+  const stem = archiveStemName(base) || base;
   return `${stem}.${CONVERT_EXTENSIONS[format] ?? format}`;
 }
 

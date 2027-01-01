@@ -252,3 +252,25 @@ Ways the fix could fail or regress:
 15. The good archive's files are missing after the failure of a later archive.
     A failure must not remove the output of an archive that succeeded; the
     E2E case checks the payload on disk.
+
+## Integrity result colour in Basic Browse
+
+Context: `updateBasicStatus` in `basic/progress.ts` gave every text that starts
+with "Integrity test passed" the success tone. A test that passed with warnings
+then showed the green "success" colour, while its toast says that it is not a
+clean pass. The text itself is unchanged.
+
+Ways the fix could fail or regress:
+
+1. "Integrity test passed with warnings" gets the success tone. It must get the
+   idle tone, so the status has no `is-success` class.
+2. The text of the warning result changes. The words must stay as they are,
+   because the toast and the E2E wait for them.
+3. A clean "Integrity test passed" loses the success tone. It keeps `is-success`.
+4. The browse text "Done" and "Archive loaded" keep the success tone.
+5. A failed test is not turned into idle or success. Error text keeps its own
+   tone and is not matched by the prefix.
+6. The Power Browse status (`inspection.ts`) is not changed by this fix. It
+   keeps its own statuses.
+7. The test does not check the colour through a class that is set by a later
+   status call. The E2E reads the class after the run has ended.

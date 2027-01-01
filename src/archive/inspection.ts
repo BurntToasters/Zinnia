@@ -32,6 +32,7 @@ import {
   clearPasswordFields,
   describeRunNotices,
   ensureRuntimeReady,
+  LISTING_OUTPUT_LIMIT_MIB,
   logCommandResult,
   logTruncationNotice,
   truncateForDialog,
@@ -282,7 +283,7 @@ export async function browseArchive(
       setStatus("Cancelled", 2000);
       return null;
     }
-    logTruncationNotice(result);
+    logTruncationNotice(result, LISTING_OUTPUT_LIMIT_MIB);
 
     if (result.code !== 0) {
       const { archiveIdentityAfter = "" } = result;

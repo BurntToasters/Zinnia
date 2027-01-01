@@ -31,6 +31,7 @@ import {
   switchToPowerWorkspace,
   toastTexts,
   waitForArchiveIdle,
+  waitForBasicBrowseStatusIdle,
   waitForE2eHook,
   waitForInputListCleared,
   waitForInputModalLabel,
@@ -752,5 +753,53 @@ describe("Archive operation flows", function () {
       integrityToast,
       logTail: (await domText("#log")).split("\n").slice(-12),
     });
+  });
+
+  it("shows the Basic integrity warning without the success or error colour", async () => {
+    const dir = freshDir("accepted-warning-basic");
+    const archive = copyHelloZipWithTrailingBytes(
+      dir,
+      "hello-trailing-basic.zip",
+    );
+
+    await openBasicBrowseForArchive(archive);
+    await waitForBasicBrowseStatusIdle("the Basic listing did not finish");
+    try {
+      await browser.execute(() => {
+        document.getElementById("basic-browse-test")?.click();
+      });
+      const status = await browser.waitUntil(
+        () =>
+          browser.execute(() => {
+            const el = document.getElementById("basic-browse-status");
+            const text = el?.textContent?.trim() ?? "";
+            if (!text.includes("Integrity test passed with warnings")) {
+              return false;
+            }
+            return { text, classes: [...(el?.classList ?? [])] };
+          }),
+        {
+          timeout: 120_000,
+          timeoutMsg: "Basic Browse did not report the accepted warning",
+        },
+      );
+      assert.ok(
+        !status.classes.includes("is-success"),
+        `Basic warning has the success colour: ${JSON.stringify(status)}`,
+      );
+      assert.ok(
+        !status.classes.includes("is-error"),
+        `Basic warning has the error colour: ${JSON.stringify(status)}`,
+      );
+
+      writeEvidence(EVIDENCE_DIR, "audit-operations-basic-accepted-warning", {
+        scenario: "basic-accepted-warning-integrity",
+        archive,
+        statusText: status.text,
+        statusClasses: status.classes,
+      });
+    } finally {
+      await switchToPowerWorkspace();
+    }
   });
 });
