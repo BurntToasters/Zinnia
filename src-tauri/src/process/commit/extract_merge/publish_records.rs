@@ -381,7 +381,7 @@ pub(super) fn publish_direct_record<R: ExtractArtifactRecorder>(
         let actual = path_identity_with_fingerprint(&target)?;
         if actual.fingerprint() != expected.fingerprint() {
             return Err(CommitError::rollback_safe(format!(
-                "Extraction link changed during commit: {}",
+                "Extracted item changed during commit: {}",
                 target.display()
             )));
         }

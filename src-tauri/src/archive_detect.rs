@@ -3,8 +3,8 @@
 use std::io::{Read, Seek, SeekFrom};
 
 const ARCHIVE_SIGNATURE_SCAN_BYTES: usize = 1024;
-/// Keep aligned with `src/archive-rules.ts` MAX_ARCHIVE_PATHS and the 7-Zip
-/// argument ceiling in `validation.rs`.
+/// Same value as `MAX_ARCHIVE_PATHS` in `src/archive-rules.ts`. It stays below
+/// the 7-Zip argument ceiling `MAX_7Z_ARGS` in `validation.rs`.
 const MAX_ARCHIVE_PATHS: usize = 4096;
 /// Keep aligned with `src/archive-rules.ts` MAX_ARCHIVE_PATHS_IPC_BYTES. The
 /// command accepts one JSON string so this check occurs before allocating a
@@ -271,8 +271,7 @@ const KNOWN_NAME_SUFFIXES: [&str; 16] = [
     ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst", ".7z", ".zip",
     ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst",
 ];
-/// Keep in sync with src/extract-path.ts (KNOWN_ARCHIVE_SUFFIXES) and the
-/// compound list in src/archive-rules.ts.
+/// Keep in sync with `COMPOUND_TAR_SUFFIXES` in `src/archive/args.ts`.
 pub(crate) const COMPOUND_TAR_SUFFIXES: [&str; 8] = [
     ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst",
 ];

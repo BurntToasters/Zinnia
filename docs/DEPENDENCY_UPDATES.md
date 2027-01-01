@@ -81,9 +81,8 @@ empty since Tauri 2.13.
 The Rust side is vendored at `src-tauri/vendor/tauri-plugin-updater`, and the
 vendored copy carries local patches. Upstream is at 2.14.x.
 
-A re-vendor against upstream 2.14.x was scheduled after 0.7.0-beta.1 and is not
-part of 0.7.0-beta.2. It must
-re-apply every documented patch: macOS transactional install, confined tar
+A re-vendor against upstream 2.14.x is still open and has no scheduled version.
+It must re-apply every documented patch: macOS transactional install, confined tar
 extraction, Linux helper PATH, Windows ShellExecute, download stall limit,
 minisign-verify 0.3, and zip 9. Do not bump the npm pin on its own.
 

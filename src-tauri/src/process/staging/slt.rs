@@ -145,11 +145,7 @@ pub(crate) fn extract_member_list_args(args: &[String]) -> Result<Vec<String>, S
     Ok(list_args)
 }
 
-/// Inspect `7z l -slt` output and reject members that could escape `-o`.
-///
-/// Checks `Path =` member names and real 7-Zip `Symbolic Link =` / `Hard Link =`
-/// target fields. Link targets are resolved lexically so safe contained links
-/// such as `bin/tool -> ../lib/tool` remain supported.
+/// True for a link target that starts with `/` or `\`, or has a drive like `C:`.
 fn link_target_is_absolute(target: &str) -> bool {
     let bytes = target.as_bytes();
     bytes

@@ -564,7 +564,8 @@ impl NameStyle {
 
 /// What to do when an extracted item has the name of an existing item.
 /// `KeepBoth` renames the incoming item. `Skip` leaves the existing item and
-/// drops the incoming one. A third value belongs to the Replace piece.
+/// drops the incoming one. `Replace` moves a like-for-like existing item aside
+/// and puts the incoming one in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExistingPolicy {
     KeepBoth,

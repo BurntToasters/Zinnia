@@ -631,12 +631,6 @@ pub(crate) async fn complete_password_transport(
         .map_err(|error| format!("Password setup worker failed: {error}"))?
 }
 
-/// Spawn bundled 7-Zip with a closed/noninteractive stdin while retaining a
-/// shared native child handle for cancellation and quota enforcement.
-///
-/// When a password is required, it is returned as [`PendingPassword`] and must
-/// be completed with [`complete_password_transport`] only after the child is
-/// stored in `RunningProcess` so cancel can terminate a blocked stdin write.
 /// Mask attached `-p`/`-P` password tokens in a kept-alive arg vector. Overwrite
 /// bytes before truncating so the old password is not left in the String's
 /// allocation when a parent-side clone survives finalization.
@@ -666,6 +660,12 @@ pub(crate) fn mask_password_arg_tokens(args: &mut [String]) {
     }
 }
 
+/// Spawn bundled 7-Zip with a closed/noninteractive stdin while retaining a
+/// shared native child handle for cancellation and quota enforcement.
+///
+/// When a password is required, it is returned as [`PendingPassword`] and must
+/// be completed with [`complete_password_transport`] only after the child is
+/// stored in `RunningProcess` so cancel can terminate a blocked stdin write.
 pub(crate) fn spawn_7z_noninteractive(
     app: &tauri::AppHandle,
     args: Vec<String>,

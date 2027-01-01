@@ -495,7 +495,6 @@ pub(crate) fn macos_finder_sync_enabled() -> Option<bool> {
         // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
         // The selector is checked with `respondsToSelector:` before send. The method returns BOOL,
         // which matches the Rust bool return type.
-        // SAFETY: `controller` is the FIFinderSyncController class object from AnyClass::get.
         let responds: bool =
             unsafe { msg_send![controller, respondsToSelector: objc2::sel!(isExtensionEnabled)] };
         if !responds {

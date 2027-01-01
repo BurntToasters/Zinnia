@@ -118,8 +118,8 @@ per-record journaling.
 6. A source that changes between its fingerprint (before journaling) and its
    rename is accepted. The post-rename fingerprint check must still run. Test:
    `batch_source_change_after_journal_is_refused` (rewrites a source at the
-   journaled event with the same length; expects "Extraction link changed
-   during commit").
+   journaled event with the same length; expects "Extracted file changed before
+   it was published").
 7. A crash after the batch journal and before any rename is not recoverable.
    Test: `merge_crash_after_batch_journal_recovers_clean` (panic injected at the
    journaled event, then `rollback_persisted_move_plan` with the journaled

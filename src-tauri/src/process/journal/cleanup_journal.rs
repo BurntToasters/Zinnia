@@ -106,9 +106,10 @@ impl ExtractStagePlacement {
 /// or a change in the meaning of an existing one) would make an older reader
 /// misinterpret a journal it accepts, for example by treating a journal as
 /// legacy when it is not. Readers refuse any journal whose `format_version` is
-/// greater than this constant, so bumping it is what makes older builds fail
-/// closed instead of running recovery with wrong assumptions. Journals whose
-/// `format_version` is below this constant are refused the same way.
+/// greater than `CLEANUP_JOURNAL_MAX_FORMAT_VERSION`, so bumping the format is
+/// what makes older builds fail closed instead of running recovery with wrong
+/// assumptions. Journals whose `format_version` is below this constant are
+/// refused the same way.
 pub(crate) const CLEANUP_JOURNAL_FORMAT_VERSION: u32 = 1;
 
 /// Format of a journal whose operation can replace existing files. Format 1
@@ -139,7 +140,8 @@ pub(crate) fn extract_journal_format_version(replaces_files: bool) -> u32 {
 pub(crate) struct CleanupJournal {
     /// Serialized format version. Missing (0) identifies a pre-0.7 journal that
     /// this build refuses before recovery. Versions above
-    /// `CLEANUP_JOURNAL_FORMAT_VERSION` are refused by every reader.
+    /// `CLEANUP_JOURNAL_MAX_FORMAT_VERSION` are refused by every reader, and so
+    /// are versions below `CLEANUP_JOURNAL_FORMAT_VERSION`.
     #[serde(default)]
     pub(crate) format_version: u32,
     pub(crate) stage: std::path::PathBuf,
