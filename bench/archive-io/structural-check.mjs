@@ -16,6 +16,7 @@ export const STRUCTURAL_SOURCE_PATHS = [
   "src-tauri/src/process/commit/publish.rs",
   "src-tauri/src/process/commit/extract_merge.rs",
   "src-tauri/src/process/commit/extract_merge/publish_records.rs",
+  "src-tauri/src/process/commit/extract_merge/move_plan.rs",
   "src-tauri/src/process/commit/staged_tree.rs",
   "src-tauri/src/process/quota.rs",
   "src-tauri/src/process/commands/run.rs",
@@ -176,6 +177,10 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
     root,
     "src-tauri/src/process/commit/extract_merge/publish_records.rs",
   );
+  const movePlan = productionSource(
+    root,
+    "src-tauri/src/process/commit/extract_merge/move_plan.rs",
+  );
   const stagedTree = productionSource(
     root,
     "src-tauri/src/process/commit/staged_tree.rs",
@@ -223,7 +228,7 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
 
   const publishFunction = sectionAfter(
     extractMerge,
-    /fn\s+merge_staged_extract_recorded\s*[<(]/,
+    /fn\s+merge_staged_extract_steps\s*[<(]/,
   );
   const missingDestinationPublish = publishFunction
     ? sectionAfter(publishFunction, /if\s*!path_entry_exists\(destination\)/)
@@ -239,7 +244,10 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
     check(
       "publish phase has no duplicate whole-tree fingerprint",
       publishFunction != null &&
-        /validate_and_sync_staged_tree\(staged, max_bytes\)/.test(
+        /fingerprint_staged_tree\(staged, max_bytes, is_kept\)/.test(
+          publishFunction,
+        ) &&
+        /sync_staged_tree_without_fingerprint\(staged, max_bytes\)\?/.test(
           publishFunction,
         ) &&
         missingDestinationPublish != null &&
@@ -419,7 +427,7 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
         stagedTreeUsage != null &&
         /files\s*>\s*max_files/.test(stagedTreeUsage) &&
         /bytes\s*>\s*max_bytes/.test(stagedTreeUsage) &&
-        /validate_and_sync_staged_tree\(staged, max_bytes\)/.test(extractMerge),
+        /fingerprint_staged_tree\(staged, max_bytes, is_kept\)/.test(extractMerge),
       "manifest headroom bypass, recursive quota scan, or final pre-publish validation is missing",
     ),
   );
@@ -433,7 +441,7 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
         /bytes\s*>\s*max_bytes/.test(validateStagedTree) &&
         /symlink_metadata\(&path\)/.test(validateStagedTree) &&
         /is_link_or_reparse\(&meta\)/.test(validateStagedTree) &&
-        /fn\s+validate_and_sync_staged_tree\s*[<(]/.test(stagedTree) &&
+        /fn\s+fingerprint_staged_tree\s*[<(]/.test(stagedTree) &&
         /path_entry_identity\(root\)\?/.test(stagedTree) &&
         /identity_with_object_fingerprint\(identity, fingerprint\)/.test(
           stagedTree,
@@ -492,7 +500,7 @@ export function checkArchiveIoStructure(root = REPO_ROOT) {
   );
 
   const targetLocalPlanning = sectionAfter(
-    extractMerge,
+    movePlan,
     /fn\s+prepare_target_local_publish_paths\s*\(/,
   );
   checks.push(

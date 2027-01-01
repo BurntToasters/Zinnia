@@ -107,18 +107,18 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Strict Cargo license notices
         run: npm run licenses:cargo:strict
-      - name: Quality gate
-        id: quality-gate
-        env:
-          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
-          ZINNIA_E2E_KEEP_GOING: "1"
-        run: npm run test:all
       - name: Archive I/O structural performance gate
         run: node bench/archive-io/structural-check.mjs
       - name: Archive I/O workflow contract tests
         run: npm run test:archive-io-workflow
       - name: E2E runner reliability contract tests
         run: npm run test:e2e-runner
+      - name: Quality gate
+        id: quality-gate
+        env:
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          ZINNIA_E2E_KEEP_GOING: "1"
+        run: npm run test:all
       - name: Require exact-commit quality-gate E2E proof
         if: always() && steps.quality-gate.outcome == 'success'
         shell: bash
