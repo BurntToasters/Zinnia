@@ -71,6 +71,30 @@ const REVIEWED_ADVISORIES = new Map([
   ["GHSA-5PWF-QWQ7-CWXJ", "domutils"],
   ["GHSA-PVQX-4GHW-X6GP", "domutils"],
   ["GHSA-67QX-9G9R-35QR", "domutils"],
+  // Reviewed 2026-12-30. Ignore-matching bugs in glob <15.0.5 and <15.0.14;
+  // no patched 10.x, 13.x, or 14.x release exists. Affected copies are glob
+  // 10.5.0 (webdriverio -> @wdio/config, archiver-utils) and 13.0.7
+  // (license-checker-rseidelsohn -> @npmcli/*, cacache), all dev-only and
+  // only seeing repository paths and test fixtures.
+  ["GHSA-PH72-6QX5-M2GQ", "glob"],
+  ["GHSA-W4G8-MP59-HHC3", "glob"],
+  // Reviewed 2026-12-30. Parser-differential, header/path handling, and CPU
+  // DoS advisories for tar <8.x (fixed only in tar 8.0.0..8.2.1, semver
+  // major). The sole copy is tar 7.5.24, dev-only, reached via
+  // license-checker-rseidelsohn -> @npmcli/arborist -> pacote (even latest
+  // pacote 22 still requires tar ^7.4.3) and @npmcli/run-script -> node-gyp.
+  // license-checker only reads installed metadata and never processes tarballs.
+  ["GHSA-HJRX-998G-JWMR", "tar"],
+  ["GHSA-9PFW-68PJ-348W", "tar"],
+  ["GHSA-2H56-6PJQ-XV8M", "tar"],
+  ["GHSA-5VW7-XQQ4-X9HG", "tar"],
+  ["GHSA-5MP5-F8VR-FWGG", "tar"],
+  ["GHSA-QM2X-GH7J-RQQF", "tar"],
+  ["GHSA-8282-H5G3-523J", "tar"],
+  ["GHSA-844H-FXVQ-X544", "tar"],
+  ["GHSA-P4W4-63WP-74WQ", "tar"],
+  ["GHSA-FV35-HR65-FH5C", "tar"],
+  ["GHSA-Q375-C72J-Q2HJ", "tar"],
 ]);
 
 function advisoryId(via) {

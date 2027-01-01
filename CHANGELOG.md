@@ -21,8 +21,7 @@ Zinnia! A cross platform 7Z gui frontend built on Tauri V2!
 
 ## Changes in `v0.8.0-beta.1:`
 
-These notes cover everything since `v0.7.1`.
-- **7-Zip:** Updated bundled 7-Zip to `26.07`.
+These notes cover everything since `v0.7.2`.
 
 ### New
 
@@ -74,6 +73,8 @@ These notes cover everything since `v0.7.1`.
 - **Browse:** A wrong password is no longer taken as right when the names in the archive can be read without one.
 - **Browse:** When the archive is replaced while you choose files from it, you get the new list. Before, every try ended with an error.
 - **Power:** The name of the new archive gets the right ending when a preset, a quick action or Settings changes the format. Before, the job was refused.
+- **Convert:** The suggested name no longer keeps the ending of a RAR or split archive, such as `photos.rar.7z`.
+- **Basic:** An integrity test that ends with warnings no longer has the color of a clean result.
 - **Basic:** A new list no longer gets the name, the place or the password that you typed for the last one. After a failed job, added files are in the name of the archive again.
 - **Basic:** After `Extract selected…`, the other archives of the list no longer go into the folder of the first one.
 - **Basic:** When the first of several archives needs a password, the question names it, and you can skip it.
@@ -92,6 +93,10 @@ These notes cover everything since `v0.7.1`.
 ### Under the hood
 
 - **Codebase:** Updated Tauri to `2.13`.
+
+## Changes in `v0.7.2:`
+
+- **7-Zip:** Updated bundled 7-Zip to `26.07`.
 
 ## Changes in `v0.7.1:`
 
