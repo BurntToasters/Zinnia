@@ -161,6 +161,24 @@ export function e2eKeepGoingSummary(failedSuites = [], notRunSuites = []) {
   return parts.length > 0 ? `E2E keep-going: ${parts.join("; ")}.` : "";
 }
 
+// The reason of a failed keep-going suite: the error message, or String(error)
+// when the error has no usable message. Stored in result.json.
+function e2eKeepGoingReason(error) {
+  const message = error instanceof Error ? error.message : undefined;
+  if (typeof message === "string" && message.trim() !== "") return message;
+  try {
+    return String(error);
+  } catch {
+    return "unprintable error";
+  }
+}
+
+// One line that names the failed suite and its reason.
+function reportE2eKeepGoingFailure(name, reason) {
+  const line = reason.replace(/\s+/g, " ").trim();
+  console.error(`E2E keep-going: ${name} failed: ${line}`);
+}
+
 // Marks an error as the result of a finished launch so keep-going can tell it
 // from a harness error. Spawn errors (they carry a code) are never marked.
 function markE2eSuiteResult(error, timedOut) {
@@ -176,8 +194,14 @@ function markE2eSuiteResult(error, timedOut) {
 }
 
 const E2E_BUILD_TIMEOUT_MS = 45 * 60 * 1000;
-const E2E_SUITE_TIMEOUT_MS =
-  process.platform === "win32" ? 20 * 60 * 1000 : 15 * 60 * 1000;
+/**
+ * Default limit for one suite. Windows on ARM needs about 24 minutes for
+ * written-to-disk, so Windows gets 30 minutes.
+ */
+export function e2eSuiteTimeoutMs(platform = process.platform) {
+  return platform === "win32" ? 30 * 60 * 1000 : 15 * 60 * 1000;
+}
+const E2E_SUITE_TIMEOUT_MS = e2eSuiteTimeoutMs();
 const E2E_STAMP_VERSION = "e2e-feature-10";
 const E2E_INPUT_PATHS = [
   "src",
@@ -384,11 +408,12 @@ export function e2eWrapperTimeoutMs(
   env = process.env,
   platform = process.platform,
 ) {
-  const suiteTimeoutFallback =
-    platform === "win32" ? 20 * 60 * 1000 : 15 * 60 * 1000;
   return (
     positiveTimeout(env.ZINNIA_E2E_BUILD_TIMEOUT_MS, E2E_BUILD_TIMEOUT_MS) +
-    positiveTimeout(env.ZINNIA_E2E_SUITE_TIMEOUT_MS, suiteTimeoutFallback) +
+    positiveTimeout(
+      env.ZINNIA_E2E_SUITE_TIMEOUT_MS,
+      e2eSuiteTimeoutMs(platform),
+    ) +
     loadRecoveryPlan().suiteCount * 45_000 +
     60_000
   );
@@ -1164,6 +1189,7 @@ export function writeE2eArtifact({
       status: suite.status,
       logFile: relativeLog.replaceAll("\\", "/"),
       logSha256,
+      ...(suite.error !== undefined ? { error: suite.error } : {}),
     };
   });
   const suiteProofComplete =
@@ -1376,12 +1402,15 @@ export async function runRecoveryScenarios({
     if (!keepGoing || classifyE2eKeepGoingFailure(error) !== "suite") {
       return false;
     }
+    const reason = e2eKeepGoingReason(error);
     failedSuites.push(name);
     suites.push({
       spec,
       status: "failed",
       logFile: error.logFile ?? path.join(reportDir, logName),
+      error: reason,
     });
+    reportE2eKeepGoingFailure(name, reason);
     return true;
   };
   try {
@@ -1711,8 +1740,9 @@ async function main() {
   // Profiles left behind by a failed shared-profile suite; removed at the end.
   const retiredProfiles = [];
   // Runs one suite on the shared profile. In keep-going mode a failed suite is
-  // recorded and the next one gets a fresh profile, so it cannot read what the
-  // failed app left behind. Everything else is rethrown at once.
+  // recorded with its reason and the next one gets a fresh profile, so it
+  // cannot read what the failed app left behind. Everything else is rethrown
+  // at once.
   const runSharedSuite = async (suite, name, launch) => {
     suites.push(suite);
     try {
@@ -1722,6 +1752,8 @@ async function main() {
       if (!keepGoing || classifyE2eKeepGoingFailure(error) !== "suite") {
         throw error;
       }
+      suite.error = e2eKeepGoingReason(error);
+      reportE2eKeepGoingFailure(name, suite.error);
       failedSuites.push(name);
       retiredProfiles.push(profile);
       profile = createE2eProfile();

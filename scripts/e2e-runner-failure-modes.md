@@ -121,6 +121,25 @@ What counts as a suite failure:
 - A suite that exits non-zero, times out, or finds its WebDriver port claimed by another driver is treated as a harness error and stops the whole run.
 - An interrupt or termination (SIGINT, SIGTERM, SIGHUP, exit 130 or 143) is recorded as a suite failure, so the run continues after the operator or the CI runner asked it to stop.
 
+Limits:
+
+- A slow suite on Windows ARM, for example `written-to-disk` at about 24 minutes, is stopped at the one-suite limit of 20 minutes although it still makes progress, so CI is red on every run.
+- The limit for one suite and the limit for the whole run are computed from different values, so the whole-run limit does not cover the suite limit it has to contain.
+- The whole-run limit is raised for Windows but the suite limit is not, or the other way round, so the two limits disagree on one platform.
+- `ZINNIA_E2E_SUITE_TIMEOUT_MS` stops overriding the suite limit, or a value that is not a positive integer is taken as the limit.
+- The raised Windows limit pushes the whole-run limit past the 300-minute CI job limit, so a healthy run is ended by the job.
+
+Reason of a failed suite:
+
+- A failed suite is recorded by name only, and its reason (for example "timed out after 1200000ms") is neither printed nor stored, so a timeout looks like an exit failure.
+- The reason of a failed suite is missing from the keep-going output, or from `result.json`.
+- The reason of one suite is stored with another suite, for example the entry of a later suite or a shared variable.
+- The reason is stored for the scenario suites but not for the shared-profile suites (`main`, `extract-window`, `extract-window-encrypted`, `exfat-extract`), or the other way round.
+- The reason is stored in the suite entry, but `writeE2eArtifact` rebuilds the suite list without it, so it never reaches `result.json`.
+- A reason that spans several lines prints as several lines, so the line that names the suite cannot be found.
+- A run where everything passes prints a keep-going line, or writes a reason field into any suite entry.
+- An error without a usable message (for example an empty message) breaks the recording, so the remaining suites and `result.json` are lost. The reason must then be `String(error)`.
+
 Skipping and bookkeeping:
 
 - A crash launch fails but its recovery launch still runs, finds no transaction state, and passes vacuously.

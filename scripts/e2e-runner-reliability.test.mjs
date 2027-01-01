@@ -144,6 +144,44 @@ test("the limit for the whole run follows the number of suites, and CI waits lon
   }
 });
 
+test("the default suite limit is 30 minutes on Windows and 15 minutes elsewhere", () => {
+  assert.equal(typeof e2eRunner.e2eSuiteTimeoutMs, "function");
+  assert.equal(e2eRunner.e2eSuiteTimeoutMs("win32"), 30 * 60_000);
+  for (const platform of ["linux", "darwin"]) {
+    assert.equal(e2eRunner.e2eSuiteTimeoutMs(platform), 15 * 60_000);
+  }
+});
+
+test("the whole-run limit uses the same suite limit as one suite", () => {
+  for (const platform of ["linux", "win32", "darwin"]) {
+    const suiteLimit = String(e2eRunner.e2eSuiteTimeoutMs(platform));
+    assert.equal(
+      e2eRunner.e2eWrapperTimeoutMs({}, platform),
+      e2eRunner.e2eWrapperTimeoutMs(
+        { ZINNIA_E2E_SUITE_TIMEOUT_MS: suiteLimit },
+        platform,
+      ),
+      `${platform} whole-run limit is computed from another suite limit`,
+    );
+  }
+  // The environment value keeps its meaning, and the platform argument still
+  // changes the whole-run limit when no value is set.
+  const env = { ZINNIA_E2E_SUITE_TIMEOUT_MS: "1000" };
+  assert.equal(
+    e2eRunner.e2eWrapperTimeoutMs(env, "win32"),
+    e2eRunner.e2eWrapperTimeoutMs(env, "linux"),
+  );
+  for (const value of ["abc", "0", "-5"]) {
+    const invalid = { ZINNIA_E2E_SUITE_TIMEOUT_MS: value };
+    assert.equal(
+      e2eRunner.e2eWrapperTimeoutMs(invalid, "win32") -
+        e2eRunner.e2eWrapperTimeoutMs(invalid, "linux"),
+      15 * 60_000,
+      `invalid value ${value} must fall back to the platform default`,
+    );
+  }
+});
+
 test("E2E holds embedded WebDriver port reservation until runner spawn", async () => {
   let closeCount = 0;
   const server = {
@@ -2305,6 +2343,9 @@ async function driveRecoveryScenarios({
   const created = [];
   const cleaned = [];
   let outcome = null;
+  const printed = [];
+  const printError = console.error;
+  console.error = (...args) => printed.push(args.join(" "));
   try {
     await e2eRunner
       .runRecoveryScenarios({
@@ -2361,6 +2402,7 @@ async function driveRecoveryScenarios({
         },
       );
   } finally {
+    console.error = printError;
     rmSync(root, { recursive: true, force: true });
   }
   return {
@@ -2371,6 +2413,7 @@ async function driveRecoveryScenarios({
     launched,
     created,
     cleaned,
+    printed,
   };
 }
 
@@ -2539,11 +2582,84 @@ test("keep-going records a failed scenario suite and runs the next one", async (
     run.suites.find((s) => s.status === "failed").logFile.endsWith("a.log"),
     true,
   );
+  const failed = run.suites.find((s) => s.status === "failed");
+  assert.match(failed.error, /exited with 1/);
+  assert.deepEqual(run.printed, [`E2E keep-going: a failed: ${failed.error}`]);
   assert.equal(
     run.cleaned.length,
     run.created.length,
     "every profile is removed, also after a failed suite",
   );
+});
+
+test("keep-going stores the reason of each failed suite with that suite", async () => {
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: {
+      "recovery-c1-restart.log": () => commandFailure("process.exit(1)"),
+      "b.log": () => commandFailure("process.exit(2)"),
+    },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  const byLog = (end) =>
+    run.suites.find((suite) => suite.logFile.endsWith(end));
+  assert.match(byLog("recovery-c1-restart.log").error, /exited with 1$/);
+  assert.match(byLog("b.log").error, /exited with 2$/);
+  assert.equal(run.suites.filter((s) => "error" in s).length, 2);
+  assert.equal(run.printed.length, 2);
+});
+
+test("keep-going stores a timeout as its reason", async () => {
+  const timeout = await e2eRunner
+    .runBoundedCommand(process.execPath, ["-e", "setTimeout(()=>{},60000)"], {
+      timeoutMs: process.platform === "win32" ? 10_000 : 300,
+    })
+    .catch((error) => error);
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "a.log": async () => timeout },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  const failed = run.suites.find((s) => s.status === "failed");
+  assert.match(failed.error, /timed out/);
+  assert.equal(run.printed.length, 1);
+  assert.match(run.printed[0], /^E2E keep-going: a failed: .*timed out/);
+});
+
+test("keep-going prints a multi-line reason on one line and stores it whole", async () => {
+  const multiLine = await commandFailure("process.exit(1)");
+  multiLine.message = "first line\nsecond line exited with 1";
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "a.log": async () => multiLine },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.equal(run.printed.length, 1);
+  assert.equal(run.printed[0].includes("\n"), false);
+  assert.match(run.printed[0], /^E2E keep-going: a failed: first line/);
+  assert.equal(
+    run.suites.find((s) => s.status === "failed").error,
+    multiLine.message,
+  );
+});
+
+test("keep-going stores String(error) for an error without a message", async () => {
+  const blank = new Error("");
+  blank.e2eSuiteResult = { kind: "timeout" };
+  const run = await driveRecoveryScenarios({
+    keepGoing: true,
+    fail: { "a.log": async () => blank },
+  });
+  assert.equal(run.error, null, run.error?.message);
+  assert.deepEqual(run.failedSuites, ["a"]);
+  assert.deepEqual(run.notRunSuites, []);
+  assert.equal(run.launched.includes("b.log"), true);
+  assert.equal(run.suites.length, 8);
+  assert.equal(
+    run.suites.find((s) => s.status === "failed").error,
+    String(blank),
+  );
+  assert.deepEqual(run.printed, [`E2E keep-going: a failed: ${String(blank)}`]);
 });
 
 test("keep-going skips the recovery launch after a failed crash launch", async () => {
@@ -2753,6 +2869,11 @@ test("keep-going run where everything passes adds nothing", async () => {
     run.suites.every((suite) => suite.status === "passed"),
     true,
   );
+  assert.equal(
+    run.suites.some((suite) => "error" in suite),
+    false,
+  );
+  assert.deepEqual(run.printed, []);
   assert.equal(run.launched.length, 6);
 });
 
@@ -2801,7 +2922,12 @@ test("E2E artifact adds failed and not-run suite lists only when there are some"
       failure: "E2E keep-going recorded failures.",
       suites: [
         { spec: "./specs/main.spec.js", status: "passed", logFile },
-        { spec: "./specs/a.spec.js", status: "failed", logFile: failedLog },
+        {
+          spec: "./specs/a.spec.js",
+          status: "failed",
+          logFile: failedLog,
+          error: "a exited with 1",
+        },
       ],
       failedSuites: ["a"],
       notRunSuites: ["recovery-c1-restart"],
@@ -2815,6 +2941,8 @@ test("E2E artifact adds failed and not-run suite lists only when there are some"
     assert.deepEqual(onDisk.notRunSuites, ["recovery-c1-restart"]);
     assert.equal(onDisk.suites.length, 2);
     assert.equal(onDisk.suites[1].status, "failed");
+    assert.equal(onDisk.suites[1].error, "a exited with 1");
+    assert.equal("error" in onDisk.suites[0], false);
     assert.equal(onDisk.schemaVersion, 1);
     assert.equal(onDisk.replay.command, "npm run test:e2e");
   } finally {
